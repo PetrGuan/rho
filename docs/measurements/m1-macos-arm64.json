@@ -1,0 +1,897 @@
+{
+  "commit": "3ac22f22f108d4aaa52893af96e3de841c1f1492",
+  "cpu": "Apple M5",
+  "os": "27.3",
+  "sdk": "27.2",
+  "zig": "0.17.1",
+  "pi": "fae62104252ec8ff765fcac8ee16b9692033d66e",
+  "fixture_hashes": {
+    "read.json": "d8c751dcfe98153cafe402a9768caa096471084c259d0deebb07daac0e8ec820",
+    "missing.json": "cceaa27187aef45334a60b4614c83f6a36d54052a44dfe9904425c56124e0cf4",
+    "length.json": "ffe5db3c018f61932f9896ea63d730b92d002b868081ce7a06ee44ae88e56544",
+    "eof.json": "3abc2adaa9da2fb1afee1b717e96ee873fcd2328062f9038c33f7ea1afe4d9eb",
+    "cancel.json": "e8148d31a1e9ea81764791bab93d2f723bb1e68c6429a9177c634b24711fd3dd"
+  },
+  "cold_start": "not measured; no verified cache eviction",
+  "warmup": 5,
+  "iterations": 50,
+  "not_applicable": [
+    "TUI",
+    "durable history index",
+    "remote inference"
+  ],
+  "profiles": {
+    "ReleaseSmall": {
+      "minos": "27.3",
+      "sdk": "27.2",
+      "unsigned_bytes": 328967,
+      "signed_bytes": 329760,
+      "signing": "linker ad hoc",
+      "sha256": "a629974954ffb3557cfe169955fd88efe6f2a314ed322d3c0b7f5632d039ee52",
+      "install_bytes": 329760,
+      "test_only_replay_bytes": 348176,
+      "dylibs": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libcurl.4.dylib"
+      ],
+      "arch": "arm64",
+      "sections": [
+        "Segment __PAGEZERO: 4294967296 (zero fill) ",
+        "Segment __TEXT: 230184",
+        "\tSection __text: 161156",
+        "\tSection __stubs: 1476",
+        "\tSection __stub_helper: 1500",
+        "\tSection __const: 24620",
+        "\tSection __cstring: 14753",
+        "\tSection __unwind_info: 3712",
+        "\tSection __eh_frame: 16904",
+        "\ttotal 224121",
+        "Segment __DATA_CONST: 8",
+        "\tSection __got: 8",
+        "\ttotal 8",
+        "Segment __DATA: 290816",
+        "\tSection __la_symbol_ptr: 984",
+        "\tSection __const: 8520",
+        "\tSection __data: 19056",
+        "\tSection __thread_vars: 72",
+        "\tSection __thread_bss: 262160 (zerofill)",
+        "\tSection __bss: 16 (zerofill)",
+        "\ttotal 290808",
+        "Segment __LINKEDIT: 49152",
+        "total 4295537456"
+      ],
+      "version": {
+        "p50_ms": 3.2039,
+        "p95_ms": 3.5574,
+        "failed": 0,
+        "samples_ns": [
+          3566667,
+          3154667,
+          3108291,
+          3282375,
+          3263250,
+          3203875,
+          3518750,
+          3557375,
+          3199375,
+          3179833,
+          3014750,
+          3316334,
+          3234875,
+          3079333,
+          3162875,
+          3278959,
+          3572500,
+          3348041,
+          3102917,
+          3218958,
+          3391416,
+          3091750,
+          3316041,
+          3101958,
+          3089500,
+          3358625,
+          3184875,
+          3009541,
+          3164708,
+          3518167,
+          3211958,
+          3266584,
+          3215334,
+          3313375,
+          3040500,
+          3161625,
+          3064750,
+          3177292,
+          3076375,
+          3147250,
+          3122000,
+          3394917,
+          3426250,
+          3267209,
+          3311333,
+          3029375,
+          3253458,
+          3125291,
+          3111375,
+          3252709
+        ]
+      },
+      "get_state": {
+        "p50_ms": 3.0215,
+        "p95_ms": 3.2388,
+        "failed": 0,
+        "samples_ns": [
+          3110791,
+          2950333,
+          3019750,
+          2843750,
+          2822125,
+          2893875,
+          2861500,
+          2929375,
+          3143583,
+          3315834,
+          2956166,
+          3021333,
+          2844625,
+          2934625,
+          2995542,
+          2848625,
+          3039292,
+          2976708,
+          2725208,
+          2945459,
+          3238833,
+          3035417,
+          3198542,
+          3108500,
+          3041417,
+          2992583,
+          3190500,
+          3008042,
+          3021458,
+          3070958,
+          2976541,
+          3039750,
+          3068916,
+          3185625,
+          3104625,
+          2882209,
+          3122000,
+          3009375,
+          3030875,
+          3171083,
+          3048958,
+          2946458,
+          3243667,
+          2979125,
+          3124333,
+          3182500,
+          3047708,
+          3047708,
+          3117833,
+          2893375
+        ]
+      },
+      "replay": {
+        "p50_ms": 2.077,
+        "p95_ms": 2.265,
+        "failed": 0,
+        "samples_ns": [
+          2320125,
+          2148875,
+          2200083,
+          2229375,
+          2041958,
+          1945166,
+          2162333,
+          2124250,
+          2088625,
+          1994791,
+          2211083,
+          2138416,
+          2128167,
+          1963291,
+          2152958,
+          2096959,
+          1963792,
+          2076958,
+          2080375,
+          1987709,
+          2046333,
+          2069084,
+          2107083,
+          2024083,
+          2109458,
+          1929292,
+          2071375,
+          2058542,
+          2058917,
+          1947959,
+          2310500,
+          2066375,
+          1994666,
+          2105875,
+          1862500,
+          2054750,
+          2187208,
+          2095000,
+          1914792,
+          2117584,
+          1921917,
+          2115084,
+          2116667,
+          1877083,
+          2194667,
+          1924750,
+          2113917,
+          2035042,
+          1937458,
+          2265000
+        ]
+      },
+      "loopback": {
+        "p50_ms": 5.375,
+        "p95_ms": 5.688,
+        "failed": 0,
+        "samples_ns": [
+          5370583,
+          5625958,
+          5848458,
+          5480666,
+          5234958,
+          5329417,
+          5300042,
+          5428166,
+          5352917,
+          5686167,
+          5549041,
+          5433791,
+          5372583,
+          5380500,
+          5328041,
+          5162375,
+          5471958,
+          5603166,
+          5531666,
+          5562750,
+          4923250,
+          5283209,
+          5391250,
+          5149833,
+          5673625,
+          5412042,
+          5458125,
+          5439459,
+          5147000,
+          5313125,
+          5374958,
+          5687958,
+          5482125,
+          5936375,
+          5056875,
+          5228833,
+          5183083,
+          5148167,
+          5485000,
+          5512000,
+          5463250,
+          5674792,
+          5349417,
+          5043667,
+          5045291,
+          5171125,
+          5366167,
+          5618167,
+          5230208,
+          5359084
+        ]
+      },
+      "idle": {
+        "1": [
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          }
+        ],
+        "10": [
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          },
+          {
+            "private_resident_bytes": 1130824,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646757986,
+              "SHM": 49152,
+              "PRV": 1130824,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5554176,
+            "physical_footprint_bytes": 1769472
+          }
+        ]
+      },
+      "peak_replay": [
+        {
+          "input_bytes": 11,
+          "max_rss_bytes": 2080768,
+          "peak_footprint_bytes": 1458536,
+          "result": "sample-123\n"
+        },
+        {
+          "input_bytes": 209715200,
+          "max_rss_bytes": 2113536,
+          "peak_footprint_bytes": 1491304,
+          "result": "[Line 1 is 209715200 bytes, exceeds 50KB limit.]"
+        }
+      ]
+    },
+    "ReleaseFast": {
+      "minos": "27.3",
+      "sdk": "27.2",
+      "unsigned_bytes": 438028,
+      "signed_bytes": 439008,
+      "signing": "linker ad hoc",
+      "sha256": "e8b2f7953bf073cee82a6587619c22b043d94028d9357205f9589fa36142288b",
+      "install_bytes": 439008,
+      "test_only_replay_bytes": 454832,
+      "dylibs": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libcurl.4.dylib"
+      ],
+      "arch": "arm64",
+      "sections": [
+        "Segment __PAGEZERO: 4294967296 (zero fill) ",
+        "Segment __TEXT: 360880",
+        "\tSection __text: 276728",
+        "\tSection __stubs: 1476",
+        "\tSection __stub_helper: 1500",
+        "\tSection __const: 36420",
+        "\tSection __cstring: 14900",
+        "\tSection __unwind_info: 2456",
+        "\tSection __eh_frame: 21344",
+        "\ttotal 354824",
+        "Segment __DATA_CONST: 8",
+        "\tSection __got: 8",
+        "\ttotal 8",
+        "Segment __DATA: 290496",
+        "\tSection __la_symbol_ptr: 984",
+        "\tSection __const: 8200",
+        "\tSection __data: 19056",
+        "\tSection __thread_vars: 72",
+        "\tSection __thread_bss: 262160 (zerofill)",
+        "\tSection __bss: 16 (zerofill)",
+        "\ttotal 290488",
+        "Segment __LINKEDIT: 16384",
+        "total 4295635064"
+      ],
+      "version": {
+        "p50_ms": 3.1672,
+        "p95_ms": 3.4353,
+        "failed": 0,
+        "samples_ns": [
+          3338666,
+          3069291,
+          3378333,
+          3108208,
+          3437625,
+          3310917,
+          3177542,
+          3347041,
+          3291833,
+          3074708,
+          2955292,
+          3288875,
+          3214542,
+          3087458,
+          3146625,
+          3389042,
+          3435292,
+          3108209,
+          3595334,
+          3199500,
+          3211542,
+          3230750,
+          3079833,
+          3053250,
+          3071625,
+          3056625,
+          3314125,
+          3251708,
+          3167166,
+          3119167,
+          3341792,
+          3122208,
+          3189833,
+          3163625,
+          2990375,
+          3159375,
+          3314750,
+          3100125,
+          3066583,
+          3146750,
+          3095458,
+          3287458,
+          3170541,
+          3128292,
+          3347959,
+          3134333,
+          3289000,
+          3112292,
+          3320834,
+          3150708
+        ]
+      },
+      "get_state": {
+        "p50_ms": 3.0288,
+        "p95_ms": 3.2334,
+        "failed": 0,
+        "samples_ns": [
+          2961000,
+          2954959,
+          3011542,
+          2815458,
+          2933208,
+          2866667,
+          2990834,
+          2966208,
+          2745708,
+          3083250,
+          3111834,
+          3291542,
+          3095416,
+          2873500,
+          3019167,
+          2890667,
+          2891375,
+          2962291,
+          3059750,
+          2961666,
+          3099458,
+          2965959,
+          3055042,
+          3057458,
+          3190792,
+          3053500,
+          2861875,
+          3115709,
+          3020667,
+          3024750,
+          3207708,
+          2851542,
+          2798958,
+          3039208,
+          3233416,
+          3197083,
+          3098875,
+          3152875,
+          2993958,
+          3047000,
+          3015375,
+          3034125,
+          2842333,
+          3049167,
+          3085333,
+          3115875,
+          3557084,
+          3069167,
+          3113833,
+          3028792
+        ]
+      },
+      "replay": {
+        "p50_ms": 2.0547,
+        "p95_ms": 2.243,
+        "failed": 0,
+        "samples_ns": [
+          2268250,
+          2230666,
+          2216750,
+          2278209,
+          2104000,
+          1944375,
+          2185083,
+          2074292,
+          1927208,
+          1826166,
+          2057084,
+          2136042,
+          1926583,
+          2207750,
+          2161334,
+          1978292,
+          1997875,
+          2009917,
+          1884250,
+          2060875,
+          2054709,
+          2106667,
+          2021000,
+          2018875,
+          2072333,
+          2090416,
+          1997667,
+          2193750,
+          2127625,
+          1928167,
+          2075375,
+          2039167,
+          1851667,
+          2055208,
+          2030959,
+          1990625,
+          2129625,
+          1903666,
+          1921292,
+          1874292,
+          1953583,
+          2006667,
+          1936250,
+          1926500,
+          2182000,
+          2082792,
+          1951208,
+          2242959,
+          2140584,
+          2144666
+        ]
+      },
+      "loopback": {
+        "p50_ms": 5.3828,
+        "p95_ms": 5.8405,
+        "failed": 0,
+        "samples_ns": [
+          5247917,
+          5596458,
+          5479625,
+          5447292,
+          5371875,
+          5302750,
+          5052292,
+          5345250,
+          5385792,
+          5398917,
+          5881750,
+          5391625,
+          5330208,
+          5193125,
+          5192125,
+          5403917,
+          5600292,
+          5796500,
+          5571375,
+          5167875,
+          5049959,
+          5089875,
+          5160250,
+          5840458,
+          5646958,
+          5890541,
+          5514625,
+          5481667,
+          5273750,
+          5157750,
+          5198584,
+          5550959,
+          5355291,
+          5625417,
+          5382834,
+          5593083,
+          5381750,
+          5199208,
+          5271500,
+          5384333,
+          5227167,
+          5566500,
+          5396291,
+          5102125,
+          5241917,
+          5158250,
+          5677084,
+          5479959,
+          5492083,
+          5152875
+        ]
+      },
+      "idle": {
+        "1": [
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          }
+        ],
+        "10": [
+          {
+            "private_resident_bytes": 1081672,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1081672,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5521408,
+            "physical_footprint_bytes": 1720320
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          },
+          {
+            "private_resident_bytes": 1098056,
+            "resident_bytes_by_vmmap_mode": {
+              "COW": 646774370,
+              "SHM": 49152,
+              "PRV": 1098056,
+              "NUL": 0,
+              "ALI": 16384
+            },
+            "ps_rss_bytes": 5537792,
+            "physical_footprint_bytes": 1736704
+          }
+        ]
+      },
+      "peak_replay": [
+        {
+          "input_bytes": 11,
+          "max_rss_bytes": 2179072,
+          "peak_footprint_bytes": 1458536,
+          "result": "sample-123\n"
+        },
+        {
+          "input_bytes": 209715200,
+          "max_rss_bytes": 2211840,
+          "peak_footprint_bytes": 1491304,
+          "result": "[Line 1 is 209715200 bytes, exceeds 50KB limit.]"
+        }
+      ]
+    }
+  },
+  "stream": [
+    {
+      "fragments": 128,
+      "counters": {
+        "received": 7980,
+        "assembly_copies": 4368,
+        "wire_bytes": 27222,
+        "allocated": 354785,
+        "allocations": 393
+      }
+    },
+    {
+      "fragments": 256,
+      "counters": {
+        "received": 15916,
+        "assembly_copies": 6416,
+        "wire_bytes": 53846,
+        "allocated": 696033,
+        "allocations": 777
+      }
+    },
+    {
+      "fragments": 512,
+      "counters": {
+        "received": 31788,
+        "assembly_copies": 17792,
+        "wire_bytes": 107094,
+        "allocated": 1406955,
+        "allocations": 1546
+      }
+    }
+  ]
+}

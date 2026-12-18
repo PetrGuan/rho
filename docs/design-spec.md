@@ -1,6 +1,6 @@
 # ρ Rho · 原生 CLI 设计规格 v0.1
 
-**状态：设计基线，尚未实现。** 已确定 Zig 核心、按需接入 C、Pi 行为优先于源码结构、默认不依赖 JavaScript 运行时。本文规定 Rho 要做什么；[工作单](../ISSUES.md) 规定交付顺序；[上游索引](pi-files.md) 和 [GitHub Issues](https://github.com/PetrGuan/rho/issues) 保存证据、实现细节和进度。文中的命令、路径、预算均为目标，除非明确注明实测。
+**状态：设计基线；已交付的 M0/M1 范围以[实现与验证](m1.md)为准。** 已确定 Zig 核心、按需接入 C、Pi 行为优先于源码结构、默认不依赖 JavaScript 运行时。本文规定 Rho 要做什么；[工作单](../ISSUES.md) 规定交付顺序；[上游索引](pi-files.md) 和 [GitHub Issues](https://github.com/PetrGuan/rho/issues) 保存证据、实现细节和进度。文中的命令、路径、预算均为目标，除非明确注明实测。
 
 | 阅读目的 | 章节 |
 |---|---|
