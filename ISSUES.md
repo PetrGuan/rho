@@ -4,11 +4,15 @@
 
 [逐文件索引](docs/pi-files.md) 按工作单列出上游文件、行数、声明、引用它的测试。每个文件只列一个主责单，跨单改动按下面的行为边界分配；例如 `agent-loop.ts` 同时涉及 R06–08。索引是静态分析，不是逐行人工审阅或运行验证。
 
-## 先评审的路线
+## Zig 核心交付路线
+
+以 [Design Spec](docs/design-spec.md) 为 Rho 的设计基线。Z 系列是跨功能的工程前置、集成与验收任务，不替换原有 R 系列，也不重新编号。R 系列的父 Issue 为 `R 编号 + 1`，例如 R19 对应 [#20](https://github.com/PetrGuan/rho/issues/20)。子任务以 GitHub 原生关联为准。先做 M0 和 M1，不需要等全部 R 系列完成。
+
+## 分阶段验收
 
 1. **M0 参照物**：先做 R00。明确 Rho 自有配置目录、支持平台、默认模型来源、哪些 Pi 格式需要双向兼容，尤其不要让 Rho 意外改写用户的 Pi 数据。
 2. **M1 离线闭环**：R01、04、05、06、08、09、15、19、20。用假模型执行 `rho --no-session -p` → read → 工具结果 → 最终回答；断流、截断、无权限同样要能复现。不需要联网、登录或 TUI。
-3. **M2 可实际使用**：R02、03、10、11、13、14、16–18、22、24、29。先交付单一模型协议、默认工具、会话与基础交互；R29 的完整终端体验随 R27–28 补齐。OpenAI Chat 是建议切入点，不代表 GitHub Copilot 已支持。
+3. **M2 可实际使用**：R02、03、10、11、13、14、16–18、22、24、29。先交付单一模型协议、默认工具、会话与基础交互；R29 的完整终端体验随 R27–28 补齐。首条协议为 OpenAI Chat Completions，不代表 GitHub Copilot 已支持。副作用授权见 [§13](docs/design-spec.md#s13)。
 4. **M3 自动化和长任务**：R07、21、23、25、26、33、39、44、52、53。重点验证管道、会话切换、中止与恢复。
 5. **M4 按需求选取**：其余 UI、平台、供应商、扩展及发行。大范围工作以跟踪单管理，按协议、平台或插件继续拆子单，不把所有供应商塞进一个 PR。R42 只做取舍记录。
 
@@ -42,8 +46,8 @@
 | R21 | JSON 事件流 | 20 | 有 header 时先发；绑定扩展前订阅；`message_update` 不传累计快照，保留 usage 和工具 ID/name；慢消费者不丢行，诊断只走 stderr。 | suite/print-mode-session-start-events、stdout-cleanliness |
 | R22 | 会话文件和恢复 | 19 | 区分 `--no-session`、`-c`、指定 ID/路径和新建；按 cwd 查找；非会话文件不得覆盖；对照旧版迁移与最后一行损坏行为。 | session-file-invalid、session-manager/load-entries、session-manager/migration |
 | R23 | 分支、树和上下文投影 | 22 | 验证 parentId 路径、fork、标签与分支切换；上下文编辑只影响所在分支的模型视图，原日志不被改写；最后一次编辑生效。 | session-context-edit、session-manager/tree-traversal、agent-session-branching |
-| R24 | 会话运行时生命周期 | 19,22 | 新建和切换先验证目标；失败保留旧会话；替换时解绑旧监听，事件不重复，释放操作只执行一次。 | suite/agent-session-runtime、agent-session-runtime-events、rpc-replacement-diagnostics |
-| R25 | 压缩与分支摘要 | 23,24 | 覆盖自动阈值、手动压缩、工具配对、连续压缩和取消；失败保留原上下文，排队消息不丢；仅最新摘要参与后续投影。 | compaction、compaction-nested-calls、agent-session-auto-compaction-queue、session-context-edit |
+| R24 | 会话运行时生命周期 | 19,22 | 取消或目标预检失败保留旧会话；拆除后工厂失败显式报错；替换时解绑旧监听，事件不重复，释放操作只执行一次。 | suite/agent-session-runtime、agent-session-runtime-events、rpc-replacement-diagnostics |
+| R25 | 压缩与分支摘要 | 23,24 | 覆盖自动阈值、手动压缩、工具配对、连续压缩和取消；失败不提交无效摘要，不回滚已提交的失败隐藏条目；排队消息不丢；仅最新摘要参与后续投影。 | compaction、compaction-nested-calls、agent-session-auto-compaction-queue、session-context-edit |
 | R26 | RPC 传输及基础命令 | 21,24,07 | 仅 LF 分帧，兼容 CRLF、末行无 LF 和字符串内 U+2028；prompt 预检失败、started、handled、queued 各只应答一次；响应不等于运行结束。 | rpc-jsonl、rpc-prompt-response-semantics、rpc-client-process-exit |
 | R27 | 终端生命周期与差分渲染 | 00 | 对照主屏、备用屏、resize、挂起恢复、CJK/emoji 宽度、色彩与覆盖层；正常及异常退出都恢复终端。 | tui:exit-restore、tui:tui-render、tui:regression-overlay-cjk-boundary |
 | R28 | 输入、编辑历史与补全 | 27 | 验证拆包按键、粘贴、多行、撤销、快捷键冲突、路径与斜杠补全；光标不切开组合字形。 | tui:stdin-buffer、tui:editor、tui:autocomplete、keybindings |
@@ -52,14 +56,14 @@
 | R31 | 选择器和设置界面 | 29,23,14 | 模型、会话、树和设置选择器都可搜索、取消和恢复焦点；切换失败不改变当前选择。 | session-selector-search、model-selector、tree-selector、settings-selector |
 | R32 | 图片、剪贴板及原生平台 | 04,27 | 按平台拆分复制/粘贴和渲染；验证方向、尺寸、格式、禁图模式及不支持终端降级；不搬运预编译 Node 模块。 | clipboard-image、image-processing、block-images、tui:terminal-image |
 | R33 | AGENTS.md、Skills 和模板 | 03,04,19 | 验证项目与用户资源发现顺序、冲突、模板参数、技能调用和重载；不受信任资源遵从 R03。 | resource-loader、skills、prompt-templates、frontmatter |
-| R34 | 扩展契约和执行方式决策 | 19,03 | 先记录 TS 扩展兼容与 Rust 原生扩展的取舍，再拆 loader、事件钩子、工具注册和 UI；验证拒绝、异常与卸载不污染下次运行。 | extensions-discovery、extensions-runner、extensions-input-event |
-| R35 | 包来源、安装与更新 | 34 | 区分本地、git、npm 来源与项目作用域；失败不得破坏当前安装；未确认执行方式前不承诺 TS 包兼容。 | package-manager、package-manager-ssh、package-command-paths |
+| R34 | 扩展契约和执行方式决策 | 19,03 | Zig 核心先实现语言无关的事件契约；TS 兼容仅预留可选进程宿主，默认不加载。验证拒绝、异常与失效处理。 | extensions-discovery、extensions-runner、extensions-input-event |
+| R35 | 包来源、安装与更新 | 34 | 区分本地、git、npm 来源与项目作用域；失败不得破坏当前安装；默认不安装或执行 TS 包。 | package-manager、package-manager-ssh、package-command-paths |
 | R36 | MCP 跟踪单 | 03,08,13,24 | 分拆配置、stdio、HTTP、授权、工具映射、资源、刷新与清理；先用本地假服务验证取消和输出上限，不连接真实账户。 | mcp:stdio、mcp:streamable-http、mcp:output-limit、suite/agent-session-mcp |
 | R37 | Code Mode 和工具发现决策 | 08,34 | 分开评审工具查找、排序、声明生成和运行时隔离；无隔离时不退化为宿主直接执行；验证取消后 worker 释放。 | codemode:ranking、codemode:sandbox、codemode:worker-lifetime、codemode-worker-admission |
 | R38 | 本地模型扩展 | 14,34 | 对照模型种类、服务可用性和请求失败提示；本地模型不可用时不静默发送到远程。 | llama-extension、llama-model-kind、llama-ui |
 | R39 | 诊断、崩溃与问题报告 | 20 | 诊断不污染协议；报告可预览和脱敏；不向 Pi 上传 Rho 日志；区分离线与用户主动提交。 | crash-log、bug-report、agent-session-runtime-diagnostics |
 | R40 | JSONL、HTML 导出和分享边界 | 22,23 | 深树、CJK、嵌入脚本和特殊链接安全导出；本地导出不触发上传；单独核实 vendor 许可。 | export-jsonl-share、export-html-deep-tree、export-html-xss |
-| R41 | 发行、平台和许可证清单 | 00 | 确定 Rust 支持矩阵与可安装二进制；记录 Bun/Node 专用部分的替代或省略；逐项核对上游、原生代码和第三方声明。 | package-distribution、restore-sandbox-env |
+| R41 | 发行、平台和许可证清单 | 00 | 用固定 Zig 工具链先验收 macOS arm64；记录其他平台状态、Bun/Node 专用部分的替代或省略；核对实际分发的第三方声明。 | package-distribution、restore-sandbox-env |
 | R42 | 品牌与专有服务取舍 | 00 | 清点 Pi 品牌图、彩蛋、公告与 Radius 服务依赖，记录替换、排除或需授权项；不默认复用上游品牌与服务地址。 | easter-egg-radius、radius |
 | R43 | 可观测性边界 | 05 | 默认不外发；内存记录能验证嵌套调用关系、错误与取消；不记录密钥、完整提示或文件内容。 | telemetry:conformance、telemetry:propagation |
 | R44 | 用量、费用与缓存 | 05,19 | 区分输入、输出、命中、写入和未知价格；重放会话不重复计费；预热与正常调用分别统计。 | usage-totals、cache-stats、cache-warmer |
