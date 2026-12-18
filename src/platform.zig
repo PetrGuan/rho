@@ -1,0 +1,78 @@
+const std = @import("std");
+const c = std.c;
+
+// No allocator, I/O or application callbacks in the signal handler. Main owns cleanup.
+var signal_status: std.atomic.Value(u8) = .init(0);
+
+fn interrupt(sig: c.SIG) callconv(.c) void {
+    const status: u8 = switch (sig) {
+        .HUP => 129,
+        .TERM => 143,
+        else => 1,
+    };
+    if (signal_status.swap(status, .monotonic) != 0) c._exit(status);
+}
+
+pub fn installSignals() void {
+    const action: c.Sigaction = .{ .handler = .{ .handler = interrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    for ([_]c.SIG{ .INT, .HUP, .TERM }) |sig| std.posix.sigaction(sig, &action, null);
+    std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+}
+
+pub fn signalStatus() u8 {
+    return signal_status.load(.monotonic);
+}
+
+pub const Cancel = struct {
+    requested: std.atomic.Value(bool) = .init(false),
+
+    pub fn stop(self: *Cancel) void {
+        self.requested.store(true, .release);
+    }
+    pub fn stopped(self: *const Cancel) bool {
+        return signalStatus() != 0 or self.requested.load(.acquire);
+    }
+    pub fn check(self: *const Cancel) !void {
+        if (self.stopped()) return error.Aborted;
+    }
+};
+
+pub fn nowMs(clock: c.clockid_t) i64 {
+    var t: c.timespec = undefined;
+    if (c.clock_gettime(clock, &t) != 0) return 0;
+    return @as(i64, t.sec) * 1000 + @divTrunc(t.nsec, 1_000_000);
+}
+
+pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
+    const path = c.getcwd(buf, buf.len) orelse return error.WorkingDirectoryUnavailable;
+    return std.mem.sliceTo(path[0..buf.len], 0);
+}
+
+pub fn read(fd: c_int, buf: []u8) !usize {
+    while (signalStatus() == 0) {
+        const n = c.read(fd, buf.ptr, buf.len);
+        if (n >= 0) return @intCast(n);
+        if (c.errno(n) != .INTR) return error.ReadFailed;
+    }
+    return error.Aborted;
+}
+
+pub fn write(fd: c_int, data: []const u8) !void {
+    var remaining = data;
+    while (remaining.len != 0) {
+        const n = c.write(fd, remaining.ptr, remaining.len);
+        if (n > 0) {
+            remaining = remaining[@intCast(n)..];
+            continue;
+        }
+        if (n == 0) return error.WriteFailed;
+        switch (c.errno(n)) {
+            .INTR => if (signalStatus() != 0) return error.Aborted,
+            .AGAIN => {
+                var p = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
+                if (try std.posix.poll(&p, 5000) == 0) return error.OutputStalled;
+            },
+            else => return error.WriteFailed,
+        }
+    }
+}

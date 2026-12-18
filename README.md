@@ -1,18 +1,52 @@
 # ρ Rho
 
-**A native coding agent for the terminal, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Rho’s Zig core is designed for fast startup, low memory use, and a small binary. The same core will power interactive terminal sessions and headless automation over JSON and RPC, without requiring Node.js or Bun.
+**A native, read-only coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Connect a local streaming Chat Completions server, ask a question, and let the model inspect text files. No Node.js or Bun runtime required.
 
-> **Design stage · 设计阶段** — No runnable release yet. 目前尚无可运行版本，性能指标是设计目标，不是实测成绩。
+**M1 · 0.1.0-dev** — 首个可运行的开发版。支持 `-p`、JSON 事件、`@file`、多轮工具调用和内存会话。当前仅验证 macOS arm64；不含交互式 TUI、文件写入、Shell、云端登录或完整 RPC。
 
-Rho 是一个面向终端的原生 AI 编程助手。目标是让你在终端里阅读代码、编辑文件和运行命令，也能让脚本和其他应用通过 JSON 或 RPC 驱动独立的 Agent 进程。
+## 构建与使用
 
-- **Zig 核心**：优先支持 macOS arm64。系统接口可通过 C ABI 接入；只有实测证明有收益时，才用 C 优化局部热点。
-- **Pi 兼容范围**：优先对齐 Pi CLI 的核心行为、会话格式和自动化协议，不要求安装 Pi，也不承诺直接运行现有 TypeScript 扩展。
-- **[首个里程碑](https://github.com/PetrGuan/rho/issues/151)**：让 `rho --no-session -p` 在离线环境中完成一次完整对话。模拟模型请求读取临时文件，接收工具结果，再给出最终回答。
+需要 [Zig 0.17.1](https://ziglang.org/download/) 和 macOS SDK。默认安装只生成 `zig-out/bin/rho`。测试额外使用 Python 3 标准库。
+
+```sh
+zig build -Doptimize=ReleaseSmall
+./zig-out/bin/rho --version
+zig build test
+```
+
+已有本机兼容 Chat Completions 的服务时，换成实际端口和模型 ID。服务需支持流式回复和函数调用；Rho 不启动模型、不读取 API 密钥。
+
+```sh
+./zig-out/bin/rho --base-url http://127.0.0.1:8080/v1 --model MODEL_ID \
+  --no-session -p '阅读 README.md，说明如何构建这个项目'
+```
+
+- `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 目前仅支持 `get_state` 和 `new_session`。
+- **只连接显式指定的本机 HTTP 服务**。提示和文件内容会交给该服务。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型读取；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。
+
+## 没有模型？离线重放
+
+以下使用独立测试程序和已录制的响应，实际读取临时文件。模型回答是脚本化的；正式程序不含该入口。`zig build test` 还会检查第二次请求是否带上了正确的工具结果。
+
+```sh
+zig build replay -Doptimize=ReleaseSmall
+(
+  set -eu
+  root=$PWD
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  cd "$work"
+  printf 'sample-123\n' > example.txt
+  RHO_TEST_SCRIPT="$root/tests/fixtures/read.json" \
+    "$root/zig-out/test/rho" --no-session -p inspect </dev/null
+)
+# done:月
+```
 
 ## 项目文档
 
-- [Design Spec](docs/design-spec.md) — 架构、内存所有权、执行语义、性能预算和验收门禁
+- [M1 实现与验证](docs/m1.md) — 25 个工作单、差分样本、兼容边界和[实测数据](docs/measurements/m1-macos-arm64.json)
+- [Design Spec](docs/design-spec.md) — 目标架构、内存所有权、执行语义、性能预算和验收门禁
 - [GitHub Issues](https://github.com/PetrGuan/rho/issues) — 任务进度、源码分析与验收标准
 - [移植路线与依赖](ISSUES.md) — Z 系列工程前置和 R00–R53 功能任务
 - [Pi 文件索引](docs/pi-files.md) — 按工作单查找上游源码与测试

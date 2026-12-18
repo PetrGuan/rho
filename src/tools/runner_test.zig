@@ -1,0 +1,251 @@
+const std = @import("std");
+const t = std.testing;
+const rt = @import("../runtime.zig");
+const os = @import("../platform.zig");
+const tools = @import("runner.zig");
+const events = @import("../protocol/events.zig");
+const msg = @import("../protocol/message.zig");
+const Value = std.json.Value;
+const example: msg.Call = .{ .id = "a", .name = "probe", .arguments = .{ .bytes = "{\"n\":\"42\"}" } };
+
+fn runner(cancel: *os.Cancel, registry: []const tools.Tool) tools.Runner {
+    return .{ .gpa = t.allocator, .tools = registry, .cwd = ".", .cancel = cancel, .ticket = .{ .generation = 1, .run = 3, .operation = 10 } };
+}
+
+const Trace = struct {
+    steps: std.ArrayList(u8) = .empty,
+    mode: enum { normal, block, cancel, mutate, fail, replace, bad, cancel_second } = .normal,
+    ticks: i64 = 0,
+    nested: bool = false,
+    notifications: usize = 0,
+
+    fn get(ptr: ?*anyopaque) *Trace {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+    fn now(ptr: ?*anyopaque) i64 {
+        return get(ptr).ticks;
+    }
+    fn mark(self: *Trace, ch: u8) !void {
+        try self.steps.append(t.allocator, ch);
+    }
+    fn prepare(ptr: ?*anyopaque, _: std.mem.Allocator, args: *Value) !void {
+        try get(ptr).mark('p');
+        if (args.object.get("n")) |n| try t.expect(n == .string);
+    }
+    fn before(ptr: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+        const self = get(ptr);
+        self.nested = inv.parent != null;
+        try self.mark('b');
+        const n = inv.args.object.getPtr("n").?;
+        try t.expectEqual(42, n.integer);
+        self.ticks += 10;
+        switch (self.mode) {
+            .cancel => inv.cancel.stop(),
+            .cancel_second => if (inv.call.id[0] == 'b') {
+                inv.cancel.stop();
+            },
+            .block => return .{ .text = "refused", .is_error = true, .terminate = true },
+            .bad => n.* = .null,
+            .mutate => n.* = .{ .integer = 9 },
+            else => {},
+        }
+        return null;
+    }
+    fn execute(ctx: tools.Context, args: Value) !rt.Result {
+        const self = get(ctx.ctx);
+        try self.mark('x');
+        if (self.mode == .mutate) try t.expectEqual(9, args.object.get("n").?.integer);
+        self.ticks += 7;
+        if (self.mode == .fail) return error.ExecutionFailed;
+        return .{ .text = "original", .structured = "raw" };
+    }
+    fn after(ptr: ?*anyopaque, _: tools.Invocation, result: rt.Result) !tools.Patch {
+        const self = get(ptr);
+        try self.mark('a');
+        try t.expectEqual(7, result.duration.?);
+        self.ticks += 20;
+        if (self.mode == .fail) return .{};
+        return .{ .text = "replaced", .structured = if (self.mode == .replace) "new" else null };
+    }
+    fn notify(ptr: *anyopaque, _: events.Event) !void {
+        get(ptr).notifications += 1;
+    }
+};
+
+const probe: msg.Declaration = .{ .name = "probe", .description = "test", .parameters = .{ .bytes =
+    \\{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}
+} };
+
+test "top-level and nested calls share validation and hooks; no events leak out of nested calls" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var trace: Trace = .{};
+    defer trace.steps.deinit(t.allocator);
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .ctx = &trace, .prepare = Trace.prepare, .execute = Trace.execute };
+    var r = runner(&cancel, &.{tool});
+    r.clock = .{ .ctx = &trace, .get = Trace.now };
+    r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
+    r.sink.listeners = &.{.{ .ctx = &trace, .notify = Trace.notify }};
+    for ([_]?[]const u8{ null, "parent" }) |parent| {
+        for ([_]@TypeOf(trace.mode){ .normal, .replace, .mutate, .block, .bad, .fail, .cancel }) |mode| {
+            trace.steps.clearRetainingCapacity();
+            trace.notifications = 0;
+            trace.mode = mode;
+            const out = (try r.dispatch(a, &.{example}, parent))[0];
+            try t.expectEqual(parent != null, trace.nested);
+            try t.expectEqual(@as(usize, if (parent == null) 2 else 0), trace.notifications);
+            if (mode == .block or mode == .bad or mode == .cancel) {
+                try t.expectEqualStrings("pb", trace.steps.items);
+                try t.expect(out.is_error and out.duration == null);
+                if (mode == .bad) try t.expect(std.mem.endsWith(u8, out.text, example.arguments.bytes));
+            } else {
+                try t.expectEqualStrings("pbxa", trace.steps.items);
+                try t.expectEqual(7, out.duration.?);
+                try t.expectEqual(mode == .fail, out.is_error);
+                if (mode == .replace) try t.expectEqualStrings("new", out.structured.?) else try t.expect(out.structured == null);
+            }
+        }
+        trace.steps.clearRetainingCapacity();
+        try t.expect((try r.dispatch(a, &.{example}, parent))[0].is_error);
+        cancel = .{};
+        var bad = example;
+        bad.name = "not-registered";
+        try t.expect((try r.dispatch(a, &.{bad}, parent))[0].is_error);
+        try t.expectEqual(0, trace.steps.items.len);
+        bad = example;
+        bad.arguments.bytes = "{}";
+        try t.expectEqualStrings("n: missing\nReceived arguments: {}", (try r.dispatch(a, &.{bad}, parent))[0].text);
+        try t.expectEqualStrings("p", trace.steps.items);
+    }
+    trace.steps.clearRetainingCapacity();
+    trace.mode = .cancel_second;
+    var other = example;
+    other.id = "b";
+    const results = try r.dispatch(a, &.{ example, other }, null);
+    try t.expectEqualStrings("pbpb", trace.steps.items);
+    try t.expect(results[0].is_error and results[1].is_error);
+}
+
+test "cancellation by another thread during a blocked preflight does not reach execute" {
+    const Pause = struct {
+        gate: rt.Gate = .{},
+        ready: bool = false,
+        cancel: *os.Cancel,
+
+        fn hook(p: ?*anyopaque, _: tools.Invocation) !?rt.Result {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            self.gate.lock();
+            defer self.gate.unlock();
+            self.ready = true;
+            self.gate.wake();
+            while (!self.cancel.stopped()) self.gate.wait();
+            return null;
+        }
+        fn cancelWhileWaiting(self: *@This()) void {
+            self.gate.lock();
+            defer self.gate.unlock();
+            while (!self.ready) self.gate.wait();
+            self.cancel.stop();
+            self.gate.wake();
+        }
+        fn forbidden(_: tools.Context, _: Value) !rt.Result {
+            @panic("cancelled call executed");
+        }
+    };
+    var cancel: os.Cancel = .{};
+    var pause: Pause = .{ .cancel = &cancel };
+    defer pause.gate.deinit();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var r = runner(&cancel, &.{.{ .declaration = probe, .execute = Pause.forbidden }});
+    r.hooks = .{ .before = Pause.hook, .ctx = &pause };
+    const thread = try std.Thread.spawn(.{}, Pause.cancelWhileWaiting, .{&pause});
+    defer thread.join();
+    const result = (try r.dispatch(pool.allocator(), &.{example}, "parent"))[0];
+    try t.expect(result.is_error);
+    try t.expectEqualStrings("Operation aborted", result.text);
+}
+
+test "one sequential tool serializes the entire group, including hooks" {
+    var trace: Trace = .{};
+    defer trace.steps.deinit(t.allocator);
+    var cancel: os.Cancel = .{};
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const first: tools.Tool = .{ .declaration = probe, .ctx = &trace, .prepare = Trace.prepare, .execute = Trace.execute };
+    var second = first;
+    second.declaration.name = "serial";
+    second.sequential = true;
+    var r = runner(&cancel, &.{ first, second });
+    r.clock = .{ .ctx = &trace, .get = Trace.now };
+    r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
+    var other = example;
+    other.name = "serial";
+    other.id = "b";
+    const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
+    try t.expectEqualStrings("pbxapbxa", trace.steps.items);
+    try t.expect(!out[0].is_error and !out[1].is_error);
+}
+
+test "out-of-order completion keeps ordered records, rejects late updates, drains accepted ones" {
+    const Barrier = struct {
+        gate: rt.Gate = .{},
+        b_done: bool = false,
+        events: std.ArrayList(u8) = .empty,
+        fn execute(ctx: tools.Context, _: Value) !rt.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx.ctx.?));
+            if (ctx.key.operation == 10) {
+                self.gate.lock();
+                while (!self.b_done) self.gate.wait();
+                self.gate.unlock();
+                var prior = ctx.key;
+                prior.operation += 1;
+                try ctx.mailbox.post(prior, "late");
+                return .{ .text = "a" };
+            }
+            try ctx.update("accepted");
+            return .{ .text = "b", .terminate = true };
+        }
+        fn notify(ptr: *anyopaque, ev: events.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (ev.type) {
+                .tool_execution_update => {
+                    try t.expectEqualStrings("accepted", ev.partialResult.?.content[0].text);
+                    try self.events.append(t.allocator, 'u');
+                },
+                .tool_execution_end => {
+                    const id = ev.toolCallId.?[0];
+                    try self.events.append(t.allocator, id);
+                    if (id == 'b') {
+                        self.gate.lock();
+                        self.b_done = true;
+                        self.gate.wake();
+                        self.gate.unlock();
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+    var b: Barrier = .{};
+    defer b.gate.deinit();
+    defer b.events.deinit(t.allocator);
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .ctx = &b, .execute = Barrier.execute };
+    var r = runner(&cancel, &.{tool});
+    r.sink.listeners = &.{.{ .ctx = &b, .notify = Barrier.notify }};
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var other = example;
+    other.id = "b";
+    const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
+    try t.expectEqualStrings("uba", b.events.items);
+    try t.expectEqualStrings("a", out[0].text);
+    try t.expectEqualStrings("b", out[1].text);
+    try t.expect(!tools.terminated(out));
+    try t.expect(!tools.terminated(&.{}));
+    out[0].terminate = true;
+    try t.expect(tools.terminated(out));
+}

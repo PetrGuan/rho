@@ -1,0 +1,314 @@
+const std = @import("std");
+const t = std.testing;
+const rt = @import("runtime.zig");
+const Session = @import("session.zig").Session;
+const Decision = @import("session.zig").Decision;
+const Request = @import("session.zig").Request;
+const msg = @import("protocol/message.zig");
+const chat = @import("providers/chat.zig");
+const events = @import("protocol/events.zig");
+const wire = @import("protocol/wire.zig");
+const cli = @import("cli.zig");
+const os = @import("platform.zig");
+const attachments = @import("attachments.zig");
+const tools = @import("tools/runner.zig");
+const Bytes = []const u8;
+const Allocator = std.mem.Allocator;
+
+const text_response = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+const read_response =
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read-id","function":{"name":"read","arguments":"{\"path\":"}}]}}]}
+    \\
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}
+;
+const first_batch =
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"probe","arguments":"{}"}},{"index":1,"id":"two","function":{"name":"probe","arguments":"{"}}]}}]}
+    \\
+    \\
+;
+const prompt: msg.Message = .{ .role = .user, .content = &.{.{ .text = "test" }} };
+
+const Harness = struct {
+    mode: enum { ok, direct, fail, fail_late, read, abort, bad, queue, block_end } = .ok,
+    input: Bytes = "",
+    calls: usize = 0,
+    auth: usize = 0,
+    transforms: usize = 0,
+    updates: usize = 0,
+    assistant_starts: usize = 0,
+    assistant_ends: usize = 0,
+    turns: usize = 0,
+    ends: usize = 0,
+    settlements: usize = 0,
+    results: usize = 0,
+    finishes: usize = 0,
+    stop: bool = false,
+    gate: rt.Gate = .{},
+    blocked: bool = false,
+    release: bool = false,
+    returned: bool = false,
+    wait_returned: bool = false,
+
+    fn get(p: ?*anyopaque) *Harness {
+        return @ptrCast(@alignCast(p.?));
+    }
+    fn transform(p: ?*anyopaque, _: Allocator, entries: []const msg.Entry) ![]const msg.Entry {
+        const self = get(p);
+        self.transforms += 1;
+        if (self.transforms == 1 and self.mode == .read) {
+            try t.expectEqual(.custom, entries[entries.len - 1].message.role);
+        }
+        return entries;
+    }
+    fn credential(p: *anyopaque, _: Allocator, _: chat.Model) !?Bytes {
+        const self = get(p);
+        self.auth += 1;
+        try t.expectEqual(self.transforms, self.auth);
+        return if (self.auth == 1) "fixture-token-a" else "fixture-token-b";
+    }
+    fn send(p: *anyopaque, r: Request, d: *chat.Decoder) anyerror!?msg.Message {
+        const self = get(p);
+        self.calls += 1;
+        try t.expectEqual(self.calls, self.auth);
+        try t.expectEqualStrings(if (self.calls == 1) "fixture-token-a" else "fixture-token-b", r.credential.?);
+        try t.expect(std.mem.find(u8, r.body, "fixture-token-") == null);
+        switch (self.mode) {
+            .read => {
+                if (self.calls == 1) {
+                    try t.expect(std.mem.find(u8, r.body, "\"role\":\"user\"") != null);
+                    try d.feed(read_response);
+                    return null;
+                }
+                try t.expectEqual(2, self.calls);
+                try t.expectEqual(1, std.mem.count(u8, r.body, "\"role\":\"tool\""));
+                try t.expect(std.mem.find(u8, r.body, "\"tool_call_id\":\"read-id\"") != null);
+            },
+            .fail => return error.ProviderFailed,
+            .fail_late => {
+                try d.start();
+                return error.ProviderFailed;
+            },
+            .abort => return error.Aborted,
+            .direct => return .{ .role = .assistant, .stopReason = .stop, .content = &.{.{ .text = "final" }} },
+            .bad => {
+                try d.feed(self.input);
+                return null;
+            },
+            else => {},
+        }
+        try d.feed(text_response);
+        return null;
+    }
+    fn finish(p: ?*anyopaque, _: msg.Message, results: []const msg.Entry) !Decision {
+        const self = get(p);
+        self.finishes += 1;
+        if (self.mode == .read and self.finishes == 1) {
+            try t.expectEqual(1, results.len);
+            try t.expectEqual(1, self.results);
+        }
+        return if (self.stop) .end else .normal;
+    }
+    fn onEvent(p: *anyopaque, e: events.Event) !void {
+        const self = get(p);
+        switch (e.type) {
+            .message_start => if (e.message.?.role == .assistant) {
+                self.assistant_starts += 1;
+            },
+            .message_update => self.updates += 1,
+            .message_end => switch (e.message.?.role) {
+                .assistant => self.assistant_ends += 1,
+                .toolResult => self.results += 1,
+                else => {},
+            },
+            .turn_end => {
+                self.turns += 1;
+                try t.expectEqual(self.finishes, self.turns);
+            },
+            .agent_end => {
+                self.ends += 1;
+                if (self.mode == .block_end) {
+                    self.gate.lock();
+                    self.blocked = true;
+                    self.gate.wake();
+                    while (!self.release) self.gate.wait();
+                    self.gate.unlock();
+                }
+            },
+            .agent_settled => self.settlements += 1,
+            else => {},
+        }
+    }
+    fn make(self: *Harness, a: Allocator) Session {
+        return .{ .gpa = a, .cwd = ".", .model = .{ .id = "fake", .thinking = "medium" }, .system = "system", .provider = .{ .ctx = self, .send = send, .credential = credential }, .hooks = .{ .ctx = self, .transform = transform, .finishTurn = finish } };
+    }
+};
+
+test "error before/after start, explicit result and abort have one assistant and closed lifecycle" {
+    var h: Harness = .{};
+    for ([_]@TypeOf(h.mode){ .ok, .fail, .fail_late, .abort, .direct }) |mode| {
+        h = .{ .mode = mode };
+        var s = h.make(t.allocator);
+        defer s.deinit();
+        try s.bind(.{ .listeners = &.{.{ .ctx = &h, .notify = Harness.onEvent }} });
+        const last = try s.prompt(prompt);
+        try t.expectEqualStrings("medium", last.thinkingLevel.?);
+        const expected: msg.Stop = switch (mode) {
+            .fail, .fail_late => .@"error",
+            .abort => .aborted,
+            else => .stop,
+        };
+        try t.expectEqual(expected, last.stopReason.?);
+        for ([_]usize{ h.assistant_starts, h.assistant_ends, h.ends, h.settlements, h.turns }) |v| try t.expectEqual(1, v);
+        try t.expectEqual(3, s.history.entries.items.len);
+        try t.expect(!s.busy());
+    }
+}
+
+test "session stays busy until all agent_end listeners return" {
+    const Task = struct {
+        fn run(s: *Session, h: *Harness) void {
+            _ = s.prompt(prompt) catch unreachable;
+            h.gate.lock();
+            h.returned = true;
+            h.gate.unlock();
+        }
+        fn wait(s: *Session, h: *Harness) void {
+            s.waitForIdle();
+            h.gate.lock();
+            h.wait_returned = true;
+            h.gate.unlock();
+        }
+    };
+    var h: Harness = .{ .mode = .block_end };
+    defer h.gate.deinit();
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    try s.bind(.{ .listeners = &.{.{ .ctx = &h, .notify = Harness.onEvent }} });
+    const task = try std.Thread.spawn(.{}, Task.run, .{ &s, &h });
+    h.gate.lock();
+    while (!h.blocked) h.gate.wait();
+    h.gate.unlock();
+    const waiter = try std.Thread.spawn(.{}, Task.wait, .{ &s, &h });
+    try t.expectError(error.Busy, s.reset());
+    try t.expectError(error.Busy, s.continueRun());
+    try t.expectError(error.Busy, s.prompt(prompt));
+    h.gate.lock();
+    try t.expect(!h.returned and !h.wait_returned and h.settlements == 0);
+    h.release = true;
+    h.gate.wake();
+    h.gate.unlock();
+    task.join();
+    waiter.join();
+    try t.expect(h.returned and h.wait_returned and !s.busy());
+    h.mode = .ok;
+    _ = try s.prompt(prompt);
+    try t.expectEqual(2, h.ends);
+    try s.reset();
+    try t.expectEqual(2, s.generation);
+}
+
+test "continue consumes one steer before follow-up; end leaves the remainder intact" {
+    var h: Harness = .{ .stop = true };
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    try t.expectError(error.NoContext, s.continueRun());
+    _ = try s.history.append(t.allocator, .{ .role = .system });
+    try t.expectError(error.NoContext, s.continueRun());
+    _ = try s.prompt(prompt);
+    try t.expectError(error.NoInput, s.continueRun());
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]Bytes{ "A", "B", "C" }, 0..) |text, i| try s.queue(if (i == 2) .follow_up else .steer, try msg.Message.text(a, .user, text));
+    for ([_]Bytes{ "A", "B", "C" }) |expected| {
+        const count = s.history.entries.items.len;
+        try t.expectEqualStrings(expected, (try s.peek(a))[0].content[0].text);
+        _ = try s.continueRun();
+        try t.expectEqual(count + 2, s.history.entries.items.len);
+        try t.expectEqualStrings(expected, s.history.entries.items[count].message.content[0].text);
+    }
+    try t.expectEqual(0, (try s.peek(a)).len);
+    for ([_]msg.Role{ .user, .toolResult }) |role| {
+        _ = try s.history.append(t.allocator, .{ .role = role, .toolCallId = "prior", .content = &.{.{ .text = "context" }} });
+        const count = s.history.entries.items.len;
+        _ = try s.continueRun();
+        try t.expectEqual(count + 1, s.history.entries.items.len);
+    }
+}
+
+test "new steering during next-turn preparation; queued messages own their images" {
+    const plus = struct {
+        fn prepare(_: ?*anyopaque, s: *Session) !void {
+            if (s.history.entries.items.len == 3) try s.queue(.steer, prompt);
+        }
+    };
+    var h: Harness = .{};
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.hooks.prepareNext = plus.prepare;
+    s.follow_up.mode = .all;
+    var data = [_]u8{'X'};
+    for (0..2) |i| {
+        data[0] = if (i == 0) 'A' else 'B';
+        try s.queue(.follow_up, .{ .role = .user, .content = &.{ .{ .text = "same" }, .{ .image = .{ .mimeType = "image/png", .data = &data } } } });
+    }
+    _ = try s.prompt(prompt);
+    try t.expectEqual(3, h.calls);
+    for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, s.history.entries.items[5 + i].message.content[1].image.data[0]);
+}
+
+fn twoTurn(a: Allocator) !void {
+    const Trace = struct {
+        fn encode(ptr: *anyopaque, event: events.Event) !void {
+            const allocator: *const Allocator = @ptrCast(@alignCast(ptr));
+            const json = try wire.encode(allocator.*, event);
+            defer allocator.free(json);
+            try t.expect(std.mem.find(u8, json, "fixture-token-") == null);
+        }
+    };
+    var pool = std.heap.ArenaAllocator.init(a);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const opts = try cli.parse(arena, &.{ "--no-session", "-p", "@.zigversion", "inspect" });
+    var cwd: [std.posix.PATH_MAX]u8 = undefined;
+    const files = try attachments.collect(arena, try os.cwd(&cwd), opts.files.items);
+    const question = try cli.initial(arena, "", files.text, opts.messages.items);
+    var h: Harness = .{ .mode = .read };
+    var s = h.make(a);
+    defer s.deinit();
+    var observer_allocator = a;
+    try s.bind(.{ .listeners = &.{ .{ .ctx = &h, .notify = Harness.onEvent }, .{ .ctx = &observer_allocator, .notify = Trace.encode } } });
+    const response = try s.prompt(try msg.Message.text(arena, .custom, question));
+    try t.expectEqual(.stop, response.stopReason.?);
+    try t.expectEqualStrings("ok", response.content[0].text);
+    try t.expectEqual(2, h.auth);
+    try t.expectEqual(2, h.calls);
+    try t.expectEqual(1, h.results);
+    try t.expectEqual(false, s.history.entries.items[3].message.isError.?);
+    try t.expectEqual(.custom, s.history.entries.items[1].message.role);
+}
+
+test "each allocation may fail along the entire two-turn path, including tool reads and promotion" {
+    try std.testing.checkAllAllocationFailures(t.allocator, twoTurn, .{});
+}
+
+test "invalid UTF-8, duplicate ID, malformed second call and length reject the entire batch" {
+    const probe = struct {
+        fn fail(_: tools.Context, _: std.json.Value) !rt.Result {
+            @panic("truncated batch executed a tool");
+        }
+    };
+    var h: Harness = .{ .mode = .bad };
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.registry = &.{.{ .declaration = .{ .name = "probe", .description = "probe", .parameters = .{ .bytes = "{\"type\":\"object\"}" } }, .execute = probe.fail }};
+    const stop = "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}";
+    const duplicate = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"one\",\"function\":{}}]}}]}";
+    const length = "data: {\"choices\":[{\"finish_reason\":\"length\"}]}";
+    for ([_]Bytes{ first_batch ++ stop, first_batch ++ duplicate, first_batch ++ "data: \xff", first_batch, first_batch ++ length }, 0..) |input, i| {
+        try s.reset();
+        h.input = input;
+        const last = try s.prompt(prompt);
+        try t.expectEqual(@as(msg.Stop, if (i == 4) .length else .@"error"), last.stopReason.?);
+    }
+}

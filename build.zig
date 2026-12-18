@@ -1,0 +1,49 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+comptime {
+    const required = std.mem.trim(u8, @embedFile(".zigversion"), " \r\n");
+    if (!std.mem.eql(u8, builtin.zig_version_string, required))
+        @compileError("Rho requires Zig " ++ required ++ "; found " ++ builtin.zig_version_string);
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const header = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/system.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
+    const app = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = optimize == .small or optimize == .fast,
+    });
+    app.addImport("system", header);
+    app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
+    const exe = b.addExecutable(.{ .name = "rho", .root_module = app });
+    b.installArtifact(exe);
+
+    const fixture = b.addExecutable(.{ .name = "rho", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/replay_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = optimize == .small or optimize == .fast,
+    }) });
+    const install_replay = b.addInstallArtifact(fixture, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
+    b.step("replay", "Build a separate, offline test CLI at test/rho").dependOn(&install_replay.step);
+
+    const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
+    b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
+    const e2e = b.addSystemCommand(&.{ "python3", "-B" });
+    e2e.addFileArg(b.path("tests/e2e.py"));
+    e2e.addArtifactArg(exe);
+    e2e.addArtifactArg(fixture);
+    const test_step = b.step("test", "Run unit, offline replay and loopback process tests");
+    test_step.dependOn(&tests.step);
+    test_step.dependOn(&e2e.step);
+}

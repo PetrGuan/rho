@@ -1,0 +1,236 @@
+//! Transcript values never contain executable tool handles or mutable decoder state.
+// Tool deltas follow Pi agent-loop.ts and ai/utils/transcript.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const limits = @import("../limits.zig");
+const wire = @import("wire.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+pub const Image = struct { data: Bytes, mimeType: Bytes };
+pub const Call = struct {
+    type: enum { toolCall } = .toolCall,
+    id: Bytes,
+    name: Bytes,
+    arguments: wire.Raw,
+    argumentsError: ?Bytes = null,
+};
+
+pub const Block = union(enum) {
+    text: Bytes,
+    thinking: Bytes,
+    image: Image,
+    call: Call,
+
+    pub fn jsonStringify(b: Block, w: *std.json.Stringify) !void {
+        switch (b) {
+            .text => |text| try w.write(.{ .type = .text, .text = text }),
+            .thinking => |value| try w.write(.{ .type = .thinking, .thinking = value, .thinkingSignature = "reasoning_content" }),
+            .image => |img| try w.write(.{ .type = .image, .data = img.data, .mimeType = img.mimeType }),
+            .call => |c| try w.write(c),
+        }
+    }
+};
+
+pub const Declaration = struct {
+    name: Bytes,
+    description: Bytes,
+    parameters: wire.Raw,
+
+    fn same(x: Declaration, y: Declaration) bool {
+        return std.mem.eql(u8, x.name, y.name) and std.mem.eql(u8, x.description, y.description) and std.mem.eql(u8, x.parameters.bytes, y.parameters.bytes);
+    }
+};
+const Removed = struct { name: Bytes };
+
+pub const Usage = struct {
+    input: u64 = 0,
+    output: u64 = 0,
+    cacheRead: u64 = 0,
+    cacheWrite: u64 = 0,
+    totalTokens: u64 = 0,
+    reasoning: ?u64 = null,
+};
+pub const Stop = enum { pending, stop, toolUse, length, aborted, @"error" };
+pub const Role = enum { system, user, assistant, toolResult, custom };
+
+pub const Message = struct {
+    role: Role,
+    content: []const Block = &.{},
+    timestamp: i64 = 0,
+    toolsAdded: ?[]const Declaration = null,
+    toolsRemoved: ?[]const Removed = null,
+    toolCallId: ?Bytes = null,
+    toolName: ?Bytes = null,
+    isError: ?bool = null,
+    durationMs: ?i64 = null,
+    usage: ?Usage = null,
+    stopReason: ?Stop = null,
+    rawStopReason: ?Bytes = null,
+    model: ?Bytes = null,
+    provider: ?Bytes = null,
+    api: ?Bytes = null,
+    responseId: ?Bytes = null,
+    thinkingLevel: ?Bytes = null,
+    errorMessage: ?Bytes = null,
+
+    pub fn text(a: Allocator, role: Role, bytes: Bytes) !Message {
+        return .{ .role = role, .content = try a.dupe(Block, &.{.{ .text = bytes }}) };
+    }
+
+    /// Promote borrowed request data into the recipient's arena, including all nested strings.
+    pub fn owned(m: Message, a: Allocator) !Message {
+        var copy = m;
+        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "thinkingLevel", "errorMessage" }) |key| {
+            if (@field(m, key)) |v| @field(copy, key) = try a.dupe(u8, v);
+        }
+        const blocks = try a.dupe(Block, m.content);
+        for (blocks) |*block| switch (block.*) {
+            .text => |*v| v.* = try a.dupe(u8, v.*),
+            .thinking => |*v| v.* = try a.dupe(u8, v.*),
+            .image => |*img| {
+                img.data = try a.dupe(u8, img.data);
+                img.mimeType = try a.dupe(u8, img.mimeType);
+            },
+            .call => |*c| {
+                c.id = try a.dupe(u8, c.id);
+                c.name = try a.dupe(u8, c.name);
+                c.arguments.bytes = try a.dupe(u8, c.arguments.bytes);
+                if (c.argumentsError) |err| c.argumentsError = try a.dupe(u8, err);
+            },
+        };
+        copy.content = blocks;
+        if (m.toolsAdded) |items| {
+            const defs = try a.dupe(Declaration, items);
+            for (defs) |*d| {
+                d.name = try a.dupe(u8, d.name);
+                d.description = try a.dupe(u8, d.description);
+                d.parameters.bytes = try a.dupe(u8, d.parameters.bytes);
+            }
+            copy.toolsAdded = defs;
+        }
+        if (m.toolsRemoved) |items| {
+            const removed = try a.dupe(Removed, items);
+            for (removed) |*d| d.name = try a.dupe(u8, d.name);
+            copy.toolsRemoved = removed;
+        }
+        return copy;
+    }
+};
+
+/// An entry owns its allocations. Messages returned by value survive table growth, not reset.
+pub const Entry = struct {
+    pool: std.heap.ArenaAllocator,
+    message: Message,
+    pub fn init(gpa: Allocator, m: Message) !Entry {
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        errdefer pool.deinit();
+        const value = try m.owned(pool.allocator());
+        return .{ .message = value, .pool = pool };
+    }
+    pub fn jsonStringify(self: Entry, w: *std.json.Stringify) !void {
+        try w.write(self.message);
+    }
+};
+
+pub const History = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    bytes: usize = 0,
+
+    pub fn append(self: *History, gpa: Allocator, m: Message) !Message {
+        var item = try Entry.init(gpa, m);
+        errdefer item.pool.deinit();
+        const cost = item.pool.queryCapacity() + @sizeOf(Entry);
+        try limits.check(0, cost, limits.max.record);
+        try limits.check(self.bytes, cost, limits.max.history);
+        try self.entries.append(gpa, item);
+        self.bytes += cost;
+        return item.message;
+    }
+    pub fn deinit(self: *History, gpa: Allocator) void {
+        for (self.entries.items) |e| e.pool.deinit();
+        self.entries.deinit(gpa);
+        self.* = .{};
+    }
+};
+
+fn find(list: []const Declaration, name: Bytes) ?usize {
+    for (list, 0..) |d, i| if (std.mem.eql(u8, d.name, name)) return i;
+    return null;
+}
+
+fn apply(arena: Allocator, list: *std.ArrayList(Declaration), m: Message) !void {
+    if (m.role != .system) return;
+    for (m.toolsRemoved orelse &.{}) |tool| {
+        if (find(list.items, tool.name)) |i| _ = list.orderedRemove(i);
+    }
+    for (m.toolsAdded orelse &.{}) |tool| {
+        if (find(list.items, tool.name)) |i| list.items[i] = tool else try list.append(arena, tool);
+    }
+}
+
+/// Reconstruct the provider-visible tool set from immutable entries, not the executable registry.
+pub fn replay(arena: Allocator, history: []const Entry) !std.ArrayList(Declaration) {
+    var active: std.ArrayList(Declaration) = .empty;
+    for (history) |e| try apply(arena, &active, e.message);
+    return active;
+}
+
+/// Fold the delta into the last pending system message or insert one before the user.
+pub fn declare(arena: Allocator, history: []const Entry, pending: *std.ArrayList(Message), current: []const Declaration) !void {
+    var active = try replay(arena, history);
+    var last: ?usize = null;
+    for (pending.items, 0..) |m, i| {
+        if (m.role == .system) last = i;
+    }
+    for (pending.items, 0..) |m, i| {
+        if (last != i) try apply(arena, &active, m);
+    }
+    var removed: std.ArrayList(Removed) = .empty;
+    var added: std.ArrayList(Declaration) = .empty;
+    for (active.items) |old| {
+        if (find(current, old.name)) |i| if (current[i].same(old)) continue;
+        try removed.append(arena, .{ .name = old.name });
+    }
+    for (current) |d| {
+        if (find(active.items, d.name)) |i| if (active.items[i].same(d)) continue;
+        try added.append(arena, d);
+    }
+    if (last == null) {
+        if (added.items.len == 0 and removed.items.len == 0) return;
+        try pending.insert(arena, 0, .{ .role = .system });
+    }
+    const target = &pending.items[last orelse 0];
+    target.toolsAdded = if (added.items.len > 0) added.items else null;
+    target.toolsRemoved = if (removed.items.len > 0) removed.items else null;
+}
+
+test "promote transient slices, rewrite the last system delta, replay replacement, no empty changes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var history: History = .{};
+    defer history.deinit(t.allocator);
+    var name = [_]u8{'a'};
+    const first = try history.append(t.allocator, .{ .role = .system, .toolsAdded = &.{.{ .name = &name, .description = "old", .parameters = .{ .bytes = "{}" } }} });
+    name[0] = 'b';
+    for (0..64) |_| _ = try history.append(t.allocator, .{ .role = .user });
+    try t.expectEqualStrings("a", first.toolsAdded.?[0].name);
+    const wanted = [_]Declaration{.{ .name = "a", .description = "new", .parameters = .{ .bytes = "{\"type\":\"object\"}" } }};
+    var pending: std.ArrayList(Message) = .empty;
+    try pending.appendSlice(a, &.{ .{ .role = .system }, .{ .role = .system, .toolsRemoved = &.{.{ .name = "wrong" }} }, .{ .role = .user } });
+    try declare(a, history.entries.items, &pending, &wanted);
+    try t.expectEqual(3, pending.items.len);
+    try t.expect(pending.items[0].toolsAdded == null);
+    const replacement = pending.items[1];
+    try t.expectEqualStrings("a", replacement.toolsRemoved.?[0].name);
+    _ = try history.append(t.allocator, replacement);
+    try t.expectEqualDeep(@as([]const Declaration, &wanted), (try replay(a, history.entries.items)).items);
+    pending.clearRetainingCapacity();
+    try declare(a, history.entries.items, &pending, &wanted);
+    try t.expectEqual(0, pending.items.len);
+    try pending.append(a, .{ .role = .user });
+    try declare(a, history.entries.items, &pending, &.{});
+    try t.expectEqual(.system, pending.items[0].role);
+    try t.expectEqualStrings("a", pending.items[0].toolsRemoved.?[0].name);
+}

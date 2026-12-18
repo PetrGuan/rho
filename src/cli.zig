@@ -1,0 +1,235 @@
+// Argument classification and initial prompt order follow Pi cli/{args,initial-message}.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const Bytes = []const u8;
+const Args = std.ArrayList(Bytes);
+const Allocator = std.mem.Allocator;
+
+pub const version = "rho 0.1.0-dev\n";
+pub const help =
+    \\rho — native read-only coding agent
+    \\Usage: rho -p [@file ...] [prompt ...] --model ID --base-url http://127.0.0.1:PORT/v1
+    \\       rho --mode json --model ID --base-url URL prompt
+    \\       rho --mode rpc       (preview: get_state and new_session only)
+    \\  -p, --print            Print the last answer and exit; also used with pipes
+    \\      --mode MODE        text (default), json events or RPC preview
+    \\      --model ID         Local Chat Completions model ID
+    \\      --base-url URL     Explicit loopback HTTP API base (no credentials)
+    \\  -t, --tools read       Allow read of regular files inside the working directory
+    \\  -nt, --no-tools        Disable model tool calls
+    \\      --no-session       In-memory only (currently always enabled)
+    \\      --thinking LEVEL   off, minimal, low, medium, high, xhigh, max
+    \\      --system-prompt S  Replace the default instructions
+    \\  -h, --help             Show this help
+    \\  -v, --version          Show version
+    \\No TUI, writes or shell. @file attaches that file explicitly, even outside the working directory.
+    \\
+;
+
+pub const Mode = enum { interactive, text, json, rpc };
+pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
+const Option = struct { name: Bytes, value: ?Bytes };
+pub const Flag = struct { name: Bytes, boolean: bool };
+
+pub const Options = struct {
+    show_help: bool = false,
+    show_version: bool = false,
+    print: bool = false,
+    selected: ?Mode = null,
+    model: ?Bytes = null,
+    base_url: ?Bytes = null,
+    thinking: Thinking = .off,
+    invalid_thinking: bool = false,
+    needs_resources: bool = false,
+    tools: bool = true,
+    system: ?Bytes = null,
+    append: Args = .empty,
+    files: Args = .empty,
+    messages: Args = .empty,
+    resume_flags: Args = .empty,
+    unknown: std.ArrayList(Option) = .empty,
+
+    pub fn mode(self: Options, in_tty: bool, out_tty: bool) Mode {
+        if (self.selected == .rpc or self.selected == .json) return self.selected.?;
+        return if (self.print or !in_tty or !out_tty) .text else .interactive;
+    }
+
+    // Extension flags are resolved only after registration; no implicit plugin loading.
+    pub fn resolveFlags(self: Options, flags: []const Flag) !void {
+        if (self.needs_resources) return error.ResourceLoadingNotAvailable;
+        for (self.unknown.items) |opt| {
+            for (flags) |flag| {
+                if (!eql(flag.name, opt.name)) continue;
+                if (!flag.boolean and opt.value == null) return error.MissingOptionValue;
+                break;
+            } else return error.UnknownOption;
+        }
+    }
+
+    fn positional(self: *Options, a: Allocator, s: Bytes) !void {
+        if (std.mem.cutPrefix(u8, s, "@")) |f| {
+            if (f.len == 0) return error.MissingFileName;
+            try self.files.append(a, f);
+        } else try self.messages.append(a, s);
+    }
+};
+
+fn eql(x: Bytes, y: Bytes) bool {
+    return std.mem.eql(u8, x, y);
+}
+
+fn starts(s: Bytes, prefix: Bytes) bool {
+    return std.mem.startsWith(u8, s, prefix);
+}
+
+fn member(arg: Bytes, names: []const Bytes) bool {
+    for (names) |name| if (eql(arg, name)) return true;
+    return false;
+}
+
+fn take(argv: []const Bytes, i: *usize) !Bytes {
+    if (i.* + 1 == argv.len) return error.MissingOptionValue;
+    i.* += 1;
+    return argv[i.*];
+}
+
+/// Lists live in arena, individual arguments borrow argv.
+pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
+    var o: Options = .{};
+    var no_tools = false;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const start = i;
+        const arg = argv[i];
+        var remember = false;
+        if (eql(arg, "--")) {
+            for (argv[i + 1 ..]) |s| try o.positional(arena, s);
+            break;
+        } else if (eql(arg, "--help") or eql(arg, "-h")) {
+            o.show_help = true;
+        } else if (eql(arg, "--version") or eql(arg, "-v")) {
+            o.show_version = true;
+        } else if (eql(arg, "--mode")) {
+            const name = try take(argv, &i);
+            o.selected = std.meta.stringToEnum(Mode, name) orelse return error.InvalidMode;
+            if (o.selected == .interactive) return error.InvalidMode;
+        } else if (eql(arg, "-p") or eql(arg, "--print")) {
+            o.print = true;
+            if (i + 1 < argv.len) {
+                const next = argv[i + 1];
+                if (!starts(next, "@") and (!starts(next, "-") or starts(next, "---")))
+                    try o.messages.append(arena, try take(argv, &i));
+            }
+        } else if (eql(arg, "--model")) {
+            o.model = try take(argv, &i);
+        } else if (eql(arg, "--base-url")) {
+            o.base_url = try take(argv, &i);
+        } else if (eql(arg, "--thinking")) {
+            const level = try take(argv, &i);
+            if (std.meta.stringToEnum(Thinking, level)) |t| o.thinking = t else o.invalid_thinking = true;
+        } else if (eql(arg, "--system-prompt")) {
+            o.system = try take(argv, &i);
+            remember = true;
+        } else if (eql(arg, "--append-system-prompt")) {
+            try o.append.append(arena, try take(argv, &i));
+            remember = true;
+        } else if (eql(arg, "--no-session")) {
+            // Only in-memory sessions exist in this build.
+        } else if (member(arg, &.{ "--extension", "-e", "--skill", "--prompt-template", "--theme", "--models" })) {
+            // Recognize Pi resume arguments without pretending to run the requested resources.
+            _ = try take(argv, &i);
+            o.needs_resources = true;
+            remember = true;
+        } else if (member(arg, &.{ "--approve", "-a", "--no-approve", "-na", "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
+            if (eql(arg, "--approve") or eql(arg, "-a")) o.needs_resources = true;
+            remember = true;
+        } else if (member(arg, &.{ "-nt", "--no-tools", "--no-builtin-tools", "-nbt" })) {
+            no_tools = true;
+            remember = true;
+        } else if (member(arg, &.{ "--tools", "-t", "--exclude-tools", "-xt" })) {
+            const tools = try take(argv, &i);
+            const exclude = eql(arg, "--exclude-tools") or eql(arg, "-xt");
+            if (!eql(tools, "read") and !eql(tools, "*") and tools.len > 0) return error.UnsupportedToolList;
+            if (exclude) {
+                if (tools.len > 0) no_tools = true;
+            } else o.tools = tools.len > 0;
+            remember = true;
+        } else if (starts(arg, "--")) {
+            const kv = std.mem.cutScalar(u8, arg[2..], '=');
+            const name = if (kv) |pair| pair[0] else arg[2..];
+            var value: ?Bytes = if (kv) |pair| pair[1] else null;
+            if (name.len == 0) return error.UnknownOption;
+            if (kv == null and i + 1 < argv.len and !starts(argv[i + 1], "-") and !starts(argv[i + 1], "@"))
+                value = try take(argv, &i);
+            try o.unknown.append(arena, .{ .name = name, .value = value });
+        } else if (starts(arg, "-")) {
+            return error.UnknownOption;
+        } else try o.positional(arena, arg);
+        if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
+    }
+    if (no_tools) o.tools = false;
+    if (o.selected == .rpc and (o.files.items.len != 0 or o.messages.items.len != 0)) return error.RpcTakesStdin;
+    return o;
+}
+
+/// ECMAScript trim for the pipe only, not argv or attachment contents.
+pub fn trimPipe(input: Bytes) !Bytes {
+    const view = try std.unicode.Utf8View.init(input);
+    var it = view.iterator();
+    var start: ?usize = null;
+    var end: usize = 0;
+    while (it.i < input.len) {
+        const pos = it.i;
+        switch (it.nextCodepoint().?) {
+            9...13, 32, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => {},
+            else => {
+                if (start == null) start = pos;
+                end = it.i;
+            },
+        }
+    }
+    return input[start orelse 0 .. end];
+}
+
+/// Only the caller trims piped stdin. The remaining positional messages are distinct prompts.
+pub fn initial(a: Allocator, stdin: Bytes, files: Bytes, messages: []const Bytes) !Bytes {
+    return std.mem.concat(a, u8, &.{ stdin, files, if (messages.len != 0) messages[0] else "" });
+}
+
+test "Pi option boundaries, exact resume flags and mode precedence" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const o = try parse(a, &.{ "-p", "---\na: b\n---", "-p", "--model", "m", "@first", "--thinking", "wrong", "-t", "read", "--no-tools", "--", "--model", "@second" });
+    try t.expectEqualStrings("---\na: b\n---", o.messages.items[0]);
+    try t.expectEqualStrings("--model", o.messages.items[1]);
+    try t.expectEqualStrings("m", o.model.?);
+    try t.expect(o.invalid_thinking and !o.tools);
+    try t.expectEqualDeep(@as([]const Bytes, &.{ "first", "second" }), o.files.items);
+    try t.expectEqualDeep(@as([]const Bytes, &.{ "-t", "read", "--no-tools" }), o.resume_flags.items);
+    try t.expectEqual(.json, (try parse(a, &.{ "-p", "--mode", "json" })).mode(true, true));
+    try t.expectEqual(.rpc, (try parse(a, &.{ "--mode", "rpc", "-p" })).mode(false, false));
+    try t.expectEqual(.text, (Options{}).mode(true, false));
+    try t.expectEqual(.text, (Options{}).mode(false, true));
+    try t.expectEqual(.interactive, (Options{}).mode(true, true));
+    try t.expectError(error.InvalidMode, parse(a, &.{ "--mode", "x" }));
+    try t.expectError(error.UnknownOption, parse(a, &.{"-z"}));
+    try t.expectError(error.RpcTakesStdin, parse(a, &.{ "--mode", "rpc", "@file" }));
+}
+
+test "extension flag registration and literal first message" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const resources = try parse(a, &.{ "--model", "m", "-e", "./relative.ts", "-ns", "--api-key", "not-a-real-key" });
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "-e", "./relative.ts", "-ns" }), resources.resume_flags.items);
+    try std.testing.expectError(error.ResourceLoadingNotAvailable, resources.resolveFlags(&.{}));
+    try std.testing.expectEqualStrings("A\n B", try trimPipe("\u{feff}　A\n B\u{a0}\n"));
+    const o = try parse(a, &.{ "--ext=x=y", "--flag", "@a", "def", "ghi" });
+    try std.testing.expectEqualStrings("x=y", o.unknown.items[0].value.?);
+    try std.testing.expectError(error.UnknownOption, o.resolveFlags(&.{}));
+    try o.resolveFlags(&.{ .{ .name = "ext", .boolean = false }, .{ .name = "flag", .boolean = true } });
+    try std.testing.expectError(error.MissingOptionValue, o.resolveFlags(&.{ .{ .name = "ext", .boolean = true }, .{ .name = "flag", .boolean = false } }));
+    try std.testing.expectEqualStrings("a", o.files.items[0]);
+    try std.testing.expectEqualStrings("abc\nXdef", try initial(a, "abc\n", "X", o.messages.items));
+}
