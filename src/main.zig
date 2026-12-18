@@ -1,0 +1,130 @@
+const std = @import("std");
+const cli = @import("cli.zig");
+const os = @import("platform.zig");
+const limits = @import("limits.zig");
+const attachments = @import("attachments.zig");
+const Output = @import("modes.zig").Output;
+const session = @import("session.zig");
+const tools = @import("tools/runner.zig");
+const events = @import("protocol/events.zig");
+const Local = @import("providers/local.zig").Local;
+const Bytes = []const u8;
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    return start(init, false);
+}
+
+pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
+    os.installSignals();
+    const status = run(init, replay) catch |err| blk: {
+        os.write(2, "rho: ") catch {};
+        os.write(2, switch (err) {
+            error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and --base-url http://127.0.0.1:PORT/v1 (see --help)",
+            error.InteractiveNotAvailableUsePrint => "no interactive interface yet; use -p (see --help)",
+            error.MissingPrompt => "provide a prompt, @file or piped input",
+            else => @errorName(err),
+        }) catch {};
+        os.write(2, "\n") catch {};
+        break :blk @as(u8, 1);
+    };
+    const sig = os.signalStatus();
+    return if (sig != 0) sig else status;
+}
+
+fn piped(a: std.mem.Allocator, tty: bool) !Bytes {
+    if (tty) return "";
+    var data: std.ArrayList(u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = try os.read(0, &buf);
+        if (n == 0) break;
+        try limits.append(a, &data, buf[0..n], limits.max.frame);
+    }
+    return cli.trimPipe(data.items);
+}
+
+fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
+    const gpa = std.heap.c_allocator;
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const argv = try init.args.toSlice(a);
+    const args = try a.alloc(Bytes, argv.len - 1);
+    for (argv[1..], args) |v, *s| {
+        if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidUtf8;
+        s.* = v;
+    }
+    const options = try cli.parse(a, args);
+    if (options.show_version or options.show_help) {
+        try os.write(1, if (options.show_version) cli.version else cli.help);
+        return 0;
+    }
+    try options.resolveFlags(&.{});
+    if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
+    const tty = std.c.isatty(0) != 0;
+    const mode = options.mode(tty, std.c.isatty(1) != 0);
+    if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
+    var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const cwd = try os.cwd(&cwd_buf);
+    if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    const model = options.model orelse if (replay) "mock" else "";
+    if (mode != .rpc and !replay and (options.base_url == null or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
+    var provider = if (replay) try @import("replay.zig").Replay.init(a) else try Local.init(a, options.base_url);
+    defer if (replay) provider.dispose();
+    const Transport = @TypeOf(provider);
+    const enabled: []const tools.Tool = if (options.tools) &.{tools.read} else &.{};
+    const instructions = options.system orelse if (enabled.len == 0)
+        "You are a coding assistant. No tools are available."
+    else
+        "You are a coding assistant. Use read to inspect text files in the current directory. Do not claim to have executed commands or made changes.";
+    var system: std.ArrayList(u8) = .empty;
+    try system.appendSlice(a, instructions);
+    for (options.append.items) |part| {
+        try system.appendSlice(a, "\n\n");
+        try system.appendSlice(a, part);
+    }
+    try system.appendSlice(a, try std.fmt.allocPrint(a, "\n\n<model>\nYou are powered by the model {s} (provider: local).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ model, cwd }));
+    var agent: session.Session = .{
+        .gpa = gpa,
+        .cwd = cwd,
+        .system = system.items,
+        .model = .{ .id = model, .thinking = @tagName(options.thinking), .require_finish = if (replay) provider.script.require_finish else true },
+        .provider = .{ .ctx = &provider, .send = Transport.send },
+        .registry = enabled,
+    };
+    defer agent.deinit();
+    var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
+    var listeners: [2]events.Listener = undefined;
+    listeners[0] = .{ .ctx = &out, .notify = Output.notify };
+    if (replay) {
+        listeners[1] = .{ .ctx = &provider, .notify = Transport.onEvent };
+        agent.hooks = .{ .ctx = &provider, .bind = Transport.bind };
+    }
+    out.listeners = listeners[0..if (replay) 2 else 1];
+    if (mode == .rpc) {
+        try out.bind();
+        try out.rpc();
+        return 0;
+    }
+    const stdin = try piped(a, tty);
+    const files = try attachments.collect(a, cwd, options.files.items);
+    const messages = options.messages.items;
+    const initial = try cli.initial(a, stdin, files.text, messages);
+    try out.bind();
+    return out.print(initial, files.images, messages[@min(messages.len, 1)..]);
+}
+
+test {
+    _ = cli;
+    _ = Local;
+    _ = @import("replay.zig");
+    _ = @import("protocol/wire.zig");
+    _ = @import("providers/chat_test.zig");
+    _ = @import("tools/read.zig");
+    _ = @import("runtime.zig");
+    _ = @import("tools/schema.zig");
+    _ = @import("tools/runner_test.zig");
+    _ = @import("session_test.zig");
+    _ = @import("failure_test.zig");
+    _ = @import("scale_test.zig");
+}

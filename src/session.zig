@@ -1,0 +1,316 @@
+//! One owner commits history. Other threads may enqueue, wait or request cancellation.
+// Loop and continuation order: Pi packages/agent/src/{agent-loop,agent}.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const os = @import("platform.zig");
+const rt = @import("runtime.zig");
+const msg = @import("protocol/message.zig");
+const events = @import("protocol/events.zig");
+const chat = @import("providers/chat.zig");
+const tools = @import("tools/runner.zig");
+const limits = @import("limits.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+pub const Request = struct { body: Bytes, credential: ?Bytes, cancel: *const os.Cancel };
+pub const Provider = struct {
+    ctx: *anyopaque,
+    /// Borrow request data for the duration of this call. Null means finish the SSE stream.
+    send: *const fn (*anyopaque, Request, *chat.Decoder) anyerror!?msg.Message,
+    credential: ?*const fn (*anyopaque, Allocator, chat.Model) anyerror!?Bytes = null,
+};
+pub const Decision = enum { normal, end, again };
+pub const Hooks = struct {
+    ctx: ?*anyopaque = null,
+    bind: ?*const fn (?*anyopaque, *Session) anyerror!void = null,
+    prepareNext: ?*const fn (?*anyopaque, *Session) anyerror!void = null,
+    transform: ?*const fn (?*anyopaque, Allocator, []const msg.Entry) anyerror![]const msg.Entry = null,
+    finishTurn: ?*const fn (?*anyopaque, msg.Message, []const msg.Entry) anyerror!Decision = null,
+};
+
+pub const Queue = struct {
+    mode: enum { one, all } = .one,
+    items: std.ArrayList(msg.Entry) = .empty,
+    bytes: usize = 0,
+
+    fn clear(self: *Queue, gpa: Allocator) void {
+        for (self.items.items) |item| item.pool.deinit();
+        self.items.deinit(gpa);
+        self.* = .{ .mode = self.mode };
+    }
+    fn add(self: *Queue, gpa: Allocator, m: msg.Message) !void {
+        try limits.check(self.items.items.len, 1, limits.max.events);
+        const item = try msg.Entry.init(gpa, m);
+        errdefer item.pool.deinit();
+        const bytes = item.pool.queryCapacity() + @sizeOf(msg.Entry);
+        try limits.check(self.bytes, bytes, limits.max.queued_bytes);
+        try self.items.append(gpa, item);
+        self.bytes += bytes;
+    }
+    fn select(self: *Queue, arena: Allocator, out: *std.ArrayList(msg.Message), consume: bool) !void {
+        const n = if (self.mode == .all) self.items.items.len else @min(1, self.items.items.len);
+        for (self.items.items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
+        if (consume) for (0..n) |_| {
+            const first = self.items.orderedRemove(0);
+            self.bytes -= first.pool.queryCapacity() + @sizeOf(msg.Entry);
+            first.pool.deinit();
+        };
+    }
+};
+
+pub const Session = struct {
+    gpa: Allocator,
+    cwd: Bytes,
+    system: Bytes,
+    model: chat.Model,
+    provider: Provider,
+    registry: []const tools.Tool = &.{tools.read},
+    hooks: Hooks = .{},
+    tool_hooks: tools.Hooks = .{},
+    sink: events.Sink = .{},
+    progress: events.Progress = .{},
+    history: msg.History = .{},
+    steering: Queue = .{},
+    follow_up: Queue = .{},
+    generation: u64 = 1,
+    run_id: u64 = 0,
+    gate: rt.Gate = .{},
+    active: bool = false,
+    cancel: os.Cancel = .{},
+    clock: rt.Clock = .{},
+
+    /// Call when no other thread can start a new operation.
+    pub fn deinit(self: *Session) void {
+        self.abort();
+        self.waitForIdle();
+        self.history.deinit(self.gpa);
+        self.steering.clear(self.gpa);
+        self.follow_up.clear(self.gpa);
+        self.gate.deinit();
+    }
+
+    pub fn bind(self: *Session, sink: events.Sink) !void {
+        if (self.busy()) return error.Busy;
+        self.sink = sink;
+        if (self.hooks.bind) |onBind| try onBind(self.hooks.ctx, self);
+    }
+
+    /// Binding can append context before the first turn. The subscriber sees the owned copy.
+    pub fn appendStartup(self: *Session, content: []const msg.Block) !void {
+        if (self.busy()) return error.Busy;
+        const saved = try self.history.append(self.gpa, .{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
+        try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .content = saved.content } });
+    }
+
+    pub fn reset(self: *Session) !void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.active) return error.Busy;
+        self.generation = try std.math.add(u64, self.generation, 1);
+        self.history.deinit(self.gpa);
+        self.steering.clear(self.gpa);
+        self.follow_up.clear(self.gpa);
+    }
+
+    pub fn abort(self: *Session) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.active) self.cancel.stop();
+    }
+    pub fn waitForIdle(self: *Session) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        while (self.active) self.gate.wait();
+    }
+    pub fn busy(self: *Session) bool {
+        self.gate.lock();
+        defer self.gate.unlock();
+        return self.active;
+    }
+
+    pub const Delivery = enum { steer, follow_up };
+    /// Own queued data by entry, never use the displayed text as a key.
+    pub fn queue(self: *Session, delivery: Delivery, input: msg.Message) !void {
+        if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
+        self.gate.lock();
+        defer self.gate.unlock();
+        const target = if (delivery == .steer) &self.steering else &self.follow_up;
+        try target.add(self.gpa, input);
+    }
+    fn pending(self: *Session) bool {
+        self.gate.lock();
+        defer self.gate.unlock();
+        return self.steering.items.items.len != 0 or self.follow_up.items.items.len != 0;
+    }
+    pub fn peek(self: *Session, a: Allocator) ![]const msg.Message {
+        self.gate.lock();
+        defer self.gate.unlock();
+        var list: std.ArrayList(msg.Message) = .empty;
+        const target = if (self.steering.items.items.len != 0) &self.steering else &self.follow_up;
+        try target.select(a, &list, false);
+        return list.items;
+    }
+
+    /// Receives one user or custom message. The answer borrows this session until reset/deinit.
+    pub fn prompt(self: *Session, input: msg.Message) !msg.Message {
+        if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
+        return self.run(input);
+    }
+    pub fn continueRun(self: *Session) !msg.Message {
+        return self.run(null);
+    }
+    fn begin(self: *Session, continuing: bool) !void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.active) return error.Busy;
+        if (continuing) {
+            const entries = self.history.entries.items;
+            for (entries) |entry| {
+                if (entry.message.role != .system) break;
+            } else return error.NoContext;
+            if (entries[entries.len - 1].message.role == .assistant and self.steering.items.items.len == 0 and self.follow_up.items.items.len == 0) return error.NoInput;
+        }
+        self.run_id = try std.math.add(u64, self.run_id, 1);
+        self.cancel = .{};
+        self.active = true;
+    }
+    fn settled(self: *Session) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.progress = .{};
+        self.sink.progress = null;
+        self.active = false;
+        self.gate.wake();
+    }
+
+    fn commit(self: *Session, m: msg.Message) !msg.Message {
+        var value = m;
+        if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
+        if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
+        const saved = try self.history.append(self.gpa, value);
+        try self.sink.emit(.{ .type = .message_end, .message = saved });
+        return saved;
+    }
+
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, allow_follow_up: bool) !void {
+        var batch: std.ArrayList(msg.Message) = .empty;
+        for (self.history.entries.items) |entry| {
+            if (entry.message.role == .system) break;
+        } else try batch.append(arena, try msg.Message.text(arena, .system, self.system));
+        if (initial) |input| try batch.append(arena, input);
+        {
+            self.gate.lock();
+            defer self.gate.unlock();
+            if (self.steering.items.items.len != 0) {
+                try self.steering.select(arena, &batch, true);
+            } else if (allow_follow_up) try self.follow_up.select(arena, &batch, true);
+        }
+        const decls = try arena.alloc(msg.Declaration, self.registry.len);
+        for (self.registry, decls) |tool, *d| d.* = tool.declaration;
+        try msg.declare(arena, self.history.entries.items, &batch, decls);
+        for (batch.items) |m| _ = try self.commit(m);
+    }
+
+    fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
+        try self.cancel.check();
+        const history = self.history.entries.items;
+        const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
+        const body = try chat.request(arena, self.model, transformed);
+        const credential = if (self.provider.credential) |get| try get(self.provider.ctx, arena, self.model) else null;
+        try self.cancel.check();
+        const direct = try self.provider.send(self.provider.ctx, .{ .body = body, .credential = credential, .cancel = &self.cancel }, decoder);
+        try self.cancel.check();
+        if (direct) |answer| {
+            if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
+            for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
+            return answer;
+        }
+        return decoder.finish();
+    }
+
+    fn respond(self: *Session, arena: Allocator) !msg.Message {
+        var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
+        defer decoder.deinit();
+        const start = rt.Timing.begin(self.clock);
+        var m = self.invoke(arena, &decoder) catch |err| blk: {
+            if (err == error.OutOfMemory or err == error.WriteFailed) return err;
+            const aborted = self.cancel.stopped() or err == error.Aborted;
+            var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
+            failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
+                error.IncompleteStream => "Stream ended without finish_reason",
+                else => @errorName(err),
+            };
+            break :blk failed;
+        };
+        m.thinkingLevel = self.model.thinking;
+        if (m.timestamp == 0) m.timestamp = start.wall;
+        m.durationMs = start.elapsed(self.clock, m.timestamp, m.durationMs);
+        if (!decoder.started) try self.sink.emit(.{ .type = .message_start, .message = m });
+        return self.commit(m);
+    }
+
+    fn execute(self: *Session, a: Allocator, runner: *tools.Runner, assistant: msg.Message) !bool {
+        var calls: std.ArrayList(msg.Call) = .empty;
+        for (assistant.content) |block| if (block == .call) try calls.append(a, block.call);
+        if (calls.items.len == 0) return false;
+        const outcomes = try runner.dispatch(a, calls.items, null);
+        for (calls.items, outcomes) |call, result| {
+            var m = try msg.Message.text(a, .toolResult, result.text);
+            m.toolCallId = call.id;
+            m.toolName = call.name;
+            m.isError = result.is_error;
+            m.durationMs = result.duration;
+            _ = try self.commit(m);
+        }
+        return !tools.terminated(outcomes);
+    }
+
+    fn run(self: *Session, initial: ?msg.Message) !msg.Message {
+        try self.begin(initial == null);
+        defer self.settled();
+        self.sink.progress = &self.progress;
+        const base = self.history.entries.items.len;
+        var runner: tools.Runner = .{
+            .gpa = self.gpa,
+            .cwd = self.cwd,
+            .tools = self.registry,
+            .cancel = &self.cancel,
+            .ticket = .{ .generation = self.generation, .run = self.run_id, .operation = 0 },
+            .sink = self.sink,
+            .hooks = self.tool_hooks,
+            .clock = self.clock,
+        };
+        try self.sink.emit(.{ .type = .agent_start });
+        var follow = initial == null and self.history.entries.items[base - 1].message.role == .assistant;
+        var last: msg.Message = undefined;
+        var turns: usize = 0;
+        while (true) {
+            var pool = std.heap.ArenaAllocator.init(self.gpa);
+            defer pool.deinit();
+            const a = pool.allocator();
+            if (turns > 0 and turns < limits.max.turns) if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
+            try self.sink.emit(.{ .type = .turn_start });
+            if (turns == limits.max.turns) {
+                // Close the lifecycle without allowing a runaway model another request.
+                const failure: msg.Message = .{ .role = .assistant, .stopReason = .@"error", .errorMessage = "Turn limit reached", .timestamp = os.nowMs(.REALTIME) };
+                try self.sink.emit(.{ .type = .message_start, .message = failure });
+                last = try self.commit(failure);
+            } else {
+                try self.prepare(a, if (turns == 0) initial else null, follow);
+                turns += 1;
+                last = try self.respond(a);
+            }
+            const first_result = self.history.entries.items.len;
+            runner.tools = self.registry;
+            const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, &runner, last) else false;
+            const results = self.history.entries.items[first_result..];
+            const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
+            try self.sink.emit(.{ .type = .turn_end, .message = last, .toolResults = results });
+            if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
+            if (!more and !self.pending() and next != .again) break;
+            follow = !more;
+        }
+        try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
+        try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
+        return last;
+    }
+};
