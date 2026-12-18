@@ -8,6 +8,24 @@
 
 以 [Design Spec](docs/design-spec.md) 为 Rho 的设计基线。Z 系列是跨功能的工程前置、集成与验收任务，不替换原有 R 系列，也不重新编号。R 系列的父 Issue 为 `R 编号 + 1`，例如 R19 对应 [#20](https://github.com/PetrGuan/rho/issues/20)。子任务以 GitHub 原生关联为准。先做 M0 和 M1，不需要等全部 R 系列完成。
 
+**从 [Z00 总表 #143](https://github.com/PetrGuan/rho/issues/143) 开始。** 第一批可并行做 Z01 和 R00；R00 的样本确认后做 Z02。下表的前置指验收前需要的工作，不是必须串行编写的源码依赖。
+
+| 阶段 | Zig 工作单 | 验收前置 |
+|---|---|---|
+| M0 | [Z01 工具链与构建入口](https://github.com/PetrGuan/rho/issues/144) | 无 |
+| M0 | [Z02 固定 Pi 对照样本](https://github.com/PetrGuan/rho/issues/145) | R00、R00.1 |
+| M0 | [Z03 速度、体积与内存基准](https://github.com/PetrGuan/rho/issues/146) | Z01 |
+| M0 | [Z04 所有权、代次与资源上限](https://github.com/PetrGuan/rho/issues/147) | Z01 |
+| M1 | [Z05 单写者事件循环与背压](https://github.com/PetrGuan/rho/issues/148) | Z04、R05 |
+| M1 | [Z06 增量消息编解码边界](https://github.com/PetrGuan/rho/issues/149) | Z04、R05 |
+| M1 | [Z07 故障注入与分配失败](https://github.com/PetrGuan/rho/issues/150) | Z05、Z06 |
+| M1 出口 | [Z08 CLI → 假模型 → read → 最终回答](https://github.com/PetrGuan/rho/issues/151) | Z02、Z03、Z07、下列 M1 功能切片 |
+| M2 | [Z09 macOS 系统传输与回环验收](https://github.com/PetrGuan/rho/issues/152) | Z08、R10、R11 |
+| M2 | [Z10 信任与工具授权](https://github.com/PetrGuan/rho/issues/153) | Z08、R02、R03 |
+| M2 | [Z11 会话竞争、短写和只读导入](https://github.com/PetrGuan/rho/issues/154) | Z08、R22、R24 |
+| M3 | [Z12 headless 与跨模式验收](https://github.com/PetrGuan/rho/issues/155) | Z09–11、R21、R26、R53 |
+| 按需 | [Z13 Zig / C 热点替换准入](https://github.com/PetrGuan/rho/issues/156) | Z03、Z08；没有热点不引入 C |
+
 ## 分阶段验收
 
 1. **M0 参照物**：先做 R00。明确 Rho 自有配置目录、支持平台、默认模型来源、哪些 Pi 格式需要双向兼容，尤其不要让 Rho 意外改写用户的 Pi 数据。
