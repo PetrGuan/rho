@@ -22,6 +22,11 @@ def inspect(app,headless):
                    b'CFStringGetRangeOfComposedCharactersAtIndex',b'[Selecting branch'):
         assert (marker in binary)!=headless,(app,marker)
     assert b'RHO_TEST_SCRIPT' not in binary and b'callback-fired' not in binary
+    # Only inspect stripped distributions: build paths in debug information can contain these names.
+    for marker in (b'radius.pi.dev',b'PI_RADIUS_GATEWAY',b'RADIUS_API_KEY',b'pi.dev/api/latest-version',
+                   b'pi.dev/session/',b'clankolas.png',b'pi has joined Earendil',b'pi-coding-agent',
+                   b'/arminsayshi',b'/dementedelves',b'Sign in with Radius',b'pi-messages'):
+        assert marker not in binary,(app,marker)
     libs=[s.split(' (compatibility')[0].strip() for s in sp.check_output(['otool','-L',app],text=True,timeout=10).splitlines()[1:]]
     assert set(libs)=={'/usr/lib/libSystem.B.dylib','/usr/lib/libcurl.4.dylib'},libs
     return dict(sha256=sha256(binary),signed_bytes=len(binary),terminal_imports=sorted(symbols&tty),dylibs=libs)

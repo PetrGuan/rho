@@ -102,8 +102,9 @@ class ReportCases:
                 self.assertEqual((bad.returncode,bad.stdout),(1,b''));self.assertIn(b'LimitExceeded',bad.stderr)
 
     def test_report_user_confirmation_covers_receiver_and_exact_preview_bytes(self):
-        raw=sample();received=[]
+        raw=sample();received=[];agent=self.manage('--version').strip().replace(' ','/')
         def accept(peer,_):
+            self.assertEqual(peer.headers.get_all('User-Agent'),[agent])
             received.append(peer.payload);self.assertEqual(peer.headers['Content-Type'],'application/json')
             self.assertNotIn('Cookie',peer.headers);peer.reply('',204)
         with endpoint(accept,path='/rho/reports') as target,endpoint(accept,path='/rho/reports') as other:

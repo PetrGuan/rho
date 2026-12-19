@@ -328,6 +328,15 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_identity_startup_does_not_offer_accounts_or_need_brand_assets(self):
+        from identity_cases import unrelated_services
+        with unrelated_services(self),terminal(self,'--no-session','--approve') as t:
+            t.until(READY);self.assertIn('ρ Rho'.encode(),t.data);self.assertIn(b'no model',t.data)
+            t.send(b'/help\r');t.until(READY);t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(READY);t.send(b'\x04')
+        for marker in (b'Radius',b'Earendil',b'pi.dev',b'clankolas',b'synthetic-unused-radius'):
+            self.assertNotIn(marker,t.data+t.errors)
+        self.assertFalse(self.logs())
+
     def test_pty_session_cache_estimate_is_separate_from_billed_total(self):
         from usage_cases import relay
         turns=[relay(dict(prompt_tokens=4000,completion_tokens=1,cached_tokens=hits,cost=.25,is_byok=False)) for hits in (3000,1000)]
