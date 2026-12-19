@@ -107,6 +107,18 @@ pub const Parser = struct {
         };
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
+            const byte = input[start];
+            // A new ESC or editing control delimits a fresh key, not a suffix
+            // of the old key. Never break an unfinished bracketed paste here.
+            if (self.state == .control_esc and byte != '\\' and byte != '\r' and byte != '\n') {
+                self.reset();
+                if (byte == '[' or byte == 'O' or byte == ']' or byte == 'P' or byte == '_' or byte == '^' or byte == 'X') self.begin(.esc);
+                break;
+            }
+            if (self.state != .pasting and self.state != .control and byte != '\r' and byte != '\n' and (control(byte) != null or (self.used != 0 and byte & 0xc0 != 0x80))) {
+                self.reset();
+                break;
+            }
             try self.parse(input[start..][0..1], now, Ignore{});
             self.discardPartial();
         }
@@ -352,6 +364,22 @@ test "draft handoff drops only the incomplete key across every byte boundary" {
             try p.expire(200, &q);
             try p.feed(sequence[cut..], 201, &q);
             try p.feed("x\r", 202, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
+    }
+}
+
+test "a new clear is not the terminator of a stale key" {
+    for ([_]Bytes{ "\x1b", "\x1b[117;", "\x1bO", "\xe6\x9c", "\x1b]7501;?" }) |prefix| {
+        for ([_]Bytes{ "\x1b[117;5u", "\x1b[27;5;117~", "\x15" }) |clear| {
+            if (std.mem.startsWith(u8, prefix, "\x1b]") and clear.len == 1) continue; // OSC still owns raw text until its terminator or ESC.
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = &.{ .clear, .enter } };
+            try p.feed(prefix, 0, &q);
+            p.discardPartial();
+            for (clear) |byte| try p.feed(&.{byte}, 100, &q);
+            try p.feed("\r", 101, &q);
             try std.testing.expectEqual(q.wanted.len, q.index);
         }
     }
