@@ -72,3 +72,5 @@
 离线验证：`python3 -B tests/e2e.py zig-out/Debug/bin/rho zig-out/Debug/test/rho -k rpc`；`python3 -B tests/check_rpc.py <固定 Pi 检出>` 核对三处命令表。样本只使用隔离目录、脚本化钩子和回环 SSE。
 
 [macOS arm64 实测](measurements/m2-rpc-macos-arm64.json) · Apple M5 / Zig 0.17.1，源码 `3b676a5`。`tests/bench.py` 每项交错预热 5 次、实测 50 次。ReleaseSmall 签名后 552,992 B（比仅有会话日志时新增 36,672 B，含命令分派、快照和事件交接）；首次 `get_state` P50/P95 3.1777/3.3592 ms，恢复 1000 条记录到首次响应 9.1905/9.6599 ms。10 个空闲实例单进程 physical footprint 中位数 1,769,472 B。未测冷启动和真实模型推理。
+
+[会话边界补齐后 `9a84222`](measurements/m2-boundaries-macos-arm64.json)：同机同工具链，ReleaseSmall 587,632 B；首次 `get_state` P50/P95 3.1717/3.4258 ms，恢复 1000 条 9.0962/9.3983 ms。10 个空闲实例单进程 physical footprint 中位数为 1,753,088 B。
