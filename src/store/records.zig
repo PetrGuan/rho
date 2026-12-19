@@ -220,6 +220,7 @@ pub const Node = struct {
 pub const Index = struct {
     ids: std.StringHashMapUnmanaged(usize) = .empty,
     nodes: std.ArrayList(Node) = .empty,
+    current: ?usize = null,
     id_bytes: usize = 0,
     needs_lf: bool = false,
     lines: usize = 0,
@@ -234,18 +235,23 @@ pub const Index = struct {
         try limits.check(self.id_bytes, node.id.len, limits.max.frame);
         try self.nodes.ensureUnusedCapacity(a, 1);
         try self.ids.putNoClobber(a, node.id, self.nodes.items.len);
+        self.current = self.nodes.items.len;
         self.nodes.appendAssumeCapacity(node);
         self.id_bytes += node.id.len;
     }
     pub fn rollback(self: *Index, count: usize) void {
         while (self.nodes.items.len > count) {
             const node = self.nodes.pop().?;
+            self.current = node.parent;
             _ = self.ids.remove(node.id);
             self.id_bytes -= node.id.len;
         }
     }
     pub fn leaf(self: *const Index) ?usize {
-        return if (self.nodes.items.len == 0) null else self.nodes.items.len - 1;
+        return self.current;
+    }
+    pub fn atEnd(self: *const Index) bool {
+        return if (self.current) |i| i + 1 == self.nodes.items.len else self.nodes.items.len == 0;
     }
     pub fn parentValue(self: *const Index, parent: ?usize) Value {
         return if (parent) |idx| .{ .string = self.nodes.items[idx].id } else .null;

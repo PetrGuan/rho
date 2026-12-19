@@ -157,6 +157,25 @@ def commands(t,token):
 
 
 class TerminalCases:
+    def test_pty_tree_selects_a_draft_without_submission_and_replaces_resume_after_commit(self):
+        from context_cases import message
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        rows=[message('user',None,'user','old draft'),message('reply','user','assistant','other',provider='local',model='m',stopReason='stop')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with terminal(self,'--session','context','--base-url','http://127.0.0.1:8001/v1',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);self.assertIsNotNone(commands(t,token)[0])
+            t.send(b'/tree\r');t.until(b'* reply  assistant  <- user');t.until(READY)
+            t.send(b'/tree missing\r');t.until(b'Tree: EntryNotFound');t.until(READY)
+            t.send(b'/tree user\r\r');t.until(b'Draft restored');t.until(b'> old draft')
+            self.assertEqual(src.read_bytes(),before);self.assertIsNone(commands(t,token)[-1])
+            t.send(b' changed\r');t.until('done:月'.encode());t.until(READY)
+            self.assertIsNotNone(commands(t,token)[-1]);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual([m['content'][0]['text'] for m in request['messages'] if m['role']=='user'],['old draft changed'])
+        self.assertTrue(src.read_bytes().startswith(before))
+        self.assertIsNone(json.loads(src.read_bytes()[len(before):].splitlines()[0])['parentId'])
+
     def test_pty_status_capability_blocking_and_safe_labels(self):
         title='a\x1b\n'+'月'*1000
         op=batch(('write',dict(path='never',content='not-for-status')))

@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -50,6 +50,7 @@ const Ui = struct {
     held: bool = false,
     warned: bool = false,
     rejected: bool = false,
+    restoring: bool = false,
     dialog: ?Dialog = null,
 
     fn banner(self: *Ui) !void {
@@ -76,6 +77,7 @@ const Ui = struct {
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
+        self.restoring = false;
         const t = self.term;
         const text = self.editor.text.items;
         if (!t.ansi) {
@@ -135,6 +137,39 @@ const Ui = struct {
         try self.reporter.set(.working);
         try self.run.start(.{ .role = .user, .content = blocks });
     }
+    fn tree(self: *Ui, id: Bytes) !void {
+        const t = self.term;
+        const s = self.out.session;
+        const j = s.journal orelse return error.InMemorySession;
+        if (j.file == null) return error.UnsavedSession;
+        if (id.len == 0) {
+            try j.check();
+            const nodes = j.index.nodes.items;
+            try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
+            const start = nodes.len -| 48;
+            for (nodes[start..], start..) |node, i| {
+                try t.write(if (i == j.index.leaf()) "* " else "  ");
+                try t.display(node.id, false);
+                try t.write("  ");
+                try t.write(if (node.role) |role| @tagName(role) else @tagName(node.kind));
+                if (node.parent) |p| {
+                    try t.write("  <- ");
+                    try t.display(nodes[p].id, false);
+                }
+                try self.newline();
+            }
+            return;
+        }
+        var pool = std.heap.ArenaAllocator.init(s.gpa);
+        defer pool.deinit();
+        const draft = try s.navigate(pool.allocator(), id, null);
+        try self.reporter.sync(false);
+        try self.reporter.set(.idle);
+        self.editor.reset();
+        self.restoring = true;
+        if (draft) |text| try self.editor.edit(.{ .paste = text });
+        try t.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
+    }
     fn submit(self: *Ui) !void {
         const text = self.editor.text.items;
         const command = try cli.trimPipe(text);
@@ -145,6 +180,20 @@ const Ui = struct {
         }
         if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
             self.stopping = true;
+            return;
+        }
+        if (std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
+            try self.newline();
+            const id = try cli.trimPipe(command[5..]);
+            self.tree(id) catch |err| switch (err) {
+                error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
+                else => {
+                    try self.term.write("[Tree: ");
+                    try self.term.write(@errorName(err));
+                    try self.term.write("]\r\n");
+                },
+            };
+            if (!self.restoring) self.editor.reset();
             return;
         }
         if (std.mem.eql(u8, command, "/help")) {
@@ -262,6 +311,7 @@ const Ui = struct {
             .status => return self.reporter.negotiated(),
             .bad_paste => return self.rejectEdit(),
             .enter => {
+                if (self.restoring) return;
                 if (self.rejected) {
                     self.rejected = false;
                     return;

@@ -53,11 +53,25 @@
 | `clone` | 是 | — | cancelled；以当前叶节点为目标的 at，复制活动父链 |
 | `get_fork_messages` | 是 | — | messages：全部原始 user 的 entryId、text（跳过空文本） |
 | `get_entries` | 是 | since? | entries、leafId；按物理日志顺序，含非活动分支，since 不含自身，未知 ID 报错 |
-| `get_tree` | 否 | — | — |
+| `get_tree` | 是 | — | tree、leafId；空闲时按父链返回全部原始条目、解析后的标签和子节点 |
 | `get_last_assistant_text` | 是 | — | text 或 null；跳过没有文本的失败、取消和工具消息 |
-| `set_session_name` | 否 | name | — |
+| `set_session_name` | 是 | name | 空闲时更新标题；已有文件立即追加，未建档时随第一条对话保存 |
 | `get_messages` | 是 | — | messages；[活动分支的消息投影](m2-sessions.md#分支上的上下文编辑)，含有效的上下文替换、compactionSummary、branchSummary，不是原始日志 |
 | `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
+
+### 在当前日志内切换分支
+
+`get_tree` 空闲时返回 `tree`（根节点数组）和 `leafId`。节点包含原始 `entry`、`children` 及当前有效的 `label`、`labelTimestamp`。根按日志顺序，子节点按 UTC 时间、同一时间按写入顺序排列；无有效时间的子节点排在最后。读取预算同 `get_entries`。深树采用迭代输出；客户端若有 JSON 嵌套上限，请用扁平的 `get_entries` 和 `parentId`。
+
+Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
+
+```json
+{"id":"go","type":"rho_navigate_tree","entryId":"ENTRY_ID","label":"checkpoint"}
+```
+
+返回 `cancelled:false` 和可选 `editorText`。仅实际有日志、无运行、无排队消息和待答问题时可用。选 user 或自定义消息会返回原始文本、把叶移到父节点；其他条目保留所选节点。不会代发草稿，不会重放工具。下一条追加接到新叶；未追加就退出则恢复到日志原来的末条记录。可选 `label` 将标签变更追加在新叶，标记的是所选条目，空串删除标记。未提供 `label` 时不写盘。选择较早的分支可能恢复后来被隐藏的内容；发送前请检查 `get_messages`。不从目标分支切换服务端或授予工具权限。当前不支持自动生成离开分支的摘要；`summarize:true` 会失败。内存会话请使用 `fork`。
+
+`set_session_name` 仅在空闲时接受非空标题，去空白后上限 4096 字节。已建档时追加 `session_info`；未建档时等待首次对话，纯内存模式只更新状态。标题对整个会话生效，不是条目标签。
 
 ### 从历史分出新会话
 
@@ -71,7 +85,7 @@
 - 仅在空闲时分出会话；活动运行、确认请求或仍有排队输入时返回 `Busy`；请先消费或显式清空队列。切开工具批次会失败，包括已记录结果的 `length` 批次。宿主否决返回 `cancelled:true`，不切换、不建档。拒绝尚未写过对话的磁盘源 `UnsavedSession`；目标前缀尚无对话时，先在内存保留设置等原始条目，第一条新对话才建档。`--no-session` 一直在内存操作，复制的消息保留条目 ID，新尾部获得新会话的 ID 前缀。
 - 持久化分支的 `parentSession` 是来源路径。只复制所选父链；按最后一次全局标签修改重建仍适用的书签，并重接父项与指向原标签的保留边界。复制上限 64 MiB，延迟建档时前缀与新对话批次分别计入上限，同步成功后才确认。空闲时 `get_fork_messages` 只按候选 ID 和文本合计限制 64 MiB，不受无关工具结果大小限制。为免阻塞取消，运行期间若要读超过 256 条或 1 MiB 用户记录（内存模式历史超过 1 MiB），先返回 `Busy`。发布前验证完整投影和模型选择，发布后加锁核对字节再切换。`SessionStageWriteFailed` 表示未发布即写入失败；`ForkPublishedButNotOpened` 表示副本已发布但未确认接管，请先检查会话目录；发布后的绑定失败也不删除副本。系统和工具仍由本次进程重建。
 
-`python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
+`python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组原始树、父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
 
 ### 运行和轮次边界
 

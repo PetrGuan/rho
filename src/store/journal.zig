@@ -171,6 +171,7 @@ pub const Journal = struct {
     timestamp: Bytes,
     parent_session: ?Bytes = null,
     staged: ?[]u8 = null,
+    title_buffer: ?*[4096]u8 = null,
     saved: transcript.Saved = .{},
     file: ?File = null,
     index: records.Index = .{},
@@ -436,11 +437,11 @@ pub const Journal = struct {
         start: usize,
         line: usize,
 
-        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
+        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
             const parent = self.index.leaf();
             const id = try freshId(self.owned);
             var buf: [32]u8 = undefined;
-            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .replacement = fields.replacement });
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
             try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .role = if (fields.message) |m| m.role else null, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
@@ -456,6 +457,78 @@ pub const Journal = struct {
         };
         self.index.lines = batch.line;
         self.index.needs_lf = false;
+    }
+
+    fn metadata(self: *Journal, target: ?Bytes, text: Bytes) !void {
+        const file = self.file orelse return error.UnsavedSession;
+        if (text.len > 4096) return error.LimitExceeded;
+        var pool = std.heap.ArenaAllocator.init(self.gpa);
+        defer pool.deinit();
+        const a = pool.allocator();
+        const count = self.index.nodes.items.len;
+        errdefer self.index.rollback(count);
+        var batch: Batch = .{ .a = a, .owned = self.pool.allocator(), .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        if (target) |id| {
+            try batch.add(.label, .{ .targetId = id, .label = if (text.len == 0) null else text });
+        } else {
+            try batch.add(.session_info, .{ .name = text });
+        }
+        if (os.signalStatus() != 0) return error.Aborted;
+        try self.flush(batch);
+    }
+
+    pub fn rename(self: *Journal, title: Bytes) !Bytes {
+        try self.check();
+        if (self.title_buffer == null) self.title_buffer = try self.pool.allocator().create([4096]u8);
+        try self.metadata(null, title);
+        const dest = self.title_buffer.?[0..title.len];
+        @memmove(dest, title);
+        self.saved.title = dest;
+        return dest;
+    }
+
+    /// Rebuild the selected path before moving the cursor. Navigation without a
+    /// label is transient: only a subsequent append changes the last on-disk row.
+    pub fn navigate(self: *Journal, a: Allocator, id: Bytes, label: ?Bytes, history: *msg.History, model: @import("../providers/chat.zig").Model, explicit_model: bool) !?Bytes {
+        try self.check();
+        if (self.file == null) return error.UnsavedSession;
+        const i = self.index.ids.get(id) orelse return error.EntryNotFound;
+        const node = self.index.nodes.items[i];
+        var text: ?Bytes = null;
+        if (node.role == .user or node.role == .custom or node.kind == .custom_message) {
+            var row = std.heap.ArenaAllocator.init(self.gpa);
+            defer row.deinit();
+            const v = try node.read(row.allocator(), self.source());
+            text = try @import("branch.zig").textContent(a, if (node.kind == .custom_message) v else wire.field(v, "message") orelse return error.InvalidContent);
+            try limits.check(0, text.?.len, limits.max.frame);
+        }
+        const previous = self.index.leaf();
+        const leaf = if (text != null) node.parent else i;
+        if (leaf == previous) {
+            if (label) |name| try self.metadata(id, name);
+            return text;
+        }
+        var view = self.index;
+        view.current = leaf;
+        var projected: msg.History = .{};
+        defer projected.deinit(self.gpa);
+        const saved = try transcript.restore(self.gpa, a, &view, self.source(), 3, &projected, &self.problem, .{ .cut = if (leaf) |cut| .{ .index = &self.index, .source = self.source(), .leaf = cut } else null });
+        if (!explicit_model and projected.entries.items.len != 0) {
+            const route = try saved.resumeModel(model.provider, model.id);
+            if (!std.mem.eql(u8, route, model.id)) return error.ExplicitModelRequired;
+        }
+        try self.check();
+        if (os.signalStatus() != 0) return error.Aborted;
+        self.index.current = leaf;
+        errdefer self.index.current = previous;
+        if (label) |name| try self.metadata(id, name);
+        // Do not borrow the command arena. A changed route is recorded on the next prompt.
+        if (!std.mem.eql(u8, saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
+        self.saved.provider = saved.provider;
+        self.saved.thinking = saved.thinking;
+        std.mem.swap(msg.History, history, &projected);
+        return text;
     }
 
     /// Offline management: open and lock an exact log, materialize only the new projection.

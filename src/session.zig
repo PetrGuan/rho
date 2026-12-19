@@ -96,6 +96,8 @@ pub const Session = struct {
     history: msg.History = .{},
     journal: ?*Journal = null,
     title: ?Bytes = null,
+    pending_title: ?[]u8 = null,
+    explicit_model: bool = false,
     steering: Queue = .{},
     follow_up: Queue = .{},
     initial_steers: usize = 0,
@@ -113,6 +115,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.abort();
         self.waitForIdle();
+        self.freeTitle();
         self.history.deinit(self.gpa);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
@@ -154,10 +157,48 @@ pub const Session = struct {
         }
         self.generation = generation;
         self.request_uncertain = false;
+        self.freeTitle();
         self.title = if (self.journal) |j| j.saved.title else null;
         std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
+    }
+
+    fn freeTitle(self: *Session) void {
+        if (self.pending_title) |bytes| self.gpa.free(bytes);
+        self.pending_title = null;
+    }
+    pub fn rename(self: *Session, name: Bytes) !void {
+        if (name.len == 0 or name.len > 4096) return error.InvalidSessionName;
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.active) return error.Busy;
+        self.commits.lock();
+        defer self.commits.unlock();
+        if (self.journal) |j| if (j.file != null) {
+            self.title = try j.rename(name);
+            self.freeTitle();
+            return;
+        };
+        const owned = try self.gpa.dupe(u8, name);
+        self.freeTitle();
+        self.title = owned;
+        self.pending_title = owned;
+    }
+
+    /// The editor receives a draft, never an implicitly submitted prompt.
+    pub fn navigate(self: *Session, a: Allocator, id: Bytes, label: ?Bytes) !?Bytes {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.active or self.steering.items.items.len != 0 or self.follow_up.items.items.len != 0) return error.Busy;
+        self.commits.lock();
+        defer self.commits.unlock();
+        const j = self.journal orelse return error.InMemorySession;
+        const generation = try std.math.add(u64, self.generation, 1);
+        const prior = j.index.leaf();
+        const text = try j.navigate(a, id, label, &self.history, self.model, self.explicit_model);
+        if (prior != j.index.leaf()) self.generation = generation;
+        return text;
     }
 
     pub fn abort(self: *Session) void {

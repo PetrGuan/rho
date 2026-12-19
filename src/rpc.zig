@@ -41,7 +41,7 @@ pub const Options = struct {
     prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -339,6 +339,22 @@ const Controller = struct {
                 try r.success(removed);
             },
             .get_state => try r.success(try views.state(a, self.out, self.job.active(), self.preflight != null)),
+            .get_tree => {
+                if (self.job.active()) return error.Busy;
+                try r.success(try @import("rpc_tree.zig").build(a, self.out));
+            },
+            .set_session_name => {
+                if (self.job.active() or r.busy_generation != null) return error.Busy;
+                try self.s.rename(try cli.trimPipe(try required(v, "name")));
+                try r.success(@as(?bool, null));
+            },
+            .rho_navigate_tree => {
+                if (self.job.active() or r.busy_generation != null or self.question != null) return error.Busy;
+                if (wire.field(v, "summarize")) |flag| if (flag != .bool or flag.bool) return error.SummarizationUnsupported;
+                const label = if (wire.field(v, "label") != null) try cli.trimPipe(try required(v, "label")) else null;
+                const draft = try self.s.navigate(a, try required(v, "entryId"), label);
+                try r.success(.{ .cancelled = false, .editorText = draft });
+            },
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
@@ -397,7 +413,7 @@ const Controller = struct {
         self.execute(a, &reply, kind, v) catch |err| {
             if (err == error.WriteFailed or reply.answered) return err;
             try reply.fail(@errorName(err));
-            if (self.fatal or err == error.OutOfMemory) return err;
+            if (self.fatal or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
         };
     }
 };
