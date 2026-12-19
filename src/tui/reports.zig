@@ -134,7 +134,8 @@ pub const Reports = struct {
         const j = self.s.journal orelse return error.Unreportable;
         const opts = self.options;
         // Inline prompts could be private. Never silently resume without restrictions.
-        if (opts.system != null or opts.append.items.len != 0) return error.Unreportable;
+        if (opts.system != null or opts.append.items.len != 0 or opts.skill_paths.items.len != 0 or opts.prompt_paths.items.len != 0) return error.Unreportable;
+        if (!opts.skill_commands and !opts.no_skills) return error.Unreportable;
         // An omitted endpoint could pick up a different service from future settings.
         if (opts.provider == .local and opts.base_url == null) return error.Unreportable;
         var path: [std.posix.PATH_MAX:0]u8 = undefined;

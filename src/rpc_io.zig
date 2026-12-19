@@ -11,6 +11,18 @@ const Bytes = []const u8;
 const Frame = struct { payload: []u8, busy_generation: ?u64 = null, retry_cancelled: bool = false };
 const backlog = limits.max.queued_bytes + 8192;
 
+/// An invalid reply envelope must not take effect during lookahead either.
+pub fn replyId(gpa: std.mem.Allocator, v: std.json.Value) !?Bytes {
+    const id = try wire.str(v, "id");
+    const command = (wire.str(v, "type") catch null) orelse "parse";
+    const echo: Bytes = id orelse "";
+    if (echo.len + command.len > 16384) {
+        const reserve: [256]u8 = @splat('x');
+        try wire.checkFrame(gpa, .{ .type = .response, .id = id, .command = command, .success = false, .@"error" = @as(Bytes, &reserve) });
+    }
+    return id;
+}
+
 /// Shared non-I/O preflight. An invalid replacement is never a barrier to cancellation.
 pub fn target(a: std.mem.Allocator, v: std.json.Value, new: bool, s: *Session) !?Bytes {
     if (new) {
@@ -143,7 +155,8 @@ pub const Stream = struct {
                 self.checked += 1;
                 continue;
             };
-            _ = wire.str(v, "id") catch {
+            _ = replyId(self.session.gpa, v) catch |err| {
+                if (err == error.OutOfMemory) return err;
                 self.checked += 1;
                 continue;
             };

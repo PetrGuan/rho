@@ -17,6 +17,10 @@ pub fn parseLimited(arena: Allocator, input: Bytes, maximum: usize) !Value {
 }
 
 pub fn validate(arena: Allocator, input: Bytes, maximum: usize) !void {
+    _ = try tokenCount(arena, input, maximum);
+}
+
+fn tokenCount(arena: Allocator, input: Bytes, maximum: usize) !usize {
     try limits.check(0, input.len, maximum);
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
     // Bound expansion of tiny nested objects before materializing the tree.
@@ -27,6 +31,7 @@ pub fn validate(arena: Allocator, input: Bytes, maximum: usize) !void {
         count += 1;
         if (count > limits.max.tokens or scanner.stackHeight() > limits.max.depth) return error.LimitExceeded;
     }
+    return count;
 }
 
 pub fn field(value: Value, key: Bytes) ?Value {
@@ -54,6 +59,30 @@ pub fn encodedSize(v: anytype) !u64 {
     var sink = std.Io.Writer.Discarding.init(&buf);
     try std.json.Stringify.value(v, .{ .emit_null_optional_fields = false }, &sink.writer);
     return sink.fullCount();
+}
+
+/// Check a shallow generated protocol frame before committing its associated mutation.
+pub fn checkFrame(gpa: Allocator, v: anytype) !void {
+    const size = try encodedSize(v);
+    if (size > limits.max.frame) return error.LimitExceeded;
+    // A JSON scanner can split one escaped string into many tokens.
+    if (size <= limits.max.tokens) return;
+    _ = try measure(gpa, v, @intCast(size));
+}
+
+pub const Cost = struct { bytes: usize = 0, tokens: usize = 0 };
+pub fn frameCost(gpa: Allocator, v: anytype) !Cost {
+    const size = try encodedSize(v);
+    if (size > limits.max.frame) return error.LimitExceeded;
+    return measure(gpa, v, @intCast(size));
+}
+fn measure(gpa: Allocator, v: anytype, size: usize) !Cost {
+    var small: [512]u8 = undefined;
+    const buf = if (size <= small.len) small[0..size] else try gpa.alloc(u8, size);
+    defer if (size > small.len) gpa.free(buf);
+    var w = std.Io.Writer.fixed(buf);
+    try std.json.Stringify.value(v, .{ .emit_null_optional_fields = false }, &w);
+    return .{ .bytes = size, .tokens = try tokenCount(gpa, w.buffered(), limits.max.frame) };
 }
 
 pub fn encode(a: Allocator, v: anytype) ![]u8 {

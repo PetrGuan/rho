@@ -20,7 +20,7 @@ fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 
-pub const Input = union(enum) { pass, handled, shutdown, confirm: struct { title: Bytes, message: Bytes } };
+pub const Input = union(enum) { pass, handled, rewrite: Bytes, shutdown, confirm: struct { title: Bytes, message: Bytes } };
 pub const Diagnostic = struct { type: Bytes, message: Bytes };
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
@@ -57,9 +57,15 @@ const Reply = struct {
     fn release(self: Reply) void {
         if (self.id) |id| self.out.session.gpa.free(id);
     }
+    fn envelope(self: Reply, data: anytype) struct { type: enum { response } = .response, id: ?Bytes, command: Bytes, success: bool = true, data: @TypeOf(data) } {
+        return .{ .id = self.id, .command = self.command, .data = data };
+    }
+    pub fn checkData(self: Reply, data: anytype) !void {
+        try wire.checkFrame(self.out.session.gpa, self.envelope(data));
+    }
     fn success(self: *Reply, data: anytype) !void {
         self.answered = true;
-        try self.out.line(.{ .type = .response, .id = self.id, .command = self.command, .success = true, .data = data });
+        try self.out.line(self.envelope(data));
     }
     fn disposition(self: *Reply, value: enum { started, queued, handled }) !void {
         try self.success(.{ .disposition = value });
@@ -73,7 +79,7 @@ const Reply = struct {
 fn required(value: Value, key: Bytes) !Bytes {
     return try wire.str(value, key) orelse error.MissingField;
 }
-fn userMessage(a: Allocator, value: Value, text: Bytes) !msg.Message {
+fn userBlocks(a: Allocator, value: Value, text: Bytes) ![]msg.Block {
     var parts: std.ArrayList(msg.Block) = .empty;
     try parts.append(a, .{ .text = text });
     if (wire.field(value, "images")) |images| {
@@ -85,7 +91,7 @@ fn userMessage(a: Allocator, value: Value, text: Bytes) !msg.Message {
         }
     }
     if (text.len == 0 and parts.items.len == 1) return error.MissingPrompt;
-    return .{ .role = .user, .content = parts.items, .timestamp = os.nowMs(.REALTIME) };
+    return parts.items;
 }
 
 const Question = struct { reply: Reply, key: [32]u8 };
@@ -128,9 +134,9 @@ const Controller = struct {
         if (!force and self.s.pendingCount() == self.queued) return;
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
         defer pool.deinit();
-        const q = try self.s.queueSnapshot(pool.allocator(), false);
+        const q = try self.s.queueSnapshot(pool.allocator(), null);
         self.queued = q.steering.len + q.followUp.len;
-        try self.out.line(.{ .type = .queue_update, .steering = q.steering, .followUp = q.followUp });
+        try self.out.line(q.event());
     }
     fn take(self: *Controller) !?events.Event {
         if (self.preflight) |pending| {
@@ -321,15 +327,20 @@ const Controller = struct {
         if (wire.field(value, "confirmed")) |v| if (v == .bool) return self.finishQuestion(v.bool, true);
     }
     fn submit(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
-        const text = try required(v, "message");
-        const m = try userMessage(a, v, text);
+        var text = try required(v, "message");
+        const parts = try userBlocks(a, v, text);
+        const expand = wire.field(v, "expandPromptTemplates") orelse Value{ .bool = true };
+        if (expand != .bool) return error.InvalidExpansionOption;
         const behavior = try wire.str(v, "streamingBehavior");
         if (behavior) |b| if (kind != .prompt or (!eq(b, "steer") and !eq(b, "followUp"))) return error.InvalidStreamingBehavior;
+        // started and handled tie for the largest disposition. Check before any input side effect.
+        try r.checkData(.{ .disposition = .started });
         const hooks = self.options.hooks;
         if (hooks.input) |f| {
             const action = f(hooks.ctx.?, text);
             switch (action) {
                 .pass => {},
+                .rewrite => |replacement| text = replacement,
                 .confirm => return self.ask(r, action),
                 .handled => return r.disposition(.handled),
                 .shutdown => {
@@ -339,8 +350,10 @@ const Controller = struct {
             }
         }
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
-        if (kind == .prompt and !self.job.active() and r.busy_generation == null) return self.start(r, m);
-        if (kind == .prompt and behavior == null) return error.Busy;
+        const start_now = kind == .prompt and !self.job.active() and r.busy_generation == null;
+        if (kind == .prompt and !start_now and behavior == null) return error.Busy;
+        const m = try self.out.prepareInput(a, text, parts, expand.bool);
+        if (start_now) return self.start(r, m);
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
         try self.s.queue(delivery, m);
         try r.disposition(.queued);
@@ -457,7 +470,7 @@ const Controller = struct {
                 try r.success(@as(?bool, null));
             },
             .clear_queue => {
-                const removed = try self.s.queueSnapshot(a, true);
+                const removed = try self.s.queueSnapshot(a, r);
                 // A preflight may return its claim after clear, replacing the same number of inputs.
                 try self.queueEvent(removed.steering.len != 0 or removed.followUp.len != 0);
                 try r.success(removed);
@@ -494,7 +507,11 @@ const Controller = struct {
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
-            .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
+            .get_commands => {
+                const data = .{ .commands = self.out.catalog.invocations() };
+                try r.checkData(data);
+                try r.success(data);
+            },
             .new_session, .switch_session => try self.replace(a, r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s), null),
             .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out, self.job.active()) }),
             .fork, .clone => {
@@ -540,7 +557,10 @@ const Controller = struct {
             if (err == error.OutOfMemory) return err;
             return reply.fail("Invalid JSON command");
         };
-        reply.id = wire.str(v, "id") catch return reply.fail("Invalid id");
+        reply.id = @import("rpc_io.zig").replyId(self.s.gpa, v) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return reply.fail("Invalid id");
+        };
         reply.command = required(v, "type") catch return reply.fail("Missing command type");
         if (retry_cancelled) return reply.success(@as(?bool, null));
         if (eq(reply.command, "extension_ui_response")) return self.ui(reply.id, v);

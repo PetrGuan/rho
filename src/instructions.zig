@@ -56,7 +56,14 @@ const File = struct {
     }
 };
 
-fn trustedDirectory(fd: c_int, info: c.Stat) bool {
+pub fn readMarkdown(a: Allocator, fd: c_int, name: [:0]const u8, info: c.Stat, max: usize) !Bytes {
+    const f = File{ .name = name, .target = name, .fd = fd, .info = info };
+    const text = try f.read(a, max);
+    if (!tree.sameFile(info, try tree.lookup(fd, name.ptr) orelse return error.FileChanged)) return error.FileChanged;
+    return text;
+}
+
+pub fn trustedDirectory(fd: c_int, info: c.Stat) bool {
     if ((info.uid != c.geteuid() and info.uid != 0) or info.mode & 0o022 != 0) return false;
     os.requireOwnedVolume(fd) catch return false;
     os.requireNoAcl(fd) catch return false;
@@ -147,7 +154,7 @@ fn metadata(a: Allocator, fd: c_int, name: [:0]const u8) !?Bytes {
     return std.mem.trim(u8, try file.read(a, 4096), " \t\r\n");
 }
 
-fn localPath(a: Allocator, base: Bytes, raw: Bytes) !Bytes {
+pub fn localPath(a: Allocator, base: Bytes, raw: Bytes) !Bytes {
     // A lexical x/.. is not equivalent to the actual parent when x is a link.
     var parts = std.mem.tokenizeScalar(u8, raw, '/');
     var descending = false;
@@ -205,18 +212,23 @@ fn render(a: Allocator, out: *std.ArrayList(u8), scope: Directory, source: File,
         if (!eq(link, try readLink(scope.root.fd, source.name, &buf))) return error.FileChanged;
     }
     try limits.append(a, out, "\n\n<project_instructions path=\"", limits.max.frame);
-    for (path) |ch| switch (ch) {
+    try escape(a, out, path);
+    try out.appendSlice(a, "\">\n");
+    try limits.append(a, out, body, limits.max.frame);
+    try limits.append(a, out, "\n</project_instructions>", limits.max.frame);
+}
+
+pub fn escape(a: Allocator, out: *std.ArrayList(u8), text: Bytes) !void {
+    for (text) |ch| switch (ch) {
         '&' => try out.appendSlice(a, "&amp;"),
         '<' => try out.appendSlice(a, "&lt;"),
         '>' => try out.appendSlice(a, "&gt;"),
         '"' => try out.appendSlice(a, "&quot;"),
+        '\'' => try out.appendSlice(a, "&apos;"),
         '\r' => try out.appendSlice(a, "&#13;"),
         '\n' => try out.appendSlice(a, "&#10;"),
         else => try out.append(a, ch),
     };
-    try out.appendSlice(a, "\">\n");
-    try limits.append(a, out, body, limits.max.frame);
-    try limits.append(a, out, "\n</project_instructions>", limits.max.frame);
 }
 
 pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd: Bytes, user: ?dirs.Location, bound: ?Bytes) !void {

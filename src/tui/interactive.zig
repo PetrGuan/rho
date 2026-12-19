@@ -124,8 +124,10 @@ const Ui = struct {
         const a = self.out.session.gpa;
         const blocks = try a.alloc(msg.Block, images.len + 1);
         defer a.free(blocks);
-        blocks[0] = .{ .text = text };
+        var input_pool = std.heap.ArenaAllocator.init(a);
+        defer input_pool.deinit();
         @memcpy(blocks[1..], images);
+        const message = try self.out.prepareInput(input_pool.allocator(), text, blocks, true);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
         try self.term.draft(visible(text, 4096), true);
@@ -136,7 +138,7 @@ const Ui = struct {
         self.started = false;
         self.held = false;
         try self.reporter.set(.working);
-        try self.run.start(.{ .role = .user, .content = blocks });
+        try self.run.start(message);
     }
     fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
         const t = self.term;
@@ -253,7 +255,11 @@ const Ui = struct {
             try self.out.bind();
             try self.newline();
             try self.term.write("New session\r\n");
-        } else try self.launch(text, &.{});
+        } else self.launch(text, &.{}) catch |err| {
+            if (err == error.MissingPrompt) return self.term.write("\r\n[Empty expansion · draft kept]\r\n");
+            if (err != error.LimitExceeded) return err;
+            return self.term.write("\r\n[Expansion too large · draft kept]\r\n");
+        };
         try self.editor.remember();
     }
     fn cancel(self: *Ui) !void {

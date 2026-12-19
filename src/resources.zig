@@ -1,0 +1,314 @@
+//! A bounded Markdown snapshot. Neither names nor model output are ever resolved as paths.
+// Pi coding-agent/src/core/{skills,prompt-templates,source-info,resource-loader}.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const c = std.c;
+const cli = @import("cli.zig");
+const os = @import("platform.zig");
+const tree = @import("platform/path.zig");
+const instructions = @import("instructions.zig");
+const templates = @import("templates.zig");
+const frontmatter = @import("frontmatter.zig");
+const limits = @import("limits.zig");
+const Location = @import("store/directory.zig").Location;
+const Bytes = []const u8;
+const Allocator = std.mem.Allocator;
+const Kind = enum { prompt, skill };
+const Scope = enum { user, project, temporary };
+const Source = struct { path: Bytes, source: enum { local } = .local, scope: Scope, origin: enum { @"top-level" } = .@"top-level", baseDir: Bytes };
+const skill_prefix = "skill:";
+
+fn eq(left: Bytes, right: Bytes) bool {
+    return std.mem.eql(u8, left, right);
+}
+
+pub const Command = struct {
+    name: Bytes,
+    description: Bytes,
+    source: Kind,
+    sourceInfo: Source,
+    file: c.Stat,
+    document: frontmatter.Document,
+    pub fn jsonStringify(self: Command, w: *std.json.Stringify) !void {
+        try w.write(.{ .name = self.name, .description = self.description, .source = self.source, .sourceInfo = self.sourceInfo });
+    }
+};
+
+pub const Catalog = struct {
+    commands: []const Command = &.{},
+    warnings: Bytes = "",
+    skill_commands: bool = true,
+
+    pub fn invocations(self: Catalog) []const Command {
+        if (!self.skill_commands) for (self.commands, 0..) |cmd, i| {
+            if (cmd.source == .skill) return self.commands[0..i];
+        };
+        return self.commands;
+    }
+
+    pub fn expand(self: Catalog, a: Allocator, text: Bytes) !Bytes {
+        if (self.commands.len == 0 or text.len < 2 or text[0] != '/') return text;
+        const invocation = text[1..];
+        if (std.mem.startsWith(u8, invocation, skill_prefix)) {
+            if (!self.skill_commands) return text;
+            const space = std.mem.findScalar(u8, invocation, ' ') orelse invocation.len;
+            for (self.commands) |cmd| {
+                if (cmd.source != .skill or !eq(cmd.name, invocation[0..space])) continue;
+                const args = try cli.trimPipe(invocation[space..]);
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(a, "<skill name=\"");
+                try instructions.escape(a, &out, cmd.name[skill_prefix.len..]);
+                try out.appendSlice(a, "\" location=\"");
+                try instructions.escape(a, &out, cmd.sourceInfo.path);
+                try out.appendSlice(a, "\">\nReferences are relative to ");
+                try out.appendSlice(a, cmd.sourceInfo.baseDir);
+                try out.appendSlice(a, ".\n\n");
+                try out.appendSlice(a, try cli.trimPipe(cmd.document.body));
+                try out.appendSlice(a, "\n</skill>");
+                if (args.len != 0) {
+                    try out.appendSlice(a, "\n\n");
+                    try limits.append(a, &out, args, limits.max.frame);
+                }
+                return out.items;
+            }
+            return text;
+        }
+        const call = try templates.split(invocation);
+        for (self.commands) |cmd| {
+            if (cmd.source == .prompt and eq(cmd.name, call.name)) return templates.expand(a, cmd.document.body, call.args);
+        }
+        return text;
+    }
+
+    pub fn appendSkills(self: Catalog, a: Allocator, system: *std.ArrayList(u8)) !void {
+        var started = false;
+        for (self.commands) |cmd| {
+            if (cmd.source != .skill or cmd.document.manual) continue;
+            if (!started) {
+                try system.appendSlice(a, "\n\n<skills>\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool with the exact absolute location to read the registered Markdown snapshot. This does not grant access to sibling files.\n\n<available_skills>");
+                started = true;
+            }
+            try system.appendSlice(a, "\n  <skill>\n    <name>");
+            try instructions.escape(a, system, cmd.name[skill_prefix.len..]);
+            try system.appendSlice(a, "</name>\n    <description>");
+            try instructions.escape(a, system, cmd.description);
+            try system.appendSlice(a, "</description>\n    <location>");
+            try instructions.escape(a, system, cmd.sourceInfo.path);
+            try system.appendSlice(a, "</location>\n  </skill>");
+            try limits.check(0, system.items.len, limits.max.frame);
+        }
+        if (started) try limits.append(a, system, "\n</available_skills>\n</skills>", limits.max.frame);
+    }
+};
+
+fn validName(name: Bytes) bool {
+    if (name.len == 0 or name.len > 256 or name[0] == '.' or std.mem.findAny(u8, name, "/\\") != null) return false;
+    var it = (std.unicode.Utf8View.init(name) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| if (cli.whitespace(cp) or cp < 32 or (cp >= 127 and cp <= 159)) return false;
+    return true;
+}
+fn regularSkillName(name: Bytes) bool {
+    if (name.len > 64 or name[0] == '-' or name[name.len - 1] == '-' or std.mem.find(u8, name, "--") != null) return false;
+    for (name) |b| if (!std.ascii.isLower(b) and !std.ascii.isDigit(b) and b != '-') return false;
+    return true;
+}
+
+const Scan = struct {
+    a: Allocator,
+    scratch: Allocator,
+    cwd: Bytes,
+    commands: std.ArrayList(Command) = .empty,
+    warnings: std.ArrayList(u8) = .empty,
+    muted: bool = false,
+    visited: usize = 0,
+    bytes: usize = 0,
+
+    fn warn(self: *Scan, err: anyerror, path: Bytes) !void {
+        // stderr can be an undrained pipe at startup. Do not print resource contents.
+        if (self.muted) return;
+        const quoted = try std.json.Stringify.valueAlloc(self.scratch, path, .{ .escape_unicode = true });
+        const line = try self.scratch.print("rho: {s}: {s}\n", .{ @errorName(err), quoted });
+        if (line.len <= 4096 - self.warnings.items.len) try self.warnings.appendSlice(self.a, line) else self.muted = true;
+    }
+
+    fn add(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat) !void {
+        const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
+        if (!c.S.ISREG(info.mode)) return self.warn(error.UnsafeResource, path);
+        for (self.commands.items) |cmd| if (cmd.source == kind and tree.sameFile(cmd.file, info)) return;
+        if (info.size < 0 or info.size > 1024 * 1024) return error.ResourceTooLarge;
+        const n: usize = @intCast(info.size);
+        try limits.check(self.bytes, n, limits.max.frame);
+        self.bytes += n;
+        var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer temp.deinit();
+        const tmp = temp.allocator();
+        const raw = instructions.readMarkdown(tmp, dir.fd, name, info, 1024 * 1024) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory => return err,
+            else => {
+                // A fatal path is more useful than a full buffer of previous warnings.
+                self.warnings.clearRetainingCapacity();
+                self.muted = false;
+                try self.warn(err, path);
+                if (self.muted) {
+                    self.muted = false;
+                    try self.warn(err, name);
+                }
+                return if (kind == .skill) error.InvalidSkillFile else error.InvalidTemplateFile;
+            },
+        };
+        const doc = frontmatter.parse(tmp, raw) catch |err| switch (err) {
+            error.InvalidFrontmatter, error.UnsupportedFrontmatter => return self.warn(err, path),
+            else => return err,
+        };
+        const declared = eq(name, "SKILL.md");
+        const folder = std.fs.path.basename(dir.cwd);
+        const short = if (kind == .prompt) name[0 .. name.len - 3] else if (doc.name != null and doc.name.?.len != 0) doc.name.? else folder;
+        if (!validName(short) or (kind == .prompt and std.mem.startsWith(u8, short, skill_prefix))) return self.warn(error.InvalidResourceName, path);
+        const description = if (kind == .prompt) try doc.hint(tmp) else doc.description orelse "";
+        if (description.len > 4096 or std.mem.findScalar(u8, description, 0) != null) return self.warn(error.InvalidDescription, path);
+        if (kind == .skill) {
+            if ((try cli.trimPipe(description)).len == 0) {
+                if (declared or scope == .temporary) try self.warn(error.MissingSkillDescription, path);
+                return;
+            }
+            if (declared and !eq(short, folder)) try self.warn(error.SkillDirectoryNameMismatch, path);
+            if (!regularSkillName(short)) try self.warn(error.NonstandardSkillName, path);
+        }
+        const command = if (kind == .prompt) short else try std.mem.concat(tmp, u8, &.{ skill_prefix, short });
+        for (self.commands.items) |existing| if (eq(existing.name, command)) return self.warn(error.ResourceCollision, path);
+        try limits.check(self.commands.items.len, 1, limits.max.events);
+        const file = try self.a.dupe(u8, path);
+        const content = try self.a.dupe(u8, doc.raw);
+        const start = if (doc.body.len == 0) 0 else @intFromPtr(doc.body.ptr) - @intFromPtr(doc.raw.ptr);
+        try self.commands.append(self.a, .{ .name = try self.a.dupe(u8, command), .description = try self.a.dupe(u8, description), .source = kind, .sourceInfo = .{ .path = file, .baseDir = std.fs.path.dirname(file).?, .scope = scope }, .file = info, .document = .{ .raw = content, .body = content[start..][0..doc.body.len], .manual = doc.manual } });
+    }
+
+    fn less(_: void, l: [:0]const u8, r: [:0]const u8) bool {
+        return std.mem.lessThan(u8, l, r);
+    }
+
+    fn scan(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, depth: usize) anyerror!void {
+        if (depth > 24) return error.ResourceDepthExceeded;
+        try dir.verify();
+        if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
+        // Do not expose an ignored skill without implementing the directory's ignore language.
+        if (kind == .skill) for ([_][:0]const u8{ ".gitignore", ".ignore", ".fdignore" }) |rule| {
+            if (try tree.lookup(dir.fd, rule) != null) return self.warn(error.UnsupportedResourceIgnore, dir.cwd);
+        };
+        const copy = try std.posix.openat(dir.fd, ".", .{ .CLOEXEC = true, .NOFOLLOW = true, .DIRECTORY = true }, 0);
+        const handle = c.fdopendir(copy) orelse {
+            _ = c.close(copy);
+            return error.DirectoryReadFailed;
+        };
+        var entries: std.ArrayList([:0]const u8) = .empty;
+        {
+            defer _ = c.closedir(handle);
+            while (true) {
+                if (os.signalStatus() != 0) return error.Aborted;
+                c._errno().* = 0;
+                const row = c.readdir(handle) orelse {
+                    if (c._errno().* != 0) return error.DirectoryReadFailed;
+                    break;
+                };
+                if (row.namlen == 0 or row.namlen >= row.name.len or row.name[row.namlen] != 0) return error.InvalidDirectoryEntry;
+                const name = row.name[0..row.namlen];
+                try limits.check(self.visited, 1, 8192);
+                self.visited += 1;
+                if (name[0] == '.' or eq(name, "node_modules")) continue;
+                if (!std.unicode.utf8ValidateSlice(name)) continue;
+                try entries.append(self.scratch, try self.scratch.dupeSentinel(u8, name, 0));
+            }
+        }
+        std.mem.sortUnstable([:0]const u8, entries.items, {}, less);
+        if (kind == .skill) for (entries.items) |name| {
+            if (!eq(name, "SKILL.md")) continue;
+            const marker = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
+            try self.add(kind, scope, dir, name, marker);
+            if (c.S.ISREG(marker.mode)) return dir.verify();
+        };
+        for (entries.items) |name| {
+            if (kind == .skill and eq(name, "SKILL.md")) continue;
+            const info = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
+            if (kind == .skill and c.S.ISDIR(info.mode)) {
+                try self.subdir(kind, scope, dir, name, info, depth + 1);
+            } else if ((kind == .prompt or depth == 0) and std.mem.endsWith(u8, name, ".md")) try self.add(kind, scope, dir, name, info);
+        }
+        try dir.verify();
+    }
+
+    fn subdir(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat, depth: usize) !void {
+        if (!c.S.ISDIR(info.mode)) return error.UnsafeResourceDirectory;
+        const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
+        if (path.len >= std.posix.PATH_MAX) return error.NameTooLong;
+        const fd = try std.posix.openatZ(dir.fd, name.ptr, os.search_dir, 0);
+        defer _ = c.close(fd);
+        if (!tree.sameFile(try tree.stat(fd), info)) return error.FileChanged;
+        try self.scan(kind, scope, .{ .cwd = path, .fd = fd }, depth);
+    }
+
+    fn defaults(self: *Scan, dir: tree.Root, scope: Scope, options: *const cli.Options) !void {
+        try dir.verify();
+        const prompts = if (options.no_templates) null else try tree.lookup(dir.fd, "prompts");
+        const skills = if (options.no_skills) null else try tree.lookup(dir.fd, "skills");
+        if (prompts == null and skills == null) return;
+        if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
+        if (prompts) |info| try self.subdir(.prompt, scope, dir, "prompts", info, 0);
+        if (skills) |info| try self.subdir(.skill, scope, dir, "skills", info, 0);
+        try dir.verify();
+    }
+
+    fn explicit(self: *Scan, kind: Kind, raw: Bytes) !void {
+        const a = self.scratch;
+        const tail = std.mem.cutPrefix(u8, raw, "~/");
+        const base = if (tail != null) std.mem.span(c.getenv("HOME") orelse return error.NoHome) else self.cwd;
+        if (!std.fs.path.isAbsolute(base)) return error.NoHome;
+        const path = instructions.localPath(a, base, if (tail) |s| std.mem.trimStart(u8, s, "/") else raw) catch |err| {
+            if (err != error.InvalidContextFile) return err;
+            try self.warn(error.InvalidResourcePath, raw);
+            return if (kind == .skill) error.InvalidSkillFile else error.InvalidTemplateFile;
+        };
+        if (path.len <= 1 or path.len >= std.posix.PATH_MAX or !std.unicode.utf8ValidateSlice(path)) return error.InvalidResourcePath;
+        const root = try std.posix.openat(c.AT.FDCWD, "/", os.search_dir, 0);
+        defer _ = c.close(root);
+        const parent = try tree.Parent.open(root, path[1..], false, null);
+        defer parent.close();
+        const dir = tree.Root{ .cwd = std.fs.path.dirname(path).?, .fd = parent.dir };
+        try dir.verify();
+        const name = try a.dupeSentinel(u8, parent.leaf, 0);
+        const info = try tree.lookup(dir.fd, name) orelse return error.ResourceNotFound;
+        if (c.S.ISDIR(info.mode)) return self.subdir(kind, .temporary, dir, name, info, 0);
+        if (!c.S.ISREG(info.mode) or !std.mem.endsWith(u8, name, ".md")) return error.InvalidResourcePath;
+        if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
+        try self.add(kind, .temporary, dir, name, info);
+        try dir.verify();
+    }
+};
+
+/// Explicit files win over default files; user commands cannot be replaced by project data.
+pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?Location, project: bool) !Catalog {
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const tmp = pool.allocator();
+    var scan = Scan{ .a = a, .scratch = tmp, .cwd = cwd };
+    errdefer if (scan.warnings.items.len != 0) os.write(2, scan.warnings.items) catch {};
+    for (options.prompt_paths.items) |path| try scan.explicit(.prompt, path);
+    for (options.skill_paths.items) |path| try scan.explicit(.skill, path);
+    if (!options.no_templates or !options.no_skills) {
+        if (user) |location| {
+            const name = try std.posix.toPosixPath(location.name);
+            if (try tree.lookup(c.AT.FDCWD, &name) != null) if (try location.open(false)) |dir| {
+                defer dir.close();
+                try scan.defaults(dir.root, .user, options);
+            };
+        }
+        if (project) if (try (try Location.local(tmp, cwd)).open(false)) |dir| {
+            defer dir.close();
+            try scan.defaults(dir.root, .project, options);
+        };
+    }
+    std.mem.sort(Command, scan.commands.items, {}, struct {
+        fn before(_: void, l: Command, r: Command) bool {
+            return l.source == .prompt and r.source == .skill;
+        }
+    }.before);
+    return .{ .commands = scan.commands.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
+}

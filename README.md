@@ -22,7 +22,7 @@ zig build test
 ```
 
 - `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 支持异步提问、排队、取消、查询、切换会话、`fork` 和 `clone`。[命令表](docs/rpc.md) · [33 条命令的真实回环样本](docs/rpc-examples.json) · [原生 Zig 客户端](docs/rpc.md#zig-客户端)。
-- **提示、上下文和工具结果会交给所选服务**。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。`--block-images` 将请求中的内联图片块替换为文字，不会从历史或事件中删除图片。
+- **提示、上下文和工具结果会交给所选服务**。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接）和已公开给模型的[技能快照](docs/m3-resources.md)，请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。`--block-images` 将请求中的内联图片块替换为文字，不会从历史或事件中删除图片。
 
 ### 交互终端
 
@@ -43,6 +43,8 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 以下管理命令不请求模型。默认用户目录为 `~/.rho/agent`，项目设置位于 `.rho/settings.json`，未获信任时不加载。`--approve` 仅本次信任，包含项目和祖先目录的指令文件；`--no-approve` 强制拒绝项目资源。记忆决定可用 `--trust-project yes|no|clear` 修改；**项目受信任不等于授权模型修改文件或执行命令**。
 
 用户目录及受信任项目里的 [AGENTS.md / CLAUDE.md](docs/m2-settings.md#指令文件) 会成为系统提示的一部分，发往所选服务，也会出现在事件和会话日志中。`--no-context-files`（`-nc`）禁用两层指令发现，`--no-tools` 不影响这项设置。
+
+支持 `/skill:名称` 和 `/模板名 参数`，包括引号、位置参数、切片和默认值。`--no-skills` 与 `--no-prompt-templates` 分别禁用默认发现。**可见技能的描述和路径会发给模型，模型可按精确绝对路径读取这份 Markdown 快照**，不能借此读取所在目录的其他文件。见[资源范围和调用示例](docs/m3-resources.md)。
 
 ```sh
 ./zig-out/bin/rho --set-settings '{"defaultModel":"MODEL_ID","localBaseUrl":"http://127.0.0.1:8080/v1"}'

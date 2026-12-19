@@ -17,7 +17,7 @@
 {"id":"e","type":"get_entries"}
 ```
 
-控制命令与事件共用一个输出者。单个运行线程同步交付一个借用事件，命令线程读完事件后才释放；慢消费者不会积压整段输出。RPC 管道写入连续约 5 秒没有进展会失败。在单个大响应的短写间仍读取控制输入，`abort` 或 EOF 可先取消当前工作，命令应答仍按完整帧发送。`turn_end` 写出后最多先派发 256 条已读安全命令再决定是否续轮；越过该上限的按后续派发时状态处理。普通 `agent_end` 后不再给旧 run 排队；自动压缩期间仍可显式排队。切换目标先做字段和路径预检；已持锁文件（包括同一文件的大小写别名）返回 `SessionBusy`，尚未建档的 ID 仍可作唯一前缀查询。切换本身按 FIFO 处理；其后紧接的 `abort` 即使切换失败也可先中止旧 run，但不跨越可能启动下一次运行的提问。普通预读上限 256 条或 8 MiB；另留一条及 8 KiB 控制容量，背压期间连预留也耗尽时取消当前运行并发出诊断，不丢弃队列或重发请求。输入记录上限 8 MiB；坏 JSON、坏 UTF-8 或超长记录单独返回 `command:"parse"` 失败。未知/不支持的命令保留原 `id` 与 `command`。`extension_ui_response` 是按 UI 请求 ID 关联的回执，不再答复；确认框接口只供宿主接入，正式程序目前不加载扩展，**不会从 RPC 获取副作用授权**。
+控制命令与事件共用一个输出者。单个运行线程同步交付一个借用事件，命令线程读完事件后才释放；慢消费者不会积压整段输出。RPC 管道写入连续约 5 秒没有进展会失败。在单个大响应的短写间仍读取控制输入，`abort` 或 EOF 可先取消当前工作，命令应答仍按完整帧发送。`turn_end` 写出后最多先派发 256 条已读安全命令再决定是否续轮；越过该上限的按后续派发时状态处理。普通 `agent_end` 后不再给旧 run 排队；自动压缩期间仍可显式排队。切换目标先做字段和路径预检；已持锁文件（包括同一文件的大小写别名）返回 `SessionBusy`，尚未建档的 ID 仍可作唯一前缀查询。切换本身按 FIFO 处理；其后紧接的 `abort` 即使切换失败也可先中止旧 run，但不跨越可能启动下一次运行的提问。普通预读上限 256 条或 8 MiB；另留一条及 8 KiB 控制容量，背压期间连预留也耗尽时取消当前运行并发出诊断，不丢弃队列或重发请求。输入记录上限 8 MiB；坏 JSON、坏 UTF-8 或超长记录单独返回 `command:"parse"` 失败。未知/不支持的命令保留原 `id` 与 `command`。例外是 `id` 和命令名连同错误应答预留量都无法放进协议帧时：返回不回显 ID 的 `Invalid id`，不执行命令，控制指令预读也遵守这一限制。`extension_ui_response` 是按 UI 请求 ID 关联的回执，不再答复；确认框接口只供宿主接入，正式程序目前不加载扩展，**不会从 RPC 获取副作用授权**。
 
 ## Zig 客户端
 
@@ -92,7 +92,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `get_last_assistant_text` | 是 | — | text 或 null；跳过没有文本的失败、取消和工具消息 |
 | `set_session_name` | 是 | name | 空闲时更新标题；已有文件立即追加，未建档时随第一条对话保存 |
 | `get_messages` | 是 | — | messages；[活动分支的消息投影](m2-sessions.md#分支上的上下文编辑)，含有效的上下文替换、compactionSummary、branchSummary，不是原始日志 |
-| `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
+| `get_commands` | 是 | — | commands；模板和 `skill:名称` 的描述、来源与作用域，无注册命令时为空 |
 
 ### 手动摘要
 
@@ -135,6 +135,8 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 `python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组原始树、父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
 
 ### 运行和轮次边界
+
+[技能与模板](m3-resources.md)在输入处理后、提问或入队前展开一次。`prompt`、`steer`、`follow_up` 还接受 Rho 扩展字段 `expandPromptTemplates:false` 同时禁用两种展开。`queue_update` 与 `clear_queue` 处理的是准备好的文本，恢复时不要作为新命令再次展开。`get_commands` 不返回文件正文。提交前校验含附件、时间戳在内的用户消息事件。入队前为两条队列（含正在预检、可能归还的条目）留足整个 `queue_update` 和原生客户端最长 `req_<u64>` ID 的 `clear_queue` 应答空间；清除前再按实际请求 ID 检查完整应答。若超过 8 MiB 或解析额度，返回 `LimitExceeded`，不改变队列。
 
 [安全重试策略](m2-http.md#会话级重试)默认关闭。`set_auto_retry` 修改本进程的策略，不保存。重试时 `agent_end.willRetry:true` 后有 `auto_retry_start`（attempt、maxAttempts、delayMs、errorMessage）和失败隐藏记录的 `entry_appended`。等待期可用 `get_state` 的 `isRetrying:true` 或 `abort_retry`。下一次尝试重新发 `agent_start`，没有新的 prompt 应答；`auto_retry_end` 报告最终 success、attempt 和可选 finalError。恢复轮可以继续工具调用，必须仍以 `agent_settled` 为准。
 

@@ -56,6 +56,7 @@ fn drain(w: *std.Io.Writer, data: []const Bytes, splat: usize) std.Io.Writer.Err
 
 pub const Output = struct {
     mode: cli.Mode,
+    catalog: @import("resources.zig").Catalog = .{},
     session: *Session,
     listeners: []const events.Listener,
     id: [32]u8 = undefined,
@@ -104,6 +105,16 @@ pub const Output = struct {
         try self.session.bind(.{ .listeners = self.listeners });
     }
 
+    pub fn prepareInput(self: *const Output, a: std.mem.Allocator, text: Bytes, blocks: []msg.Block, expand: bool) !msg.Message {
+        const result = if (expand) try self.catalog.expand(a, text) else text;
+        if (result.len == 0 and blocks.len == 1) return error.MissingPrompt;
+        blocks[0] = .{ .text = result };
+        const input = msg.Message{ .role = .user, .content = blocks, .timestamp = os.nowMs(.REALTIME) };
+        // User message_end is the same payload with a shorter type name.
+        if (self.mode == .rpc or result.ptr != text.ptr) try @import("protocol/wire.zig").checkFrame(self.session.gpa, events.Event{ .type = .message_start, .message = input });
+        return input;
+    }
+
     pub fn print(self: *Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
         if (initial.len == 0 and rest.len == 0) return error.MissingPrompt;
         var last: ?msg.Message = null;
@@ -114,8 +125,10 @@ pub const Output = struct {
         while (i <= rest.len) : (i += 1) {
             if (i == 0 and initial.len == 0) continue;
             const text = if (i == 0) initial else rest[i - 1];
-            blocks[0] = .{ .text = text };
-            last = self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] }) catch |err| {
+            var input = std.heap.ArenaAllocator.init(self.session.gpa);
+            defer input.deinit();
+            const message = try self.prepareInput(input.allocator(), text, if (i == 0) blocks else blocks[0..1], true);
+            last = self.session.prompt(message) catch |err| {
                 // RPC has its own worker-failure path. JSON must close the accepted
                 // run once, but must never append to a broken protocol frame.
                 if (self.json_run_open and !self.broken) {
