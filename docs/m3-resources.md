@@ -57,6 +57,14 @@ disable-model-invocation: true
 
 ## 实测
 
+### 重载与祖先技能
+
+`d4652d4`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-reload-macos-arm64.json) ReleaseSmall 847,312 B（较 `e312a5b` +17,584 B，+2.12%），ReleaseFast 1,312,864 B；[headless](measurements/m3-reload-headless-macos-arm64.json) 809,520 B。无资源文件热启动，[交错各 150 次](measurements/m3-reload-ab-macos-arm64.json)：首次 `get_state` P50/P95 3.4043/3.6910 → 3.4260/3.7906 ms，PTY 首帧 4.4730/5.0831 → 4.5013/5.0577 ms。
+
+[同一 RPC 进程连续重载](measurements/m3-reload-loop-macos-arm64.json)：`--no-session --approve`，用户、项目各一份技能与一份模板，共 4 × 256 KiB。预热 5 次后测 100 次，从发出 `rho_reload` 至应答 P50/P95 4.6000/4.7707 ms。逐次核对命令、展开和清队，不计入耗时。`vmmap` physical footprint 从预热后 5,062,656 B 到第 40 次 5,193,728 B，随后第 60、80、100 次采样相同。不含模型请求、日志或冷盘，不据此推断更长会话的峰值。
+
+### 技能与提示模板
+
 `d3d6470`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-skills-macos-arm64.json) ReleaseSmall 829,728 B，ReleaseFast 1,280,032 B；[headless](measurements/m3-skills-headless-macos-arm64.json) 775,440 B。与 `244ff62` 各[交错 150 次](measurements/m3-skills-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4156/3.8222 → 3.4415/3.8227 ms，PTY 首帧 4.5560/5.0042 → 4.5030/5.0318 ms。无资源文件的热启动，不含实际模型速度。
 
 - 复用已有 JSON 读取器解析引号字符串，避免另一份解析器实例。[优化前](measurements/m3-skills-restore-before-macos-arm64.json)和[最终](measurements/m3-skills-restore-macos-arm64.json)分别与同一主线对照，每组轮换三种配置各 100 次。恢复 1,000 条至状态应答，候选版本与同场基线的 P50 差从 +1.2058 ms 缩小到 +0.1619 ms。两组关闭技能和模板发现时差距仍相近，不能归因于扫描本身。
