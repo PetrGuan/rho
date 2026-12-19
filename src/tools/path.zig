@@ -6,7 +6,7 @@ const os = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-fn fileUrl(a: Allocator, url: Bytes) !Bytes {
+pub fn fileUrl(a: Allocator, url: Bytes) !Bytes {
     const slash = std.mem.findScalar(u8, url, '/') orelse return error.BadPathName;
     if (slash != 0 and !std.ascii.eqlIgnoreCase(url[0..slash], "localhost")) return error.OutsideWorktree;
     if (std.mem.findAny(u8, url, "?#") != null) return error.BadPathName;

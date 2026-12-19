@@ -43,7 +43,7 @@ pub const Command = struct {
         const text = try scratch.dupeSentinel(u8, self.text, 0);
         const argv = [_:null]?[*:0]const u8{ "/bin/bash", "--noprofile", "--norc", "-c", "--", text.ptr };
         try self.root.verify();
-        const result = try child.run(scratch, self.root.fd, &argv, self.timeout_ms, mailbox.cancel, &stream);
+        const result = try child.run(scratch, .{ .dir = self.root.fd, .argv = &argv, .timeout_ms = self.timeout_ms }, mailbox.cancel, &stream);
         // The command outcome is fixed before the spill file is closed or reported.
         stream.capture.finish(result.output_closed) catch |err| return if (result.cleanup_unknown) error.ProcessOutcomeUnknown else err;
         return self.render(a, &stream.capture, result) catch |err| return if (result.cleanup_unknown) error.ProcessOutcomeUnknown else err;

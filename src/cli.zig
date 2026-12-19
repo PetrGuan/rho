@@ -14,7 +14,8 @@ pub const help =
     \\      --mode MODE        text (default), json events or RPC preview
     \\      --model ID         Local Chat Completions model ID
     \\      --base-url URL     Explicit loopback HTTP API base (no credentials)
-    \\  -t, --tools LIST       Select read,bash,edit,write or +/- names; selection is not a grant
+    \\  -t, --tools LIST       Select read,bash,edit,write,ls,find,grep or +/- names
+    \\                         ls/find/grep are opt-in. find needs fd and grep needs rg on PATH.
     \\ -xt, --exclude-tools L  Exclude named tools, even when authorized
     \\  -nt, --no-tools        Disable all model tools
     \\      --allow-effects LIST  Direct CLI only: write, shell, or write,shell
@@ -32,8 +33,9 @@ pub const help =
 
 pub const Mode = enum { interactive, text, json, rpc };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
-const Tool = enum { read, bash, edit, write };
+const Tool = enum { read, bash, edit, write, ls, find, grep };
 const Tools = std.EnumSet(Tool);
+const defaults = Tools.initMany(&.{ .read, .bash, .edit, .write });
 const Option = struct { name: Bytes, value: ?Bytes };
 pub const Flag = struct { name: Bytes, boolean: bool };
 
@@ -47,7 +49,7 @@ pub const Options = struct {
     thinking: Thinking = .off,
     invalid_thinking: bool = false,
     needs_resources: bool = false,
-    tools: Tools = .full,
+    tools: Tools = defaults,
     allow_write: bool = false,
     allow_shell: bool = false,
     system: ?Bytes = null,
@@ -110,7 +112,7 @@ fn toolList(list: Bytes, exclude: bool) !Tools {
         if (entry.len == 0) continue;
         const signed = entry[0] == '+' or entry[0] == '-';
         if ((exclude and signed) or (modifiers != null and modifiers.? != signed)) return error.UnsupportedToolList;
-        if (modifiers == null and signed) result = .full;
+        if (modifiers == null and signed) result = defaults;
         modifiers = signed;
         if (eql(entry, "*")) {
             result = .full;
