@@ -195,6 +195,8 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
     }
     var check: View = .{};
     try check.apply(a, patch, location.project);
+    try check.resources.user.check();
+    try check.resources.project.check();
     var transaction = try document.Edit.begin(a, location, "settings.json");
     defer transaction.close();
     try migrate(a, &transaction.data, true);
@@ -204,6 +206,8 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
     check = .{};
     try check.apply(a, transaction.data, location.project);
     if (check.compaction.enabled) try check.compaction.validate();
+    try check.resources.user.check();
+    try check.resources.project.check();
     try transaction.save(a);
 }
 

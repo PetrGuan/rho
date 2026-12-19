@@ -53,7 +53,7 @@ pub const Location = struct {
             const parent = try path.stat(fd);
             if (self.pi) |pi| if (path.sameFile(parent, pi)) return error.PiStateIsReadOnly;
             if (!self.project) {
-                if (path.sameFile(parent, launch)) return error.AgentDirInProject;
+                if (purpose != .compare and path.sameFile(parent, launch)) return error.AgentDirInProject;
                 if ((parent.uid != 0 and parent.uid != c.geteuid()) or (parent.mode & 0o022 != 0 and parent.mode & 0o1000 == 0)) return error.UnsafeStateDirectory;
             }
             const leaf = try std.posix.toPosixPath(part);
@@ -175,24 +175,34 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
     return try path.stat(dir.root.fd);
 }
 
-/// Private state and its descendants never act as a project resource layer.
-pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool {
-    path.checkModelWrite(cwd) catch return false;
-    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) false else err;
+pub const Reserved = struct {
+    agent: ?c.Stat = null,
+    alternate: ?c.Stat = null,
+    pi: ?c.Stat = null,
+    pub fn contains(self: *const Reserved, info: c.Stat) bool {
+        for ([_]?c.Stat{ self.agent, self.alternate, self.pi }) |root| {
+            if (root) |private| if (path.sameFile(info, private)) return true;
+        }
+        return false;
+    }
+};
+
+/// Check the launch chain, then keep the same exclusions for project roots below it.
+pub fn projectResources(a: Allocator, cwd: Bytes, user: ?Location) !?Reserved {
+    path.checkModelWrite(cwd) catch return null;
+    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) null else err;
     const state = if (user) |location| try location.open(false) else null;
     defer if (state) |dir| dir.close();
     const agent = if (state) |dir| try path.stat(dir.root.fd) else null;
     const alternate = try alternateState(a, cwd, user);
-    if (agent == null and pi == null and alternate == null) return true;
+    const reserved = Reserved{ .agent = agent, .alternate = alternate, .pi = pi };
+    if (agent == null and pi == null and alternate == null) return reserved;
     // Data-volume firmlinks can give the same directory two unrelated absolute paths.
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
-        const info = try path.stat(cur.fd);
-        for ([_]?c.Stat{ agent, alternate, pi }) |state_root| {
-            if (state_root) |private| if (path.sameFile(info, private)) return false;
-        }
-        const parent = std.fs.path.dirname(cur.cwd) orelse return true;
+        if (reserved.contains(try path.stat(cur.fd))) return null;
+        const parent = std.fs.path.dirname(cur.cwd) orelse return reserved;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();
         cur = .{ .cwd = parent, .fd = fd };

@@ -28,14 +28,16 @@ const Snapshot = struct {
         const a = self.pool.allocator();
         const cwd = state.cwd;
         const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
-        const bound = if (discover and startup.project_root != null and try dirs.projectResourcesAllowed(a, cwd, startup.user)) startup.project_root else null;
+        const reserved = if (discover and startup.project_root != null) try dirs.projectResources(a, cwd, startup.user) else null;
+        const bound = if (reserved != null) startup.project_root else null;
         var system: std.ArrayList(u8) = .empty;
         try system.appendSlice(a, state.preamble);
         if (!options.no_context_files) @import("instructions.zig").append(a, state.gpa, &system, cwd, startup.user, bound) catch |err| switch (err) {
             error.Aborted, error.OutOfMemory => return err,
             else => return error.InvalidContextFile,
         };
-        self.catalog = try resources.load(a, state.gpa, cwd, options, startup.user, bound, startup.resources);
+        const excluded = reserved orelse dirs.Reserved{ .pi = if (startup.user) |u| u.pi else null };
+        try resources.load(&self.catalog, a, state.gpa, cwd, options, startup.user, bound, startup.resources, excluded);
         if (options.tools.contains(.read)) {
             for (self.catalog.commands) |cmd| if (cmd.source == .skill and !cmd.document.manual) {
                 try self.readable.put(a, cmd.sourceInfo.path, cmd.document.raw);
@@ -75,6 +77,8 @@ pub const State = struct {
     pub fn init(gpa: Allocator, cwd: Bytes, preamble: Bytes, default_model: Bytes, flags: *const cli.Options, initial: *const cli.Options, startup: config.Startup, model: Bytes) !State {
         var state = State{ .gpa = gpa, .cwd = cwd, .preamble = preamble, .default_model = default_model, .flags = flags, .initial = initial, .current = .{ .pool = std.heap.ArenaAllocator.init(gpa) } };
         errdefer state.deinit();
+        // Repeated RPC reloads have a reply channel. Only initial launch writes diagnostics here.
+        errdefer if (state.current.catalog.warnings.len != 0) os.write(2, state.current.catalog.warnings) catch {};
         try state.current.build(&state, initial, startup, model);
         return state;
     }

@@ -10,6 +10,7 @@ const templates = @import("templates.zig");
 const frontmatter = @import("frontmatter.zig");
 const limits = @import("limits.zig");
 const Location = @import("store/directory.zig").Location;
+const Reserved = @import("store/directory.zig").Reserved;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const rules = @import("resource_rules.zig");
@@ -118,6 +119,7 @@ const Scan = struct {
     a: Allocator,
     scratch: Allocator,
     cwd: Bytes,
+    reserved: Reserved,
     commands: std.ArrayList(Command) = .empty,
     warnings: std.ArrayList(u8) = .empty,
     muted: bool = false,
@@ -136,13 +138,16 @@ const Scan = struct {
         if (line.len <= 4096 - self.warnings.items.len) try self.warnings.appendSlice(self.a, line) else self.muted = true;
     }
 
+    fn selected(self: *Scan, path: Bytes, directory: bool) !bool {
+        if (self.filters.len == 0) return true;
+        const relative = try tree.relative(self.base, path);
+        const key = try unicode.normalize(self.scratch, relative, if (self.fold) .path_key else .nfd);
+        return rules.enabled(self.filters, key, directory);
+    }
+
     fn add(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat) !void {
         const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
-        if (self.filters.len != 0) {
-            const relative = try tree.relative(self.base, path);
-            const key = try unicode.normalize(self.scratch, relative, if (self.fold) .path_key else .nfd);
-            if (!rules.enabled(self.filters, key)) return;
-        }
+        if (!try self.selected(path, false)) return;
         if (!c.S.ISREG(info.mode)) return self.warn(error.UnsafeResource, path);
         for (self.commands.items) |cmd| if (cmd.source == kind and tree.sameFile(cmd.file, info)) return;
         if (info.size < 0 or info.size > 1024 * 1024) return error.ResourceTooLarge;
@@ -197,14 +202,21 @@ const Scan = struct {
         return std.mem.lessThan(u8, l, r);
     }
 
+    fn ignored(self: *Scan, kind: Kind, dir: tree.Root) !bool {
+        if (kind == .skill) for ([_][:0]const u8{ ".gitignore", ".ignore", ".fdignore" }) |rule| {
+            if (try tree.lookup(dir.fd, rule) != null) {
+                try self.warn(error.UnsupportedResourceIgnore, dir.cwd);
+                return true;
+            }
+        };
+        return false;
+    }
+
     fn scan(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, depth: usize) anyerror!void {
         if (depth > 24) return error.ResourceDepthExceeded;
         try dir.verify();
         if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
-        // Do not expose an ignored skill without implementing the directory's ignore language.
-        if (kind == .skill) for ([_][:0]const u8{ ".gitignore", ".ignore", ".fdignore" }) |rule| {
-            if (try tree.lookup(dir.fd, rule) != null) return self.warn(error.UnsupportedResourceIgnore, dir.cwd);
-        };
+        if (try self.ignored(kind, dir)) return;
         const copy = try std.posix.openat(dir.fd, ".", .{ .CLOEXEC = true, .NOFOLLOW = true, .DIRECTORY = true }, 0);
         const handle = c.fdopendir(copy) orelse {
             _ = c.close(copy);
@@ -230,7 +242,7 @@ const Scan = struct {
             }
         }
         std.mem.sortUnstable([:0]const u8, entries.items, {}, less);
-        if (kind == .skill) for (entries.items) |name| {
+        if (kind == .skill and (!self.shared or depth != 0)) for (entries.items) |name| {
             if (!eq(name, "SKILL.md")) continue;
             const marker = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
             try self.add(kind, scope, dir, name, marker);
@@ -247,8 +259,9 @@ const Scan = struct {
     }
 
     fn subdir(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat, depth: usize) !void {
-        if (!c.S.ISDIR(info.mode)) return error.UnsafeResourceDirectory;
         const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
+        if (!try self.selected(path, true) or (scope != .temporary and self.reserved.contains(info))) return;
+        if (!c.S.ISDIR(info.mode)) return error.UnsafeResourceDirectory;
         if (path.len >= std.posix.PATH_MAX) return error.NameTooLong;
         const fd = try std.posix.openatZ(dir.fd, name.ptr, os.search_dir, 0);
         defer _ = c.close(fd);
@@ -261,14 +274,18 @@ const Scan = struct {
         defer if (dir.fd != root.fd) dir.close();
         var it = std.mem.splitScalar(u8, relative, '/');
         while (it.next()) |part| {
+            if (try self.ignored(kind, dir)) return;
             const name = try self.scratch.dupeSentinel(u8, part, 0);
             const info = try tree.lookup(dir.fd, name) orelse return;
+            if (self.reserved.contains(info)) return;
             if (it.index == null) {
                 if (c.S.ISDIR(info.mode)) return self.subdir(kind, scope, dir, name, info, 0);
                 if (!std.mem.endsWith(u8, part, ".md")) return error.InvalidResourcePath;
-                return self.add(kind, scope, dir, name, info);
+                try self.add(kind, scope, dir, name, info);
+                return dir.verify();
             }
             const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, part });
+            if (!try self.selected(path, true)) return;
             const next = try std.posix.openatZ(dir.fd, name, os.search_dir, 0);
             if (dir.fd != root.fd) dir.close();
             dir = .{ .cwd = path, .fd = next };
@@ -279,6 +296,7 @@ const Scan = struct {
     }
 
     fn layer(self: *Scan, dir: tree.Root, scope: Scope, kind: Kind, paths: []const Bytes) !void {
+        if (scope == .project and self.reserved.contains(try tree.stat(dir.fd))) return;
         const name: [:0]const u8 = if (kind == .skill) "skills" else "prompts";
         const info = try tree.lookup(dir.fd, name);
         if (info == null and paths.len == 0) return;
@@ -296,8 +314,6 @@ const Scan = struct {
         if (info) |existing| try self.subdir(kind, scope, dir, name, existing, 0);
         if (!self.shared) for (paths) |entry| {
             if (rules.pattern(entry)) continue;
-            const first = std.mem.sliceTo(entry, '/');
-            if (std.ascii.eqlIgnoreCase(first, "agent") or std.ascii.eqlIgnoreCase(first, "sessions")) return error.InvalidResourcePath;
             try self.extra(kind, scope, dir, entry);
         };
         try dir.verify();
@@ -332,7 +348,7 @@ const Scan = struct {
                 var stat: c.Stat = undefined;
                 if (c.fstatat(c.AT.FDCWD, home, &stat, 0) == 0 and tree.sameFile(stat, try tree.stat(root.fd))) continue;
             }
-            if (!c.S.ISDIR(info.mode)) continue;
+            if (!c.S.ISDIR(info.mode) or self.reserved.contains(info)) continue;
             const path = try std.fs.path.join(self.scratch, &.{ root.cwd, ".agents" });
             const dir = tree.Root{ .cwd = path, .fd = try std.posix.openat(root.fd, ".agents", os.search_dir, 0) };
             defer dir.close();
@@ -371,12 +387,12 @@ const Scan = struct {
 };
 
 /// Explicit files win over default files; user commands cannot be replaced by project data.
-pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?Location, bound: ?Bytes, paths: rules.Settings) !Catalog {
+pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?Location, bound: ?Bytes, paths: rules.Settings, reserved: Reserved) !void {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const tmp = pool.allocator();
-    var scan = Scan{ .a = a, .scratch = tmp, .cwd = cwd };
-    errdefer if (scan.warnings.items.len != 0) os.write(2, scan.warnings.items) catch {};
+    var scan = Scan{ .a = a, .scratch = tmp, .cwd = cwd, .reserved = reserved };
+    errdefer out.warnings = scan.warnings.items;
     for (options.prompt_paths.items) |path| try scan.explicit(.prompt, path);
     for (options.skill_paths.items) |path| try scan.explicit(.skill, path);
     if (!options.no_templates or !options.no_skills) {
@@ -400,5 +416,5 @@ pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
             return l.source == .prompt and r.source == .skill;
         }
     }.before);
-    return .{ .commands = scan.commands.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
+    out.* = .{ .commands = scan.commands.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
 }

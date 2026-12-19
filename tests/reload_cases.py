@@ -1,4 +1,5 @@
 """Refresh may change data, never the active authority or a frozen input."""
+import subprocess as sp
 from contract import Server,pack,stream,batch
 from instruction_cases import put
 from resource_cases import skill
@@ -135,6 +136,70 @@ class ReloadCases:
             self.assertEqual(c.call('rho_reload',ok=False),'Busy');c.call('abort');peer.release.set()
             self.assertNotIn('resourceReloadRequired',c.call('get_state'));c.call('rho_reload')
         self.assertEqual(len(peer.requests),1)
+
+    def test_reload_project_cannot_reclassify_filtered_or_other_private_roots(self):
+        root=self.wd;private=root/'.agents';private.mkdir(mode=0o700);work=root/'project';work.mkdir()
+        put(root/'.git/HEAD','ref: refs/heads/main');skill(private/'skills/private','not public')
+        put(private/'settings.json',pack(dict(skills=['-skills/private'])))
+        active=self.resource_home();self.wd=work
+        try:
+            for source in ('active','backup','pi'):
+                if source=='backup':self.env['RHO_CODING_AGENT_DIR']=str(private)
+                else:self.env.pop('RHO_CODING_AGENT_DIR',None)
+                if source=='pi':self.env['PI_CODING_AGENT_DIR']=str(private)
+                with self.rpc('--no-session','--approve','--agent-dir',str(private if source=='active' else active),script=dict(responses=[answer('ok')])) as c:
+                    self.assertFalse(names(c),source);c.call('rho_reload');self.assertFalse(names(c));ask(c,'test')
+                self.assertNotIn('skills/private',pack(c.trace))
+        finally:self.wd=root
+
+    def test_reload_configured_path_cannot_bypass_skill_ignore_markers(self):
+        agent=self.resource_home();file=skill(agent/'skills/demo','not public');put(agent/'skills/.ignore','demo/\n')
+        put(agent/'settings.json',pack(dict(skills=['skills/demo/SKILL.md','skills/demo'])))
+        with self.rpc('--no-session',script={},stderr=b'UnsupportedResourceIgnore') as c:
+            self.assertFalse(names(c));self.assertEqual(c.call('rho_reload')['count'],0)
+        with self.rpc('--no-session','-ns','--skill',str(file),script={}) as c:self.assertEqual(names(c),['skill:demo'])
+
+    def test_reload_prunes_excluded_subtrees_before_opening_but_reaches_force_included_child(self):
+        agent=self.resource_home();archive=agent/'skills/archive';archive.mkdir(parents=True);archive.chmod(0)
+        skill(agent/'skills/current/ok','current')
+        try:
+            put(agent/'settings.json',pack(dict(skills=['-skills/archive'])))
+            with self.rpc('--no-session',script={}) as c:
+                self.assertEqual(names(c),['skill:ok'])
+                put(agent/'settings.json',pack(dict(skills=['!skills/**','+skills/current/ok'])))
+                c.call('rho_reload');self.assertEqual(names(c),['skill:ok'])
+                put(agent/'settings.json',pack(dict(skills=['-skills/archive','+skills/archive/keep'])))
+                c.call('rho_reload');self.assertEqual(names(c),['skill:ok'])
+        finally:archive.chmod(0o700)
+
+    def test_reload_shared_skill_root_marker_cannot_shadow_sibling_skills(self):
+        self.resource_home();base=self.wd/'.agents/skills'
+        skill(base,'not a child');skill(base/'valid','valid child')
+        with self.rpc('--no-session','-a',script={}) as c:
+            self.assertEqual(names(c),['skill:valid']);self.assertEqual(c.call('rho_reload')['count'],1)
+
+    def test_reload_rpc_repeated_invalid_resources_do_not_require_a_stderr_consumer(self):
+        agent=self.resource_home();file=put(agent/'prompts'/('x'*210+'.md'),'not public')
+        with sp.Popen([self.app,'--mode','rpc','--no-session'],cwd=self.wd,env=self.env,
+                      stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            from rpc_cases import Client
+            c=Client(proc)
+            try:
+                self.assertEqual(len(names(c)),1);file.chmod(0o660)
+                for _ in range(240):self.assertEqual(c.call('rho_reload',ok=False),'InvalidTemplateFile')
+                file.chmod(0o600);self.assertEqual(c.call('rho_reload')['count'],1)
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
+    def test_reload_invalid_path_settings_do_not_commit(self):
+        agent=self.resource_home();settings=put(agent/'settings.json',pack(dict(prompts=['-prompts/old.md'])))
+        before=settings.read_bytes()
+        for entry in ('../outside','agent/private.md','/absolute','!skills/*/SKILL.md'):
+            self.assertIn('settings',self.manage('--set-settings',pack(dict(prompts=[entry])),fail=True))
+            self.assertEqual(settings.read_bytes(),before)
+        self.assertIn('settings',self.manage('--approve','--set-project-settings',pack(dict(skills=['../../unsafe'])),fail=True))
+        self.assertFalse((self.wd/'.rho/settings.json').exists())
 
     def test_reload_initially_empty_read_map_and_multiple_replacements(self):
         agent=self.resource_home();file=agent/'skills/demo/SKILL.md';calls=[]
