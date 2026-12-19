@@ -25,6 +25,12 @@ rho --bug-report < events.jsonl
 - 支持由宿主明确传入的单行 `{"type":"crash","kind":"fatal_error"}`、`uncaught_exception` 和 `terminal_lost`；`rho: TerminalLost` 也归为终端丢失警告，而非程序崩溃。不会收集系统崩溃转储、安装信号栈回溯钩子、自动记录或清除崩溃文件。未输入的崩溃不会出现在报告里。
 - 一行一个 JSON 对象，LF 或 CRLF，允许最后一行无 LF；不认识的事件忽略，非法 JSON 拒绝整次生成。输入上限 64 MiB、单行 32 MiB、131072 条非空记录；每个 JSON 对象也受深度与扫描上限约束。逐行处理，不重建会话，不修改源文件。
 
+## 实测
+
+`827f1f6`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-reports-macos-arm64.json) ReleaseSmall 865,520 B（比 `c0d6f87` 多 18,208 B，+2.15%），ReleaseFast 1,345,824 B；[headless](measurements/m3-reports-headless-macos-arm64.json) 811,152 B。与主线[交错各 150 次](measurements/m3-reports-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4692/3.8526 → 3.4785/3.7441 ms，PTY 首帧 4.5576/4.9680 → 4.5737/4.9930 ms。
+
+[离线报告](measurements/m3-reports-loop-macos-arm64.json)：每条消息含 700 B 文本，每 8 条有 1 条受限错误。文件预先打开作 stdin，从启进程到退出，各预热 5 次再测 50 次。1,000 条（810,140 B）P50/P95 7.4034/7.7149 ms，10,000 条（8,111,390 B）42.6627/43.3690 ms。各另测 5 次 `/usr/bin/time -lp`，两组 peak memory footprint 中位数均为 1,933,720 B。长单行另受该行解析内存影响，不是所有日志的峰值上限；不含网络提交或冷盘。
+
 ## 可选：交给自己控制的本机接收器
 
 没有默认收件方，不连接 Pi、Radius、GitHub 或模型服务。若没有自己信任的接收器，停在本地预览即可。示例端口 `8910` 必须替换为实际端口。
