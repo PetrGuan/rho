@@ -44,3 +44,10 @@ disable-model-invocation: true
 - 模板参数按 ECMAScript 空白切分，首字符为引号才开启引号模式。保留引号内的换行、制表符和空参数，未闭合引号按字面重读。支持 `$1`、`$@`、`$ARGUMENTS`、`${2:-默认值}`、`${@:-默认值}`、`${ARGUMENTS:-默认值}`、`${@:2}` 和 `${@:2:3}`。参数和默认值不递归展开，不解释 Shell 转义或变量。最多 131072 个参数，展开后最多 8 MiB，另受 JSON 编码、队列与历史额度限制。展开后若文字为空且没有图片，返回 `MissingPrompt`，不发送空请求。
 
 参照 [Pi 参数解析](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/prompt-templates.ts#L25-L124)、[技能](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/skills.ts#L277-L373) 和[输入顺序](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2314-L2344)。`python3 -B tests/compare_templates.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 对照 1544 组参数、12 份命令元数据与 3 份显式技能正文；Node 只用于差分。
+
+## 实测
+
+`d3d6470`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-skills-macos-arm64.json) ReleaseSmall 829,728 B，ReleaseFast 1,280,032 B；[headless](measurements/m3-skills-headless-macos-arm64.json) 775,440 B。与 `244ff62` 各[交错 150 次](measurements/m3-skills-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4156/3.8222 → 3.4415/3.8227 ms，PTY 首帧 4.5560/5.0042 → 4.5030/5.0318 ms。无资源文件的热启动，不含实际模型速度。
+
+- 复用已有 JSON 读取器解析引号字符串，避免另一份解析器实例。[优化前](measurements/m3-skills-restore-before-macos-arm64.json)和[最终](measurements/m3-skills-restore-macos-arm64.json)分别与同一主线对照，每组轮换三种配置各 100 次。恢复 1,000 条至状态应答，候选版本与同场基线的 P50 差从 +1.2058 ms 缩小到 +0.1619 ms。两组关闭技能和模板发现时差距仍相近，不能归因于扫描本身。
+- [队列应答](measurements/m3-skills-queue-macos-arm64.json)：RPC 内先放置 4,500,000 B 的 follow-up，逐条插入 18 条单字节 steer，前 2 条预热，四批交错共 64 个样本。与首次校验整队编码的 `952ae0c` 相比，缓存每项用量后，从写入到 `queued` 应答 P50/P95 10.6149/10.9294 → 0.0215/0.0296 ms。每次都校验并读完后续的 `queue_update` 才发下一条，**完整快照传输不在这个计时内**。
