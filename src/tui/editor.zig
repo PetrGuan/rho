@@ -96,6 +96,8 @@ pub const Editor = struct {
         if (left and self.cursor == 0) return 0;
         if (!left and self.cursor == text.len) return text.len;
         const pos = if (left) self.cursor - 1 else self.cursor;
+        if (left and pos != 0 and text[pos] == '\n' and text[pos - 1] == '\r') return pos - 1;
+        if (!left and std.mem.startsWith(u8, text[pos..], "\r\n")) return pos + 2;
         if (text[pos] < 128 and (pos + 1 == text.len or text[pos + 1] < 128)) return if (left) pos else pos + 1;
         try self.index();
         var at = if (left) pos else pos + 1;
@@ -112,6 +114,7 @@ pub const Editor = struct {
         try self.text.replaceRange(self.gpa, from, to - from, bytes);
         if (!suffix_delete) self.indexed = false;
         self.cursor = from + bytes.len;
+        if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
         if (self.cursor < self.text.items.len and self.cursor != 0 and self.text.items[self.cursor] >= 128) {
             try self.index();
             while (!self.boundaries.isSet(self.cursor)) self.cursor += 1;
@@ -159,6 +162,29 @@ pub const Editor = struct {
         }
     }
 };
+
+test "restored CRLF is a single editable boundary, including after a join" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    try e.loadDraft("a\r\nb");
+    try e.edit(.left);
+    try e.edit(.left);
+    try t.expectEqual(1, e.cursor);
+    try e.edit(.right);
+    try t.expectEqual(3, e.cursor);
+    try e.edit(.backspace);
+    try t.expectEqualStrings("ab", e.text.items);
+    try e.loadDraft("a\rx\nb");
+    try e.edit(.left);
+    try e.edit(.left);
+    try e.edit(.backspace);
+    try t.expectEqualStrings("a\r\nb", e.text.items);
+    try t.expectEqual(3, e.cursor);
+    try e.edit(.left);
+    try e.edit(.delete);
+    try t.expectEqualStrings("ab", e.text.items);
+}
 
 test "grapheme edits, paste undo and draft/history snapshots are independent" {
     const t = std.testing;

@@ -49,11 +49,13 @@ pub const Parser = struct {
     used: usize = 0,
     need: usize = 0,
     last: i64 = 0,
+    stale: bool = false,
 
     pub fn deinit(self: *Parser) void {
         self.paste.deinit(self.gpa);
     }
     pub fn reset(self: *Parser) void {
+        self.stale = false;
         self.state = .normal;
         self.used = 0;
         self.prefix = 0;
@@ -88,12 +90,29 @@ pub const Parser = struct {
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
-        if (self.state == .esc and now - self.last >= 35) {
+        if (!self.stale and self.state == .esc and now - self.last >= 35) {
             self.interrupt();
             try sink.key(.escape);
         }
     }
+    // The next read can finish an old key (ESC + CR, CSI-u, even a paste).
+    // Resetting here could turn its suffix into a fresh submit.
+    pub fn discardPartial(self: *Parser) void {
+        self.stale = self.state != .normal or self.used != 0 or self.prefix != 0;
+        if (self.state == .pasting) self.dropped = true;
+    }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
+        const Ignore = struct {
+            pub fn key(_: @This(), _: Key) !void {}
+        };
+        var start: usize = 0;
+        while (self.stale and start < input.len) : (start += 1) {
+            try self.parse(input[start..][0..1], now, Ignore{});
+            self.discardPartial();
+        }
+        if (start < input.len) try self.parse(input[start..], now, sink);
+    }
+    fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
             if (self.prefix != 0) {
@@ -319,6 +338,22 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
         } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
         try p.expire(500, &q);
         try std.testing.expectEqual(keys.len, q.index);
+    }
+}
+
+test "draft handoff drops only the incomplete key across every byte boundary" {
+    for ([_]Bytes{ "\x1b\r", "\x1b[13u", "\x1b[27;2;13~", "月", "\x1b[200~old\r/quit\r\x1b[201~" }) |sequence| {
+        for (1..sequence.len) |cut| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = &.{ .{ .text = "x" }, .enter } };
+            try p.feed(sequence[0..cut], 0, &q);
+            p.discardPartial();
+            try p.expire(200, &q);
+            try p.feed(sequence[cut..], 201, &q);
+            try p.feed("x\r", 202, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
     }
 }
 

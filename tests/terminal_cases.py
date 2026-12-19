@@ -192,6 +192,19 @@ class TerminalCases:
         request,=[e['body'] for e in t.trace if e['type']=='request']
         self.assertEqual(request['messages'][-1]['content'][0]['text'],'a\r\nb')
 
+    def test_pty_tree_alt_enter_split_around_display_cannot_submit(self):
+        from context_cases import message
+        log=self.context_log([message('u',None,'user','draft'),message('a','u','assistant','done',stopReason='stop')])
+        before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/tree u\r\x1b');t.until(b'Draft restored');t.until(b'> draft')
+            time.sleep(.08);t.send(b'\r')
+            while t.read(.08): pass
+            self.assertEqual(log.read_bytes(),before)
+            t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        req,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(req['messages'][-1]['content'][0]['text'],'draft!')
+
     def test_pty_status_capability_blocking_and_safe_labels(self):
         title='a\x1b\n'+'月'*1000
         op=batch(('write',dict(path='never',content='not-for-status')))

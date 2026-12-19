@@ -490,7 +490,7 @@ const Ui = struct {
                 }
                 if (got < 0 and c.errno(got) == .INTR) continue;
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
-                self.parser.interrupt();
+                self.parser.discardPartial();
                 self.restoring = false;
             }
             var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };

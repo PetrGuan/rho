@@ -512,12 +512,12 @@ pub const Journal = struct {
         }
         move.text = text;
         move.leaf = if (text != null) node.parent else i;
-        if (move.leaf == self.index.leaf()) return;
+        if (move.leaf == self.index.leaf() and text == null) return;
         var view = self.index;
         view.current = move.leaf;
         var problem: usize = 0;
         move.saved = try transcript.restore(self.gpa, a, &view, self.source(), 3, &move.history, &problem, .{ .cancel = cancel, .cut = if (move.leaf) |cut| .{ .index = &self.index, .source = self.source(), .leaf = cut } else null });
-        if (!explicit_model and move.history.entries.items.len != 0) {
+        if (!explicit_model and (move.text != null or move.history.entries.items.len != 0 or move.saved.provider != null)) {
             const route = try move.saved.resumeModel(model.provider, model.id);
             if (!std.mem.eql(u8, route, model.id)) return error.ExplicitModelRequired;
         }

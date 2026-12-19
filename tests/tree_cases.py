@@ -100,6 +100,17 @@ class TreeCases:
             c.call('abort')
         self.assertEqual(src.read_bytes(),before)
 
+    def test_rpc_tree_draft_alone_requires_a_matching_route(self):
+        rows=[dict(type='model_change',provider='local',modelId='local-model',id='m',parentId=None),
+              message('secret','m','user','from local branch'),
+              message('cloud',None,'assistant','other',stopReason='stop',provider='openai',model='cloud')]
+        log=self.context_log(rows);before=log.read_bytes()
+        with self.rpc('--provider','openai','--expect-model','cloud','--expect-leaf','cloud','--session','context') as c:
+            self.assertEqual(c.call('rho_navigate_tree',entryId='secret',label='never',ok=False),'ExplicitModelRequired')
+            self.assertEqual(c.call('get_entries',since='cloud'),dict(entries=[],leafId='cloud'))
+            self.assertNotIn('from local branch',pack(c.seen))
+        self.assertEqual(log.read_bytes(),before)
+
     def test_rpc_tree_title_refuses_pending_input_and_questions(self):
         self.saved('--session-id','old');log,=self.logs();before=log.read_bytes()
         with self.rpc('--session','old',script=dict(rpc_hooks=True)) as c:
