@@ -70,6 +70,7 @@ pub const Result = struct {
     details: ?@import("protocol/wire.zig").Raw = null,
     is_error: bool = false,
     terminate: bool = false,
+    process_unknown: bool = false,
     duration: ?i64 = null,
     timestamp: ?i64 = null,
 

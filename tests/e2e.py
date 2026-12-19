@@ -328,6 +328,17 @@ class Case(unittest.TestCase):
             p, req, _ = self.replay([batch(action,('read',dict(path=path))),end], ['--allow-effects','shell',*PROMPT])
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+        shared = self.wd/'shared'
+        shared.mkdir()
+        for mode in (0o777,0o500):
+            shared.chmod(mode)
+            for dest in ('shared/new','shared/nested/new'):
+                denied = ('write',dict(path=dest,content='no'))
+                p, req, _ = self.replay([batch(action,denied),end], ['--allow-effects','shell,write',*PROMPT])
+                self.assertEqual(p.returncode,0,p.stderr)
+                self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+                self.assertEqual(list(shared.iterdir()),[])
+        shared.chmod(0o700)
         p, _, _ = self.replay([batch(action,finish='length')], ['--allow-effects','shell',*PROMPT])
         self.assertEqual(p.returncode,1)
         self.assertFalse((self.wd/'marker').exists())
@@ -397,6 +408,13 @@ class Case(unittest.TestCase):
         p, req, events = self.replay([batch(first,later)], ['--allow-effects','shell',*PROMPT])
         self.assertEqual((p.returncode,len(req)),(1,1))
         self.assertIn(b'command outcome unknown',p.stderr)
+        first = next(e['result'] for e in events if e['type']=='tool_execution_end')
+        state = first['structuredContent']
+        self.assertTrue(state['cleanup_unknown'] and state['truncated'])
+        self.assertFalse(state['output_closed'])
+        self.assertIn('started',state['output'])
+        self.assertEqual(state['exit_code'],137)
+        self.assertNotIn('fullOutputPath', first.get('details',{}))
         self.assertFalse((self.wd/'later').exists())
         self.assertEqual(events[-1]['type'],'agent_settled')
         self.assertTrue(events[-1]['aborted'])
@@ -427,6 +445,23 @@ class Case(unittest.TestCase):
         self.assertNotIn('fullOutputPath',details)
         self.assertEqual((data['exit_code'],data['truncated']),(4,False))
         self.assertTrue(data['output'].endswith('3000\n'))
+
+    def test_repeat_signal_finishes_while_cleanup_owns_a_child_and_stdout_is_stalled(self):
+        script = 'import os,time;os.setpgid(0,0);print("x"*150000,flush=True);open("ready","w").close();time.sleep(1.5)'
+        action = ('bash',dict(command=f'{shlex.quote(sys.executable)} -c {shlex.quote(script)} & wait'))
+        self.script.write_text(pack(dict(responses=[batch(action)])))
+        with subprocess.Popen([REPLAY,'--allow-effects','shell','--mode','json',*PROMPT],cwd=self.wd,env=self.env,
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
+            try:
+                deadline = time.monotonic()+4
+                while not (self.wd/'ready').exists() and time.monotonic()<deadline: time.sleep(.01)
+                self.assertTrue((self.wd/'ready').exists())
+                child.terminate()
+                time.sleep(.03)
+                child.send_signal(signal.SIGHUP)
+                self.assertEqual(child.wait(timeout=4),129)
+            finally:
+                if child.poll() is None:child.kill()
 
     def test_shell_sigterm_kills_foreground_and_background_before_return(self):
         cmd = 'sleep 10 & echo "$!" > joining; mv joining child; printf ready; wait; touch unreachable'

@@ -42,8 +42,8 @@ pub const Command = struct {
         try self.root.verify();
         const result = try child.run(scratch, self.root.fd, &argv, self.timeout_ms, mailbox.cancel, &stream);
         // The command outcome is fixed before the spill file is closed or reported.
-        try stream.capture.finish(result.output_closed);
-        return self.render(a, &stream.capture, result);
+        stream.capture.finish(result.output_closed) catch |err| return if (result.cleanup_unknown) error.ProcessOutcomeUnknown else err;
+        return self.render(a, &stream.capture, result) catch |err| return if (result.cleanup_unknown) error.ProcessOutcomeUnknown else err;
     }
 
     fn render(self: Command, a: Allocator, capture: *const output.Capture, result: child.Result) !rt.Result {
@@ -59,7 +59,7 @@ pub const Command = struct {
         const status: Bytes = switch (result.reason) {
             .exited => if (result.exit_code == 0) "" else try a.print("Command exited with code {d}", .{result.exit_code}),
             .aborted => "Command aborted",
-            .inherited => try a.print("The shell exited with code {d}; background processes exceeded the output grace period. Stopped the process group.", .{result.exit_code}),
+            .inherited => try a.print("The shell exited with code {d}; background processes exceeded the output grace period.", .{result.exit_code}),
             .timeout => blk: {
                 const message = try a.print("Command timed out after {d} seconds", .{seconds(self.timeout_ms.?)});
                 if (result.exited_after_ms) |at| {
@@ -74,6 +74,7 @@ pub const Command = struct {
             // The unformatted success path still borrows the capture's shorter-lived arena.
             text = try a.dupe(u8, view.content);
         }
+        if (result.cleanup_unknown) text = try a.print("{s}\n\nShell exit code {d}; process cleanup unconfirmed. Check before retrying.", .{ text, result.exit_code });
         const full = try capture.full(a);
         const clipped = full.truncated or !result.output_closed;
         const structured = try wire.encode(a, .{
@@ -85,9 +86,10 @@ pub const Command = struct {
             .wall_time_seconds = seconds(result.elapsed_ms),
             .reason = result.reason,
             .output_closed = result.output_closed,
+            .cleanup_unknown = result.cleanup_unknown,
             .raw_bytes = capture.raw,
         });
-        return .{ .text = text, .structured = .{ .json = .{ .bytes = structured } }, .details = details, .is_error = status.len != 0 };
+        return .{ .text = text, .structured = .{ .json = .{ .bytes = structured } }, .details = details, .is_error = status.len != 0 or result.cleanup_unknown, .process_unknown = result.cleanup_unknown };
     }
 };
 

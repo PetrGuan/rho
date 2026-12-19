@@ -13,6 +13,7 @@ pub const Result = struct {
     elapsed_ms: i64,
     exited_after_ms: ?i64,
     output_closed: bool,
+    cleanup_unknown: bool,
 };
 
 fn spawn(a: Allocator, dir: c_int, argv: Argv, writer: c_int, cancel: *const os.Cancel) !c.pid_t {
@@ -60,6 +61,7 @@ const Child = struct {
     exited: ?i64 = null,
     closed: bool = false,
     waitable: bool = true,
+    signal_failed: bool = false,
 
     fn observe(self: *Child) !void {
         if (self.exited != null) return;
@@ -126,19 +128,17 @@ const Child = struct {
 
     fn reap(self: *Child) !u8 {
         if (!self.waitable or self.pid <= 1) return error.ProcessOutcomeUnknown;
-        var uncertain = false;
         if (self.exited == null or !self.closed) {
             // Stop the group before killing it: a woken shell must not start the next command.
             _ = c.kill(-self.pid, .STOP);
             const killed = c.kill(-self.pid, .KILL);
-            uncertain = killed != 0 and c.errno(killed) != .SRCH;
+            self.signal_failed = killed != 0 and c.errno(killed) != .SRCH;
             if (killed != 0 and self.exited == null) _ = c.kill(self.pid, .KILL);
         }
         for (0..100) |_| {
             var status: c_int = 0;
             const got = c.waitpid(self.pid, &status, c.W.NOHANG);
             if (got == self.pid) {
-                if (uncertain) return error.ProcessOutcomeUnknown;
                 const bits: u32 = @bitCast(status);
                 if (c.W.IFEXITED(bits)) return @truncate(bits >> 8);
                 if (c.W.IFSIGNALED(bits)) return @intCast(128 + (bits & 0x7f));
@@ -158,8 +158,8 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
     var fds: [2]c_int = undefined;
     if (c.pipe(&fds) != 0) return error.PipeFailed;
     defer _ = c.close(fds[0]);
-    _ = os.live_children.fetchAdd(1, .acq_rel);
-    defer _ = os.live_children.fetchSub(1, .acq_rel);
+    _ = os.live_children.fetchAdd(1, .seq_cst);
+    defer os.childFinished();
     const pid = blk: {
         defer _ = c.close(fds[1]);
         if (fds[0] < 3 or fds[1] < 3 or c.fcntl(fds[0], sys.F_SETFL, @as(c_int, sys.O_NONBLOCK)) < 0) return error.PipeFailed;
@@ -173,12 +173,12 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
     const cleanup = try now();
     while (!child.closed) {
         const left = 250 - ((try now()) - cleanup);
-        if (left <= 0) return error.ProcessOutcomeUnknown;
+        if (left <= 0) break;
         var p = [_]c.pollfd{.{ .fd = child.pipe, .events = c.POLL.IN, .revents = 0 }};
         const n = c.poll(&p, 1, @intCast(left));
         if (n < 0 and c.errno(n) == .INTR) continue;
-        if (n <= 0) return error.ProcessOutcomeUnknown;
-        _ = child.drain(capture) catch return error.ProcessOutcomeUnknown;
+        if (n <= 0) break;
+        _ = child.drain(capture) catch break;
     }
     return .{
         .reason = reason,
@@ -186,6 +186,7 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
         .elapsed_ms = (try now()) - start,
         .exited_after_ms = if (child.exited) |end| end - start else null,
         .output_closed = child.closed,
+        .cleanup_unknown = !child.closed or child.signal_failed,
     };
 }
 

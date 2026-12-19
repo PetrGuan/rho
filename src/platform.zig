@@ -5,20 +5,34 @@ const sys = @import("system");
 // No allocator, I/O or application callbacks in the signal handler. Main owns cleanup.
 var signal_status: std.atomic.Value(u8) = .init(0);
 pub var live_children: std.atomic.Value(u32) = .init(0);
+var forced: std.atomic.Value(u8) = .init(0);
+
+pub fn childFinished() void {
+    if (live_children.fetchSub(1, .seq_cst) != 1) return;
+    const status = forced.load(.seq_cst);
+    if (status != 0) c._exit(status);
+}
 
 fn interrupt(sig: c.SIG) callconv(.c) void {
+    if (sig == .ALRM) {
+        const pending = forced.load(.seq_cst);
+        c._exit(if (pending == 0) 142 else pending);
+    }
     const status: u8 = switch (sig) {
         .HUP => 129,
         .TERM => 143,
         else => 1,
     };
     // A repeated signal must not strand a detached child in the middle of group cleanup.
-    if (signal_status.swap(status, .acq_rel) != 0 and live_children.load(.acquire) == 0) c._exit(status);
+    if (signal_status.swap(status, .acq_rel) != 0) {
+        if (forced.swap(status, .seq_cst) == 0) _ = sys.alarm(3);
+        if (live_children.load(.seq_cst) == 0) c._exit(status);
+    }
 }
 
 pub fn installSignals() void {
     const action: c.Sigaction = .{ .handler = .{ .handler = interrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    for ([_]c.SIG{ .INT, .HUP, .TERM }) |sig| std.posix.sigaction(sig, &action, null);
+    for ([_]c.SIG{ .INT, .HUP, .TERM, .ALRM }) |sig| std.posix.sigaction(sig, &action, null);
     // An inherited SIG_IGN for SIGCHLD would release the PID before we can observe exit.
     std.posix.sigaction(.CHLD, &.{ .handler = .{ .handler = c.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
     std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
@@ -57,7 +71,7 @@ pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
 pub const search_dir: c.O = @bitCast(@as(u32, sys.O_SEARCH | sys.O_CLOEXEC | sys.O_NOFOLLOW));
 
 fn enforcesOwnership(flags: u32) bool {
-    return flags & sys.MNT_LOCAL != 0 and flags & sys.MNT_IGNORE_OWNERSHIP == 0;
+    return flags & sys.MNT_LOCAL != 0 and flags & (sys.MNT_IGNORE_OWNERSHIP | sys.MNT_RDONLY) == 0;
 }
 
 test "writes need a local mount enforcing ownership" {
@@ -74,6 +88,7 @@ pub fn requireWriteDirectory(fd: c_int) !c.Stat {
     var info: c.Stat = undefined;
     if (c.fstat(fd, &info) != 0) return error.StatFailed;
     if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o022 != 0) return error.SharedWriteDirectory;
+    if (info.mode & 0o300 != 0o300) return error.AccessDenied;
     if (sys.acl_get_fd_np(fd, sys.ACL_TYPE_EXTENDED)) |acl| {
         _ = sys.acl_free(acl);
         return error.DirectoryAclUnsupported;

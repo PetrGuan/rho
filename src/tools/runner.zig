@@ -201,6 +201,10 @@ const Job = struct {
             }
             break :blk rt.Result.failure(@errorName(err));
         };
+        if (outcome.process_unknown) {
+            job.write_error = error.ProcessOutcomeUnknown;
+            ctx.mailbox.stop();
+        }
         outcome.duration = start.elapsed(clock, outcome.timestamp, outcome.duration);
         ctx.mailbox.finish(ctx.key, outcome, true);
     }
