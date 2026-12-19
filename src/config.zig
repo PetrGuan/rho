@@ -279,9 +279,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     options.steering = view.steering;
     options.follow_up = view.follow_up;
-    // Instruction discovery must not disable a trusted project's existing restrictions.
-    const discover = trusted and !options.no_context_files and try @import("store/directory.zig").projectResourcesAllowed(a, cwd, user);
-    return .{ .user = user, .project_root = if (discover) project_root else null };
+    return .{ .user = user, .project_root = if (needs or !options.no_context_files) project_root else null };
 }
 
 test "migration is idempotent; nested patches retain unknown, unrelated and explicitly set keys" {

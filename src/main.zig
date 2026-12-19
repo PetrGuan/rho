@@ -229,10 +229,15 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         try system.appendSlice(a, part);
     }
 
-    if (!options.no_context_files) @import("instructions.zig").append(a, gpa, &system, cwd, startup.user, startup.project_root) catch |err| switch (err) {
-        error.Aborted, error.OutOfMemory => return err,
-        else => return error.InvalidContextFile,
-    };
+    if (!options.no_context_files) {
+        // Management commands never need project resource discovery. Keep it separate from settings.
+        var bound = startup.project_root;
+        if (bound != null and !try @import("store/directory.zig").projectResourcesAllowed(a, cwd, startup.user)) bound = null;
+        @import("instructions.zig").append(a, gpa, &system, cwd, startup.user, bound) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory => return err,
+            else => return error.InvalidContextFile,
+        };
+    }
 
     var agent: session.Session = .{
         .gpa = gpa,

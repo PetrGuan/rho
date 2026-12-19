@@ -95,6 +95,7 @@ class InstructionCases:
         for data in (b'bad\xff',b'a\0b',b'x'*(1048576+1)):
             put(name,data);self.instructions(self.wd,'--approve',fail=True)
             self.assertEqual(self.manage('--trust-project','status'),'undecided\n')
+            self.assertEqual(self.manage('--approve','--list-sessions'),'')
         put(name,'x'*700000);child=self.wd/'nested';put(child/'AGENTS.md','y'*400000)
         self.instructions(child,'--approve',fail=True)
         name.unlink();os.mkfifo(name);lower=put(self.wd/'CLAUDE.md','fallback')
