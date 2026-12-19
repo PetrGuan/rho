@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import plistlib
 import queue
 import select
 import signal
@@ -417,6 +418,27 @@ class Case(unittest.TestCase):
         finally:
             work.chmod(0o700)
             nested.chmod(0o700)
+
+    @unittest.skipUnless(os.getenv('RHO_TEST_NOOWNERS_APFS'), 'requires a disposable APFS image mounted with -owners off')
+    def test_noowners_volume_rejects_before_creating_any_directory_entry(self):
+        mount = Path(os.environ['RHO_TEST_NOOWNERS_APFS']).resolve(strict=True)
+        self.assertTrue(os.path.ismount(mount))
+        volume = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil','info','-plist',mount], timeout=10))
+        self.assertEqual(volume['FilesystemType'], 'apfs')
+        self.assertIs(volume['GlobalPermissionsEnabled'], False)
+        with tempfile.TemporaryDirectory(dir=mount) as directory:
+            work = Path(directory)
+            self.assertEqual(work.stat().st_mode & 0o777, 0o700)
+            for path in ('file', 'nested/file'):
+                action = batch(('write', dict(path=path, content='never')))
+                self.script.write_text(pack(dict(responses=[action, CASES['read'][1]])))
+                p = subprocess.run([REPLAY,'--mode','json',*ALLOW,*PROMPT], cwd=work, env=self.env,
+                                   input=b'', capture_output=True, timeout=5)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                result = next(e['toolResults'][0] for e in lines(p.stdout) if e['type']=='turn_end')
+                self.assertTrue(result['isError'])
+                self.assertEqual(result['content'][0]['text'], 'UnsupportedWriteVolume')
+                self.assertEqual(list(work.iterdir()), [])
 
     def test_shared_or_inheriting_parent_is_refused_without_changing_permissions(self):
         for name, acl in [('shared', None), ('inherited', 'user:nobody allow search,add_file,delete_child,directory_inherit'),

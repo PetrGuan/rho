@@ -39,6 +39,8 @@
 
 ```sh
 zig fmt --check build.zig src
+# 可选集成检查：预先将一次性 APFS 镜像以 -owners off 挂载，测试不会自行挂载或调整卷权限。
+# export RHO_TEST_NOOWNERS_APFS=/path/to/disposable-image-mount
 for mode in Debug ReleaseSafe ReleaseSmall ReleaseFast; do
   zig build install replay test -Doptimize="$mode" -p "zig-out/$mode" --summary all || exit 1
 done
@@ -50,20 +52,20 @@ python3 -B tests/bench.py zig-out/ReleaseSmall zig-out/ReleaseFast > zig-out/m2-
 
 [进程测试](../tests/e2e.py) 用临时 HOME、脚本化模型和本机 HTTP 服务，检查实际磁盘字节、拒绝路径、工具结果回传、原始参数、事件和终态。[编辑差分](../tests/compare_edit.py) 调用上游的匹配、换行恢复和 diff 函数，对照 Rho 真实子进程，不使用用户会话或推理服务。
 
-初版基线（审查修复前）`2557118b600f3093ca7699ee6a4e2072a20e2b8b`，Zig 0.17.1，Apple M5，macOS 27.3 / SDK 27.2。上述命令均退出 0。四档分别 **56 项 Zig 测试、23 项进程测试通过**。Pi 源码采用干净的固定 SHA 检出，依赖取自 Pi 1.10.0 安装，已核对 diff 8.0.4。21 个固定样本加 1,000 组固定种子组合中，1,016 组写入字节、行号、diff、patch 一致，5 组拒绝原因对应。这不是任意输入等价的证明。
+[PR #159](https://github.com/PetrGuan/rho/pull/159) 审查后的产品代码 `45cd8e7c6d778a73e03fd6fea0a523bf213a1d4f`，Zig 0.17.1，Apple M5，macOS 27.3 / SDK 27.2。上述命令均退出 0。在非 root 账号、启用可选 APFS 检查时，四档分别 **65 项 Zig 测试、29 项进程测试通过**。未提供测试卷时跳过其中 1 项：在关闭所有权检查的卷上写 `file` 和 `nested/file` 均须拒绝，不得留下中间目录或暂存条目。Pi 源码采用干净的固定 SHA 检出，依赖取自 Pi 1.10.0 安装，已核对 diff 8.0.4。21 个固定样本加 1,000 组固定种子组合中，1,016 组写入字节、行号、diff、patch 一致，5 组拒绝原因对应。这不是任意输入等价的证明。
 
-## 初版性能记录（审查修复前）
+## 性能记录
 
 [原始指标](measurements/m2-files-macos-arm64.json) · 下表时间为毫秒 P50 / P95，每档预热 5 次、交错测量 50 次，样本全部符合预期。前两个文件操作场景使用独立重放程序、真实临时文件，计时从创建子进程到退出，包含 JSON 输出；不含模型推理。冷启动未测。
 
 | 指标 | ReleaseSmall | ReleaseFast |
 |---|---:|---:|
-| `write` 新建文件 → 同批 `edit`，校验落盘内容 | 2.6788 / 2.8950 | 2.5705 / 2.8295 |
-| `edit` 在 512 KiB 重复字节中查找仅尾字节不同的 8 KiB 串，预期拒绝 | 4.6788 / 4.8361 | 3.9857 / 4.2307 |
-| `--version` | 3.2378 / 3.5254 | 3.2357 / 3.5412 |
-| RPC `get_state` | 3.0617 / 4.2284 | 3.0345 / 3.8615 |
-| 本机 HTTP 两轮和一次 `read` | 5.3343 / 6.0053 | 5.3208 / 5.6036 |
+| `write` 新建文件 → 同批 `edit`，校验落盘内容 | 2.9783 / 3.1591 | 2.8439 / 3.1428 |
+| `edit` 在 512 KiB 重复字节中查找仅尾字节不同的 8 KiB 串，预期拒绝 | 4.7451 / 5.0279 | 3.9469 / 4.2238 |
+| `--version` | 3.1520 / 3.4941 | 3.1880 / 3.5504 |
+| RPC `get_state` | 2.9978 / 4.0081 | 3.0180 / 4.0362 |
+| 本机 HTTP 两轮和一次 `read` | 5.3718 / 6.0071 | 5.3842 / 5.9675 |
 | 10 个空闲实例各自 physical footprint 中位数（字节） | 1,703,936 | 1,736,704 |
-| 去签名副本 / 临时签名安装程序（字节） | 366,715 / 367,568 | 503,661 / 504,768 |
+| 去签名副本 / 临时签名安装程序（字节） | 367,518 / 368,368 | 503,926 / 505,040 |
 
-与 [M1](m1.md#性能基线与决策) 相比，ReleaseSmall 增加 37,808 字节（11.5%），其中 `__text` 增加 30,896 字节；不增加随包动态库。上表 RPC P95 高于 M1 历史样本，因此另用同机重建的 `fbd77a9` 与候选版本做 [ReleaseSmall 交错对照](measurements/m2-files-ab-macos-arm64.json)，同样预热 5 次、各测 50 次，沿用 [bench.py](../tests/bench.py) 的四个共同场景。RPC P95 为 3.3174 / 3.3700 ms，`--version` P50 为 3.1928 / 3.2111 ms。两轮原始记录都保留，不据一次波动断言性能变化。
+与 [M1](m1.md#性能基线与决策) 相比，ReleaseSmall 增加 38,608 字节（11.7%），其中 `__text` 增加 32,964 字节；不增加随包动态库。上表 RPC P95 高于 M1 历史样本，因此另用同机重建的 `fbd77a9` 与候选版本做 [ReleaseSmall 交错对照](measurements/m2-files-ab-macos-arm64.json)，同样预热 5 次、各测 50 次，沿用 [bench.py](../tests/bench.py) 的四个共同场景。RPC P95 为 3.2601 / 3.3485 ms，`--version` P50 为 3.0899 / 3.0992 ms。两轮原始记录都保留，不据一次波动断言性能变化。
