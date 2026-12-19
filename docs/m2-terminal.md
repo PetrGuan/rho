@@ -12,6 +12,14 @@ zig build -Doptimize=ReleaseSmall
 - 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。没有备用屏、覆盖层、行内图片、完整自动补全或可视列跨行导航；真机 IME 和其他系统尚未验证。
 - 单一前台所有者处理按键、控制串与事件。关闭、异常返回、libc `exit`、Ctrl+Z 或 SIGTSTP 共用幂等还原；SIGCONT 重新检查前台再进入。断开时不无限等待写入。没有进程能保证在 SIGKILL、硬件故障或不可捕获的崩溃后还原终端。`TERM=dumb` 不发送 ANSI 协商，`NO_COLOR` 关闭颜色。助手、工具与文件文本中的控制符不作为终端指令执行。
 
+## 逐次确认
+
+输入与输出指向同一控制终端、支持控制序列且进程组在前台时，未提前授权的文件修改和 Bash 可以逐次询问。先检查工具选择、身份和项目范围，再检查整批参数、钩子改写和路径。问题显示最终命令或文件名、工作目录和完整参数，控制符和非 ASCII 字符用 JSON 转义。单个问题最多 16 KiB，放不下就拒绝，不展示截断内容让人盲批。无法安全开放写入的目录不提供文件修改；`TERM=dumb`、无 TTY、JSON、print 或 RPC 不会从 stdin 取确认。
+
+**仅在核对操作后**手动输入 `Allow once: type` 后面的 8 位随机码再回车。不是输入给模型的消息，带括号标记的粘贴被拒绝；未标记的粘贴、自动化输入和手动输入在 TTY 字节流中没有可靠区别。请只在可信的终端和宿主中使用。直接回车或输错拒绝本次请求，可能继续模型对话。Ctrl+C 或 Escape 取消运行，Ctrl+D 取消并退出。一次批准只对当前参数和目标有效，下一次调用重新询问。批内有拒绝时不启动该批待执行的修改和命令。预授权 `--allow-effects` 仅跳过对应类别的询问，不跳过校验或覆盖 `--exclude-tools` / `--no-tools`。
+
+文件授权针对执行时的路径，不是固定文件内容的快照。编辑的候选拼写在询问前确定，批准后不重新挑选别名。再次检查授权宿主、工具、作用域和已打开的项目，掉线或取消不再启动未决操作；不能撤销已经执行的命令或已发布的替换。**同意 Bash 是同意以你的身份运行完整命令，不受文件工具限制，不是沙箱。** 单次授权不是对派生进程的长期监控。不要把密钥交给不可信的工作目录、模型或命令。
+
 ## 构建和验收
 
 `zig build -Dheadless=true -Doptimize=ReleaseSmall -p zig-out/Headless` 从同一源码裁掉交互入口；双 TTY 时必须明确传 `-p`、`--mode json` 或 `--mode rpc`。两版共用同一个 Session、传输、命令分派和离线样本。[RPC 矩阵](rpc.md)列明未支持命令。
@@ -19,3 +27,5 @@ zig build -Doptimize=ReleaseSmall
 `zig build test` 的 [PTY 样本](../tests/terminal_cases.py) 对真实进程验证多轮、读文件、控制符隔离、中止后再问、拆包和粘贴、CJK/组合字符、缩放、挂起与恢复、异常退出、断连和属性还原。另跑 `zig build test -Dheadless=true -Doptimize=ReleaseSmall`，验证无交互符号和键盘协商。`python3 -B tests/bench_terminal.py zig-out/ReleaseSmall/bin/rho zig-out/Headless/bin/rho` 测从创建 PTY 到首次可输入视窗，并交错测两档首次 RPC 响应。
 
 [终端及裁剪对照](measurements/m2-terminal-headless-macos-arm64.json) · [全套基础指标](measurements/m2-terminal-macos-arm64.json)，`d0d43be`，Apple M5，macOS arm64，Zig 0.17.1。ReleaseSmall 预热 5 次、测量 50 次，标准版 626,112 B，headless 589,264 B。包含创建伪终端、启动进程和收到可输入首帧的 P50/P95 为 **4.3629 / 5.0307 ms**。首次 `get_state` 标准版 3.3012 / 3.7251 ms，headless 3.3150 / 3.6786 ms。终端模拟器绘制、真机输入法、冷启动和真实模型耗时未计入。
+
+逐次确认加入后 `f3d419d` 的[两档对照](measurements/m2-approval-headless-macos-arm64.json)和[标准版样本](measurements/m2-approval-macos-arm64.json)：ReleaseSmall 标准版 626,272 B，headless 606,400 B，标准版首帧 P50/P95 4.3823/4.8107 ms。授权策略和工具检查两档共用，headless 不带终端问答界面。首帧样本为未成为控制终端的独立 PTY，逐次授权另在设置了控制终端和前台进程组的 PTY 中测试。

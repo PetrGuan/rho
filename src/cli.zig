@@ -32,6 +32,7 @@ pub const help =
     \\      --allow-effects LIST  Direct CLI only: write, shell, or write,shell
     \\                         write: edit/write under the launch directory, including hidden files
     \\                         shell: arbitrary Bash as you, NOT restricted to the project
+    \\                         Without these grants, only the interactive terminal can ask once.
     \\      --no-session       In-memory only; otherwise save private per-project JSONL
     \\  -c, --continue         Resume this project's most recently modified session
     \\      --session ID|PATH  Open a saved Rho session in this project
@@ -91,6 +92,7 @@ pub const Options = struct {
     excluded: Tools = .empty,
     allow_write: bool = false,
     allow_shell: bool = false,
+    confirm_effects: bool = false,
     system: ?Bytes = null,
     append: Args = .empty,
     files: Args = .empty,

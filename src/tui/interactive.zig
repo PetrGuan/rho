@@ -11,6 +11,7 @@ const cli = @import("../cli.zig");
 const Run = @import("../run_channel.zig").Run;
 const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
+const approval = @import("../tools/approval.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
@@ -22,6 +23,14 @@ fn visible(text: Bytes, max: usize) Bytes {
     while (end != 0 and text[end] & 0xc0 == 0x80) end -= 1;
     return text[0..end];
 }
+
+const Dialog = struct {
+    question: *approval.Question,
+    code: [8]u8,
+    typed: [8]u8 = undefined,
+    len: usize = 0,
+    invalid: bool = false,
+};
 
 const Ui = struct {
     out: *modes.Output,
@@ -39,6 +48,7 @@ const Ui = struct {
     held: bool = false,
     warned: bool = false,
     rejected: bool = false,
+    dialog: ?Dialog = null,
 
     fn banner(self: *Ui) !void {
         const t = self.term;
@@ -54,8 +64,8 @@ const Ui = struct {
         }
         try t.write(if (self.out.session.journal == null) "  ·  memory" else "  ·  session log");
         if (self.out.session.writes) |scope| {
-            if (scope.allowed.count() != 0) try t.write("  ·  file writes allowed");
-            if (scope.shell) try t.write("  ·  unrestricted shell allowed");
+            if (scope.allowed.count() != 0) try t.write(if (scope.policy.files) "  ·  ask before file changes" else "  ·  file writes allowed");
+            if (scope.shell) try t.write(if (scope.policy.shell) "  ·  ask before Bash" else "  ·  unrestricted shell allowed");
         }
         try t.write("\r\n");
         try t.display(self.out.session.cwd, false);
@@ -147,6 +157,11 @@ const Ui = struct {
     }
     fn cancel(self: *Ui) !void {
         self.rest = &.{};
+        if (self.dialog != null) {
+            self.out.session.abort();
+            try self.decide(false);
+            return;
+        }
         if (self.run.active()) {
             self.out.session.abort();
         } else {
@@ -155,8 +170,68 @@ const Ui = struct {
             try self.newline();
         }
     }
+    fn ask(ctx: *anyopaque, q: *approval.Question) !void {
+        const self: *Ui = @ptrCast(@alignCast(ctx));
+        try self.run.ask(q);
+    }
+    fn live(ctx: *anyopaque) bool {
+        const self: *Ui = @ptrCast(@alignCast(ctx));
+        return tty.connected(self.term.fd);
+    }
+    fn showQuestion(self: *Ui, q: *approval.Question) !void {
+        if (self.stopping or self.pause or !live(self) or self.out.session.cancel.stopped()) {
+            self.run.release();
+            return;
+        }
+        var nonce: [4]u8 = undefined;
+        c.arc4random_buf(&nonce, nonce.len);
+        const code = std.fmt.bytesToHex(nonce, .lower);
+        self.dialog = .{ .question = q, .code = code };
+        try self.term.write(if (q.shell) "\r\n[Rho permission: unrestricted Bash as you, NOT confined to the project]\r\n" else "\r\n[Rho permission: change file at this path, including overwrite]\r\n");
+        try self.term.display(q.operation, false);
+        try self.term.write("\r\nCheck the full request. Marked pastes rejected; raw input cannot prove typing.\r\nAllow once: type ");
+        try self.term.write(&code);
+        try self.term.write(" then Enter. Enter alone denies: ");
+    }
+    fn decide(self: *Ui, allow: bool) !void {
+        const dialog = self.dialog orelse return;
+        const yes = allow and live(self) and !self.out.session.cancel.stopped();
+        try self.term.write(if (yes) "\r\n[Allowed once]\r\n" else "\r\n[Denied]\r\n");
+        dialog.question.allow = yes;
+        self.dialog = null;
+        self.run.release();
+    }
+    fn answer(self: *Ui, k: input.Key) !void {
+        const d = &self.dialog.?;
+        switch (k) {
+            .enter => return self.decide(!d.invalid and d.len == d.code.len and std.mem.eql(u8, &d.code, &d.typed)),
+            .escape, .interrupt => return self.cancel(),
+            .eof, .pause => {
+                if (k == .eof) self.stopping = true else self.pause = true;
+                self.rest = &.{};
+                return self.cancel();
+            },
+            .text => |s| {
+                if (s.len != 1 or d.len == d.code.len or !std.ascii.isHex(s[0])) {
+                    d.invalid = true;
+                    return;
+                }
+                d.typed[d.len] = s[0];
+                d.len += 1;
+                try self.term.write("*");
+            },
+            .backspace => if (d.len != 0) {
+                d.len -= 1;
+                try self.term.write("\x08 \x08");
+            },
+            .attributes, .kitty => try self.term.negotiate(k == .kitty),
+            .status => self.term.status_supported = self.term.ansi,
+            else => d.invalid = true,
+        }
+    }
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
+        if (self.dialog != null) return self.answer(k);
         switch (k) {
             .interrupt, .escape => return self.cancel(),
             .pause => {
@@ -250,7 +325,9 @@ const Ui = struct {
             .tool_execution_start, .tool_execution_end => {
                 try t.write("[tool ");
                 try t.display(visible(e.toolName.?, 120), false);
-                try t.write(if (e.type == .tool_execution_start) " running]\r\n" else if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
+                const name = e.toolName.?;
+                const effect = std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "bash");
+                if (e.type == .tool_execution_start) try t.write(if (effect) " requested]\r\n" else " running]\r\n") else try t.write(if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
             },
             .agent_settled => if (e.aborted orelse false) {
                 self.completed = false;
@@ -260,14 +337,16 @@ const Ui = struct {
         }
     }
     fn event(self: *Ui) !void {
-        const e = self.run.take() catch |err| blk: {
+        const e = self.run.next() catch |err| blk: {
             if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
             self.completed = false;
             try self.term.write(if (err == error.Aborted) "[Cancelled]" else @errorName(err));
             try self.newline();
             break :blk null;
         };
-        if (e) |item| {
+        if (e) |packet| {
+            if (packet == .confirmation) return self.showQuestion(packet.confirmation);
+            const item = packet.event;
             try self.render(item);
             const sink: events.Sink = .{ .listeners = self.out.listeners };
             try sink.emit(item);
@@ -290,6 +369,9 @@ const Ui = struct {
     }
     fn loop(self: *Ui, initial: Bytes, images: []const msg.Block) !void {
         try self.term.start();
+        if (self.out.session.writes) |scope| if (scope.policy.files or scope.policy.shell) {
+            scope.policy.host = .{ .ctx = self, .ask = ask, .alive = live };
+        };
         try self.out.bind();
         try self.banner();
         if (initial.len > 0 or images.len > 0) {
@@ -316,7 +398,7 @@ const Ui = struct {
                 self.redraw = true;
             }
             if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
-            try self.term.cursor(!self.run.active());
+            try self.term.cursor(!self.run.active() or self.dialog != null);
             try self.draw();
             var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
             const n = c.poll(&fds, fds.len, 50);
@@ -347,8 +429,10 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     defer self.editor.deinit();
     defer self.parser.deinit();
     const result = self.loop(initial, images);
+    out.session.abort();
     const stopped = term.stop();
     const worker_error = self.run.deinit();
+    if (out.session.writes) |scope| scope.policy.host = null;
     if (out.session.request_uncertain and !self.warned) tty.diagnostic(modes.request_warning);
     out.session.request_uncertain = false;
     if (worker_error) |err| switch (err) {

@@ -329,6 +329,56 @@ test "write authorization is scoped, rechecked after hooks and required for nest
     }
 }
 
+test "one-shot approval sees the rewritten nested target and cannot be removed or transferred" {
+    const Host = struct {
+        scope: *tools.WriteScope,
+        mode: enum { gone, policy, deny, approve },
+        active: bool = true,
+        asked: usize = 0,
+        fn alive(p: *anyopaque) bool {
+            const h: *@This() = @ptrCast(@alignCast(p));
+            return h.active;
+        }
+        fn rewrite(_: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+            inv.args.object.getPtr("path").?.* = .{ .string = "final" };
+            return null;
+        }
+        fn approve(p: *anyopaque, request: *@import("approval.zig").Question) !void {
+            const h: *@This() = @ptrCast(@alignCast(p));
+            h.asked += 1;
+            try t.expect(std.mem.find(u8, request.operation, "/final\"") != null);
+            try t.expect(std.mem.find(u8, request.operation, "proposed") == null);
+            try t.expect(std.mem.find(u8, request.operation, "\"parentToolCallId\":\"parent\"") != null);
+            request.allow = h.mode != .deny;
+            if (h.mode == .gone) h.active = false;
+            if (h.mode == .policy) h.scope.policy.files = false;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    const owner: Owner = .{ .registry = &.{tools.write}, .writes = &scope, .cwd = cwd };
+    var cancel: os.Cancel = .{};
+    const call: msg.Call = .{ .id = "a", .name = "write", .arguments = .{ .bytes = "{\"path\":\"proposed\",\"content\":\"one\"}" } };
+    for ([_]@FieldType(Host, "mode"){ .gone, .policy, .deny, .approve }) |mode| {
+        var h: Host = .{ .scope = &scope, .mode = mode };
+        scope.policy = .{ .files = true, .host = .{ .ctx = &h, .ask = Host.approve, .alive = Host.alive } };
+        var r = runner(&cancel, &owner);
+        r.hooks.before = Host.rewrite;
+        const result = (try r.dispatch(a, &.{call}, "parent"))[0];
+        try t.expectEqual(1, h.asked);
+        try t.expectEqual(mode != .approve, result.is_error);
+        try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "proposed", .{}));
+        if (mode != .approve) try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "final", .{}));
+    }
+    try t.expectEqualStrings("one", try tmp.dir.readFileAlloc(t.io, "final", a, .limited(32)));
+}
+
 test "broadening the live scope cannot grant a new tool to the active batch" {
     const Broaden = struct {
         fn before(ptr: ?*anyopaque, _: tools.Invocation) !?rt.Result {

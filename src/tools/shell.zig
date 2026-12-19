@@ -13,6 +13,7 @@ pub const Command = struct {
     root: Root,
     text: Bytes,
     timeout_ms: ?i64 = null,
+    host: ?@import("approval.zig").Host = null,
 
     pub fn parse(root: Root, args: std.json.Value) !Command {
         const text = try wire.str(args, "command") orelse return error.MissingCommand;
@@ -43,6 +44,7 @@ pub const Command = struct {
         const text = try scratch.dupeSentinel(u8, self.text, 0);
         const argv = [_:null]?[*:0]const u8{ "/bin/bash", "--noprofile", "--norc", "-c", "--", text.ptr };
         try self.root.verify();
+        if (self.host) |host| try host.check();
         const result = try child.run(scratch, .{ .dir = self.root.fd, .argv = &argv, .timeout_ms = self.timeout_ms }, mailbox.cancel, &stream);
         // The command outcome is fixed before the spill file is closed or reported.
         stream.capture.finish(result.output_closed) catch |err| return if (result.cleanup_unknown) error.ProcessOutcomeUnknown else err;
