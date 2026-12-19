@@ -59,4 +59,4 @@ zig build dist -Doptimize=ReleaseSmall -Dheadless=true
 python3 -B tests/check_distribution.py /path/to/pinned-pi
 ```
 
-使用本地固定 Pi Git 对象核对声明。分别检查 `git archive HEAD` 的许可、两个新安装前缀、两份开发包的文件表与字节、独立重打包、系统 tar 实际解压、架构、最低系统、签名和动态依赖。负例拒绝 Debug 与跨目标打包。解压结果设为只读，在非仓库的空目录、隔离 HOME、空 PATH 下测试版本、帮助、终端、RPC、可选命令缺失以及回环两轮 read。验证结果只适用于对应版本和构建环境。
+使用本地固定 Pi Git 对象核对声明。分别检查 `git archive HEAD` 的许可、两个新安装前缀、两份开发包的文件表与字节、独立重打包、系统 tar 实际解压、架构、最低系统、签名和动态依赖。负例拒绝 Debug 与跨目标打包，模拟写入限额失败且不留下截断归档，并验证打包脚本不覆盖已有的生成目标。这里的独占发布针对构建缓存内的脚本输出，Zig 安装步骤仍可替换前缀内的同名文件。解压结果设为只读，在非仓库的空目录、隔离 HOME、空 PATH 下测试版本、帮助、终端、RPC、可选命令缺失以及回环两轮 read。验证结果只适用于对应版本和构建环境。

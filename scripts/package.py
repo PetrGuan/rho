@@ -1,10 +1,12 @@
 """Build-only: archive the three named Zig inputs, never the contents of an installation directory."""
 import gzip
 import io
+import os
 from pathlib import Path
 import re
 import sys
 import tarfile
+import tempfile
 
 
 def package(root, binary, license_path, notices, destination):
@@ -24,8 +26,13 @@ def package(root, binary, license_path, notices, destination):
                 entry.size = len(data)
                 entry.mode = mode
                 archive.addfile(entry, io.BytesIO(data))
-    with open(destination, 'xb') as target:
-        target.write(output.getbuffer())
+    # Close the staged file before publishing. A pre-existing destination is never ours.
+    with tempfile.TemporaryDirectory(dir=Path(destination).parent) as directory:
+        staged = Path(directory) / 'archive'
+        data = output.getbuffer()
+        if staged.write_bytes(data) != len(data):
+            raise OSError('short archive write')
+        os.link(staged, destination)
 
 
 if __name__ == '__main__':

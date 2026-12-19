@@ -20,6 +20,12 @@ NOTICES=('LICENSE','THIRD_PARTY_NOTICES')
 ZIG_LICENSE_SHA256='5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177'
 
 
+def clean(commit):
+    assert output('git','rev-parse','HEAD')==commit
+    sp.run(['git','diff','--quiet',commit,'--','src','build.zig','scripts','tests','.zigversion',*NOTICES],check=True,timeout=15)
+    assert not output('git','ls-files','--others','--exclude-standard','--','scripts','tests')
+
+
 def source(pi):
     assert output('git','-C',pi,'rev-parse','HEAD')==PI_SHA
     def upstream(path):return sp.check_output(['git','-C',pi,'show',PI_SHA+':'+path],timeout=10)
@@ -38,7 +44,7 @@ def source(pi):
     assert b'2018-2026, MarkedJS' in marked and b'2011-2018, Christopher Jeffrey' in marked
     assert b'2024 Tatsunori Uchino' in upstream(vendor+'marked-cjk-friendly.min.js')[:600]
     commit=output('git','rev-parse','HEAD')
-    sp.run(['git','diff','--exit-code',commit,'--','src','build.zig','scripts','.zigversion',*NOTICES],check=True,timeout=15)
+    clean(commit)
     with tarfile.open(fileobj=io.BytesIO(sp.check_output(['git','archive',commit],timeout=20))) as archive:
         names=set(archive.getnames())
         assert {'src/main.zig','build.zig','scripts/package.py','.zigversion',*NOTICES}<=names
@@ -99,8 +105,18 @@ def profile(tmp,texts,headless):
             assert package.extractfile(entry).read()==data
     # Repack independently, not a Zig cache hit. Check the host's actual extraction too.
     second=tmp/'again.tar.gz'
-    sp.run([sys.executable,'-I','-S','-B','scripts/package.py',name,app,*NOTICES,second],check=True,timeout=15)
+    args=['-I','-S','-B','scripts/package.py',name,app,*NOTICES,second]
+    limit=('import os,resource,signal,sys;signal.signal(signal.SIGXFSZ,signal.SIG_IGN);'
+           'resource.setrlimit(resource.RLIMIT_FSIZE,(64,64));os.execv(sys.executable,[sys.executable,*sys.argv[1:]])')
+    old=set(tmp.iterdir())
+    failed=sp.run([sys.executable,'-I','-S','-c',limit,*args],capture_output=True,timeout=15)
+    assert failed.returncode and b'OSError' in failed.stderr and set(tmp.iterdir())==old
+    sp.run([sys.executable,*args],check=True,timeout=15)
     assert second.read_bytes()==archive.read_bytes()
+    inode=second.stat().st_ino
+    exists=sp.run([sys.executable,*args],capture_output=True,timeout=15)
+    assert exists.returncode and b'FileExistsError' in exists.stderr
+    assert second.stat().st_ino==inode and second.read_bytes()==archive.read_bytes() and set(tmp.iterdir())==old|{second}
     sp.run(['/usr/bin/tar','-xzf',archive],cwd=tmp,env=env,check=True,timeout=10)
     root=tmp/name;exe=root/'bin/rho';assert os.access(exe,os.X_OK)
     assert not any(p.is_symlink() for p in root.rglob('*'))
@@ -137,6 +153,7 @@ def main(pi):
             assert not list((base/'invalid').glob('dist/*'))
         for mode in ('standard','headless'):
             work=base/mode;work.mkdir();profiles[mode]=profile(work,texts,mode=='headless')
+    clean(commit)
     print(json.dumps(dict(commit=commit,pi=PI_SHA,zig=zig,os=output('sw_vers','-productVersion'),mode='ReleaseSmall',
           notices={n:dict(bytes=len(v),sha256=sha256(v)) for n,v in texts.items()},profiles=profiles),indent=2))
 
