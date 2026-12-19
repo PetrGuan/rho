@@ -1,5 +1,6 @@
 """Session accounting is a read-only view of raw entries, not a second run."""
 import json
+import select
 import socket
 import subprocess as sp
 from compaction_cases import answer,split
@@ -228,6 +229,29 @@ class UsageCases:
             finally:
                 if proc.poll() is None:proc.kill()
         self.assertEqual(log.read_bytes(),before)
+
+    def test_usage_eof_under_state_backpressure_is_not_an_explicit_abort(self):
+        self.script.write_text(pack(dict(responses=[])))
+        for cancel in (False,True):
+            parent,child=socket.socketpair()
+            with self.subTest(cancel=cancel),parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session'],
+                    env=dict(self.env,RHO_TEST_STATS_FD=str(child.fileno())),cwd=self.wd,pass_fds=(child.fileno(),),
+                    stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                parent.settimeout(4)
+                try:
+                    proc.stdin.write(b'{"type":"get_session_stats","id":"first"}\n');proc.stdin.flush()
+                    self.assertEqual(parent.recv(1),b'!')
+                    large='a'*(1<<20);proc.stdin.write(pack(dict(type='get_state',id=large)).encode()+b'\n');proc.stdin.flush()
+                    self.assertTrue(select.select([proc.stdout],[],[],4)[0])
+                    if cancel:proc.stdin.write(b'{"type":"abort","id":"stop"}\n')
+                    proc.stdin.close();proc.stdin=None
+                    state=json.loads(proc.stdout.readline());self.assertEqual(state['id'],large);self.assertTrue(state['data']['isReadingStats'])
+                    parent.sendall(b'!');out,err=proc.communicate(timeout=6);self.assertEqual((proc.returncode,err),(0,b''))
+                    replies=list(map(json.loads,out.splitlines()));self.assertEqual([r['id'] for r in replies],['first','stop'] if cancel else ['first'])
+                    if cancel:self.assertEqual(replies[0]['error'],'Aborted');self.assertTrue(replies[1]['success'])
+                    else:self.assertTrue(replies[0]['success'],replies[0])
+                finally:
+                    if proc.poll() is None:proc.kill()
 
     def test_usage_rpc_eof_answers_the_read_only_request(self):
         log=self.context_log([answer('a',None,'done',usage=meter(2,.5))]);before=log.read_bytes()

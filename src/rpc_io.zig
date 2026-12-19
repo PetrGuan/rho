@@ -55,6 +55,7 @@ pub const Stream = struct {
     future_prompt: bool = false,
     bytes: usize = 0,
     eof: bool = false,
+    finish_on_eof: bool = false,
 
     pub fn init(session: *Session) Stream {
         return .{ .session = session, .framer = .{ .allocator = session.gpa, .kind = .jsonl, .recover_jsonl = true } };
@@ -96,8 +97,11 @@ pub const Stream = struct {
     pub fn buffered(self: *const Stream) bool {
         return self.eof or self.count != 0 or self.rest.len != 0;
     }
+    fn full(self: *const Stream) bool {
+        return self.count == self.frames.len or (self.count != 0 and self.bytes + self.framer.size >= backlog);
+    }
     fn room(self: *const Stream) bool {
-        return !self.eof and self.count < self.frames.len and (self.count == 0 or self.bytes + self.framer.size < backlog);
+        return !self.eof and !self.full();
     }
     /// Consume the current read buffer before requesting another one. Never re-enter a command.
     pub fn receive(self: *Stream) !void {
@@ -118,7 +122,8 @@ pub const Stream = struct {
             self.rest = self.rest[n..];
         }
     }
-    pub fn started(self: *Stream) void {
+    pub fn started(self: *Stream, finish_on_eof: bool) void {
+        self.finish_on_eof = finish_on_eof;
         self.draining = false;
         self.checked = 0;
         self.fence = null;
@@ -140,8 +145,9 @@ pub const Stream = struct {
     }
     fn controls(self: *Stream) !void {
         if (self.draining) return;
-        defer if (!self.draining and (!self.room() or os.signalStatus() != 0)) {
-            self.overloaded = !self.eof and os.signalStatus() == 0;
+        // A half-close can be observed while writing a concurrent state reply.
+        defer if (!self.draining and (self.full() or (self.eof and !self.finish_on_eof) or os.signalStatus() != 0)) {
+            self.overloaded = self.full() and os.signalStatus() == 0;
             self.preempt();
         };
         if (self.future_prompt) return;
@@ -234,7 +240,7 @@ pub const Stream = struct {
         }
         s.cancel = .{};
         s.generation += 1;
-        io.started();
+        io.started(false);
         try io.controls();
         const ack = io.pop().?;
         defer t.allocator.free(ack.payload);

@@ -204,7 +204,7 @@ const Controller = struct {
             return err;
         };
         self.change = pending;
-        self.out.stream.?.started();
+        self.out.stream.?.started(action == .stats);
         switch (action) {
             .stats => {},
             .compact => try self.out.line(.{ .type = .compaction_start, .reason = .manual }),
@@ -301,7 +301,7 @@ const Controller = struct {
         errdefer pending.release();
         try self.job.start(m);
         self.preflight = pending;
-        self.out.stream.?.started();
+        self.out.stream.?.started(false);
     }
     fn ask(self: *Controller, r: *Reply, request: Input) !void {
         if (self.question != null) return error.UiRequestPending;
@@ -642,7 +642,7 @@ fn drive(self: *Controller) !void {
         }
     }
     // Closing the input of a one-shot read still expects its response.
-    if (io.eof and self.change != null and self.job.change.?.action == .stats) return self.drain();
+    if (io.eof and io.finish_on_eof and self.change != null) return self.drain();
     try self.abort();
 }
 
