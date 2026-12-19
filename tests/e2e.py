@@ -464,8 +464,11 @@ class Case(unittest.TestCase):
                               stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
             try:
                 deadline = time.monotonic()+4
-                while not (self.wd/'ready').exists() and time.monotonic()<deadline: time.sleep(.01)
-                self.assertTrue((self.wd/'ready').exists())
+                while time.monotonic()<deadline:
+                    if (self.wd/'ready').exists() and list(self.wd.glob('rho-bash-*.log')): break
+                    time.sleep(.01)
+                else: self.fail('child did not emit enough output to create a spill log')
+                self.assertEqual(len(list(self.wd.glob('rho-bash-*.log'))),1)
                 child.terminate()
                 time.sleep(.03)
                 child.send_signal(signal.SIGHUP)
