@@ -184,15 +184,24 @@ test "one sequential tool serializes the entire group, including hooks" {
     var second = first;
     second.declaration.name = "serial";
     second.sequential = true;
-    var r = runner(&cancel, &.{ .registry = &.{ first, second } });
-    r.clock = .{ .ctx = &trace, .get = Trace.now };
-    r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
-    var other = example;
-    other.name = "serial";
-    other.id = "b";
-    const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
-    try t.expectEqualStrings("pbxapbxa", trace.steps.items);
-    try t.expect(!out[0].is_error and !out[1].is_error);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", pool.allocator());
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    for ([_]?*tools.WriteScope{ null, &scope }) |grant| {
+        trace.steps.clearRetainingCapacity();
+        const owner: Owner = .{ .registry = &.{ first, second, tools.write }, .writes = grant, .cwd = cwd };
+        var r = runner(&cancel, &owner);
+        r.clock = .{ .ctx = &trace, .get = Trace.now };
+        r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
+        var other = example;
+        other.name = "serial";
+        other.id = "b";
+        const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
+        try t.expectEqualStrings("pbxapbxa", trace.steps.items);
+        try t.expect(!out[0].is_error and !out[1].is_error);
+    }
 }
 
 test "a denied outer effect batch cannot be reintroduced by a sibling's nested result hook" {
@@ -238,6 +247,13 @@ test "a denied outer effect batch cannot be reintroduced by a sibling's nested r
     const no_writers = try r.dispatch(a, &.{ example, outside }, null);
     try t.expectEqualStrings("Mutation batch rejected before execution", no_writers[0].text);
     try t.expectEqualStrings("OutsideWorktree", no_writers[1].text);
+    var sequential = owner.registry[2];
+    sequential.sequential = true;
+    const serial_owner: Owner = .{ .registry = &.{ sequential, tools.read, tools.write }, .writes = &scope, .cwd = cwd };
+    var serial = runner(&cancel, &serial_owner);
+    serial.hooks = r.hooks;
+    const guarded = try serial.dispatch(a, &.{ example, outside }, null);
+    try t.expectEqualStrings("Mutation batch rejected before execution", guarded[0].text);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "hidden", .{}));
     try t.expect(!(try r.dispatch(a, &.{example}, null))[0].is_error);
     try t.expectEqualStrings("unexpected", try tmp.dir.readFileAlloc(t.io, "hidden", a, .limited(32)));

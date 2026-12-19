@@ -462,7 +462,7 @@ pub const Runner = struct {
         var serial = false;
         // A result hook can issue a child write even if every declared sibling is read-only.
         const nested_effects = self.hooks.after != null and self.binding.writes != null;
-        var mutating = nested_effects;
+        var mutating = false;
         for (calls, 0..) |c, i| {
             if (c.id.len == 0 or c.name.len == 0) return error.InvalidTool;
             for (calls[0..i]) |prior| if (std.mem.eql(u8, prior.id, c.id)) return error.DuplicateToolId;
@@ -481,12 +481,13 @@ pub const Runner = struct {
         // has not examined all siblings cannot approve additional effects either.
         const inherited = self.effects_blocked;
         defer self.effects_blocked = inherited;
-        if (!serial or mutating) {
+        const whole_batch = !serial or mutating or calls.len == 1;
+        if (whole_batch) {
             for (jobs) |*job| {
                 try self.start(job, parent);
                 if (job.immediate != null) self.effects_blocked = true;
             }
-            if (mutating) {
+            if (mutating or nested_effects) {
                 for (jobs) |*job| {
                     self.authorize(job, jobs.len > 1 or nested_effects) catch |err| {
                         if (err == error.OutOfMemory) return err;
@@ -499,10 +500,10 @@ pub const Runner = struct {
                 };
             }
         }
-        if (serial and !mutating and calls.len > 1) self.effects_blocked = true;
+        if (!whole_batch) self.effects_blocked = true;
         while (i < calls.len) {
             const end = @min(calls.len, i + if (serial) @as(usize, 1) else limits.max.tasks);
-            if (serial and !mutating) try self.start(&jobs[i], parent);
+            if (!whole_batch) try self.start(&jobs[i], parent);
             try self.group(arena, jobs[i..end], results[i..end], parent);
             for (jobs[i..end]) |job| job.pool.deinit();
             i = end;
