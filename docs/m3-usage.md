@@ -15,6 +15,12 @@
 
 控制线程把查询交给单个可取消的只读任务。查询期间 `get_state.isReadingStats` 为 true，可用 RPC `abort` 或终端 Ctrl+C 取消；收回任务前切换、提问和再次查询返回 `Busy`。单次管道关闭 stdin 仍等待已受理的只读应答。已知损坏记录拒绝不完整统计，读取前后验证同一个日志。磁盘按偏移逐条读取需要检查的助手、工具、摘要及用量记录，合计至多 64 MiB。最多 1024 个分组、1 MiB 分组键；超限返回错误，不输出半份统计。
 
+## 实测
+
+`a3477ce`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-usage-macos-arm64.json) ReleaseSmall 904,224 B（对 `fc8974d` +38,704 B，+4.47%），ReleaseFast 1,411,488 B；[headless](measurements/m3-usage-headless-macos-arm64.json) 848,864 B。与主线[交错各 150 次](measurements/m3-usage-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4421/3.7849 → 3.4855/3.8247 ms，PTY 首帧 4.5710/5.0662 → 4.5929/5.0613 ms。
+
+[已恢复会话的查询](measurements/m3-usage-loop-macos-arm64.json)：用户和助手交替，8 个实际响应模型。RPC 预热 5 次再测 50 次，从发送 `get_session_stats` 到客户端解析完整应答。1,000 条 P50/P95 2.6668/2.7883 ms，10,000 条 26.3693/26.9829 ms。代价是保留更多计量字段：10,000 条恢复后、首次查询前，交错各 3 次 `vmmap` physical footprint 中位数约 16.2 → 16.9 MiB，预热后及测完 50 次仍约 16.9 MiB。不含网络与冷盘，不推断更长会话的内存上限。
+
 ## 费用来源
 
 恢复保留 `usage.cost` 的可用分项、总额和来源。当前没有为任意本机模型推测单价。显式本机 Chat Completions 服务若返回完整的 OpenRouter 兼容计费字段，按其报告记录：`cost` 必须是有限非负数，`is_byok` 必须为布尔。为 true 时再加 `cost_details.upstream_inference_cost`；仅当该值明确为 null，才取上游 prompt 和 completions 两项之和。`server_tool_cost` 已在外层总额内。完整累计帧替换前值而不重复计入；新的主要用量数字没有对应价格时不沿用旧价。
