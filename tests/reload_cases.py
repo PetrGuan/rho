@@ -271,8 +271,9 @@ class ReloadCases:
         agent=self.resource_home();(agent/'skills').mkdir();target=agent/'skills/transient'
         put(agent/'settings.json',pack(dict(skills=['skills/transient/SKILL.md'])))
         self.script.write_text(pack(dict(responses=[answer('ok')])))
-        for i,mode in enumerate(('direct','backup','shared','dangling','mixed')):
-            if mode=='shared':target.mkdir();target.chmod(0o755)
+        for i,mode in enumerate(('direct','backup','shared','readonly','dangling','mixed')):
+            replaced=mode in ('shared','readonly')
+            if replaced:target.mkdir();target.chmod(0o755 if mode=='shared' else 0o500)
             if mode=='dangling':
                 put(agent/'settings.json','{}');target.symlink_to(self.wd/'missing',target_is_directory=True)
             spelling='/sYsTeM/VoLuMeS/dAtA'+str(agent) if mode=='mixed' else str(agent)
@@ -280,7 +281,7 @@ class ReloadCases:
             source=self.wd/str(i);source.mkdir(mode=0o700);skill(source,'not public',name='transient')
             parent,child=socket.socketpair()
             env=dict(self.env,RHO_TEST_SCAN_FD=str(child.fileno()),RHO_TEST_RESOURCES_FD=str(child.fileno()))
-            if mode in ('backup','shared'):env['RHO_CODING_AGENT_DIR']='/System/Volumes/Data'+str(target)
+            if mode=='backup' or replaced:env['RHO_CODING_AGENT_DIR']='/System/Volumes/Data'+str(target)
             else:env['PI_CODING_AGENT_DIR']=str(target)
             with self.subTest(mode=mode),parent,child,sp.Popen([self.replay_app,'--mode','rpc','--agent-dir',spelling,'--no-session','-na'],cwd=self.wd,
                     env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
@@ -289,9 +290,9 @@ class ReloadCases:
                     for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
                     self.assertFalse(names(c));key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
                     if mode=='dangling':target.unlink()
-                    if mode=='shared':target.rename(self.wd/'shared')
+                    if replaced:target.rename(target.with_name('.saved'))
                     source.rename(target);parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!');target.rename(source)
-                    if mode=='shared':(self.wd/'shared').rename(target)
+                    if replaced:target.with_name('.saved').rename(target)
                     if mode=='dangling':target.symlink_to(self.wd/'missing',target_is_directory=True)
                     parent.sendall(b'!')
                     self.assertEqual(c.until('response',key)['data']['count'],0)
@@ -300,7 +301,7 @@ class ReloadCases:
                 finally:
                     if proc.poll() is None:proc.kill()
                     if target.is_symlink():target.unlink()
-                    if mode=='shared':target.rmdir()
+                    if replaced:target.chmod(0o700);target.rmdir()
 
     def test_reload_private_case_pair_by_actual_volume(self):
         agent=self.resource_home();upper=agent/'skills/Demo';lower=agent/'skills/demo'
@@ -321,6 +322,15 @@ class ReloadCases:
                 self.assertEqual(names(c),['skill:ordinary']);c.call('rho_reload');self.assertEqual(names(c),['skill:ordinary'])
                 target.chmod(0o700);c.call('rho_reload');self.assertFalse(names(c))
                 target.chmod(0o755);c.call('rho_reload');self.assertEqual(names(c),['skill:ordinary'])
+
+    def test_reload_alternate_qualification_checks_the_whole_path(self):
+        active=self.resource_home();parent=self.wd/'shared';parent.mkdir();parent.chmod(0o775)
+        self.wd=parent/'work';target=self.wd/'.rho/skills';skill(target/'ordinary','public')
+        self.wd.chmod(0o700);target.chmod(0o700);self.env['RHO_CODING_AGENT_DIR']=str(target)
+        with self.rpc('--agent-dir',str(active),'--no-session','--approve',script={}) as c:
+            self.assertEqual(names(c),['skill:ordinary']);c.call('rho_reload');self.assertEqual(names(c),['skill:ordinary'])
+            parent.chmod(0o755);c.call('rho_reload');self.assertFalse(names(c))
+            parent.chmod(0o775);c.call('rho_reload');self.assertEqual(names(c),['skill:ordinary'])
 
     def test_reload_linked_alternate_store_cannot_be_an_ancestor_skill_source(self):
         active=self.resource_home();backup=self.wd/'backup';backup.mkdir(mode=0o700)

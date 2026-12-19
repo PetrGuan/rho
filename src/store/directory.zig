@@ -170,20 +170,18 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location, reserved: *Reserved
         error.InvalidAgentDir, error.NameTooLong => name,
         else => return err,
     };
-    // The alias is never a load path. Pin its real directory only if it qualifies as private state.
-    const location = Location{ .name = absolute };
-    const dir = location.openFor(.compare) catch |err| switch (err) {
-        error.UnsafeStateDirectory => blk: {
-            reserved.shared_alternate = true;
-            break :blk null;
-        },
-        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
+    // Even a missing or ineligible directory can be briefly replaced by a private restore.
+    reserved.keys[1] = name;
+    if (!std.mem.eql(u8, name, absolute) and absolute.len < std.posix.PATH_MAX) reserved.keys[2] = absolute;
+    return privateDirectory(absolute);
+}
+
+fn privateDirectory(name: Bytes) !?Directory {
+    const location = Location{ .name = name };
+    return location.openFor(.compare) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => null,
         else => return err,
     };
-    // Even an initially shared directory can be briefly replaced by a private restore.
-    reserved.keys[1] = name;
-    if (!std.mem.eql(u8, name, absolute)) reserved.keys[2] = absolute;
-    return dir;
 }
 
 pub const Reserved = struct {
@@ -192,7 +190,6 @@ pub const Reserved = struct {
     keys: [5]Bytes = @splat(""),
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
-    shared_alternate: bool = false,
     pi: ?c.Stat = null,
     pub fn close(self: Reserved) void {
         for (self.held) |value| if (value) |dir| dir.close();
@@ -205,7 +202,7 @@ pub const Reserved = struct {
         const latest = try resourceRoots(a, cwd, user, self.project);
         defer latest.close();
         for (self.keys, latest.keys) |old, new| if (!std.mem.eql(u8, old, new)) return error.ResourceRootsChanged;
-        if (self.project != latest.project or self.shared_alternate != latest.shared_alternate or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
+        if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
     }
     pub fn excluded(self: *const Reserved, name: Bytes, info: c.Stat) !bool {
         if (self.contains(info)) return true;
@@ -214,17 +211,23 @@ pub const Reserved = struct {
         for (self.keys, 0..) |private, i| {
             if (private.len == 0) continue;
             const alternate_key = i == 1 or i == 2;
-            if (alternate_key and self.shared_alternate and info.mode & 0o077 != 0) continue;
-            if (std.mem.eql(u8, name, private)) return true;
-            const z = try std.posix.toPosixPath(private);
-            var current: c.Stat = undefined;
-            if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) {
-                if (path.sameFile(info, current)) return true;
-            } else switch (c.errno(-1)) {
-                .NOENT, .NOTDIR => {},
-                .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (!alternate_key) return error.StatFailed,
-                else => return error.StatFailed,
+            if (!std.mem.eql(u8, name, private)) {
+                const z = try std.posix.toPosixPath(private);
+                var current: c.Stat = undefined;
+                if (c.fstatat(c.AT.FDCWD, &z, &current, 0) != 0) switch (c.errno(-1)) {
+                    .NOENT, .NOTDIR => continue,
+                    .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate_key) continue else return error.StatFailed,
+                    else => return error.StatFailed,
+                };
+                if (!path.sameFile(info, current)) continue;
             }
+            if (alternate_key and self.alternate == null) {
+                // Test the observed path, including its parents, not just its leaf mode.
+                const dir = try privateDirectory(name) orelse continue;
+                defer dir.close();
+                if (!path.sameFile(info, try path.stat(dir.root.fd))) return error.ResourceRootsChanged;
+            }
+            return true;
         }
         return false;
     }
