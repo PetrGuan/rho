@@ -74,6 +74,9 @@ def capture(app):
                 return ack.get('data')
             try:
                 assert command('get_state')['sessionId']=='source'
+                stats=command('get_session_stats')
+                assert stats['sessionId']=='source' and stats['totalMessages']==3 and stats['cost'] is None
+                assert stats['contextUsage']['tokens'] is None
                 assert command('get_entries',since='first')==dict(entries=rows[1:],leafId='last')
                 assert command('get_tree')['leafId']=='last'
                 projected=command('get_messages')['messages']

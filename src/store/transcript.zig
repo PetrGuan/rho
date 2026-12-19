@@ -99,24 +99,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
         if (wire.field(v, "details")) |details| m.details = .{ .bytes = try wire.encode(a, details) };
     }
     if (role == .assistant or role == .toolResult) if (wire.field(v, "usage")) |usage| {
-        if (usage != .object) return error.InvalidUsage;
-        var totals: msg.Usage = .{};
-        inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(totals, key) = try wire.number(usage, key) orelse 0;
-        totals.reasoning = try wire.number(usage, "reasoning");
-        totals.contextKey = try wire.number(usage, "contextKey");
-        if (wire.field(usage, "overflowed")) |flag| {
-            if (flag != .bool) return error.InvalidUsage;
-            totals.overflowed = flag.bool;
-        }
-        if (wire.field(usage, "contextIncomplete")) |flag| {
-            if (flag != .bool) return error.InvalidUsage;
-            totals.contextIncomplete = flag.bool;
-        }
-        if (try wire.str(usage, "imageProjection")) |mode| totals.imageProjection = std.meta.stringToEnum(msg.ImageProjection, mode);
-        // Older logs sometimes promoted one-sided reports to an apparent total.
-        if (totals.totalTokens == 0 and (try wire.number(usage, "input") == null or try wire.number(usage, "output") == null)) totals.contextIncomplete = true;
-        if (totals.contextIncomplete == null and totals.ambiguousTotal()) totals.contextIncomplete = true;
-        m.usage = totals;
+        m.usage = try msg.Usage.parse(usage);
     };
     return m;
 }

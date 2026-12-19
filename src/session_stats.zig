@@ -1,0 +1,220 @@
+//! Session totals use raw records once, not the context projection or cumulative events.
+//! Pi coding-agent/src/core/{agent-session.ts:4451-4550,usage-totals.ts} (MIT, Earendil Inc.).
+const std = @import("std");
+const msg = @import("protocol/message.zig");
+const wire = @import("protocol/wire.zig");
+const limits = @import("limits.zig");
+const os = @import("platform.zig");
+const Session = @import("session.zig").Session;
+const Journal = @import("store/journal.zig").Journal;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Value = std.json.Value;
+const Usage = msg.Usage;
+
+const Tokens = struct {
+    input: u64,
+    output: u64,
+    cacheRead: u64,
+    cacheWrite: u64,
+    total: u64,
+    reasoning: ?u64,
+    imageOutput: ?u64,
+    cacheWrite1h: ?u64,
+    overflowed: ?bool,
+
+    fn from(u: Usage) Tokens {
+        return .{ .input = u.input, .output = u.output, .cacheRead = u.cacheRead, .cacheWrite = u.cacheWrite, .total = u.totalTokens, .reasoning = u.reasoning, .imageOutput = u.imageOutput, .cacheWrite1h = u.cacheWrite1h, .overflowed = u.overflowed };
+    }
+};
+
+fn price(u: Usage) Value {
+    return if (u.cost) |cost| .{ .float = cost.total } else .null;
+}
+fn billed(u: Usage) bool {
+    return if (u.cost) |cost| cost.totalFromProvider == true else false;
+}
+const Totals = struct { tokens: Tokens, cost: Value, totalFromProvider: bool };
+fn totals(value: ?Usage) Totals {
+    const u = value orelse Usage{ .cost = .{ .total = 0 } };
+    return .{ .tokens = Tokens.from(u), .cost = price(u), .totalFromProvider = billed(u) };
+}
+
+const Bucket = struct {
+    key: Bytes,
+    provider: ?Bytes,
+    model: ?Bytes,
+    cost: Value,
+    totalFromProvider: bool,
+    tokens: u64,
+    overflowed: ?bool,
+
+    fn before(_: void, l: Bucket, r: Bucket) bool {
+        if (l.cost == .null) return false;
+        return r.cost == .null or l.cost.float > r.cost.float;
+    }
+};
+const Context = struct { contextWindow: u32, tokens: Value = .null, percent: Value = .null };
+
+pub const Stats = struct {
+    sessionFile: ?Bytes = null,
+    sessionId: Bytes,
+    userMessages: usize = 0,
+    assistantMessages: usize = 0,
+    toolCalls: usize = 0,
+    toolResults: usize = 0,
+    totalMessages: usize = 0,
+    tokens: Tokens = undefined,
+    cost: Value = .null,
+    totalFromProvider: bool = false,
+    costBreakdown: []const Bucket = &.{},
+    cacheWarm: ?Totals = null,
+    nonWarm: ?Totals = null,
+    contextUsage: ?Context = null,
+};
+
+const Group = struct { provider: ?Bytes, model: ?Bytes, tools: bool, usage: ?Usage = null };
+const Builder = struct {
+    a: Allocator,
+    stats: Stats,
+    all: ?Usage = null,
+    warm: ?Usage = null,
+    other: ?Usage = null,
+    groups: std.StringHashMapUnmanaged(usize) = .empty,
+    ordered: std.ArrayList(Group) = .empty,
+    key_bytes: usize = 0,
+
+    fn group(self: *Builder, provider: ?Bytes, model: ?Bytes, tools: bool) !*Group {
+        const p = provider orelse "";
+        const m = model orelse "";
+        if ((provider != null and !msg.validModel(p)) or (model != null and !msg.validModel(m))) return error.InvalidUsageModel;
+        // Names can contain '/', including a model literally named Tools/summaries.
+        var buf: [8193]u8 = undefined;
+        const key = if (tools) "" else try std.fmt.bufPrint(&buf, "{s}\x00{s}", .{ p, m });
+        if (self.groups.get(key)) |index| return &self.ordered.items[index];
+        try limits.check(self.ordered.items.len, 1, 1024);
+        try limits.check(self.key_bytes, key.len, 1024 * 1024);
+        self.key_bytes += key.len;
+        const owned = try self.a.dupe(u8, key);
+        try self.groups.putNoClobber(self.a, owned, self.ordered.items.len);
+        const item = try self.ordered.addOne(self.a);
+        item.* = .{ .provider = if (provider != null) owned[0..p.len] else null, .model = if (model != null) owned[p.len + 1 ..] else null, .tools = tools };
+        return item;
+    }
+    const Kind = enum { model, tools, cache_warm };
+    fn add(self: *Builder, kind: Kind, provider: ?Bytes, model: ?Bytes, usage: Usage) !void {
+        var u = usage;
+        // The optional splits are subsets. A total-only report still carries a count.
+        const split = u.input +| u.output +| u.cacheRead +| u.cacheWrite;
+        if (split != 0) u.totalTokens = split;
+        self.all = Usage.combine(self.all, u);
+        const subtotal = if (kind == .cache_warm) &self.warm else &self.other;
+        subtotal.* = Usage.combine(subtotal.*, u);
+        const item = try self.group(provider, model, kind == .tools);
+        item.usage = Usage.combine(item.usage, u);
+    }
+    fn count(self: *Builder, role: msg.Role) void {
+        self.stats.totalMessages += 1;
+        switch (role) {
+            .user => self.stats.userMessages += 1,
+            .assistant => self.stats.assistantMessages += 1,
+            .toolResult => self.stats.toolResults += 1,
+            else => {},
+        }
+    }
+    fn memory(self: *Builder, items: []const msg.Entry) !void {
+        for (items) |item| {
+            const m = item.message;
+            switch (item.memory) {
+                .omit => continue,
+                .keep => if (m.usage) |u| try self.add(.tools, null, null, u),
+                .none => {
+                    self.count(m.role);
+                    if (m.role == .assistant) {
+                        for (m.content) |part| {
+                            if (part == .call) self.stats.toolCalls += 1;
+                        }
+                        try self.add(.model, m.provider, m.responseModel orelse m.model, m.usage orelse .{});
+                    } else if (m.role == .toolResult and m.usage != null) try self.add(.tools, null, null, m.usage.?);
+                },
+            }
+        }
+    }
+    fn disk(self: *Builder, j: *const Journal) !void {
+        try j.check();
+        if (j.index.damaged != 0) return error.IncompleteSessionStats;
+        if (j.file != null) self.stats.sessionFile = try j.filePath(self.a);
+        var remaining: usize = limits.max.history;
+        for (j.index.nodes.items) |node| {
+            if (os.signalStatus() != 0) return error.Aborted;
+            switch (node.kind) {
+                .message => {
+                    const role = node.role orelse return error.IncompleteSessionStats;
+                    self.count(role);
+                    if (role != .assistant and role != .toolResult) continue;
+                },
+                .usage, .compaction, .branch_summary => {},
+                else => continue,
+            }
+            try limits.check(0, node.len, remaining);
+            remaining -= node.len;
+            var pool = std.heap.ArenaAllocator.init(j.gpa);
+            defer pool.deinit();
+            const row = try node.read(pool.allocator(), j.source());
+            const body = if (node.kind == .message) wire.field(row, "message") orelse return error.IncompleteSessionStats else row;
+            const usage = if (wire.field(body, "usage")) |raw| try Usage.parse(raw) else null;
+            if (node.kind == .usage) {
+                const warm = std.mem.eql(u8, try wire.str(row, "kind") orelse "", "cache_warm");
+                try self.add(if (warm) .cache_warm else .model, try wire.str(row, "provider"), try wire.str(row, "model"), usage orelse return error.InvalidUsage);
+            } else if (node.role == .assistant) {
+                const parts = wire.field(body, "content") orelse return error.IncompleteSessionStats;
+                if (parts == .array) for (parts.array.items) |part| {
+                    if (std.mem.eql(u8, try wire.str(part, "type") orelse "", "toolCall")) self.stats.toolCalls += 1;
+                };
+                const model = try wire.str(body, "responseModel") orelse try wire.str(body, "model");
+                try self.add(.model, try wire.str(body, "provider"), model, usage orelse .{});
+            } else if (usage) |u| try self.add(.tools, null, null, u);
+        }
+        try j.check();
+    }
+    fn finish(self: *Builder) !Stats {
+        const sum = totals(self.all);
+        self.stats.tokens = sum.tokens;
+        self.stats.cost = sum.cost;
+        self.stats.totalFromProvider = sum.totalFromProvider;
+        if (self.warm != null) {
+            self.stats.cacheWarm = totals(self.warm);
+            self.stats.nonWarm = totals(self.other);
+        }
+        const buckets = try self.a.alloc(Bucket, self.ordered.items.len);
+        var n: usize = 0;
+        for (self.ordered.items) |item| {
+            const u = item.usage.?;
+            if (u.totalTokens == 0 and (u.cost == null or u.cost.?.total == 0)) continue;
+            const key = if (item.tools) "Tools/summaries" else try self.a.print("{s}/{s}", .{ item.provider orelse "?", item.model orelse "?" });
+            buckets[n] = .{ .key = key, .model = item.model, .provider = item.provider, .tokens = u.totalTokens, .cost = price(u), .totalFromProvider = billed(u), .overflowed = u.overflowed };
+            n += 1;
+        }
+        std.mem.sort(Bucket, buckets[0..n], {}, Bucket.before);
+        self.stats.costBreakdown = buckets[0..n];
+        return self.stats;
+    }
+};
+
+/// Idle owner only. Derive a fresh snapshot rather than charging again at resume or navigation.
+pub fn collect(a: Allocator, s: *Session, id: Bytes) !Stats {
+    if (s.busy()) return error.Busy;
+    var b = Builder{ .a = a, .stats = .{ .sessionId = id } };
+    if (s.journal) |j| try b.disk(j) else try b.memory(s.history.entries.items);
+    if (s.model.id.len != 0 and s.compaction.contextWindow != 0) {
+        const visible = try s.history.visible(a);
+        const estimate = try @import("recovery.zig").contextEstimate(s, a, visible);
+        var context = Context{ .contextWindow = s.compaction.contextWindow };
+        if (visible.len == 0 or visible[0].message.role != .compactionSummary or estimate.anchored) {
+            context.tokens = .{ .integer = @intCast(estimate.tokens) };
+            context.percent = .{ .float = @as(f64, @floatFromInt(estimate.tokens)) / @as(f64, @floatFromInt(context.contextWindow)) * 100 };
+        }
+        b.stats.contextUsage = context;
+    }
+    return b.finish();
+}

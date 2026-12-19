@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /bug  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -253,6 +253,20 @@ const Ui = struct {
             return self.term.write("[Resources reloaded]\r\n");
         }
         if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
+        if (std.mem.eql(u8, command, "/session")) {
+            try self.newline();
+            self.editor.reset();
+            var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
+            defer pool.deinit();
+            const a = pool.allocator();
+            const stats = @import("../session_stats.zig").collect(a, self.out.session, self.out.sessionId()) catch |err| {
+                if (err == error.OutOfMemory or err == error.Aborted) return err;
+                return self.term.write(try a.print("[Session stats: {s}]\r\n", .{@errorName(err)}));
+            };
+            const tok = stats.tokens;
+            const cost = if (stats.cost == .null) "unknown" else try a.print("{d} ({s})", .{ stats.cost.float, if (stats.totalFromProvider) @as(Bytes, "reported") else "not fully reported" });
+            return self.term.write(try a.print("[Session: {d} messages, {d} tool calls · {d} tokens{s} (in {d}, out {d}, read {d}, write {d}) · cost {s}]\r\n", .{ stats.totalMessages, stats.toolCalls, tok.total, if (tok.overflowed == true) @as(Bytes, " (capped)") else "", tok.input, tok.output, tok.cacheRead, tok.cacheWrite, cost }));
+        }
         if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
             try self.newline();
             self.warned = false;

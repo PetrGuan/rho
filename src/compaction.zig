@@ -156,6 +156,8 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
         return err;
     };
     if (!decoder.started) direct = answer.usage;
+    // A successful but unmetered segment must not inherit the other segment's price.
+    if (!decoder.has_usage and direct == null) direct = .{ .contextIncomplete = true };
     try s.cancel.check();
     switch (answer.stopReason orelse return error.InvalidSummary) {
         .length => return error.IncompleteSummary,

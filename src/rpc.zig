@@ -39,7 +39,7 @@ pub const Options = struct {
     defaults: Defaults,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, get_session_stats, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -436,7 +436,7 @@ const Controller = struct {
         // Full tree reads and branch changes must not delay a question, drop
         // accepted input or take effect from a command overtaken by cancellation.
         switch (kind) {
-            .compact, .get_tree, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            .compact, .get_tree, .get_session_stats, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
             else => {},
         }
         switch (kind) {
@@ -488,6 +488,11 @@ const Controller = struct {
                     }
                 }
                 try r.success(state);
+            },
+            .get_session_stats => {
+                const data = try @import("session_stats.zig").collect(a, self.s, self.out.sessionId());
+                try r.checkData(data);
+                try r.success(data);
             },
             .get_tree => try r.success(try @import("rpc_tree.zig").build(a, self.out)),
             .set_session_name => {

@@ -87,9 +87,16 @@ const Visible = struct {
     }
 };
 
-/// Only a same-model assistant recorded after the last invalidation is an anchor.
+pub const Estimate = struct { tokens: u64, anchored: bool };
+
 pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize) !u64 {
+    return (try contextEstimate(a, items, model, system, last_change)).tokens;
+}
+
+/// Only a same-model assistant recorded after the last invalidation is an anchor.
+pub fn contextEstimate(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize) !Estimate {
     var total = system.tokens;
+    var anchored = false;
     var visible: Visible = .{};
     var images = false;
     for (items) |*item| {
@@ -98,9 +105,10 @@ pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system: Syst
         const measured = usage(item.message, model, images, system.key);
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
             total = measured;
+            anchored = true;
         } else total +|= try estimate(a, model, item.message, system.key != null);
     }
-    return @min(total, std.math.maxInt(i64));
+    return .{ .tokens = @min(total, std.math.maxInt(i64)), .anchored = anchored };
 }
 
 pub fn systemTokens(a: Allocator, system: Bytes, tools: []const msg.Declaration) !u64 {

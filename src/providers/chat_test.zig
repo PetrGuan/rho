@@ -44,6 +44,19 @@ test "fragmented tools keep independent identities, reasoning, usage tail and ra
     try t.expectEqual(2, wire.field(assistant, "tool_calls").?.array.items.len);
 }
 
+test "an OpenRouter-like model name never authorizes billing fields on the fixed OpenAI route" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var d = chat.Decoder.init(pool.allocator(), t.allocator, .{}, .{ .provider = "openai", .id = "openrouter/m" });
+    defer d.deinit();
+    try d.feed(
+        \\data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":3,"reasoning_tokens":1,"cost":4,"is_byok":false}}
+    );
+    const u = (try d.finish()).usage.?;
+    try t.expectEqual(1, u.reasoning.?);
+    try t.expect(u.cost == null);
+}
+
 test "empty and unset tools omitted, system updates folded only on the model side" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();

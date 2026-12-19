@@ -55,6 +55,10 @@ pub const Action = enum { threshold, overflow, recover };
 pub const Outcome = enum { nothing, committed, failed };
 
 pub fn estimate(s: *Session, a: Allocator, items: []const msg.Entry) !u64 {
+    return (try contextEstimate(s, a, items)).tokens;
+}
+
+pub fn contextEstimate(s: *Session, a: Allocator, items: []const msg.Entry) !planning.Estimate {
     var change = s.leaf();
     while (change) |i| {
         if (s.journal) |j| {
@@ -68,7 +72,7 @@ pub fn estimate(s: *Session, a: Allocator, items: []const msg.Entry) !u64 {
             change = if (i == 0) null else i - 1;
         }
     }
-    return planning.tokens(a, items, s.model, try summary.systemContext(s, a), change);
+    return planning.contextEstimate(a, items, s.model, try summary.systemContext(s, a), change);
 }
 
 pub fn threshold(s: *Session, a: Allocator) !bool {

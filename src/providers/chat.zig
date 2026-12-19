@@ -168,8 +168,11 @@ pub const Decoder = struct {
             const details = wire.field(u, "prompt_tokens_details") orelse Value.null;
             const reads = (try wire.number(details, "cached_tokens")) orelse (try wire.number(u, "prompt_cache_hit_tokens")) orelse (try wire.number(u, "cached_tokens"));
             const writes = (try wire.number(details, "cache_write_tokens")) orelse (try wire.number(u, "cache_write_tokens"));
-            const reasoning = try wire.number(wire.field(u, "completion_tokens_details") orelse Value.null, "reasoning_tokens");
-            if (input != null or output != null or total != null or reads != null or writes != null or reasoning != null) {
+            const completion = wire.field(u, "completion_tokens_details") orelse Value.null;
+            const reasoning = (try wire.number(completion, "reasoning_tokens")) orelse (try wire.number(u, "reasoning_tokens"));
+            const image = try wire.number(completion, "image_tokens");
+            const previous = self.usage;
+            if (input != null or output != null or total != null or reads != null or writes != null or reasoning != null or image != null) {
                 // Supplemental fields are cumulative, not a second charge. A reasoning-only
                 // frame supplies no new total and must not erase one already reported.
                 const prompt = input orelse self.usage.input +| self.usage.cacheRead +| self.usage.cacheWrite;
@@ -188,7 +191,18 @@ pub const Decoder = struct {
                 }
                 self.usage.contextIncomplete = if (!self.reported_total and !(self.input_known and self.output_known)) true else if (self.usage.ambiguousTotal()) false else null;
                 self.usage.reasoning = reasoning orelse self.usage.reasoning orelse 0;
+                self.usage.imageOutput = image orelse self.usage.imageOutput;
                 self.has_usage = true;
+            }
+            // A local relay may speak OpenRouter accounting. A new cumulative meter
+            // without a matching charge cannot reuse the previous partial bill.
+            if (std.mem.eql(u8, self.model.provider, "local")) {
+                if (wire.field(u, "cost") != null or wire.field(u, "is_byok") != null or wire.field(u, "cost_details") != null) {
+                    self.usage.cost = msg.Cost.reported(u);
+                    if (self.usage.cost != null) self.has_usage = true;
+                } else if (self.usage.totalTokens != previous.totalTokens or self.usage.output != previous.output or self.usage.input != previous.input or self.usage.cacheRead != previous.cacheRead or self.usage.cacheWrite != previous.cacheWrite) {
+                    self.usage.cost = null;
+                }
             }
         };
         const choices = wire.field(packet, "choices") orelse return error.MissingChoices;
