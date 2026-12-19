@@ -76,6 +76,7 @@ pub const Stats = struct {
 const Group = struct { provider: ?Bytes, model: ?Bytes, tools: bool, usage: ?Usage = null };
 const Builder = struct {
     a: Allocator,
+    cancel: *const os.Cancel,
     stats: Stats,
     all: ?Usage = null,
     warm: ?Usage = null,
@@ -105,8 +106,7 @@ const Builder = struct {
     fn add(self: *Builder, kind: Kind, provider: ?Bytes, model: ?Bytes, usage: Usage) !void {
         var u = usage;
         // The optional splits are subsets. A total-only report still carries a count.
-        const split = u.input +| u.output +| u.cacheRead +| u.cacheWrite;
-        if (split != 0) u.totalTokens = split;
+        u.totalTokens = u.meteredTokens();
         self.all = Usage.combine(self.all, u);
         const subtotal = if (kind == .cache_warm) &self.warm else &self.other;
         subtotal.* = Usage.combine(subtotal.*, u);
@@ -124,10 +124,11 @@ const Builder = struct {
     }
     fn memory(self: *Builder, items: []const msg.Entry) !void {
         for (items) |item| {
+            try self.cancel.check();
             const m = item.message;
             switch (item.memory) {
                 .omit => continue,
-                .keep => if (m.usage) |u| try self.add(.tools, null, null, u),
+                .keep => try self.add(.tools, null, null, m.usage orelse .{}),
                 .none => {
                     self.count(m.role);
                     if (m.role == .assistant) {
@@ -146,7 +147,7 @@ const Builder = struct {
         if (j.file != null) self.stats.sessionFile = try j.filePath(self.a);
         var remaining: usize = limits.max.history;
         for (j.index.nodes.items) |node| {
-            if (os.signalStatus() != 0) return error.Aborted;
+            try self.cancel.check();
             switch (node.kind) {
                 .message => {
                     const role = node.role orelse return error.IncompleteSessionStats;
@@ -173,7 +174,10 @@ const Builder = struct {
                 };
                 const model = try wire.str(body, "responseModel") orelse try wire.str(body, "model");
                 try self.add(.model, try wire.str(body, "provider"), model, usage orelse .{});
-            } else if (usage) |u| try self.add(.tools, null, null, u);
+            } else if (node.kind != .message or usage != null) {
+                // An old summary without usage is unpriced, not a free model call.
+                try self.add(.tools, null, null, usage orelse .{});
+            }
         }
         try j.check();
     }
@@ -201,10 +205,23 @@ const Builder = struct {
     }
 };
 
-/// Idle owner only. Derive a fresh snapshot rather than charging again at resume or navigation.
-pub fn collect(a: Allocator, s: *Session, id: Bytes) !Stats {
-    if (s.busy()) return error.Busy;
-    var b = Builder{ .a = a, .stats = .{ .sessionId = id } };
+pub const Snapshot = struct {
+    pool: std.heap.ArenaAllocator,
+    data: Stats,
+
+    pub fn init(s: *Session) !Snapshot {
+        var pool = std.heap.ArenaAllocator.init(s.gpa);
+        errdefer pool.deinit();
+        if (@hasDecl(@import("root"), "statsStarted")) @import("root").statsStarted();
+        const data = try collect(pool.allocator(), s);
+        return .{ .pool = pool, .data = data };
+    }
+};
+
+/// The session reservation prevents mutation until the owner joins the reader.
+pub fn collect(a: Allocator, s: *Session) !Stats {
+    try s.cancel.check();
+    var b = Builder{ .a = a, .cancel = &s.cancel, .stats = .{ .sessionId = if (s.journal) |j| j.id else &s.memory_id } };
     if (s.journal) |j| try b.disk(j) else try b.memory(s.history.entries.items);
     if (s.model.id.len != 0 and s.compaction.contextWindow != 0) {
         const visible = try s.history.visible(a);

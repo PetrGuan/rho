@@ -195,7 +195,7 @@ test "nested tokens are charged once, notes follow all results and explicit end 
     try t.expectEqual(0, s.pendingCount());
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
-    const stats = try @import("session_stats.zig").collect(pool.allocator(), &s, "meter");
+    const stats = try @import("session_stats.zig").collect(pool.allocator(), &s);
     try t.expectEqual(1, stats.costBreakdown.len);
     try t.expectEqual(7, stats.costBreakdown[0].cost.float);
     try t.expectEqual(7, stats.costBreakdown[0].tokens);

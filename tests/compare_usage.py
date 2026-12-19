@@ -57,7 +57,9 @@ def samples(n):
             answer('side','r','side',usage=use(),responseModel='physical'),message('new','old','user','next'),
             dict(compact('cp','new','new','summary'),usage=use()),dict(type='branch_summary',id='b',parentId='cp',fromId='side',summary='away',usage=use()),
             dict(type='usage',id='warm',parentId='b',kind='cache_warm',provider='local',model='physical',usage=use()),
-            dict(type='usage',id='empty',parentId='warm',kind='other',provider='local',model='zero',usage=meter(0,0))]
+            dict(type='usage',id='empty',parentId='warm',kind='other',provider='local',model='zero',usage=meter(0,0)),
+            dict(type='custom_message',id='extra',parentId='empty',content='note',customType='fixture',display=True),
+            message('custom','extra','custom','note')]
 
 
 def main(pi,app):

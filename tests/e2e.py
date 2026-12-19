@@ -151,6 +151,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
         self.assertFalse(list(self.wd.iterdir()))
         self.assertNotIn(b'RHO_TEST_SCRIPT', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_STATS_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_RESOURCES_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_SCAN_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_PROJECT_FD', APP.read_bytes())

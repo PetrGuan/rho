@@ -213,10 +213,11 @@ pub const Session = struct {
     }
 
     pub const Tree = struct { id: Bytes, label: ?Bytes = null, summary: ?Bytes = null, replace: bool = false, reply_budget: ?u64 = null };
-    pub const Action = union(enum) { tree: Tree, compact: Bytes };
+    pub const Action = union(enum) { tree: Tree, compact: Bytes, stats };
     pub const ChangeResult = struct {
         draft: ?[]u8 = null,
         data: ?[]u8 = null,
+        stats: ?@import("session_stats.zig").Snapshot = null,
         pub fn treeData(self: ChangeResult) struct { cancelled: bool = false, editorText: ?Bytes, summaryEntry: ?wire.Raw } {
             return .{ .editorText = self.draft, .summaryEntry = if (self.data) |raw| .{ .bytes = raw } else null };
         }
@@ -226,6 +227,7 @@ pub const Session = struct {
         pub fn deinit(self: ChangeResult, gpa: Allocator) void {
             if (self.draft) |text| gpa.free(text);
             if (self.data) |data| gpa.free(data);
+            if (self.stats) |stats| stats.pool.deinit();
         }
     };
     /// Reserve before starting the worker. Join before applying or disposing the projection.
@@ -257,11 +259,12 @@ pub const Session = struct {
                     break :blk .{ .tree = .{ .id = try a.dupe(u8, t.id), .label = if (t.label) |value| try a.dupe(u8, value) else null, .summary = if (t.summary) |focus| try a.dupe(u8, focus) else null, .replace = t.replace, .reply_budget = t.reply_budget } };
                 },
                 .compact => |focus| .{ .compact = try a.dupe(u8, focus) },
+                .stats => .stats,
             };
             s.cancel = .{};
             s.changing = true;
             s.active = true;
-            s.request_uncertain = false;
+            if (action != .stats) s.request_uncertain = false;
             return .{ .s = s, .action = owned, .previous = s.leaf(), .generation = s.generation, .pool = pool };
         }
         pub fn deinit(self: *Change) void {
@@ -283,6 +286,10 @@ pub const Session = struct {
             const s = self.s;
             const a = self.pool.allocator();
             const cp = switch (self.action) {
+                .stats => {
+                    self.reply.stats = try @import("session_stats.zig").Snapshot.init(s);
+                    return;
+                },
                 .tree => |t| blk: {
                     try s.journal.?.preview(a, t.id, &self.move, s.model, s.explicit_model, &s.cancel);
                     if (self.move.text) |text| self.reply.draft = try s.gpa.dupe(u8, text);
@@ -335,7 +342,10 @@ pub const Session = struct {
         }
         pub fn apply(self: *Change) !ChangeResult {
             const s = self.s;
-            if (self.publication == null) {
+            if (self.action == .stats) {
+                try self.checkCurrent();
+                if (s.journal) |j| try j.check();
+            } else if (self.publication == null) {
                 s.gate.lock();
                 defer s.gate.unlock();
                 s.commits.lock();
@@ -683,7 +693,11 @@ pub const Session = struct {
                 else => {},
             };
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
-            if (self.request_uncertain) failed.requestOutcomeUnknown = true;
+            if (self.request_uncertain) {
+                failed.requestOutcomeUnknown = true;
+                // An interrupted cumulative stream may have more charges after the last frame.
+                if (failed.usage) |*u| u.cost = null;
+            }
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
                 error.IncompleteStream => "Stream ended without finish_reason",
                 else => @errorName(err),

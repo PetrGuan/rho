@@ -72,7 +72,7 @@ pub fn contextEstimate(s: *Session, a: Allocator, items: []const msg.Entry) !pla
             change = if (i == 0) null else i - 1;
         }
     }
-    return planning.contextEstimate(a, items, s.model, try summary.systemContext(s, a), change);
+    return planning.contextEstimate(a, items, s.model, try summary.systemContext(s, a), change, if (s.changing) &s.cancel else null);
 }
 
 pub fn threshold(s: *Session, a: Allocator) !bool {

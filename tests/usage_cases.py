@@ -1,9 +1,14 @@
 """Session accounting is a read-only view of raw entries, not a second run."""
-from compaction_cases import answer
+import json
+import socket
+import subprocess as sp
+from compaction_cases import answer,split
+from rpc_cases import Client
 from context_cases import compact,edit,message
 from contract import Server,pack,stream
 from fork_cases import ask
 from session_cases import file_rows
+from transport_cases import endpoint
 
 
 def meter(n,cost,reported=True,**fields):
@@ -99,6 +104,43 @@ class UsageCases:
             self.assertEqual(len([r for r in c.trace if r['type']=='request']),5)
             if mode[0]=='--no-session':self.assertFalse(self.logs())
 
+    def test_usage_split_total_only_is_not_overwritten_by_the_other_segment(self):
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        billed=relay(byok());total_only=relay(dict(total_tokens=100,cost=2,is_byok=False))
+        for mode in (['--no-session'],['--session-id','saved']):
+            with self.rpc(*mode,'--model','m',script=dict(responses=[billed,billed,total_only,billed])) as c:
+                ask(c,'first');ask(c,'second');cp=c.call('compact')
+                self.assertEqual(cp['usage']['totalTokens'],114);self.assertEqual(cp['usage']['cost']['total'],8)
+                s=c.call('get_session_stats');self.assertEqual(s['tokens']['total'],142)
+                self.assertEqual(next(g for g in s['costBreakdown'] if g['key']=='Tools/summaries')['tokens'],114)
+        with self.rpc('--session','saved','--model','m') as c:self.assertEqual(c.call('get_session_stats'),s)
+
+    def test_usage_old_unmetered_summaries_leave_model_groups_priced_but_total_unknown(self):
+        for kind in ('branch_summary','compaction'):
+            with self.subTest(kind=kind):
+                checkpoint=compact('cp','a','u','history') if kind=='compaction' else dict(type=kind,id='bs',parentId='a',fromId='side',summary='old')
+                self.context_log([message('u',None,'user','old'),answer('a','u','priced',usage=meter(8,1)),checkpoint],name=kind)
+                with self.rpc('--session',kind) as c:
+                    s=c.call('get_session_stats');self.assertIsNone(s['cost']);self.assertFalse(s['totalFromProvider'])
+                    self.assertEqual(s['costBreakdown'][0]['cost'],1);self.assertTrue(s['costBreakdown'][0]['totalFromProvider'])
+
+    def test_usage_summary_second_post_timeout_invalidates_first_total_not_tokens(self):
+        log=self.prepare_summary(split());before=log.read_bytes()
+        with Server([relay(byok()),'']) as peer,self.rpc('--session','context','--model','m','--base-url',peer.url,'--header-timeout-ms','200') as c:
+            self.assertEqual(c.call('compact',ok=False),'HttpHeadersTimeout')
+            end,=[r for r in c.seen if r['type']=='compaction_end'];self.assertTrue(end['requestOutcomeUnknown'])
+            self.assertEqual(end['usage']['totalTokens'],14);self.assertNotIn('cost',end['usage'])
+        self.assertEqual(len(peer.requests),2);self.assertEqual(log.read_bytes(),before)
+
+    def test_usage_short_http_body_cannot_certify_an_interim_charge(self):
+        def short(peer,_):
+            raw=relay(byok()).encode();peer.headers_for(size=len(raw)+10);peer.wfile.write(raw)
+        with endpoint(short) as peer,self.rpc('--no-session','--model','m','--base-url',peer.url) as c:
+            c.call('prompt',message='test');c.until('agent_settled')
+            m=c.call('get_messages')['messages'][-1];self.assertTrue(m['requestOutcomeUnknown']);self.assertNotIn('cost',m['usage'])
+            s=c.call('get_session_stats');self.assertIsNone(s['cost']);self.assertFalse(s['totalFromProvider']);self.assertEqual(s['tokens']['total'],14)
+        self.assertEqual(len(peer.requests),1)
+
     def test_usage_unmetered_summary_segment_cannot_inherit_a_billed_total(self):
         self.auto_settings(enabled=False,keepRecentTokens=1)
         priced=relay(byok());unpriced=relay()
@@ -155,6 +197,34 @@ class UsageCases:
             self.assertEqual(c.call('get_session_stats',ok=False),'LimitExceeded')
             self.assertEqual(c.call('get_state')['messageCount'],0);c.call('new_session')
             self.assertEqual(c.call('get_session_stats')['tokens']['total'],0)
+
+    def test_usage_controller_serves_state_and_waits_for_cancelled_reader(self):
+        log=self.context_log([answer('a',None,'done',usage=meter(2,.5))]);before=log.read_bytes()
+        self.script.write_text(pack(dict(responses=[])));parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session','context'],env=dict(self.env,RHO_TEST_STATS_FD=str(child.fileno())),
+                cwd=self.wd,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                key=c.send('get_session_stats');self.assertEqual(parent.recv(1),b'!')
+                state=c.call('get_state');self.assertTrue(state['isReadingStats']);self.assertFalse(state['isCompacting'] or state['isStreaming'])
+                for name in ('new_session','get_session_stats','prompt','rho_reload'):
+                    self.assertEqual(c.call(name,ok=False),'Busy')
+                abort=c.send('abort');self.assertTrue(c.call('get_state')['isReadingStats'])
+                self.assertFalse(any(e.get('id') in (abort,key) for e in c.seen));parent.sendall(b'!')
+                self.assertEqual(c.until('response',key)['error'],'Aborted');self.assertTrue(c.until('response',abort)['success'])
+                self.assertNotIn('isReadingStats',c.call('get_state'));key=c.send('get_session_stats')
+                self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!');self.assertEqual(c.until('response',key)['data']['cost'],.5)
+                self.assertEqual(c.call('new_session'),dict(cancelled=False));c.finish();self.assertFalse(proc.stderr.read())
+                self.assertEqual({r['type'] for r in c.seen},{'response'})
+            finally:
+                if proc.poll() is None:proc.kill()
+        self.assertEqual(log.read_bytes(),before)
+
+    def test_usage_rpc_eof_answers_the_read_only_request(self):
+        log=self.context_log([answer('a',None,'done',usage=meter(2,.5))]);before=log.read_bytes()
+        p=sp.run([self.app,'--mode','rpc','--session','context'],env=self.env,cwd=self.wd,
+                 input=b'{"type":"get_session_stats","id":"last"}',capture_output=True,timeout=6,check=True)
+        self.assertEqual(json.loads(p.stdout)['data']['cost'],.5);self.assertFalse(p.stderr);self.assertEqual(log.read_bytes(),before)
 
     def test_usage_busy_and_changed_file_do_not_return_partial_accounting(self):
         log=self.context_log([answer('a',None,'done',usage=meter(2,.5))])

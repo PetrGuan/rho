@@ -90,16 +90,17 @@ const Visible = struct {
 pub const Estimate = struct { tokens: u64, anchored: bool };
 
 pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize) !u64 {
-    return (try contextEstimate(a, items, model, system, last_change)).tokens;
+    return (try contextEstimate(a, items, model, system, last_change, null)).tokens;
 }
 
 /// Only a same-model assistant recorded after the last invalidation is an anchor.
-pub fn contextEstimate(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize) !Estimate {
+pub fn contextEstimate(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize, cancel: ?*const os.Cancel) !Estimate {
     var total = system.tokens;
     var anchored = false;
     var visible: Visible = .{};
     var images = false;
     for (items) |*item| {
+        if (cancel) |token| try token.check();
         if (!visible.accept(item)) continue;
         images = images or item.message.hasImages();
         const measured = usage(item.message, model, images, system.key);

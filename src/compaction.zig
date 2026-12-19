@@ -152,6 +152,10 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
     defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
     const answer = s.sendRequest(a, &decoder, payload) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
+        if (s.request_uncertain) {
+            decoder.usage.cost = null;
+            if (!decoder.has_usage) direct = .{ .contextIncomplete = true };
+        }
         if (err != error.OutOfMemory and s.cancel.stopped()) return error.Aborted;
         return err;
     };
@@ -317,6 +321,25 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     _ = try move.history.append(s.gpa, .{ .role = .branchSummary, .summary = text.bytes.items, .timestamp = time, .fromId = from });
     move.history.entries.items[move.history.entries.items.len - 1].source = index.nodes.items.len;
     return .{ .id = id, .line = line.items, .result = raw, .branch = .{ .parent = move.leaf, .label_id = label_id } };
+}
+
+test "a second summary request rejected before submission cannot erase the first bill" {
+    const t = std.testing;
+    const Peer = struct {
+        fn send(_: *anyopaque, _: @import("session.zig").Request, _: *chat.Decoder) !?msg.Message {
+            return error.RateLimited;
+        }
+    };
+    var peer: u8 = 0;
+    var s = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "test" }, .provider = .{ .ctx = &peer, .send = Peer.send } };
+    defer s.deinit();
+    var usage: ?msg.Usage = .{ .totalTokens = 14, .cost = .{ .total = 6, .totalFromProvider = true } };
+    var out = Text{ .a = t.allocator };
+    defer out.bytes.deinit(t.allocator);
+    try t.expectError(error.RateLimited, generate(&s, "{}", &out, &usage));
+    try t.expect(!s.request_uncertain);
+    try t.expectEqual(6, usage.?.cost.?.total);
+    try t.expect(usage.?.cost.?.totalFromProvider == true);
 }
 
 test "late abort still observes final filtered usage only on clean transport EOF" {

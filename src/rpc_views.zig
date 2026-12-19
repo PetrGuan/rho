@@ -225,6 +225,7 @@ pub const State = struct {
     isStreaming: bool,
     isPreflighting: ?bool = null,
     isNavigating: ?bool = null,
+    isReadingStats: ?bool = null,
     isRetrying: ?bool = null,
     resourceReloadRequired: ?bool = null,
     autoRetryEnabled: ?bool = null,

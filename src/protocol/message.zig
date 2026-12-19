@@ -97,6 +97,11 @@ pub const Usage = struct {
         return (prompt == 0 and self.output == self.totalTokens) or (self.output == 0 and prompt == self.totalTokens);
     }
 
+    // A summary may combine total-only reports with category-only reports.
+    pub fn meteredTokens(self: Usage) u64 {
+        return @max(self.totalTokens, self.input +| self.output +| self.cacheRead +| self.cacheWrite);
+    }
+
     // Tokens on disk must round-trip through JSON's signed integer representation.
     fn sum(x: u64, y: u64, overflow: *?bool) u64 {
         const cap = std.math.maxInt(i64);
@@ -120,6 +125,7 @@ pub const Usage = struct {
             total.cost = x.cost.?.combine(y.cost.?);
         }
         inline for (categories) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
+        if (left != null and right != null) total.totalTokens = sum(x.meteredTokens(), y.meteredTokens(), &total.overflowed);
         inline for (splits) |key| {
             const l = @field(x, key);
             const r = @field(y, key);
@@ -141,6 +147,9 @@ test "usage splits stay optional and an unknown price never becomes a known zero
     try t.expect(both.cost.?.totalFromProvider == false);
     try t.expect(Usage.combine(left, .{ .input = 1 }).?.cost == null);
     try t.expect(Usage.combine(null, left).?.cost.?.totalFromProvider == true);
+    const mixed = Usage.combine(.{ .totalTokens = 100 }, .{ .input = 10, .output = 4 }).?;
+    try t.expectEqual(114, mixed.totalTokens);
+    try t.expectEqual(114, mixed.meteredTokens());
 }
 
 pub const ProviderId = enum { local, openai };
