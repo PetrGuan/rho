@@ -99,10 +99,17 @@ const Copy = struct {
     }
 };
 
-// Even a truncated batch that needs no further execution must not be split
-// from recorded results. Follow metadata through all child paths, not row i+1.
-fn checkCut(a: Allocator, index: *const records.Index, leaf: usize) !void {
+fn metadata(node: records.Node) bool {
+    return node.kind != .custom_message and (node.kind != .message or node.role == .system);
+}
+
+// Metadata on either side of a cut cannot separate a truncated batch from
+// recorded results. Use the actual path, including labels, for the copy itself.
+fn checkCut(a: Allocator, index: *const records.Index, selected: usize) !void {
+    var leaf = selected;
+    while (metadata(index.nodes.items[leaf])) leaf = index.nodes.items[leaf].parent orelse return;
     const nodes = index.nodes.items[leaf..];
+    if (nodes[0].role != .assistant and nodes[0].role != .toolResult) return;
     if (nodes.len == 1) return;
     const connected = try a.alloc(bool, nodes.len);
     connected[0] = true;
@@ -111,7 +118,7 @@ fn checkCut(a: Allocator, index: *const records.Index, leaf: usize) !void {
         const parent = node.parent orelse continue;
         if (parent < leaf or !connected[parent - leaf]) continue;
         if (node.role == .toolResult) return error.IncompleteSessionTurn;
-        connected[i] = node.kind != .custom_message and (node.kind != .message or node.role == .system);
+        connected[i] = metadata(node);
     }
 }
 

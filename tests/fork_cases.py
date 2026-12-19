@@ -91,13 +91,22 @@ class ForkCases:
               message('first','a','toolResult','x',toolCallId='one',toolName='read'),
               label('metadata','first','a','partial'),
               message('second','metadata','toolResult','y',toolCallId='two',toolName='read'),
-              message('other','first','user','pending')]
+              message('other','first','user','pending'),label('clear','first','a'),
+              message('system','clear','system','ignored'),message('after-clear','system','user','next')]
         log=self.context_log(rows)
         with self.rpc('--session','context') as c:
-            for key,position in [('first','at'),('other','before')]:
+            for key,position in [('first','at'),('other','before'),('clear','at'),('after-clear','before')]:
                 self.assertEqual(c.call('fork',entryId=key,position=position,ok=False),'IncompleteSessionTurn')
                 self.assertEqual(c.call('get_state')['sessionId'],'context')
         self.assertEqual(self.logs(),[log])
+
+    def test_rpc_fork_length_without_any_recorded_results_is_valid(self):
+        call=dict(type='toolCall',id='x',name='read',arguments={})
+        self.context_log([message('a',None,'assistant',[call],stopReason='length'),label('l','a','a','saved')])
+        with self.rpc('--session','context') as c:
+            self.assertEqual(c.call('clone'),dict(cancelled=False))
+            only,=c.call('get_messages')['messages']
+            self.assertEqual(only['stopReason'],'length')
 
     def test_rpc_fork_picker_large_scan_is_idle_only(self):
         rows=[message('a',None,'user','other',padding='x'*1048576),message('b',None,'user','visible')]
