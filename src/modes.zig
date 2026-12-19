@@ -7,8 +7,8 @@ const msg = @import("protocol/message.zig");
 const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
 const Bytes = []const u8;
-pub fn instructions(a: std.mem.Allocator, prefix: Bytes, model: Bytes, cwd: Bytes) !Bytes {
-    return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: local).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, cwd });
+pub fn instructions(a: std.mem.Allocator, prefix: Bytes, provider: Bytes, model: Bytes, cwd: Bytes) !Bytes {
+    return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: {s}).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, provider, cwd });
 }
 
 fn writeText(text: Bytes) !void {

@@ -1,0 +1,281 @@
+"""Isolated HTTP and TLS peers. Only the uninstalled probe can send a fake key to loopback."""
+import contextlib
+import http.server
+import json
+import os
+import select
+from pathlib import Path
+import ssl
+import subprocess as sp
+import threading
+import time
+
+from contract import CASES, batch, pack, stream
+from session_cases import file_rows
+
+FAKE='fixture-bearer-123'
+
+
+class Exchange(http.server.BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+
+    def log_message(self,*args):
+        pass
+
+    def do_POST(self):
+        server=self.server
+        try:
+            payload=self.rfile.read(int(self.headers['Content-Length']))
+            assert self.path=='/v1/chat/completions'
+            server.requests.append(json.loads(payload))
+            server.auth.append(self.headers.get_all('Authorization',[]))
+            server.entered.set()
+            server.respond(self,len(server.requests)-1)
+        except (BrokenPipeError,ConnectionResetError,ssl.SSLEOFError):
+            pass  # An intentional early close on cancellation / rejected status.
+        except BaseException as error:
+            server.errors.append(error)
+        finally:
+            self.close_connection=True
+
+    def headers_for(self,code=200,size=None,location=None):
+        self.send_response(code)
+        self.send_header('Content-Type','text/event-stream')
+        if location: self.send_header('Location',location)
+        if size is not None: self.send_header('Content-Length',str(size))
+        self.send_header('Connection','close')
+        self.end_headers()
+
+    def reply(self,body,code=200,location=None):
+        data=body.encode()
+        self.headers_for(code,len(data),location)
+        self.wfile.write(data)
+
+
+@contextlib.contextmanager
+def endpoint(respond,cert=None):
+    server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Exchange)
+    server.daemon_threads=False
+    server.respond=respond
+    server.requests=[]
+    server.auth=[]
+    server.errors=[]
+    server.entered=threading.Event()
+    server.release=threading.Event()
+    if cert:
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(*cert)
+        server.socket=ctx.wrap_socket(server.socket,server_side=True)
+    server.url=('https' if cert else 'http')+f'://127.0.0.1:{server.server_port}/v1'
+    thread=threading.Thread(target=server.serve_forever,args=(.01,),daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.release.set()
+        server.shutdown()
+        thread.join(4)
+        server.server_close()
+        assert not thread.is_alive()
+        if server.errors: raise server.errors[0]
+
+
+class TransportCases:
+    def cert(self,ip='127.0.0.1'):
+        root=Path(self.env['HOME'])
+        ca,key,conf=root/'peer.pem',root/'peer.key',root/'test.cnf'
+        conf.write_text('[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=local\n[dn]\nCN='+ip+
+                        '\n[local]\nsubjectAltName=IP:'+ip+'\nbasicConstraints=critical,CA:TRUE\nkeyUsage=digitalSignature,keyEncipherment,keyCertSign\nextendedKeyUsage=serverAuth\n')
+        sp.run(['/usr/bin/openssl','req','-x509','-newkey','rsa:2048','-nodes','-sha256','-days','1',
+                '-keyout',key,'-out',ca,'-config',conf],env=self.env,cwd=self.wd,stdin=sp.DEVNULL,
+                capture_output=True,check=True,timeout=15)
+        return ca,key
+
+    def transport(self,*args,probe=False,env=None,stdin=b''):
+        if probe and not self.tls_probe: self.skipTest('run zig build test for the isolated TLS probe')
+        exe=self.tls_probe if probe else self.app
+        p=sp.run([exe,*args],cwd=self.wd,input=stdin,env=env or self.env,capture_output=True,timeout=8)
+        self.assertNotIn(FAKE.encode(),p.stdout+p.stderr)
+        for log in self.logs(): self.assertNotIn(FAKE.encode(),log.read_bytes())
+        return p
+
+    def test_transport_explicit_routes_only_and_missing_key_does_not_start_or_save(self):
+        binary=self.app.read_bytes()
+        self.assertNotIn(b'RHO_TEST_TLS_',binary)
+        self.assertIn(b'https://api.openai.com/v1/chat/completions',binary)
+        for args in (['--model','openai/'],['--provider','other','--model','x'],
+                     ['--model','openai/mock','--base-url','http://127.0.0.1:1/v1'],
+                     ['--model','x','--base-url','https://other.invalid/v1'],
+                     ['--request-timeout-ms','0'],['--header-timeout-ms','-1'],['--idle-timeout-ms','3600001']):
+            self.manage(*args,'--mode','rpc',fail=True)
+        with self.rpc('--model','openai/mock') as c:
+            self.assertEqual(c.call('get_state')['model']['provider'],'openai')
+            self.assertEqual(c.call('prompt',message='no key',ok=False),'MissingOpenAIKey')
+            self.assertFalse(c.call('get_state')['isStreaming'])
+            self.assertEqual(c.call('get_messages')['messages'],[])
+        self.assertFalse(self.logs())
+        self.assertFalse(any(e['type']=='agent_start' for e in c.seen))
+        with endpoint(lambda peer,i:peer.reply(stream([dict(content='local')]))) as srv:
+            env=dict(self.env,OPENAI_API_KEY=FAKE,OPENAI_BASE_URL='http://127.0.0.1:9/v1',https_proxy='http://127.0.0.1:9')
+            p=self.transport('--base-url',srv.url,'--model','local/org/model','-p','local',env=env)
+            self.assertEqual((p.returncode,p.stdout,p.stderr),(0,b'local\n',b''))
+            self.assertEqual(srv.auth,[[]])
+            self.assertEqual(srv.requests[0]['model'],'org/model')
+
+    def test_transport_project_and_history_cannot_select_a_remote_origin(self):
+        self.manage('--set-settings',pack(dict(defaultModel='m',defaultProvider='local')))
+        self.manage('--approve','--set-project-settings',pack(dict(defaultProvider='openai')),fail=True)
+        local=self.wd/'.rho'
+        local.mkdir(exist_ok=True)
+        (local/'settings.json').write_text(pack(dict(defaultModel='openai/project',defaultProvider='openai',defaultThinkingLevel='high')))
+        with self.rpc('--approve') as c:
+            m=c.call('get_state')['model']
+            self.assertEqual((m['id'],m['provider']),('openai/project','local'))
+        self.saved('--session-id','private','--model','m')
+        self.manage('--set-settings',pack(dict(defaultProvider='openai',defaultModel='selected',defaultThinkingLevel='low')))
+        with self.rpc('--approve') as c:
+            state=c.call('get_state')
+            self.assertEqual((state['model']['id'],state['model']['provider'],state['thinkingLevel']),('selected','openai','low'))
+            self.assertEqual(c.call('switch_session',sessionPath='private',ok=False),'ExplicitModelRequired')
+            self.assertEqual(c.call('get_state'),state)
+        self.assertIn('explicitly choose',self.manage('--session','private','--mode','rpc',fail=True))
+        with self.rpc('--model','m','--session','private') as c:
+            self.assertEqual(c.call('get_state')['model']['provider'],'local')
+
+    def test_transport_tls_authenticated_stream_tool_roundtrip_and_cert_rejection(self):
+        cert=self.cert()
+        (self.wd/'example.txt').write_text('sample-123\n')
+        with endpoint(lambda peer,i:peer.reply(CASES['read'][i]),cert) as srv:
+            env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]),
+                     OPENAI_BASE_URL='http://127.0.0.1:9/v1',HTTPS_PROXY='http://127.0.0.1:9')
+            p=self.transport('--base-url',srv.url,'--model','local/test','--no-session','-p','untrusted',env=env)
+            self.assertEqual(p.returncode,1,p.stderr)
+            self.assertIn(b'CertificateVerificationFailed',p.stderr)
+            self.assertEqual(srv.requests,[])
+            p=self.transport('--model','openai/mock','--session-id','tls','-p','inspect',probe=True,env=env)
+            self.assertEqual((p.returncode,p.stdout,p.stderr),(0,'done:月\n'.encode(),b''))
+            self.assertEqual(srv.auth,[['Bearer '+FAKE]]*2)
+            self.assertEqual([r['model'] for r in srv.requests],['mock','mock'])
+            self.assertNotIn(FAKE,pack(srv.requests))
+            self.assertIn('provider: openai',srv.requests[0]['messages'][0]['content'])
+            self.assertEqual(srv.requests[1]['messages'][-1],dict(role='tool',content='sample-123\n',tool_call_id='read-id'))
+            log,=self.logs()
+            self.assertEqual(file_rows(log)[1]['provider'],'openai')
+            self.assertIn('explicitly choose',self.manage('--session','tls','--mode','rpc',fail=True))
+            self.manage('--set-settings',pack(dict(defaultProvider='openai',defaultModel='mock')))
+            with self.rpc('--session','tls') as c:
+                self.assertEqual(c.call('get_state')['model']['id'],'mock')
+        wrong=self.cert('127.0.0.2')
+        with endpoint(lambda peer,i:peer.reply('unexpected'),wrong) as srv:
+            env.update(RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_CA=str(wrong[0]))
+            p=self.transport('--model','openai/mock','--no-session','-p','name check',probe=True,env=env)
+            self.assertEqual(p.returncode,1)
+            self.assertIn(b'CertificateVerificationFailed',p.stderr)
+            self.assertEqual(srv.requests,[])
+
+    def test_transport_tls_refuses_redirect_and_error_body_without_forwarding_or_retry(self):
+        cert=self.cert()
+        with endpoint(lambda peer,i:peer.reply('unexpected')) as sink:
+            for status,reason in [(307,'RedirectRejected'),(401,'AuthorizationRejected'),(429,'RateLimited'),(503,'HttpServerError')]:
+                with endpoint(lambda peer,i: peer.reply(FAKE+' '+batch(('bash',dict(command='touch never'))),status,sink.url),cert) as srv:
+                    env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+                    p=self.transport('--model','openai/mock','--allow-effects','shell','--mode','json','-p','inspect',probe=True,env=env)
+                    self.assertEqual((p.returncode,p.stderr),(0,b''))
+                    events=list(map(json.loads,p.stdout.splitlines()))
+                    self.assertEqual(events[-3]['message']['errorMessage'],reason)
+                    self.assertEqual(sum(e['type']=='agent_settled' for e in events),1)
+                    self.assertEqual(srv.auth,[['Bearer '+FAKE]])
+                    self.assertFalse((self.wd/'never').exists())
+            self.assertFalse(sink.requests)
+        for key in ('', 'bad\nheader', 'x'*4097):
+            p=self.transport('--model','openai/mock','-p','reject',probe=True,env=dict(self.env,RHO_TEST_TLS_KEY=key))
+            self.assertEqual(p.returncode,1)
+            self.assertNotIn(b'header',p.stderr)
+
+    def test_transport_headers_idle_and_total_deadlines_have_one_safe_terminal(self):
+        for flag,reason in [('header','HttpHeadersTimeout'),('idle','HttpIdleTimeout'),('request','HttpTimeout')]:
+            def stall(peer,i):
+                if flag!='header':
+                    peer.headers_for()
+                    peer.wfile.write(b': initial\n\n')
+                if flag=='request':
+                    while not peer.server.release.wait(.03): peer.wfile.write(b': alive\n\n')
+                else: peer.server.release.wait(4)
+            with endpoint(stall) as srv:
+                start=time.monotonic()
+                p=self.transport('--model','m','--base-url',srv.url,'--mode','json',f'--{flag}-timeout-ms','250','-p','wait')
+                self.assertLess(time.monotonic()-start,3)
+                events=list(map(json.loads,p.stdout.splitlines()))
+                self.assertEqual(events[-3]['message']['errorMessage'],reason)
+                self.assertEqual(sum(e['type']=='agent_settled' for e in events),1)
+                self.assertEqual(len(srv.requests),1)
+
+    def test_transport_first_delta_precedes_eof_and_new_session_cannot_receive_old_callbacks(self):
+        def respond(peer,i):
+            if i==0:
+                peer.headers_for()
+                b=stream([dict(content='首片')],None).encode()
+                for byte in b: peer.wfile.write(bytes([byte]))
+                peer.server.release.wait(6)
+                peer.wfile.write(stream([dict(content='old-late')]).encode())
+            else: peer.reply(stream([dict(content='new')]))
+        with endpoint(respond) as srv, self.rpc('--base-url',srv.url,'--model','m','--no-session') as c:
+            c.call('prompt',message='first')
+            while True:
+                delta=c.until('message_update')['assistantMessageEvent']
+                if delta['type']=='text_delta': break
+            self.assertEqual(delta['delta'],'首片')
+            self.assertFalse(srv.release.is_set())
+            start=time.monotonic()
+            self.assertEqual(c.call('new_session'),dict(cancelled=False))
+            self.assertLess(time.monotonic()-start,2)
+            self.assertTrue(c.seen[-2]['aborted'])
+            at=len(c.seen)
+            srv.release.set()
+            c.call('prompt',message='next')
+            c.until('agent_settled')
+            self.assertEqual(c.call('get_last_assistant_text'),{'text':'new'})
+            self.assertNotIn('old-late',pack(c.seen[at:]))
+            self.assertNotIn('首片',pack(srv.requests[1]))
+
+    def test_transport_slow_pipe_preserves_live_sse_order_and_full_output(self):
+        pieces=[str(i)+':'+('月'*50) for i in range(800)]
+        data=stream([dict(content=text) for text in pieces])
+        with endpoint(lambda peer,i:peer.reply(data)) as srv, sp.Popen([self.app,'--no-session','--model','m','--base-url',srv.url,
+                  '--mode','json','-p','stream'],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            try:
+                self.assertTrue(srv.entered.wait(4))
+                time.sleep(.05)
+                buf=bytearray()
+                while True:
+                    self.assertTrue(select.select([proc.stdout],[],[],5)[0])
+                    part=os.read(proc.stdout.fileno(),2048)
+                    if not part: break
+                    buf.extend(part)
+                    time.sleep(.0003)
+                self.assertEqual((proc.wait(4),proc.stderr.read()),(0,b''))
+                events=list(map(json.loads,buf.splitlines()))
+                self.assertEqual([e['assistantMessageEvent']['delta'] for e in events if e.get('assistantMessageEvent',{}).get('type')=='text_delta'],pieces)
+                self.assertEqual(events[-3]['message']['content'][0]['text'],''.join(pieces))
+                self.assertEqual(len(srv.requests),1)
+            finally:
+                if proc.poll() is None: proc.kill()
+
+    def test_transport_no_implicit_retry_of_a_large_post(self):
+        with endpoint(lambda peer,i:peer.reply(FAKE,417)) as srv:
+            p=self.transport('--model','m','--base-url',srv.url,'--no-session','-p',stdin=b'x'*(2*1024*1024))
+            self.assertEqual((p.returncode,p.stdout),(1,b''))
+            self.assertIn(b'HttpStatus',p.stderr)
+            self.assertEqual(len(srv.requests),1)
+
+    def test_transport_truncated_http_body_cannot_launch_a_complete_looking_tool(self):
+        def reply(peer,i):
+            data=batch(('bash',dict(command='touch never'))).encode()
+            peer.headers_for(size=len(data)+4)
+            peer.wfile.write(data)
+        with endpoint(reply) as srv:
+            p=self.transport('--model','m','--base-url',srv.url,'--allow-effects','shell','-p','inspect')
+            self.assertEqual((p.returncode,p.stdout),(1,b''))
+            self.assertIn(b'HttpTransport',p.stderr)
+            self.assertFalse((self.wd/'never').exists())
+            self.assertEqual(len(srv.requests),1)

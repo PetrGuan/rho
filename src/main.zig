@@ -12,7 +12,7 @@ const store = @import("store/journal.zig");
 const msg = @import("protocol/message.zig");
 const tools = @import("tools/runner.zig");
 const events = @import("protocol/events.zig");
-const Local = @import("providers/local.zig").Local;
+const http = @import("providers/http.zig");
 const Bytes = []const u8;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -36,7 +36,11 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
             error.InvalidTrustStore => "cannot read, validate or update user trust.json",
             error.NoUserState, error.AgentDirInProject => "choose a private --agent-dir outside the project and Pi directories",
-            error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and --base-url http://127.0.0.1:PORT/v1 (see --help)",
+            error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and a loopback --base-url, or explicitly select --model openai/ID (see --help)",
+            error.MissingOpenAIKey => "set OPENAI_API_KEY for explicitly selected OpenAI requests",
+            error.InvalidOpenAIKey => "invalid OpenAI bearer key format",
+            error.ProviderEndpointConflict => "--base-url is only for local models; OpenAI uses its fixed HTTPS endpoint",
+            error.ExplicitModelRequired => "saved session and launch provider/model differ; explicitly choose --model to send this history",
             error.RipgrepUnavailable => "grep requires a trusted rg executable outside the project on PATH",
             error.FdUnavailable => "find requires a trusted fd executable outside the project on PATH",
             error.InteractiveNotAvailableUsePrint => "no interactive interface yet; use -p (see --help)",
@@ -126,9 +130,10 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
                 const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
                 try book.warnDamaged();
                 if (options.session_name == null) options.session_name = prior.title;
-                if (!explicit_model) if (prior.model) |name| {
+                if (!explicit_model and book.file != null) {
+                    const name = try prior.resumeModel(@tagName(options.provider.?), defaults.model);
                     options.model = try a.dupe(u8, name);
-                };
+                }
                 if (!options.explicit_thinking) if (prior.thinking) |level| {
                     options.thinking = level;
                 };
@@ -151,8 +156,9 @@ fn sessionError(err: anyerror, line: usize) anyerror {
 fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults) !u8 {
     if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     const model = options.model orelse if (replay) "mock" else "";
-    if (mode != .rpc and !replay and (options.base_url == null or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
-    var provider = if (replay) try @import("replay.zig").Replay.init(a) else try Local.init(a, options.base_url);
+    const provider_id = options.provider.?;
+    if (mode != .rpc and !replay and ((provider_id == .local and options.base_url == null) or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
+    var provider = if (replay) try @import("replay.zig").Replay.init(a) else try http.Http.init(a, provider_id, options.base_url, options.timeouts);
     defer if (replay) provider.dispose();
     const Transport = @TypeOf(provider);
     var registry: [7]tools.Tool = undefined;
@@ -198,9 +204,9 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .history = history.*,
         .journal = journal,
         .title = options.session_name,
-        .system = try modes.instructions(a, system.items, model, cwd),
-        .model = .{ .id = model, .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
-        .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check },
+        .system = try modes.instructions(a, system.items, @tagName(provider_id), model, cwd),
+        .model = .{ .id = model, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
+        .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check, .credential = if (replay) null else Transport.credential },
         .registry = registry[0..count],
         .writes = if (scope) |*s| s else null,
         .steering = .{ .mode = if (options.steering == .all) .all else .one },
@@ -217,7 +223,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     }
     out.listeners = listeners[0..if (replay) 2 else 1];
     if (mode == .rpc) {
-        const base_system = if (std.mem.eql(u8, model, defaults.model)) agent.system else try modes.instructions(a, system.items, defaults.model, cwd);
+        const base_system = if (std.mem.eql(u8, model, defaults.model)) agent.system else try modes.instructions(a, system.items, @tagName(provider_id), defaults.model, cwd);
         try rpc.serve(&out, .{ .defaults = defaults, .base_system = base_system, .prefix = system.items, .hooks = if (replay) provider.rpcHooks() else .{} });
         return 0;
     }
@@ -235,7 +241,7 @@ test {
     _ = @import("store/trust.zig");
     _ = store;
     _ = rpc;
-    _ = Local;
+    _ = http;
     _ = @import("replay.zig");
     _ = @import("protocol/wire.zig");
     _ = @import("providers/chat_test.zig");

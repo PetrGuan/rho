@@ -8,6 +8,7 @@ pub const version = "rho 0.1.0-dev\n";
 pub const help =
     \\rho — native coding agent (read-only by default)
     \\Usage: rho -p [@file ...] [prompt ...] --model ID --base-url http://127.0.0.1:PORT/v1
+    \\       rho -p prompt --model openai/ID    (HTTPS; uses OPENAI_API_KEY)
     \\       rho --mode json --model ID --base-url URL prompt
     \\       rho --mode rpc       JSONL commands, responses and live session events
     \\  -p, --print            Print the last answer and exit; also used with pipes
@@ -18,8 +19,12 @@ pub const help =
     \\      --trust-project status|yes|no|clear   Inspect or remember trust; no model request
     \\      --set-settings JSON   Merge a user settings patch, then exit
     \\      --set-project-settings JSON   Merge settings only for a trusted project
-    \\      --model ID         Local Chat Completions model ID
-    \\      --base-url URL     Explicit loopback HTTP API base (no credentials)
+    \\      --provider NAME    local or openai; provider is fixed for this process
+    \\      --model ID         Plain IDs are local. Use openai/ID to send data to OpenAI
+    \\      --base-url URL     Local only: loopback HTTP(S) API base, never gets a key
+    \\      --request-timeout-ms N   Overall deadline, default 300000
+    \\      --header-timeout-ms N    Deadline for final headers, default 60000
+    \\      --idle-timeout-ms N      SSE idle deadline, default 60000
     \\  -t, --tools LIST       Select read,bash,edit,write,ls,find,grep or +/- names
     \\                         ls/find/grep are opt-in. find needs fd and grep needs rg on PATH.
     \\ -xt, --exclude-tools L  Exclude named tools, even when authorized
@@ -64,6 +69,8 @@ pub const Options = struct {
     print: bool = false,
     selected: ?Mode = null,
     model: ?Bytes = null,
+    provider: ?@import("protocol/message.zig").ProviderId = null,
+    timeouts: @import("providers/http.zig").Timeouts = .{},
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
     block_images: bool = false,
@@ -194,6 +201,14 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (eql(arg, "--trust-project")) {
                 o.management = .{ .trust = std.meta.stringToEnum(TrustCommand, value) orelse return error.InvalidTrustCommand };
             } else o.management = if (eql(arg, "--set-settings")) .{ .user = value } else .{ .project = value };
+        } else if (eql(arg, "--provider")) {
+            o.provider = std.meta.stringToEnum(@import("protocol/message.zig").ProviderId, try take(argv, &i)) orelse return error.UnsupportedProvider;
+        } else if (member(arg, &.{ "--request-timeout-ms", "--header-timeout-ms", "--idle-timeout-ms" })) {
+            const raw = try take(argv, &i);
+            for (raw) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidTimeout;
+            const ms = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidTimeout;
+            if (ms == 0 or ms > 3600000) return error.InvalidTimeout;
+            if (eql(arg, "--request-timeout-ms")) o.timeouts.total = ms else if (eql(arg, "--header-timeout-ms")) o.timeouts.headers = ms else o.timeouts.idle = ms;
         } else if (eql(arg, "--model")) {
             o.model = try take(argv, &i);
             if (!@import("protocol/message.zig").validModel(o.model.?)) return error.InvalidModel;
@@ -264,6 +279,23 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             return error.UnknownOption;
         } else try o.positional(arena, arg);
         if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
+    }
+    // Interpret provider shorthand only on direct argv. A project model string is never a route.
+    if (o.model) |name| {
+        if (o.provider == null) {
+            if (std.mem.cutPrefix(u8, name, "openai/")) |model| {
+                o.provider = .openai;
+                o.model = model;
+            } else {
+                o.provider = .local;
+                o.model = std.mem.cutPrefix(u8, name, "local/") orelse name;
+            }
+        }
+        if (o.model.?.len == 0) return error.InvalidModel;
+    }
+    if (o.base_url != null) {
+        if (o.provider == .openai) return error.ProviderEndpointConflict;
+        o.provider = .local;
     }
     try o.selectTools(defaults);
     if (o.management != null and o.session != null) return error.InvalidManagementOptions;

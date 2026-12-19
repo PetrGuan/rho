@@ -1,12 +1,12 @@
 # ρ Rho
 
-**A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server to inspect a project and, with explicit permission, change files. No Node.js or Bun runtime required.
+**A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server or explicitly select OpenAI to inspect a project and, with permission, change files. No Node.js or Bun runtime required.
 
-**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；不含交互式 TUI、云端登录或完整 RPC。
+**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；不含交互式 TUI、OAuth 登录或完整 RPC。
 
 ## 构建与使用
 
-需要 [Zig 0.17.1](https://ziglang.org/download/) 和 macOS SDK。默认安装只生成 `zig-out/bin/rho`。测试额外使用 Python 3 标准库。
+需要 [Zig 0.17.1](https://ziglang.org/download/) 和 macOS SDK。默认安装只生成 `zig-out/bin/rho`。测试额外使用 Python 3 标准库和系统 `/usr/bin/openssl`（临时回环证书）。
 
 ```sh
 zig build -Doptimize=ReleaseSmall
@@ -14,7 +14,7 @@ zig build -Doptimize=ReleaseSmall
 zig build test
 ```
 
-已有本机兼容 Chat Completions 的服务时，换成实际端口和模型 ID。服务需支持流式回复和函数调用；Rho 不启动模型、不读取 API 密钥。
+已有本机兼容 Chat Completions 的服务时，换成实际端口和模型 ID。服务需支持流式回复和函数调用；本地模式不启动模型、不读取 API 密钥。
 
 ```sh
 ./zig-out/bin/rho --base-url http://127.0.0.1:8080/v1 --model MODEL_ID \
@@ -22,7 +22,17 @@ zig build test
 ```
 
 - `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 支持异步提问、排队、取消、查询和切换会话。[命令表与示例](docs/rpc.md)。
-- **只连接由 CLI 或用户设置显式指定的本机 HTTP 服务**。提示和文件内容会交给该服务。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。`--block-images` 将请求中的内联图片块替换为文字，不会从历史或事件中删除图片。
+- **提示、上下文和工具结果会交给所选服务**。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。`--block-images` 将请求中的内联图片块替换为文字，不会从历史或事件中删除图片。
+
+### 选择 OpenAI（可选，可能产生费用）
+
+只有明确选择 OpenAI 才使用环境变量 `OPENAI_API_KEY`，固定通过 HTTPS 发送至 `api.openai.com`。不要在命令行或项目设置中传入密钥。示例假设密钥已经由你自己的环境提供：
+
+```sh
+./zig-out/bin/rho --model openai/MODEL_ID --no-session --no-tools -p '解释 Zig 中 defer 的用途'
+```
+
+普通 `--model ID` 为本地模型；`--model openai/ID` 是远程选择，不要把原本作为本地名称的 `openai/…` 直接传给它。要保留同名本地 ID，使用 `--provider local --model openai/ID --base-url ...`。仅回环地址可用 `--base-url`。见[端点、凭据与超时](docs/m2-http.md)。
 
 ### 保存偏好与项目信任
 
@@ -69,7 +79,7 @@ zig build test
 
 ### 允许执行命令
 
-**`--allow-effects shell` 授予模型以当前用户权限执行任意 Bash 命令的能力，不受工作树限制。** 即使排除了 `write`，Shell 也能修改文件、启动其他程序和访问网络。只对可信的本机服务和输入使用。`--allow-effects write,shell` 同时开放文件修改和 Shell。不开启则不声明 `bash`；不读取项目配置、环境变量或模型文本作为授权。
+**`--allow-effects shell` 授予模型以当前用户权限执行任意 Bash 命令的能力，不受工作树限制。** 即使排除了 `write`，Shell 也能修改文件、启动其他程序和访问网络。只对可信的模型服务和输入使用。`--allow-effects write,shell` 同时开放文件修改和 Shell。不开启则不声明 `bash`；不读取项目配置、环境变量或模型文本作为授权。
 
 ```sh
 ./zig-out/bin/rho --base-url http://127.0.0.1:8080/v1 --model MODEL_ID \

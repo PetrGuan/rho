@@ -38,12 +38,22 @@ pub fn build(b: *std.Build) void {
     const install_replay = b.addInstallArtifact(fixture, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("replay", "Build a separate, offline test CLI at test/rho").dependOn(&install_replay.step);
 
+    const probe = b.addExecutable(.{ .name = "rho-http-test", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/http_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    probe.root_module.addImport("system", header);
+    probe.root_module.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
     b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
     const e2e = b.addSystemCommand(&.{ "python3", "-B" });
     e2e.addFileArg(b.path("tests/e2e.py"));
     e2e.addArtifactArg(exe);
     e2e.addArtifactArg(fixture);
+    e2e.addArg("--tls-probe");
+    e2e.addArtifactArg(probe);
     const test_step = b.step("test", "Run unit, offline replay and loopback process tests");
     test_step.dependOn(&tests.step);
     test_step.dependOn(&e2e.step);

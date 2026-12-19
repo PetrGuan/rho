@@ -275,11 +275,11 @@ const Controller = struct {
             const j = &next.?;
             const saved = try j.restore(target, &history);
             try j.warnDamaged();
-            if (!defaults.explicit_model) model = saved.model orelse model;
+            if (!defaults.explicit_model) model = try saved.resumeModel(self.s.model.provider, defaults.model);
             if (!defaults.explicit_thinking) if (saved.thinking) |level| {
                 thinking = @tagName(level);
             };
-            if (!eq(model, defaults.model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, model, self.s.cwd);
+            if (!eq(model, defaults.model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, self.s.model.provider, model, self.s.cwd);
         }
         if (os.signalStatus() != 0) return error.Aborted;
         try self.abort();

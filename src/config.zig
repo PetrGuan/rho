@@ -8,7 +8,8 @@ const wire = @import("protocol/wire.zig");
 const document = @import("store/document.zig");
 const trust = @import("store/trust.zig");
 const Location = @import("store/directory.zig").Location;
-const Local = @import("providers/local.zig").Local;
+const http = @import("providers/http.zig");
+const ProviderId = @import("protocol/message.zig").ProviderId;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -83,6 +84,7 @@ fn field(data: Value, key: Bytes) !?Bytes {
 }
 
 const View = struct {
+    provider: ProviderId = .local,
     model: ?Bytes = null,
     base_url: ?Bytes = null,
     thinking: cli.Thinking = .off,
@@ -93,7 +95,9 @@ const View = struct {
     policy: trust.Policy = .ask,
 
     fn apply(self: *View, a: Allocator, data: Value, project: bool) !void {
-        if (try field(data, "defaultProvider")) |name| if (!std.mem.eql(u8, name, "local")) return error.UnsupportedProvider;
+        if (!project) if (try field(data, "defaultProvider")) |name| {
+            self.provider = std.meta.stringToEnum(ProviderId, name) orelse return error.UnsupportedProvider;
+        };
         if (try field(data, "defaultModel")) |name| self.model = name;
         if (try field(data, "defaultThinkingLevel")) |level| self.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSetting;
         if (try field(data, "steeringMode")) |mode| self.steering = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
@@ -115,7 +119,7 @@ const View = struct {
         if (!project) {
             if (try field(data, "defaultProjectTrust")) |policy| self.policy = std.meta.stringToEnum(trust.Policy, policy) orelse return error.InvalidSetting;
             if (try field(data, "localBaseUrl")) |url| {
-                _ = try Local.init(a, url);
+                _ = try http.loopback(a, url);
                 self.base_url = url;
             }
         }
@@ -134,7 +138,7 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
     try migrate(a, &patch, true);
     for (patch.object.keys()) |key| {
         if (std.mem.eql(u8, key, "allowEffects") or std.mem.eql(u8, key, "apiKey")) return error.InvalidSetting;
-        if (location.project and (std.mem.eql(u8, key, "localBaseUrl") or std.mem.eql(u8, key, "defaultProjectTrust"))) return error.InvalidSetting;
+        if (location.project and (std.mem.eql(u8, key, "defaultProvider") or std.mem.eql(u8, key, "localBaseUrl") or std.mem.eql(u8, key, "defaultProjectTrust"))) return error.InvalidSetting;
     }
     var check: View = .{};
     try check.apply(a, patch, location.project);
@@ -189,6 +193,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     };
     var view: View = .{};
     load(a, user, &view) catch |err| return source(err, error.InvalidUserSettings);
+    const user_view = view;
     const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
     const trusted = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
     if (options.management) |cmd| {
@@ -198,13 +203,17 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     // The no-resource fast path is not permission to load a directory that appears later.
     if (trusted and needs) load(a, try Location.local(a, cwd), &view) catch |err| return source(err, error.InvalidProjectSettings);
-    if (options.model == null) if (view.model) |value| {
+    const provider = options.provider orelse user_view.provider;
+    options.provider = provider;
+    // An endpoint and model for a paid provider must both originate outside the project.
+    const chosen = if (provider == .openai) user_view else view;
+    if (options.model == null and provider == user_view.provider) if (chosen.model) |value| {
         options.model = try owned.dupe(u8, value);
     };
-    if (options.base_url == null) if (view.base_url) |value| {
+    if (provider == .local and options.base_url == null) if (view.base_url) |value| {
         options.base_url = try owned.dupe(u8, value);
     };
-    if (!options.explicit_thinking) options.thinking = view.thinking;
+    if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
     try options.selectTools(view.tools);
     if (options.allow_write and (options.tools.contains(.edit) or options.tools.contains(.write))) try @import("store/directory.zig").checkFileScope(a, cwd, user);

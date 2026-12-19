@@ -118,7 +118,22 @@ pub fn malformed(err: anyerror) bool {
     };
 }
 
-pub const Saved = struct { model: ?Bytes = null, thinking: ?msg.Thinking = null, title: ?Bytes = null };
+pub const Saved = struct {
+    provider: ?msg.ProviderId = null,
+    model: ?Bytes = null,
+    thinking: ?msg.Thinking = null,
+    title: ?Bytes = null,
+
+    /// A log never selects a remote route, a paid model or a different provider.
+    pub fn resumeModel(self: Saved, target: Bytes, configured: Bytes) !Bytes {
+        if (std.mem.eql(u8, target, "openai")) {
+            if (self.provider != .openai or self.model == null or !std.mem.eql(u8, self.model.?, configured)) return error.ExplicitModelRequired;
+            return configured;
+        }
+        if (self.provider == .openai) return error.ExplicitModelRequired;
+        return self.model orelse configured;
+    }
+};
 
 fn latestTitle(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, problem: *usize) !?Bytes {
     var nodes = std.mem.reverseIterator(index.nodes.items);
@@ -252,7 +267,8 @@ fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved
             const id = try string(value, "modelId");
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
-            selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) model_buf[0..id.len] else null;
+            selected.provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            selected.model = if (selected.provider != null) model_buf[0..id.len] else null;
             return;
         },
         .thinking_level_change => {
@@ -263,7 +279,11 @@ fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved
     };
     const saved = try history.append(gpa, m);
     if (m.role != .assistant) return;
-    if (std.mem.eql(u8, m.provider orelse "", "local")) {
+    if (m.provider) |name| {
+        const provider = std.meta.stringToEnum(msg.ProviderId, name);
+        if (provider == null or provider != selected.provider) selected.model = null;
+        selected.provider = provider;
+        if (provider == null) return;
         if (saved.model) |model| {
             if (!msg.validModel(model)) return error.InvalidSavedModel;
             selected.model = model;
