@@ -159,6 +159,16 @@ class ResourceCases:
             ask(c,'safe')
         self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
 
+    def test_resource_rpc_combined_queue_token_limit_returns_after_clear(self):
+        text='\n'*70000
+        with self.rpc('--no-session',script={}) as c:
+            c.call('steer',message=text)
+            self.assertEqual(c.call('follow_up',message=text,ok=False),'LimitExceeded')
+            self.assertEqual(c.call('clear_queue'),dict(steering=[text],followUp=[]))
+            c.call('follow_up',message=text)
+            self.assertEqual(c.call('clear_queue'),dict(steering=[],followUp=[text]))
+            self.assertEqual(c.call('get_state')['pendingMessageCount'],0)
+
     def test_resource_rpc_limits_encoded_queue_and_clear_reply_before_mutation(self):
         agent=self.resource_home();put(agent/'prompts'/'repeat.md','$1'*50)
         with self.rpc('--no-session',script={}) as c:

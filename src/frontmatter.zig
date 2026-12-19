@@ -52,7 +52,8 @@ fn scalar(a: Allocator, raw: Bytes) !?Bytes {
             const rest = std.mem.trimStart(u8, raw[i + 1 ..], " \t");
             if (rest.len != 0 and rest[0] != '#') return error.InvalidFrontmatter;
             if (q == '\'') return try std.mem.replaceOwned(u8, a, raw[1..i], "''", "'");
-            return std.json.parseFromSliceLeaky(Bytes, a, raw[0 .. i + 1], .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidFrontmatter;
+            const value = @import("protocol/wire.zig").parse(a, raw[0 .. i + 1]) catch |err| return if (err == error.OutOfMemory) err else error.InvalidFrontmatter;
+            return if (value == .string) value.string else error.InvalidFrontmatter;
         }
         return error.InvalidFrontmatter;
     }
