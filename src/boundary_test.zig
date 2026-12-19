@@ -182,7 +182,13 @@ test "nested tokens are charged once, notes follow all results and explicit end 
     var s: session.Session = undefined;
     var m: Meter = .{ .s = &s };
     s = .{ .gpa = t.allocator, .cwd = "/", .system = "test", .registry = &registry, .model = .{ .id = "meter" }, .provider = .{ .ctx = &m, .send = Meter.send }, .hooks = .{ .ctx = &m, .finishTurn = Meter.finish }, .tool_hooks = .{ .ctx = &m, .after = Meter.after } };
+    const trace = @import("telemetry.zig");
+    var spans: [10]trace.Record = undefined;
+    var blocks: [2]trace.Block = undefined;
+    var memory = trace.Memory.init(&spans, &blocks);
+    defer memory.deinit();
     defer s.deinit();
+    s.trace = memory.context();
     try s.bind(.{ .listeners = &.{.{ .ctx = &m, .notify = Meter.listen }} });
     _ = try s.prompt(initial);
     try t.expectEqual(2, m.requests);
@@ -193,6 +199,16 @@ test "nested tokens are charged once, notes follow all results and explicit end 
     try t.expectEqual(4, m.requests);
     try t.expectEqual(2, m.usage_seen);
     try t.expectEqual(0, s.pendingCount());
+    var rows: [10]trace.Record = undefined;
+    var parts: [2]trace.Block = undefined;
+    const snapshot = try memory.snapshot(&rows, &parts);
+    try t.expectEqual(0, snapshot.dropped);
+    try t.expectEqual(10, snapshot.spans.len);
+    for (snapshot.spans, [_]usize{ 0, 1, 1, 3, 4, 1, 0, 7, 7, 7 }, [_]trace.Kind{ .run, .request, .tool, .tool, .tool, .request, .run, .request, .tool, .request }) |row, parent, kind| {
+        try t.expectEqual(kind, row.kind);
+        try t.expectEqual(parent, row.parent);
+        try t.expect(row.status != null and row.meter == null);
+    }
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
     const stats = try @import("session_stats.zig").collect(pool.allocator(), &s);

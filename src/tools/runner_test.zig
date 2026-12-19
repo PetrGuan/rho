@@ -525,9 +525,11 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
                 self.gate.unlock();
                 var prior = ctx.key;
                 prior.operation += 1;
+                ctx.trace.start(.request).end(.stop);
                 try ctx.mailbox.post(prior, "late");
                 return .{ .text = "a" };
             }
+            ctx.trace.start(.request).end(.length);
             try ctx.update("accepted");
             return .{ .text = "b", .terminate = true };
         }
@@ -558,6 +560,11 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
     var cancel: os.Cancel = .{};
     const tool: tools.Tool = .{ .declaration = probe, .ctx = &b, .execute = Barrier.execute };
     var r = runner(&cancel, &.{ .registry = &.{tool} });
+    const telemetry = @import("../telemetry.zig");
+    var rows: [4]telemetry.Record = undefined;
+    var memory = telemetry.Memory.init(&rows, &.{});
+    defer memory.deinit();
+    r.trace = memory.context();
     r.sink.listeners = &.{.{ .ctx = &b, .notify = Barrier.notify }};
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
@@ -565,6 +572,13 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
     other.id = "b";
     const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
     try t.expectEqualStrings("uba", b.events.items);
+    var copy: [4]telemetry.Record = undefined;
+    const snap = try memory.snapshot(&copy, &.{});
+    try t.expectEqual(4, snap.spans.len);
+    try t.expectEqual(2, snap.spans[2].parent);
+    try t.expectEqual(.length, snap.spans[2].status.?);
+    try t.expectEqual(1, snap.spans[3].parent);
+    try t.expectEqual(.stop, snap.spans[3].status.?);
     try t.expectEqualStrings("a", out[0].text);
     try t.expectEqualStrings("b", out[1].text);
     try t.expect(!tools.terminated(out));

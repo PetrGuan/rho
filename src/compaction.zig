@@ -150,7 +150,7 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
     // Usage frames are cumulative per request, including a filtered or invalid answer.
     var direct: ?msg.Usage = null;
     defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
-    const answer = @import("providers/request.zig").send(s, a, &decoder, payload, null) catch |err| {
+    const answer = @import("providers/request.zig").send(s, a, &decoder, .{ .summary = payload }) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
         if (s.request_uncertain) decoder.usage.cost = null;
         // A complete rejection such as content_filter can still be a paid response.
@@ -224,7 +224,7 @@ pub const Inputs = struct {
     prefix: ?Bytes,
 
     pub fn finish(self: Inputs, s: *Session, a: Allocator, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
-        if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
+        try @import("providers/request.zig").check(s);
         var result: Text = .{ .a = a };
         if (self.history) |input| try generate(s, input, &result, usage) else try result.add(self.previous orelse "No prior history.");
         if (self.prefix) |input| {
@@ -292,7 +292,7 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     try limits.check(index.nodes.items.len, count, limits.max.tokens);
     try limits.check(index.id_bytes, 32 * count, limits.max.frame);
     try limits.check(move.history.bytes, @sizeOf(msg.Entry), limits.max.history);
-    if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
+    try @import("providers/request.zig").check(s);
     try j.check();
     var text = Text{ .a = a };
     try text.add(branch_preamble);
@@ -360,12 +360,24 @@ test "late abort still observes final filtered usage only on clean transport EOF
         var s = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "test" }, .provider = .{ .ctx = &peer, .send = Peer.send } };
         defer s.deinit();
         peer.cancel = &s.cancel;
+        const trace = @import("telemetry.zig");
+        var spans: [1]trace.Record = undefined;
+        var recorder = trace.Memory.init(&spans, &.{});
+        defer recorder.deinit();
+        s.trace = recorder.context();
         var usage: ?msg.Usage = .{ .totalTokens = 12 };
         var out = Text{ .a = t.allocator };
         defer out.bytes.deinit(t.allocator);
         try t.expectError(error.Aborted, generate(&s, "{}", &out, &usage));
         try t.expectEqual(if (clean) @as(u64, 42) else 12, usage.?.totalTokens);
         try t.expectEqual(!clean, s.request_uncertain);
+        var records: [1]trace.Record = undefined;
+        const r = (try recorder.snapshot(&records, &.{})).spans[0];
+        try t.expectEqual(.summary, r.kind);
+        try t.expectEqual(.aborted, r.status.?);
+        try t.expectEqual(!clean, r.uncertain);
+        try t.expectEqual(clean, r.meter != null);
+        if (clean) try t.expectEqual(30, r.meter.?.total);
         try t.expectEqual(0, out.bytes.items.len);
     }
 }

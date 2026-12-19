@@ -1,6 +1,7 @@
 //! The owner validates and commits a batch. Workers can only publish into their own mailbox.
 // Port of Pi's agent-loop.ts prepare/execute/finalize pipeline (MIT, Earendil Inc.).
 const std = @import("std");
+const Span = @import("../telemetry.zig").Span;
 const rt = @import("../runtime.zig");
 const limits = @import("../limits.zig");
 const os = @import("../platform.zig");
@@ -157,6 +158,7 @@ pub const Context = struct {
     cancel: *const os.Cancel,
     mailbox: *rt.Mailbox,
     key: rt.Ticket,
+    trace: Span = .{},
     change: ?*mutation.Request = null,
     command: ?Command = null,
 
@@ -228,6 +230,8 @@ const Job = struct {
     thread: ?std.Thread = null,
     executed: bool = false,
     oom: bool = false,
+    aborted: bool = false,
+    trace: Span = .{},
 
     fn execute(job: *Job, ctx: Context, clock: rt.Clock) void {
         defer if (job.change) |request| request.release();
@@ -239,6 +243,7 @@ const Job = struct {
         const start = rt.Timing.begin(clock);
         var outcome = job.tool.?.execute(ctx, job.args) catch |err| blk: {
             switch (err) {
+                error.Aborted => job.aborted = true,
                 error.OutOfMemory => {
                     job.oom = true;
                     ctx.mailbox.stop();
@@ -277,6 +282,7 @@ pub const Runner = struct {
     effects_blocked: bool = false,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
+    trace: Span = .{},
     sink: events.Sink = .{},
     hooks: Hooks = .{},
     clock: rt.Clock = .{},
@@ -395,6 +401,9 @@ pub const Runner = struct {
         if (job.oom) return error.OutOfMemory;
         if (!job.executed or job.write_error != null) return result;
         const after = self.hooks.after orelse return result;
+        const outer = self.trace;
+        self.trace = job.trace;
+        defer self.trace = outer;
         var children: Children = .{ .runner = self };
         const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator(), .children = &children }, result) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -417,6 +426,7 @@ pub const Runner = struct {
     }
 
     fn start(self: Runner, job: *Job, parent: ?Bytes) !void {
+        job.trace = self.trace.start(.tool);
         if (parent == null) try self.sink.emit(.{ .type = .tool_execution_start, .toolCallId = job.call.id, .toolName = job.call.name, .args = job.call.arguments });
         job.immediate = self.prepare(job, parent) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -456,7 +466,7 @@ pub const Runner = struct {
                 box.finish(key, .failure("PermissionDenied"), true);
                 continue;
             }
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command, .trace = job.trace };
             if (job.change) |request| request.reserve() catch |err| {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;
@@ -496,6 +506,10 @@ pub const Runner = struct {
                     if (result.details) |v| result.details = .{ .bytes = try arena.dupe(u8, v.bytes) };
                     result.text = text;
                     results[packet.index] = result;
+                    if (job.trace.active()) {
+                        const aborted = job.aborted or (result.is_error and self.cancel.stopped() and job.write_error == null);
+                        job.trace.end(if (aborted) .aborted else if (result.is_error) .@"error" else .ok);
+                    }
                     if (parent == null) try self.sink.emit(.{
                         .type = .tool_execution_end,
                         .toolCallId = call.id,
@@ -539,6 +553,7 @@ pub const Runner = struct {
         for (jobs, calls) |*job, call| job.* = .{ .pool = std.heap.ArenaAllocator.init(self.gpa), .call = call };
         var i: usize = 0;
         defer for (jobs[i..]) |job| job.pool.deinit();
+        errdefer for (jobs[i..]) |job| job.trace.end(.@"error");
         // Nested dispatch inherits a denied outer batch. A sequential batch that
         // has not examined all siblings cannot approve additional effects either.
         const inherited = self.effects_blocked;

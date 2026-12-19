@@ -163,7 +163,7 @@ pub fn refresh(s: *Session, owned: Allocator) !Receipt {
     const body = try chat.request(a, model, prefix);
     var decoder = chat.Decoder.init(a, s.gpa, .{}, model);
     defer decoder.deinit();
-    const result = request.send(s, a, &decoder, body, plan.window) catch |err| {
+    const result = request.send(s, a, &decoder, .{ .warm = .{ .body = body, .window = plan.window } }) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
         return err;
     };
@@ -274,6 +274,11 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
         try t.expectEqual(0, warmer.waitMs(&s).?);
         if (mode == .sleep) peer.now = 285001;
         if (mode == .valid) peer.now = 285000;
+        const trace = @import("telemetry.zig");
+        var spans: [1]trace.Record = undefined;
+        var memory = trace.Memory.init(&spans, &.{});
+        defer memory.deinit();
+        s.trace = memory.context();
         var job = try Session.Change.init(&s, .warm);
         defer job.deinit();
         switch (mode) {
@@ -295,6 +300,19 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
                 try t.expectEqualStrings("served", (try wire.str(row, "model")).?);
                 try t.expectEqualStrings("m", s.model.id);
             },
+        }
+        var copy: [1]trace.Record = undefined;
+        const snapshot = try memory.snapshot(&copy, &.{});
+        try t.expectEqual(0, snapshot.dropped);
+        try t.expectEqual(peer.calls + @as(usize, @intFromBool(mode == .late_credential)), snapshot.spans.len);
+        for (snapshot.spans) |row| {
+            try t.expectEqual(.warm, row.kind);
+            try t.expectEqual(switch (mode) {
+                .cancelled => trace.Status.aborted,
+                .late_credential => .@"error",
+                else => .length,
+            }, row.status.?);
+            if (peer.calls == 1) try t.expectEqual(101, row.meter.?.total);
         }
         try t.expectEqual(@as(usize, if (mode == .sleep) 0 else 1), peer.decisions);
         try t.expectEqual(@as(usize, switch (mode) {

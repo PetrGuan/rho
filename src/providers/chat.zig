@@ -24,6 +24,7 @@ pub const Decoder = struct {
     arena: Allocator,
     scratch: Allocator,
     sink: events.Sink,
+    trace: @import("../telemetry.zig").Span = .{},
     model: Model,
     framer: wire.Framer,
     blocks: std.ArrayList(msg.Block) = .empty,
@@ -65,6 +66,7 @@ pub const Decoder = struct {
     pub fn start(self: *Decoder) !void {
         if (self.started) return;
         self.started = true;
+        self.trace.first();
         var m = self.snapshot(.pending);
         m.thinkingLevel = null;
         try self.sink.emit(.{ .type = .message_start, .message = m });
@@ -73,6 +75,13 @@ pub const Decoder = struct {
         return .{ .role = .assistant, .content = self.blocks.items, .api = context.api, .provider = self.model.provider, .model = self.model.id, .timestamp = self.timestamp, .stopReason = reason, .rawStopReason = self.raw, .usage = self.usage, .responseId = self.response_id, .responseModel = self.response_model, .thinkingLevel = self.model.thinking };
     }
     fn update(self: *Decoder, d: events.Delta) !void {
+        // Before sorting by provider slot, each part already holds exactly its streamed deltas.
+        if (self.trace.active()) switch (d.type) {
+            .text_end => self.trace.block(d.contentIndex, .text, d.content.?),
+            .thinking_end => self.trace.block(d.contentIndex, .thinking, d.content.?),
+            .toolcall_end => self.trace.block(d.contentIndex, .tool_call, self.parts.items[d.contentIndex].bytes.items),
+            else => {},
+        };
         try self.sink.update(self.usage, d, self.blocks.items);
     }
     fn add(self: *Decoder, block: msg.Block, slot: ?usize) !usize {
