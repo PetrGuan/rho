@@ -200,6 +200,30 @@ class SessionCases:
         self.assertIn(b'InvalidSavedModel',p.stderr)
         self.assertFalse((self.wd/'never').exists())
 
+    def test_jsonl_continue_never_skips_an_unverified_index_or_unknown_record(self):
+        self.saved('--session-id','older')
+        older,=self.logs()
+        original=older.read_bytes()
+        self.saved('--session-id','newer')
+        newer=older.with_name('newer.jsonl')
+        rows=file_rows(newer)
+        call=dict(type='toolCall',id='call',name='bash',arguments={'command':'touch never'})
+        rows[-1]['message'].update(stopReason='toolUse',content=[call])
+        pending='\n'.join(map(pack,rows))
+        self.assertIn('"text":"hello"',pending)
+        graph=rows[:-2]+[dict(rows[-2],parentId='missing'),rows[-1]]
+        future=rows[:-1]+[dict(rows[-1],message=dict(role='assistant',stopReason='bad',content=[])),
+                          dict(type='message',id='next',parentId=rows[-1]['id'],message=dict(role='future',content=[]))]
+        for text,reason in [(pending.replace('"text":"hello"','"text":"one","text":"two"'),'DuplicateField'),
+                           ('\n'.join(map(pack,graph)),'MissingOrForwardParent'),
+                           ('\n'.join(map(pack,future)),'UnsupportedSessionRole')]:
+            newer.write_text(text)
+            with Server([]) as peer:
+                self.assertIn(reason,self.manage('-c','--model','m','--base-url',peer.url,'-p','next',fail=True))
+                self.assertEqual(peer.requests,[])
+            self.assertEqual(older.read_bytes(),original)
+            self.assertEqual(newer.read_text(),text)
+
     def test_jsonl_inline_images_use_the_attachment_limits_on_import_and_restore(self):
         def png(w,h):
             def chunk(tag,data):

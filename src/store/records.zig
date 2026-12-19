@@ -124,6 +124,32 @@ pub fn discover(a: Allocator, gpa: Allocator, fd: c_int, size: usize) !?Header {
     return null;
 }
 
+// A broken parent graph has no verifiable active path. Only skip it if a full
+// independent scan rules out a pending operation; ambiguous data fails closed.
+pub fn inert(gpa: Allocator, fd: c_int, size: usize) !bool {
+    var reader: Reader = .{ .gpa = gpa, .fd = fd, .size = size };
+    defer reader.pending.deinit(gpa);
+    var first = true;
+    while (try reader.next()) |row| {
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        defer pool.deinit();
+        const value = try parse(pool.allocator(), row) orelse return false;
+        if (first) {
+            first = false;
+            if (!(try Header.parse(value)).native) return false;
+            continue;
+        }
+        const kind = std.meta.stringToEnum(Kind, try string(value, "type")) orelse return false;
+        if (kind != .message) continue;
+        const body = wire.field(value, "message") orelse return false;
+        const role = try string(body, "role");
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (!std.mem.eql(u8, try string(body, "stopReason"), "stop")) return false;
+        } else if (!std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "custom")) return false;
+    }
+    return !first;
+}
+
 pub fn readRange(fd: c_int, buf: []u8, offset: usize) !void {
     var n: usize = 0;
     while (n < buf.len) n += try readAt(fd, buf[n..], offset + n);

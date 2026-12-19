@@ -105,6 +105,15 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
     return m;
 }
 
+/// Only these projection errors permit --continue to consider another candidate.
+/// A failed index scan, an unknown record or an unresolved effect is not a projection error.
+pub fn malformed(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidSessionRecord, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult, error.InvalidImage, error.InvalidImageSize, error.InvalidCharacter, error.InvalidPadding, error.InvalidArguments, error.DuplicateToolId, error.InvalidFinishReason, error.InvalidUsage, error.ExpectedString, error.ExpectedUnsigned, error.InvalidTimestamp, error.InvalidSessionName, error.InvalidSavedModel, error.InvalidSavedThinking => true,
+        else => false,
+    };
+}
+
 pub const Saved = struct { model: ?Bytes = null, thinking: ?msg.Thinking = null, title: ?Bytes = null };
 
 fn latestTitle(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, problem: *usize) !?Bytes {
@@ -191,7 +200,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         const raw = try node.raw(a, fd);
         const value = try wire.parseLimited(a, raw, limits.max.record);
         const keep = turns.observe(node, value, version) catch |err| {
-            if (err == error.OutOfMemory or err == error.IncompleteSessionTurn) return err;
+            if (!malformed(err)) return err;
             if (turns.count != 0 and !turns.truncated) return error.IncompleteSessionTurn;
             if (rejected == null) {
                 rejected = err;
@@ -199,11 +208,13 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
             }
             continue;
         };
-        if (!keep or rejected != null) continue;
+        if (!keep) continue;
         project(a, gpa, history, &selected, &model_buf, node.kind, value, raw, version) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            rejected = err;
-            bad_line = node.line;
+            if (!malformed(err)) return err;
+            if (rejected == null) {
+                rejected = err;
+                bad_line = node.line;
+            }
         };
     }
     if (turns.count != 0 and !turns.truncated) {

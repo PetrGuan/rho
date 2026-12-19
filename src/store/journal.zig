@@ -151,6 +151,7 @@ pub const Journal = struct {
     file: ?File = null,
     index: records.Index = .{},
     problem: usize = 0,
+    can_fallback: bool = false,
     closed: bool = false,
 
     pub fn init(gpa: Allocator, location: dirs.Location, cwd: Bytes, requested: ?Bytes) !Journal {
@@ -232,11 +233,7 @@ pub const Journal = struct {
                 defer candidate.deinit();
                 self.problem = candidate.problem;
                 // A busy, unreadable or incomplete run must never redirect a prompt to another file.
-                switch (err) {
-                    error.InvalidSessionRecord, error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult, error.InvalidImage, error.InvalidImageSize, error.InvalidCharacter, error.InvalidPadding, error.InvalidArguments, error.DuplicateToolId, error.InvalidFinishReason, error.InvalidUsage, error.ExpectedString, error.ExpectedUnsigned, error.InvalidTimestamp, error.InvalidSessionName, error.InvalidSavedModel, error.InvalidSavedThinking, error.DuplicateField => {},
-                    else => return err,
-                }
-                if (i + 1 == found.len) return err;
+                if (!candidate.can_fallback or i + 1 == found.len) return err;
                 var buf: [320]u8 = undefined;
                 try os.write(2, try std.fmt.bufPrint(&buf, "rho: skipping invalid session {s}, line {d}: {s}\n", .{ row.id, self.problem, @errorName(err) }));
                 continue;
@@ -251,14 +248,31 @@ pub const Journal = struct {
     fn load(self: *Journal, history: *msg.History) !transcript.Saved {
         const owned = self.pool.allocator();
         const file = try File.open(self.location, self.name, false);
-        errdefer file.close() catch {};
-        const header = try self.index.scan(owned, self.gpa, file.fd, @intCast(file.info.size), &self.problem);
+        errdefer file.close() catch {
+            self.can_fallback = false;
+        };
+        const size: usize = @intCast(file.info.size);
+        const header = self.index.scan(owned, self.gpa, file.fd, size, &self.problem) catch |err| {
+            switch (err) {
+                error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent => {
+                    const inert = try records.inert(self.gpa, file.fd, size);
+                    try file.check();
+                    self.can_fallback = inert;
+                },
+                else => {},
+            }
+            return err;
+        };
         if (!header.native) return error.UseImportSession;
         if (!std.mem.eql(u8, header.cwd, self.cwd)) return error.SessionProjectMismatch;
         if (!std.mem.eql(u8, header.id, self.id)) return error.SessionIdentityMismatch;
         var projected: msg.History = .{};
         errdefer projected.deinit(self.gpa);
-        const saved = try transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, &projected, &self.problem);
+        const saved = transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, &projected, &self.problem) catch |err| {
+            try file.check();
+            self.can_fallback = transcript.malformed(err);
+            return err;
+        };
         try file.check();
         history.* = projected;
         self.file = file;
