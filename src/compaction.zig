@@ -152,10 +152,9 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
     defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
     const answer = s.sendRequest(a, &decoder, payload) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
-        if (s.request_uncertain) {
-            decoder.usage.cost = null;
-            if (!decoder.has_usage) direct = .{ .contextIncomplete = true };
-        }
+        if (s.request_uncertain) decoder.usage.cost = null;
+        // A complete rejection such as content_filter can still be a paid response.
+        if (!decoder.has_usage and (decoder.request_sent or decoder.started)) direct = .{ .contextIncomplete = true };
         if (err != error.OutOfMemory and s.cancel.stopped()) return error.Aborted;
         return err;
     };

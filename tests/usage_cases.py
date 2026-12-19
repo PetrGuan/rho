@@ -132,6 +132,15 @@ class UsageCases:
             self.assertEqual(end['usage']['totalTokens'],14);self.assertNotIn('cost',end['usage'])
         self.assertEqual(len(peer.requests),2);self.assertEqual(log.read_bytes(),before)
 
+    def test_usage_filtered_second_summary_is_a_known_response_with_unknown_price(self):
+        log=self.prepare_summary(split());before=log.read_bytes()
+        filtered=data(dict(choices=[dict(delta={},finish_reason='content_filter')]))+'data: [DONE]\n\n'
+        with Server([relay(byok()),filtered]) as peer,self.rpc('--session','context','--model','m','--base-url',peer.url) as c:
+            self.assertEqual(c.call('compact',ok=False),'InvalidFinishReason')
+            end,=[r for r in c.seen if r['type']=='compaction_end'];self.assertNotIn('requestOutcomeUnknown',end)
+            self.assertEqual(end['usage']['totalTokens'],14);self.assertNotIn('cost',end['usage'])
+        self.assertEqual(len(peer.requests),2);self.assertEqual(log.read_bytes(),before)
+
     def test_usage_short_http_body_cannot_certify_an_interim_charge(self):
         def short(peer,_):
             raw=relay(byok()).encode();peer.headers_for(size=len(raw)+10);peer.wfile.write(raw)

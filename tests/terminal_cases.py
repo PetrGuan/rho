@@ -328,6 +328,13 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_session_reader_holds_typeahead_as_a_draft(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/session\rnext draft\r');t.until(b'[Session: 0 messages');t.until(READY+b'next draft')
+            t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        req,=[r['body'] for r in t.trace if r['type']=='request']
+        self.assertEqual(req['messages'][-1]['content'][0]['text'],'next draft!')
+
     def test_pty_session_counts_cached_tokens_and_marks_unpriced_turns(self):
         from usage_cases import relay,byok
         with terminal(self,'--no-session',script=dict(responses=[relay(byok()),CASES['read'][1]])) as t:

@@ -173,7 +173,7 @@ const Ui = struct {
         const action = self.run.change.?.action;
         const compact = action == .compact;
         self.redraw = true;
-        self.restoring = true;
+        self.restoring = action != .stats;
         const result = self.run.finishChange() catch |err| {
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
@@ -393,7 +393,7 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        if (self.run.change != null or self.restoring) switch (k) {
+        if ((self.run.change != null and self.run.change.?.action != .stats) or self.restoring) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
