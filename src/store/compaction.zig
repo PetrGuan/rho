@@ -291,6 +291,47 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     return .{ .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(items, model, system_tokens, change), .details = try files.finish(a) };
 }
 
+// Both paths are strictly decreasing in physical index. Merge back to the
+// deepest common row, with null denoting the virtual root.
+fn common(index: *const records.Index, target: ?usize) ?usize {
+    var left = index.leaf();
+    var right = target;
+    while (left != right) {
+        if (left == null or right == null) return null;
+        if (left.? > right.?) left = index.nodes.items[left.?].parent else right = index.nodes.items[right.?].parent;
+    }
+    return left;
+}
+
+/// Pi branch-summarization.ts:109-269. Work only from the source projection:
+/// crossing an old checkpoint may include its summary, never its discarded raw input.
+pub fn leaving(a: Allocator, j: *const Journal, items: []const msg.Entry, target: ?usize, cancel: *const os.Cancel) ![]const Entry {
+    const ancestor = common(&j.index, target);
+    var visible: Visible = .{};
+    var selected: std.ArrayList(Entry) = .empty;
+    for (items) |*item| {
+        try cancel.check();
+        const source = item.source orelse return error.MissingSource;
+        if (ancestor != null and source <= ancestor.?) continue;
+        if (visible.accept(item)) try selected.append(a, item);
+    }
+    return selected.items;
+}
+
+pub fn branchFiles(a: Allocator, j: *const Journal, items: []const Entry, start: usize, cancel: *const os.Cancel) !Details {
+    var files: Files = .{};
+    for (items, 0..) |item, i| {
+        try cancel.check();
+        const role = item.message.role;
+        if (role == .branchSummary or role == .compactionSummary) {
+            var row = std.heap.ArenaAllocator.init(j.gpa);
+            defer row.deinit();
+            try files.prior(a, try j.index.nodes.items[item.source.?].read(row.allocator(), j.source()));
+        } else if (i >= start) try files.observe(a, j, item);
+    }
+    return files.finish(a);
+}
+
 test "usage is anchored to original rows after edits; UTF-16, tools and images are estimated" {
     const t = std.testing;
     const model: Model = .{ .id = "m" };

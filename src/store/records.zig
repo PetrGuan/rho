@@ -229,16 +229,24 @@ pub const Index = struct {
     first_damaged_entry: ?usize = null,
 
     pub fn add(self: *Index, a: Allocator, node: Node) !void {
-        try self.reserve(a, node.id);
+        try self.reserve(a, node.id, null);
         self.addReserved(node);
     }
-    pub fn reserve(self: *Index, a: Allocator, id: Bytes) !void {
+    fn checkId(self: *const Index, id: Bytes) !void {
         if (id.len == 0 or id.len > 1024) return error.InvalidEntryId;
         if (self.ids.contains(id)) return error.DuplicateEntryId;
-        try limits.check(self.nodes.items.len, 1, limits.max.tokens);
-        try limits.check(self.id_bytes, id.len, limits.max.frame);
-        try self.nodes.ensureUnusedCapacity(a, 1);
-        try self.ids.ensureUnusedCapacity(a, 1);
+    }
+    pub fn reserve(self: *Index, a: Allocator, id: Bytes, extra: ?Bytes) !void {
+        try self.checkId(id);
+        if (extra) |key| {
+            try self.checkId(key);
+            if (std.mem.eql(u8, id, key)) return error.DuplicateEntryId;
+        }
+        const n: u32 = if (extra != null) 2 else 1;
+        try limits.check(self.nodes.items.len, n, limits.max.tokens);
+        try limits.check(self.id_bytes, id.len + (if (extra) |second| second.len else 0), limits.max.frame);
+        try self.nodes.ensureUnusedCapacity(a, n);
+        try self.ids.ensureUnusedCapacity(a, n);
     }
     pub fn addReserved(self: *Index, node: Node) void {
         self.ids.putAssumeCapacityNoClobber(node.id, self.nodes.items.len);

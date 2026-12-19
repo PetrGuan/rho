@@ -188,29 +188,43 @@ const Controller = struct {
         };
         self.change = pending;
         self.out.stream.?.started();
-        if (action == .compact) try self.out.line(.{ .type = .compaction_start, .reason = .manual });
+        switch (action) {
+            .compact => try self.out.line(.{ .type = .compaction_start, .reason = .manual }),
+            .tree => |tree| if (tree.summary != null) try self.out.line(.{ .type = .branch_summary_start, .targetId = tree.id }),
+        }
     }
     fn finishChange(self: *Controller) !void {
         var reply = self.change.?;
         self.change = null;
         const compact = eq(reply.command, "compact");
+        const summarizing = !compact and self.job.change.?.action.tree.summary != null;
+        const previous = self.job.change.?.previous;
         defer reply.release();
         const result = self.job.finishChange() catch |err| {
             if (compact) {
                 try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = err == error.Aborted, .willRetry = false, .errorMessage = @errorName(err), .usage = self.job.change_usage, .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
                 if (!self.job.active()) self.s.request_uncertain = false;
-            } else if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
+            } else {
+                if (summarizing) {
+                    try self.out.line(.{ .type = .branch_summary_end, .aborted = err == error.Aborted, .errorMessage = @errorName(err), .usage = self.job.change_usage, .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
+                    if (!self.job.active()) self.s.request_uncertain = false;
+                }
+                if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
+            }
             try reply.fail(@errorName(err));
             if (self.job.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             return;
         };
-        defer if (result) |bytes| self.s.gpa.free(bytes);
+        defer result.deinit(self.s.gpa);
         if (compact) {
-            const raw: wire.Raw = .{ .bytes = result.? };
+            const raw: wire.Raw = .{ .bytes = result.data.? };
             try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = false, .willRetry = false, .result = raw });
             return reply.success(raw);
         }
-        try reply.success(.{ .cancelled = false, .editorText = result });
+        const index = &self.s.journal.?.index;
+        if (summarizing) try self.out.line(.{ .type = .branch_summary_end, .aborted = false, .generated = result.data != null, .usage = self.job.change_usage });
+        if (previous != index.leaf()) try self.out.line(.{ .type = .session_tree, .previousLeafId = index.parentValue(previous), .leafId = index.parentValue(index.leaf()) });
+        try reply.success(result.treeData());
     }
     fn pump(self: *Controller) !void {
         if (self.change != null) {
@@ -407,7 +421,10 @@ const Controller = struct {
             .get_state => {
                 var state = try views.state(a, self.out, self.job.active() and self.change == null, self.preflight != null);
                 if (self.change) |pending| {
-                    if (eq(pending.command, "compact")) state.isCompacting = true else state.isNavigating = true;
+                    if (eq(pending.command, "compact")) state.isCompacting = true else {
+                        state.isNavigating = true;
+                        state.isCompacting = self.job.change.?.action.tree.summary != null;
+                    }
                 }
                 try r.success(state);
             },
@@ -417,9 +434,16 @@ const Controller = struct {
                 try r.success(@as(?bool, null));
             },
             .rho_navigate_tree => {
-                if (wire.field(v, "summarize")) |flag| if (flag != .bool or flag.bool) return error.SummarizationUnsupported;
+                const summarize = wire.field(v, "summarize") orelse Value{ .bool = false };
+                const customize = wire.field(v, "replaceInstructions") orelse Value{ .bool = false };
+                if (summarize != .bool or customize != .bool) return error.InvalidSummaryOptions;
+                const instructions = try wire.str(v, "customInstructions");
+                if (!summarize.bool and (customize.bool or instructions != null)) return error.InvalidSummaryOptions;
                 const label = if (wire.field(v, "label") != null) try cli.trimPipe(try required(v, "label")) else null;
-                try self.startChange(r, .{ .tree = .{ .id = try required(v, "entryId"), .label = label } });
+                // Count the escaped request ID and response envelope; the worker
+                // checks the exact returned data before committing a new branch.
+                const overhead = try wire.encodedSize(.{ .type = .response, .id = r.id, .command = r.command, .success = true, .data = .{} }) - 2;
+                try self.startChange(r, .{ .tree = .{ .id = try required(v, "entryId"), .label = label, .summary = if (summarize.bool) try cli.trimPipe(instructions orelse "") else null, .replace = customize.bool, .reply_budget = limits.max.frame -| overhead } });
             },
             .compact => try self.startChange(r, .{ .compact = try wire.str(v, "customInstructions") orelse "" }),
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),

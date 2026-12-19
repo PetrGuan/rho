@@ -108,7 +108,11 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 {"id":"go","type":"rho_navigate_tree","entryId":"ENTRY_ID","label":"checkpoint"}
 ```
 
-返回 `cancelled:false` 和可选 `editorText`。仅实际有日志、无运行、无排队消息和待答问题时可用。选 user 或自定义消息会返回原始文本、把叶移到父节点；其他条目保留所选节点。不会代发草稿，不会重放工具。导航占用运行位，工作线程按记录检查取消；期间可用 `get_state` 查看旧投影的状态（`isNavigating:true`），或 `abort` 中止。取消在提交前生效时，导航命令返回 `cancelled:true,aborted:true`，不写标签。下一条追加接到新叶；未追加就退出则恢复到日志原来的末条记录。可选 `label` 将标签变更追加在新叶，标记的是所选条目，空串删除标记。未提供 `label` 时不写盘。选择较早的分支可能恢复后来被隐藏的内容；发送前请检查 `get_messages`。不从目标分支切换服务端或授予工具权限。当前不支持自动生成离开分支的摘要；`summarize:true` 会失败。内存会话请使用 `fork`。
+返回 `cancelled:false` 和可选 `editorText`。仅实际有日志、无运行、无排队消息和待答问题时可用。选 user 或自定义消息会返回原始文本、把叶移到父节点；其他条目保留所选节点。不会代发草稿，不会重放工具。导航占用运行位，工作线程按记录检查取消；期间可用 `get_state` 查看旧投影的状态（`isNavigating:true`），或 `abort` 中止。取消在提交前生效时，导航命令返回 `cancelled:true,aborted:true`，不写标签。下一条追加接到新叶；未追加就退出则恢复到日志原来的末条记录。可选 `label` 将标签变更追加在新叶，标记的是所选条目，空串删除标记。普通导航未提供 `label` 时不写盘。选择较早的分支可能恢复后来被隐藏的内容；发送前请检查 `get_messages`。不从目标分支切换服务端或授予工具权限。内存会话请使用 `fork`。
+
+**可选的离开分支摘要**：`{"type":"rho_navigate_tree","entryId":"ENTRY_ID","summarize":true}` 会在切换前用当前模型总结离开的路径，可能产生一次费用。只有 `summarize:true` 才允许传 `customInstructions`，`replaceInstructions:true` 用非空的自定义说明替代默认关注点，不替换系统安全指令。选择用户消息时，摘要附在其父节点上，原文仍作为 `editorText` 返回。生成成功后会写入摘要，即使未提供 `label` 也一样；未传 `label` 时不写标签记录。若同时提供非空 `label`，标记的是生成的摘要；空字符串清除原目标上的标签。没有离开的可见内容就不请求模型。导航成功应答按 JSON 编码后的请求 ID、草稿、摘要条目和外层字段一起检查 8 MiB 限额，超过返回 `NavigationReplyTooLarge`，不提交标签或切换分支。若生成后才超限，已发生的模型调用仍可能收费。
+
+收到 `branch_summary_start` 后可用 `abort` 中止。生成期间 `isNavigating` 和 `isCompacting` 均为 true。`branch_summary_end` 带 `aborted`，以及成功时的 `generated`、失败时的 `errorMessage` 和可用的用量、未知结果提示。实际叶改变后、命令应答前发 `session_tree`，此时新投影已安装。成功时 `summaryEntry` 是新写入的原始摘要记录。失败或提交前取消不会安装新分支；已确认的写入不能撤销。见[分支摘要范围](m2-sessions.md#离开分支的摘要)。
 
 `set_session_name` 仅在空闲时接受非空标题，去空白后上限 4096 字节。已建档时追加 `session_info`；未建档时等待首次对话，纯内存模式只更新状态。标题对整个会话生效，不是条目标签。
 

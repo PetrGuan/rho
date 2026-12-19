@@ -4,6 +4,7 @@ const std = @import("std");
 const os = @import("platform.zig");
 const rt = @import("runtime.zig");
 const msg = @import("protocol/message.zig");
+const wire = @import("protocol/wire.zig");
 const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
 const tools = @import("tools/runner.zig");
@@ -188,7 +189,22 @@ pub const Session = struct {
         self.pending_title = owned;
     }
 
-    pub const Action = union(enum) { tree: struct { id: Bytes, label: ?Bytes = null }, compact: Bytes };
+    pub const Tree = struct { id: Bytes, label: ?Bytes = null, summary: ?Bytes = null, replace: bool = false, reply_budget: ?u64 = null };
+    pub const Action = union(enum) { tree: Tree, compact: Bytes };
+    pub const ChangeResult = struct {
+        draft: ?[]u8 = null,
+        data: ?[]u8 = null,
+        pub fn treeData(self: ChangeResult) struct { cancelled: bool = false, editorText: ?Bytes, summaryEntry: ?wire.Raw } {
+            return .{ .editorText = self.draft, .summaryEntry = if (self.data) |raw| .{ .bytes = raw } else null };
+        }
+        fn check(self: ChangeResult, t: Tree) !void {
+            if (t.reply_budget) |budget| if (try wire.encodedSize(self.treeData()) > budget) return error.NavigationReplyTooLarge;
+        }
+        pub fn deinit(self: ChangeResult, gpa: Allocator) void {
+            if (self.draft) |text| gpa.free(text);
+            if (self.data) |data| gpa.free(data);
+        }
+    };
     /// Reserve before starting the worker. Join before applying or disposing the projection.
     pub const Change = struct {
         s: *Session,
@@ -196,7 +212,7 @@ pub const Session = struct {
         action: Action,
         publication: ?Journal.Publication = null,
         usage: ?msg.Usage = null,
-        reply: ?[]u8 = null,
+        reply: ChangeResult = .{},
         previous: ?usize,
         generation: u64,
         move: Journal.Move = .{},
@@ -213,7 +229,8 @@ pub const Session = struct {
                 .tree => |t| blk: {
                     if (t.id.len == 0 or t.id.len > 1024) return error.EntryNotFound;
                     if (t.label) |value| try limits.check(0, value.len, 4096);
-                    break :blk .{ .tree = .{ .id = try a.dupe(u8, t.id), .label = if (t.label) |value| try a.dupe(u8, value) else null } };
+                    if (t.replace and (t.summary == null or t.summary.?.len == 0)) return error.MissingInstructions;
+                    break :blk .{ .tree = .{ .id = try a.dupe(u8, t.id), .label = if (t.label) |value| try a.dupe(u8, value) else null, .summary = if (t.summary) |focus| try a.dupe(u8, focus) else null, .replace = t.replace, .reply_budget = t.reply_budget } };
                 },
                 .compact => |focus| .{ .compact = try a.dupe(u8, focus) },
             };
@@ -224,7 +241,7 @@ pub const Session = struct {
             return .{ .s = s, .action = owned, .previous = j.index.leaf(), .generation = s.generation, .pool = pool };
         }
         pub fn deinit(self: *Change) void {
-            if (self.reply) |bytes| self.s.gpa.free(bytes);
+            self.reply.deinit(self.s.gpa);
             self.move.history.deinit(self.s.gpa);
             self.pool.deinit();
             self.s.settled();
@@ -240,25 +257,27 @@ pub const Session = struct {
         pub fn prepare(self: *Change) !void {
             const s = self.s;
             const a = self.pool.allocator();
-            switch (self.action) {
-                .tree => |t| {
+            const cp = switch (self.action) {
+                .tree => |t| blk: {
                     try s.journal.?.preview(a, t.id, &self.move, s.model, s.explicit_model, &s.cancel);
-                    if (self.move.text) |text| self.reply = try s.gpa.dupe(u8, text);
+                    if (self.move.text) |text| self.reply.draft = try s.gpa.dupe(u8, text);
+                    try self.reply.check(t);
+                    if (t.summary == null) return;
+                    break :blk try @import("compaction.zig").branch(s, a, t, &self.move, &self.usage) orelse return;
                 },
-                .compact => |focus| {
-                    const cp = try @import("compaction.zig").prepare(s, a, focus, &self.move.history, &self.usage);
-                    self.reply = try s.gpa.dupe(u8, cp.result);
-                    {
-                        s.gate.lock();
-                        defer s.gate.unlock();
-                        s.commits.lock();
-                        defer s.commits.unlock();
-                        self.publication = try (try self.current()).reserveCheckpoint(cp);
-                    }
-                    try self.publication.?.write(cp.line, &s.cancel);
-                    if (@hasDecl(@import("root"), "checkpointSynced")) @import("root").checkpointSynced();
-                },
+                .compact => |focus| try @import("compaction.zig").prepare(s, a, focus, &self.move.history, &self.usage),
+            };
+            self.reply.data = try s.gpa.dupe(u8, cp.result);
+            if (self.action == .tree) try self.reply.check(self.action.tree);
+            {
+                s.gate.lock();
+                defer s.gate.unlock();
+                s.commits.lock();
+                defer s.commits.unlock();
+                self.publication = try (try self.current()).reserveCheckpoint(cp);
             }
+            try self.publication.?.write(cp.line, &s.cancel);
+            if (@hasDecl(@import("root"), "checkpointSynced")) @import("root").checkpointSynced();
         }
         /// Owner after join, including disconnect. Cancellation cannot undo a confirmed append.
         pub fn finishWrite(self: *Change) void {
@@ -269,11 +288,14 @@ pub const Session = struct {
             s.commits.lock();
             defer s.commits.unlock();
             s.journal.?.finishCheckpoint(pub_result, &s.history, &self.move.history);
-            if (pub_result.confirmed) s.generation += 1;
+            if (pub_result.confirmed) {
+                if (self.action == .tree) s.journal.?.installRoute(&self.move);
+                s.generation += 1;
+            }
         }
-        pub fn apply(self: *Change) !?[]u8 {
+        pub fn apply(self: *Change) !ChangeResult {
             const s = self.s;
-            if (self.action == .tree) {
+            if (self.action == .tree and self.publication == null) {
                 s.gate.lock();
                 defer s.gate.unlock();
                 s.commits.lock();
@@ -284,7 +306,7 @@ pub const Session = struct {
                 if (self.previous != j.index.leaf()) s.generation += 1;
             }
             const result = self.reply;
-            self.reply = null;
+            self.reply = .{};
             return result;
         }
     };

@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /compact [focus]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -138,12 +138,13 @@ const Ui = struct {
         try self.reporter.set(.working);
         try self.run.start(.{ .role = .user, .content = blocks });
     }
-    fn tree(self: *Ui, id: Bytes) !void {
+    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
         const t = self.term;
         const s = self.out.session;
         const j = s.journal orelse return error.InMemorySession;
         if (j.file == null) return error.UnsavedSession;
         if (id.len == 0) {
+            if (summarize) return error.EntryNotFound;
             try j.check();
             const nodes = j.index.nodes.items;
             try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
@@ -161,16 +162,17 @@ const Ui = struct {
             }
             return;
         }
-        try self.run.startChange(.{ .tree = .{ .id = id } });
+        self.warned = false;
+        try self.run.startChange(.{ .tree = .{ .id = id, .summary = if (summarize) "" else null } });
         try self.reporter.set(.working);
-        try t.write("[Selecting branch · Ctrl+C to cancel]\r\n");
+        try t.write(if (summarize) "[Summarizing branch · Ctrl+C to cancel]\r\n" else "[Selecting branch · Ctrl+C to cancel]\r\n");
     }
     fn finishChange(self: *Ui) !void {
         const compact = self.run.change.?.action == .compact;
         self.redraw = true;
         self.restoring = true;
-        const draft = self.run.finishChange() catch |err| {
-            if (compact) if (self.run.change_usage) |usage| {
+        const result = self.run.finishChange() catch |err| {
+            if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
                 const reasoning = usage.reasoning orelse 0;
                 try self.term.write(if (usage.overflowed orelse false) "[Summary usage exceeds counter range]\r\n" else if (usage.totalTokens != 0)
@@ -179,7 +181,7 @@ const Ui = struct {
                     try std.fmt.bufPrint(&buf, "[Summary usage: {d} reasoning tokens; total unknown]\r\n", .{reasoning})
                 else
                     "[Summary usage: no nonzero total reported]\r\n");
-            };
+            }
             if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             if (self.out.session.request_uncertain) {
                 try self.term.display(modes.request_warning, true);
@@ -192,15 +194,16 @@ const Ui = struct {
             try self.term.write(@errorName(err));
             return self.term.write("]\r\n");
         };
-        defer if (draft) |bytes| self.out.session.gpa.free(bytes);
+        defer result.deinit(self.out.session.gpa);
         try self.reporter.sync(false);
         if (compact) {
             try self.reporter.set(.done);
             return self.term.write("[Compacted · original entries kept]\r\n");
         }
         try self.reporter.set(.idle);
-        if (draft) |text| try self.editor.loadDraft(text);
-        try self.term.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
+        if (result.data != null) try self.term.write("[Branch summary saved]\r\n");
+        if (result.draft) |text| try self.editor.loadDraft(text);
+        try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
         const text = self.editor.text.items;
@@ -226,10 +229,14 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
         }
-        if (std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
+        const summarize = std.mem.eql(u8, command, "/tree-summary") or std.mem.startsWith(u8, command, "/tree-summary ");
+        if (summarize or std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
             try self.newline();
-            const id = try cli.trimPipe(command[5..]);
-            self.tree(id) catch |err| switch (err) {
+            // Entry IDs are opaque. Only the first separating space belongs to the command.
+            const verb: Bytes = if (summarize) "/tree-summary" else "/tree";
+            const argument = text[std.mem.find(u8, text, verb).? + verb.len ..];
+            const id = std.mem.cutPrefix(u8, argument, " ") orelse "";
+            self.tree(id, summarize) catch |err| switch (err) {
                 error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
                 else => {
                     try self.term.write("[Tree: ");

@@ -13,7 +13,7 @@
 
 `rho --import-session 路径` 只读打开一个显式指定的普通文件，打印副本 ID。不运行 Pi 的根目录搬迁脚本，不扫描原目录。先检查 cwd；缺失时可显式加 `--use-current-cwd` 将副本绑定当前项目，已存在的其他项目不可借此覆盖。重名加 `-1`、`-2` 等，发布仍要求目标不存在；已经在本项目正确位置的原生文件不复制。
 
-参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，手动压缩见下文；尚未自动压缩或生成离开分支的摘要。
+参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，可手动压缩，并在切换分支时明确请求摘要；尚未自动压缩。
 
 扫描按 LF 分行，最后一条完整记录可无 LF；忽略语法损坏行，恢复时报告行号。只在下次成功写入时隔开旧末行，不截断它。拒绝重复 ID、缺失/前向/循环父项和没有配齐结果的可执行工具调用。单记录 32 MiB、最多 131072 个条目、ID 合计 8 MiB、内存历史与导入各限 64 MiB；显式打开通过偏移索引选取父链，不整文件读入内存。
 
@@ -38,6 +38,14 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 - 历史和半轮前缀需要时分两次生成；已存在的摘要只交给历史更新，没有新历史时直接沿用。摘要请求不带工具声明、推理块、图片数据或失败/取消的助手正文。以编辑后的调用 ID 和名称核对每个工具结果，即使同批结果逆序也保留对应的 ID 和错误标记；不发已失去配对的结果。工具结果仅取前约 2000 个 UTF-16 单位，保留完整码点；文件清单按可见调用、结果中的嵌套调用和已有非扩展摘要的记录合并。清单描述的是调用参数，不证明每项写入都成功。
 - 只接受非空且正常结束的文本。若返回工具调用、截断、中止或失败，不执行工具也不提交检查点。正式写入前先重建并检查压缩后的投影；工作线程在保持文件独占锁的情况下完成写入与同步，不占用会话状态锁，核对文件后由所有者安装。已确认的追加不因稍后到达的取消而丢弃。原始日志不缩短。取消不能撤销已发出的请求或已开始的持久化，不自动重试。
 - `python3 -B tests/compare_compaction.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 核对保留 ID、估算、文件清单、实际分段和请求次数。提示措辞与 Pi 不完全相同，当前 system 从本次启动重建；用量按已返回的两段汇总。尚不自动处理超窗，不支持内存历史压缩。
+
+### 离开分支的摘要
+
+终端 `/tree-summary ID` 或 [RPC `rho_navigate_tree`](rpc.md#在当前日志内切换分支) 的 `summarize:true` 请求当前模型总结离开的一侧。默认 `/tree ID` 仍不发请求。只取旧叶到最近共同祖先之间的内容，排除共同祖先和目标分支。选 user 或自定义消息时，目标是它的父项；如果这条消息在离开的路径上，其投影仍属于摘要输入。它的原始文本仅返回草稿，不代为提交。
+
+使用旧分支的当前投影，尊重隐藏、替换和检查点，不重新读取已压缩掉的旧正文。这一点比固定 Pi 的原始路径收集更保守。忽略工具结果正文、推理、错误与取消回答，图片以占位符表示。已配对结果中记录的嵌套调用只提供文件路径。按 Pi 的默认窗口回退值 128,000 减去 16,384 预留量，先扣除系统说明、固定提示和用户要求，再按实际序列化内容从最近消息向前选取；旧检查点也不例外。超出预算且没有一条可选时明确失败，不执行摘要请求，另有限制 8 MiB 的序列化预算；不是实际服务能力保证。无内容、选择当前非输入叶时不发请求。返回工具调用、空白、截断或失败不采用。检查点沿用单写者协议；`parentId` 指向实际目标，`fromId` 是离开前的叶 ID。可选标签与摘要一起同步，短写或同步失败时需检查日志，不能假设磁盘无变更。
+
+`python3 -B tests/compare_branch.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 对照共享祖先、不同根、选中用户/自定义消息、隐藏和替换，共 64 组。实际传入模型的正文标记、写回父节点和草稿分别核对。[标准版实测 `8be57ca`](measurements/m3-branch-macos-arm64.json) · [终端与裁剪对照](measurements/m3-branch-headless-macos-arm64.json)：ReleaseSmall 标准版 738,592 B、headless 682,656 B。标准版首帧 P50/P95 4.6166/5.2307 ms，恢复 1000 条至首次 `get_state` 9.7523/10.6302 ms。均为本机启动和恢复样本，不包含真实模型耗时。
 
 ### 历史与模型请求
 
