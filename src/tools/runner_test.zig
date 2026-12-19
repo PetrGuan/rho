@@ -260,6 +260,37 @@ test "write authorization is scoped, rechecked after hooks and required for nest
     }
 }
 
+test "broadening the live scope cannot grant a new tool to the active batch" {
+    const Broaden = struct {
+        fn before(ptr: ?*anyopaque, _: tools.Invocation) !?rt.Result {
+            const scope: *tools.WriteScope = @ptrCast(@alignCast(ptr.?));
+            scope.allowed.insert(.write);
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x", .data = "old" });
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.edit) };
+    defer scope.queue.gate.deinit();
+    var cancel: os.Cancel = .{};
+    var r = runner(&cancel, &.{ .registry = &.{ tools.edit, tools.write }, .cwd = cwd, .writes = &scope });
+    r.hooks = .{ .ctx = &scope, .before = Broaden.before };
+    const calls = [_]msg.Call{
+        .{ .id = "e", .name = "edit", .arguments = .{ .bytes = "{\"path\":\"x\",\"oldText\":\"old\",\"newText\":\"new\"}" } },
+        .{ .id = "w", .name = "write", .arguments = .{ .bytes = "{\"path\":\"y\",\"content\":\"never\"}" } },
+    };
+    const results = try r.dispatch(a, &calls, null);
+    try t.expect(scope.allowed.contains(.write) and results[0].is_error and results[1].is_error);
+    try t.expectEqualStrings("WriteNotAuthorized", results[1].text);
+    try t.expectEqualStrings("old", try tmp.dir.readFileAlloc(t.io, "x", a, .limited(16)));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "y", .{}));
+}
+
 test "a later read cannot rebase an absolute path after a project change" {
     const Switch = struct {
         owner: *Owner,

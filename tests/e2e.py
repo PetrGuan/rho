@@ -394,6 +394,30 @@ class Case(unittest.TestCase):
             self.assertTrue((self.wd/'link').is_symlink())
             self.assertFalse((self.wd/'safe').exists())
 
+    @unittest.skipIf(os.geteuid()==0, 'root can list search-only directories')
+    def test_known_readable_files_need_search_not_directory_listing(self):
+        work = self.wd/'search'
+        nested = work/'more'
+        nested.mkdir(parents=True)
+        for folder in (work, nested):
+            path = folder/'known'
+            path.write_bytes(b'known')
+            path.chmod(0o444)
+        calls = batch(*[('read', dict(path=path)) for path in ('known','more/known','../outside')])
+        self.script.write_text(pack(dict(responses=[calls, CASES['read'][1]])))
+        try:
+            nested.chmod(0o111)
+            work.chmod(0o111)
+            with self.assertRaises(PermissionError):
+                list(work.iterdir())
+            p = subprocess.run([REPLAY,'--mode','json',*PROMPT], cwd=work, env=self.env, input=b'', capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            results = next(e['toolResults'] for e in lines(p.stdout) if e['type']=='turn_end')
+            self.assertEqual([r['content'][0]['text'] for r in results], ['known','known','OutsideWorktree'])
+        finally:
+            work.chmod(0o700)
+            nested.chmod(0o700)
+
     def test_shared_or_inheriting_parent_is_refused_without_changing_permissions(self):
         for name, acl in [('shared', None), ('inherited', 'user:nobody allow search,add_file,delete_child,directory_inherit'),
                           ('fileonly', 'user:nobody deny write,file_inherit,limit_inherit')]:

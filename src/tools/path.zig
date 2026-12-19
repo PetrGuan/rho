@@ -145,7 +145,7 @@ pub const Root = struct {
 
     pub fn launch(cwd: Bytes) !Root {
         // Open the actual launch directory, not a possible replacement at getcwd()'s path.
-        const root: Root = .{ .cwd = cwd, .fd = try std.posix.openat(c.AT.FDCWD, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) };
+        const root: Root = .{ .cwd = cwd, .fd = try std.posix.openat(c.AT.FDCWD, ".", os.search_dir, 0) };
         errdefer root.close();
         try root.verify();
         return root;
@@ -180,14 +180,13 @@ pub const Parent = struct {
             if (cancel) |token| try token.check();
             if (it.index == null) return .{ .dir = dir, .owned = dir != root, .leaf = part };
             if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-            const flags: c.O = .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
-            const child = std.posix.openat(dir, part, flags, 0) catch |err| blk: {
+            const child = std.posix.openat(dir, part, os.search_dir, 0) catch |err| blk: {
                 if (!create or err != error.FileNotFound) return err;
                 const z = try std.posix.toPosixPath(part);
                 _ = try os.requireWriteDirectory(dir);
                 if (cancel) |token| try token.check();
                 if (c.mkdirat(dir, &z, 0o700) != 0 and c.errno(-1) != .EXIST) return error.CreateDirectoryFailed;
-                break :blk try std.posix.openatZ(dir, &z, flags, 0);
+                break :blk try std.posix.openatZ(dir, &z, os.search_dir, 0);
             };
             if (dir != root) _ = c.close(dir);
             dir = child;

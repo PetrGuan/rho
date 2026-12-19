@@ -22,11 +22,18 @@ const Value = std.json.Value;
 pub const Binding = struct {
     cwd: Bytes,
     writes: ?*WriteScope,
+    allowed: std.EnumSet(mutation.Kind),
     live_cwd: *const Bytes,
     live_writes: *const ?*WriteScope,
 
     pub fn pin(cwd: *const Bytes, writes: *const ?*WriteScope) Binding {
-        return .{ .cwd = cwd.*, .writes = writes.*, .live_cwd = cwd, .live_writes = writes };
+        return .{
+            .cwd = cwd.*,
+            .writes = writes.*,
+            .allowed = if (writes.*) |scope| scope.allowed else .empty,
+            .live_cwd = cwd,
+            .live_writes = writes,
+        };
     }
 };
 
@@ -43,7 +50,7 @@ pub const Tool = struct {
         if (std.meta.stringToEnum(mutation.Kind, self.declaration.name)) |kind| {
             if (!std.meta.eql(self, if (kind == .write) write else edit)) return error.ToolIdentityChanged;
             const scope = binding.writes orelse return error.WriteNotAuthorized;
-            if (binding.live_writes.* != scope) return error.WriteNotAuthorized;
+            if (binding.live_writes.* != scope or !binding.allowed.contains(kind)) return error.WriteNotAuthorized;
             try scope.require(binding.cwd, kind);
         } else if (self.execute == changeFile) return error.ToolIdentityChanged;
     }
