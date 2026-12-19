@@ -114,6 +114,9 @@ class ResourceCases:
         self.assertNotIn(b'secret metadata',c.errors);self.assertIn(b'MissingSkillDescription',c.errors);self.assertIn(b'UnsafeResource',c.errors)
         self.assertIn('InvalidResourcePath',self.manage('--skill',str(root/'link.md'),'--mode','rpc',fail=True))
         self.assertIn('ResourceNotFound',self.manage('--prompt-template',str(self.wd/'missing.md'),'--mode','rpc',fail=True))
+        for flag,hint in (('--skill','--no-skills'),('--prompt-template','--no-prompt-templates')):
+            error=self.manage(flag,'a/../b.md','--mode','rpc',fail=True)
+            self.assertIn(hint,error);self.assertNotIn('AGENTS.md',error)
         self.assertFalse(self.logs())
 
     def test_resource_rpc_rejects_amplified_template_before_queuing_or_requesting(self):

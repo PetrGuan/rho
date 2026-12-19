@@ -258,11 +258,14 @@ const Scan = struct {
 
     fn explicit(self: *Scan, kind: Kind, raw: Bytes) !void {
         const a = self.scratch;
-        const path = if (std.mem.cutPrefix(u8, raw, "~/")) |tail| blk: {
-            const home = std.mem.span(c.getenv("HOME") orelse return error.NoHome);
-            if (!std.fs.path.isAbsolute(home)) return error.NoHome;
-            break :blk try instructions.localPath(a, home, tail);
-        } else try instructions.localPath(a, self.cwd, raw);
+        const tail = std.mem.cutPrefix(u8, raw, "~/");
+        const base = if (tail != null) std.mem.span(c.getenv("HOME") orelse return error.NoHome) else self.cwd;
+        if (!std.fs.path.isAbsolute(base)) return error.NoHome;
+        const path = instructions.localPath(a, base, if (tail) |s| std.mem.trimStart(u8, s, "/") else raw) catch |err| {
+            if (err != error.InvalidContextFile) return err;
+            try self.warn(error.InvalidResourcePath, raw);
+            return if (kind == .skill) error.InvalidSkillFile else error.InvalidTemplateFile;
+        };
         if (path.len <= 1 or path.len >= std.posix.PATH_MAX or !std.unicode.utf8ValidateSlice(path)) return error.InvalidResourcePath;
         const root = try std.posix.openat(c.AT.FDCWD, "/", os.search_dir, 0);
         defer _ = c.close(root);
