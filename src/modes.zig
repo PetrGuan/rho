@@ -89,15 +89,15 @@ pub const Output = struct {
     pub fn print(self: *Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
         if (initial.len == 0 and rest.len == 0) return error.MissingPrompt;
         var last: ?msg.Message = null;
+        const blocks = try self.session.gpa.alloc(msg.Block, 1 + images.len);
+        defer self.session.gpa.free(blocks);
+        @memcpy(blocks[1..], images);
         var i: usize = 0;
         while (i <= rest.len) : (i += 1) {
             if (i == 0 and initial.len == 0) continue;
             const text = if (i == 0) initial else rest[i - 1];
-            const blocks = try self.session.gpa.alloc(msg.Block, 1 + if (i == 0) images.len else 0);
-            defer self.session.gpa.free(blocks);
             blocks[0] = .{ .text = text };
-            if (i == 0) @memcpy(blocks[1..], images);
-            last = try self.session.prompt(.{ .role = .user, .content = blocks });
+            last = try self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] });
             if (last.?.stopReason != .stop) break;
         }
         // Pi's JSON consumer takes the model outcome from the terminal event, not exit status.

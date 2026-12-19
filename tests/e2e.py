@@ -213,11 +213,13 @@ class Case(ConfigCases, SearchCases, SessionCases, RpcCases, TransportCases, uni
         data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
         (self.wd/'one.bin').write_bytes(base64.b64decode(data))
         (self.wd/'bad.png').write_bytes(b'\x89PNG\r\n\x1a\nbroken')
-        p, req, _ = self.replay([stream([dict(content='ok')])], ['-p','@one.bin','@bad.png','check'])
+        p, req, _ = self.replay([stream([dict(content='ok')])]*2, ['-p','@one.bin','@bad.png','check','second'])
         self.assertEqual(p.returncode,0,p.stderr)
         content = req[0]['messages'][1]['content']
         self.assertEqual(len(content), 2, content)
         self.assertEqual(content[1]['image_url']['url'], 'data:image/png;base64,' + data)
+        self.assertEqual(req[1]['messages'][1]['content'],content)
+        self.assertEqual(req[1]['messages'][-1]['content'],[dict(type='text',text='second')])
         self.assertEqual(content[0]['text'], '<file name="$WORK/one.bin"></file>\n<file name="$WORK/bad.png">[Image omitted: could not be converted to a supported inline image format.]</file>\ncheck')
 
     def test_bmp_converts_without_resizing(self):
