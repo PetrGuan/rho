@@ -159,6 +159,14 @@ class ConfigCases:
         self.env['PI_CODING_AGENT_DIR']=str(link/'not-created')
         self.assertIn('PiStateIsReadOnly',self.manage('--allow-effects','write','--mode','rpc',fail=True))
 
+    def test_model_file_tools_never_edit_private_state_components(self):
+        for path in ('.pi/settings.json','x/.PI/agent/auth.json','.rho/./agent/trust.json'):
+            op=batch(('write',dict(path=path,content='never')))
+            p, _, events=self.replay([op,CASES['read'][1]],['--allow-effects','write','--no-session','-p','go'])
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
+            self.assertFalse((self.wd/path).exists())
+
     def test_pi_dir_aliases_and_unknown_legacy_skills_are_not_overwritten(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as private:
             original=Path(private)/'agent'
@@ -183,6 +191,18 @@ class ConfigCases:
         self.assertIn('user settings.json',self.manage('--set-settings','{"theme":"other"}',fail=True))
         self.assertEqual(cfg.read_bytes(),data)
 
+    def test_absent_pi_volume_does_not_block_unrelated_read_only_startup(self):
+        state=self.user_home()
+        self.manage('--set-settings','{"defaultModel":"example"}')
+        alias=state.parent.parent/'offline'
+        alias.symlink_to('missing/agent')
+        self.env['PI_CODING_AGENT_DIR']=str(alias)
+        self.manage('--mode','rpc')
+        future=state.parent.parent/'missing/agent'
+        err=self.manage('--agent-dir',str(future),'--set-settings','{}',fail=True)
+        self.assertIn('PiStateIsReadOnly',err)
+        self.assertFalse(future.parent.exists())
+
     def test_rpc_reports_configured_independent_queue_modes(self):
         self.user_home()
         for s,f in [('all','one-at-a-time'),('one-at-a-time','all')]:
@@ -200,6 +220,12 @@ class ConfigCases:
         (pi/'settings.json').chmod(0o600)
         before=(pi/'settings.json').read_bytes()
         self.assertEqual(self.manage('--trust-project','status',directory=pi),'undecided\n')
+        home=self.env.pop('HOME')
+        pi_env=self.env.pop('PI_CODING_AGENT_DIR')
+        self.assertEqual(self.manage('--agent-dir',str(state),'--trust-project','status',directory=pi),'undecided\n')
+        err=self.manage('--agent-dir',str(state),'--allow-effects','write','--mode','rpc',directory=pi,fail=True)
+        self.assertIn('PiStateIsReadOnly',err)
+        self.env.update(HOME=home,PI_CODING_AGENT_DIR=pi_env)
         alias=state.parent.parent/'link'
         alias.symlink_to(pi)
         for path in (self.wd/'fake',pi,alias):

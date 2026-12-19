@@ -156,6 +156,18 @@ pub fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
     };
 }
 
+/// These components remain reserved even with an overridden or missing HOME.
+pub fn checkModelWrite(name: Bytes) !void {
+    var parts = std.mem.tokenizeScalar(u8, name, '/');
+    var rho = false;
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
+        if (rho and std.ascii.eqlIgnoreCase(part, "agent")) return error.AgentDirInProject;
+        rho = std.ascii.eqlIgnoreCase(part, ".rho");
+    }
+}
+
 pub fn checkReplaceable(info: c.Stat) !void {
     if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
     if (info.nlink != 1) return error.MultipleHardLinks;

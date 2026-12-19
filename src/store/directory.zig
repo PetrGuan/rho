@@ -107,17 +107,32 @@ fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
 /// Resolve the longest existing ancestor before creating anything. Missing suffixes
 /// may denote the same future directory even when their parents use different aliases.
 fn canonical(a: Allocator, dir: Bytes) !Bytes {
-    var prefix = dir;
+    var name = dir;
     var buf: [std.posix.PATH_MAX]u8 = undefined;
-    while (prefix.len > 1) {
-        const z = try std.posix.toPosixPath(prefix);
-        if (c.realpath(&z, &buf)) |resolved| {
-            return std.mem.concat(a, u8, &.{ std.mem.span(resolved), dir[prefix.len..] });
-        }
-        if (c.errno(-1) != .NOENT or try path.lookup(c.AT.FDCWD, &z) != null) return error.InvalidAgentDir;
-        prefix = std.fs.path.dirname(prefix) orelse break;
+    for (0..16) |_| {
+        var prefix = name;
+        while (prefix.len > 1) {
+            const z = try std.posix.toPosixPath(prefix);
+            if (c.realpath(&z, &buf)) |resolved| {
+                const joined = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), name[prefix.len..] });
+                return std.fs.path.resolveAlloc(a, &.{joined});
+            }
+            if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
+            const parent = std.fs.path.dirname(prefix) orelse return error.InvalidAgentDir;
+            if (try path.lookup(c.AT.FDCWD, &z)) |entry| {
+                if (!c.S.ISLNK(entry.mode)) return error.InvalidAgentDir;
+                const n = c.readlink(&z, &buf, buf.len);
+                if (n <= 0 or n >= buf.len) return error.InvalidAgentDir;
+                const dest = buf[0..@intCast(n)];
+                if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidAgentDir;
+                const redirected = if (std.fs.path.isAbsolute(dest)) dest else try std.fs.path.join(a, &.{ parent, dest });
+                name = try std.mem.concat(a, u8, &.{ redirected, name[prefix.len..] });
+                break;
+            }
+            prefix = parent;
+        } else return std.fs.path.resolveAlloc(a, &.{name});
     }
-    return dir;
+    return error.InvalidAgentDir;
 }
 
 fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
@@ -128,6 +143,8 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
 
 /// Even an ignored or overridden default store can become authoritative next run.
 pub fn checkFileScope(a: Allocator, cwd: Bytes, user: ?Location) !void {
+    try path.checkModelWrite(cwd);
+    _ = try protectPi(a, cwd, cwd);
     if (user) |location| if (try overlaps(a, cwd, location.name)) return error.AgentDirInProject;
     if (c.getenv("RHO_CODING_AGENT_DIR")) |value| if (value[0] != 0) {
         if (try overlaps(a, cwd, try resolve(a, cwd, std.mem.span(value)))) return error.AgentDirInProject;
