@@ -4,6 +4,7 @@ const msg = @import("../protocol/message.zig");
 const wire = @import("../protocol/wire.zig");
 const limits = @import("../limits.zig");
 const records = @import("records.zig");
+const context = @import("context.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -20,9 +21,11 @@ const Span = struct {
     }
 };
 const Part = struct { arguments: ?Span = null };
-const CallRow = struct { message: struct { content: []const Part } };
+const Body = struct { content: []const Part };
+const CallRow = struct { message: Body };
+const EditRow = struct { replacement: Body };
 
-fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, index: usize, parts: *?[]const Part) !msg.Block {
+fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, edited: bool, index: usize, parts: *?[]const Part) !msg.Block {
     const kind = try string(v, "type");
     if (std.mem.eql(u8, kind, "text")) return .{ .text = try wire.str(v, "text") orelse return error.InvalidContent };
     if (std.mem.eql(u8, kind, "thinking") and role == .assistant) {
@@ -38,7 +41,7 @@ fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, index: usize, parts
     if (std.mem.eql(u8, kind, "toolCall") and role == .assistant) {
         const args = wire.field(v, "arguments") orelse return error.InvalidArguments;
         if (args != .object) return error.InvalidArguments;
-        if (parts.* == null) parts.* = (try std.json.parseFromSliceLeaky(CallRow, a, raw, .{ .ignore_unknown_fields = true })).message.content;
+        if (parts.* == null) parts.* = if (edited) (try std.json.parseFromSliceLeaky(EditRow, a, raw, .{ .ignore_unknown_fields = true })).replacement.content else (try std.json.parseFromSliceLeaky(CallRow, a, raw, .{ .ignore_unknown_fields = true })).message.content;
         if (index >= parts.*.?.len) return error.InvalidArguments;
         const bytes = (parts.*.?[index].arguments orelse return error.InvalidArguments).bytes;
         try limits.check(0, bytes.len, limits.max.frame);
@@ -61,24 +64,27 @@ fn restoreArguments(a: Allocator, parts: []msg.Block, originals: Value) !void {
 
 const roleOf = records.roleOf;
 
-fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) !?msg.Message {
-    const role = try roleOf(v, version);
-    // Rebuild system instructions and the callable set from today's launch, never from disk.
-    if (role == .system) return null;
+fn content(a: Allocator, v: Value, role: msg.Role, raw: Bytes, edited: bool, originals: ?Value) ![]const msg.Block {
     const body = wire.field(v, "content") orelse return error.InvalidContent;
-    var m: msg.Message = .{ .role = role };
     switch (body) {
-        .string => |text| m.content = try a.dupe(msg.Block, &.{.{ .text = text }}),
+        .string => |text| return a.dupe(msg.Block, &.{.{ .text = text }}),
         .array => |items| {
             try limits.check(0, items.items.len, limits.max.blocks);
             const parts = try a.alloc(msg.Block, items.items.len);
             var spans: ?[]const Part = null;
-            for (parts, items.items, 0..) |*part, item, i| part.* = try block(a, item, role, raw, i, &spans);
+            for (parts, items.items, 0..) |*part, item, i| part.* = try block(a, item, role, raw, edited, i, &spans);
             if (originals) |texts| try restoreArguments(a, parts, texts);
-            m.content = parts;
+            return parts;
         },
         else => return error.InvalidContent,
     }
+}
+
+fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) !?msg.Message {
+    const role = try roleOf(v, version);
+    // Rebuild system instructions and the callable set from today's launch, never from disk.
+    if (role == .system) return null;
+    var m: msg.Message = .{ .role = role, .content = try content(a, v, role, raw, false, originals) };
     const time = try wire.number(v, "timestamp") orelse 0;
     m.timestamp = std.math.cast(i64, time) orelse return error.InvalidTimestamp;
     if (try wire.number(v, "durationMs")) |ms| m.durationMs = std.math.cast(i64, ms) orelse return error.InvalidTimestamp;
@@ -204,8 +210,25 @@ const Turns = struct {
     }
 };
 
+fn applyEdit(a: Allocator, m: *msg.Message, raw: Bytes) !bool {
+    const row = try wire.parseLimited(a, raw, limits.max.record);
+    const edit = wire.field(row, "replacement") orelse return error.InvalidContextEdit;
+    if (edit == .null) return false;
+    const parts = try content(a, edit, m.role, raw, true, null);
+    // An edit may omit a call but cannot invent a new pairing with recorded output.
+    for (parts, 0..) |part, i| {
+        if (part != .call) continue;
+        for (parts[0..i]) |prior| if (prior == .call and std.mem.eql(u8, prior.call.id, part.call.id)) return error.InvalidContextEdit;
+        for (m.content) |original| {
+            if (original == .call and std.mem.eql(u8, original.call.id, part.call.id) and std.mem.eql(u8, original.call.name, part.call.name)) break;
+        } else return error.InvalidContextEdit;
+    }
+    m.content = parts;
+    return true;
+}
+
 /// A torn assistant/tool pair is not a request to finish previously issued side effects.
-pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, version: u64, history: *msg.History, problem: *usize) !Saved {
+pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, version: u64, history: *msg.History, problem: *usize, draft: ?Bytes) !Saved {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     var selected: Saved = .{};
@@ -214,9 +237,14 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
     defer turns.pool.deinit();
     var rejected: ?anyerror = null;
     var bad_line: usize = 0;
-    for (try index.branch(pool.allocator())) |i| {
+    const chain = try index.branch(pool.allocator());
+    const plan = try context.Plan.init(gpa, pool.allocator(), index, fd, version, chain, history, problem, draft);
+    var detached = false;
+    for (chain) |i| {
         const node = index.nodes.items[i];
         problem.* = node.line;
+        if (turns.count != 0 and !turns.truncated and (i == plan.first or node.kind == .compaction or node.kind == .branch_summary)) return error.IncompleteSessionTurn;
+        if (node.kind == .context_edit or node.kind == .compaction) continue;
         var row = std.heap.ArenaAllocator.init(gpa);
         defer row.deinit();
         const a = row.allocator();
@@ -235,14 +263,38 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
             }
             continue;
         };
-        if (!keep) continue;
-        project(a, gpa, history, &selected, &model_buf, node.kind, value, raw, version) catch |err| {
+        if (!keep) {
+            if (plan.edits.get(i)) |edit| if (draft != null and edit == index.leaf()) return error.InvalidContextTarget;
+            continue;
+        }
+        if (node.kind == .branch_summary) {
+            if (i >= plan.first) try context.summary(gpa, history, value, i, node.kind);
+            continue;
+        }
+        var m = (project(a, &selected, &model_buf, node.kind, value, raw, version) catch |err| {
             if (!malformed(err)) return err;
             if (rejected == null) {
                 rejected = err;
                 bad_line = node.line;
             }
+            continue;
+        }) orelse {
+            if (plan.edits.contains(i)) return error.InvalidContextTarget;
+            continue;
         };
+        if (i < plan.first) continue;
+        var visible = true;
+        if (plan.edits.get(i)) |edit| {
+            problem.* = index.nodes.items[edit].line;
+            visible = try applyEdit(a, &m, try plan.raw(a, index, fd, edit));
+        }
+        if (m.role == .assistant) detached = !visible;
+        if (!visible) continue;
+        _ = try history.append(gpa, m);
+        const entry = &history.entries.items[history.entries.items.len - 1];
+        entry.source = i;
+        // The next visible result must not match a reused ID from an older batch.
+        entry.detached_result = m.role == .toolResult and detached;
     }
     if (turns.count != 0 and !turns.truncated) {
         problem.* = turns.line;
@@ -258,9 +310,9 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
     return selected;
 }
 
-fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved, model_buf: *[4096]u8, kind: records.Kind, value: Value, raw: Bytes, version: u64) !void {
+fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.Kind, value: Value, raw: Bytes, version: u64) !?msg.Message {
     const m = switch (kind) {
-        .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw, wire.field(value, "argumentText")) orelse return,
+        .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw, wire.field(value, "argumentText")) orelse return null,
         .custom_message => blk: {
             var v = value;
             try v.object.put(a, "role", .{ .string = "custom" });
@@ -275,16 +327,15 @@ fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved
             if (provider != selected.provider) selected.thinking = null;
             selected.provider = provider;
             selected.model = if (selected.provider != null) model_buf[0..id.len] else null;
-            return;
+            return null;
         },
         .thinking_level_change => {
             selected.thinking = std.meta.stringToEnum(msg.Thinking, try string(value, "thinkingLevel")) orelse return error.InvalidSavedThinking;
-            return;
+            return null;
         },
-        .session_info, .usage, .custom, .label => return,
+        .session_info, .usage, .custom, .label, .branch_summary, .compaction, .context_edit => return null,
     };
-    const saved = try history.append(gpa, m);
-    if (m.role != .assistant) return;
+    if (m.role != .assistant) return m;
     if (m.provider) |name| {
         const provider = std.meta.stringToEnum(msg.ProviderId, name);
         if (provider == null or provider != selected.provider) {
@@ -292,11 +343,13 @@ fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved
             selected.thinking = null;
         }
         selected.provider = provider;
-        if (provider == null) return;
-        if (saved.model) |model| {
+        if (provider == null) return m;
+        if (m.model) |model| {
             if (!msg.validModel(model)) return error.InvalidSavedModel;
-            selected.model = model;
+            @memcpy(model_buf[0..model.len], model);
+            selected.model = model_buf[0..model.len];
         }
-        if (saved.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
+        if (m.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
     }
+    return m;
 }

@@ -103,6 +103,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    const edit_input = if (options.context_edit != null) try piped(a, tty) else "";
+    if (options.context_edit != null and edit_input.len == 0) return error.ExpectedContextEditJson;
     const explicit_model = options.model != null;
     const startup = try config.start(a, gpa, cwd, &options, null);
     if (startup.handled) return 0;
@@ -136,6 +138,13 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             if (choice != null and choice.? == .create) try journal.?.expectNew();
             if (choice != null and (choice.? == .recent or choice.? == .open)) {
                 const book = &journal.?;
+                if (options.context_edit) |target| {
+                    const entry = book.editFile(choice.?.open, target, edit_input, &.{}) catch |err| return sessionError(err, book.problem);
+                    try book.finish();
+                    try os.write(1, entry);
+                    try os.write(1, "\n");
+                    return 0;
+                }
                 const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
                 try book.warnDamaged();
                 if (options.session_name == null) options.session_name = prior.title;

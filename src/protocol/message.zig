@@ -87,7 +87,7 @@ pub fn validModel(id: Bytes) bool {
 }
 
 pub const Stop = enum { pending, stop, toolUse, length, aborted, @"error" };
-pub const Role = enum { system, user, assistant, toolResult, custom };
+pub const Role = enum { system, user, assistant, toolResult, custom, compactionSummary, branchSummary };
 
 pub const Message = struct {
     role: Role,
@@ -111,6 +111,9 @@ pub const Message = struct {
     requestOutcomeUnknown: ?bool = null,
     thinkingLevel: ?Bytes = null,
     errorMessage: ?Bytes = null,
+    summary: ?Bytes = null,
+    tokensBefore: ?u64 = null,
+    fromId: ?Bytes = null,
 
     pub fn text(a: Allocator, role: Role, bytes: Bytes) !Message {
         return .{ .role = role, .content = try a.dupe(Block, &.{.{ .text = bytes }}) };
@@ -119,7 +122,7 @@ pub const Message = struct {
     /// Promote borrowed request data into the recipient's arena, including all nested strings.
     pub fn owned(m: Message, a: Allocator) !Message {
         var copy = m;
-        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "thinkingLevel", "errorMessage" }) |key| {
+        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "thinkingLevel", "errorMessage", "summary", "fromId" }) |key| {
             if (@field(m, key)) |v| @field(copy, key) = try a.dupe(u8, v);
         }
         if (m.details) |v| copy.details = .{ .bytes = try a.dupe(u8, v.bytes) };
@@ -165,6 +168,9 @@ pub const Message = struct {
 pub const Entry = struct {
     pool: std.heap.ArenaAllocator,
     message: Message,
+    // Index of the original log row, never that of a later context edit.
+    source: ?usize = null,
+    detached_result: bool = false,
     pub fn init(gpa: Allocator, m: Message) !Entry {
         try limits.check(0, m.content.len, limits.max.blocks);
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -179,7 +185,12 @@ pub const Entry = struct {
         return .{ .message = value, .pool = pool };
     }
     pub fn jsonStringify(self: Entry, w: *std.json.Stringify) !void {
-        try w.write(self.message);
+        const m = self.message;
+        switch (m.role) {
+            .compactionSummary => try w.write(.{ .role = m.role, .summary = m.summary, .tokensBefore = m.tokensBefore, .timestamp = m.timestamp }),
+            .branchSummary => try w.write(.{ .role = m.role, .summary = m.summary, .fromId = if (m.fromId) |id| std.json.Value{ .string = id } else std.json.Value.null, .timestamp = m.timestamp }),
+            else => try w.write(m),
+        }
     }
 };
 

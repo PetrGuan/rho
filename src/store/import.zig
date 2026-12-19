@@ -46,7 +46,7 @@ pub fn copy(a: Allocator, gpa: Allocator, location: Location, cwd: Bytes, input:
     {
         var projected: msg.History = .{};
         defer projected.deinit(gpa);
-        _ = try transcript.restore(gpa, a, &index, fd, header.version, &projected, problem);
+        _ = try transcript.restore(gpa, a, &index, fd, header.version, &projected, problem, null);
     }
     try cancel.check();
     const dir = try location.open(true) orelse return error.MissingStateDirectory;
@@ -90,6 +90,11 @@ pub fn copy(a: Allocator, gpa: Allocator, location: Location, cwd: Bytes, input:
             if (header.version == 1) {
                 try value.object.put(row, "id", .{ .string = node.id });
                 try value.object.put(row, "parentId", index.parentValue(node.parent));
+                if (node.kind == .compaction) {
+                    const boundary = try @import("context.zig").firstKept(&index, value, 1);
+                    _ = value.object.orderedRemove("firstKeptEntryIndex");
+                    try value.object.put(row, "firstKeptEntryId", index.parentValue(boundary));
+                }
             }
             if (node.kind == .message) {
                 const v = value.object.getPtr("message") orelse return error.InvalidSessionRecord;

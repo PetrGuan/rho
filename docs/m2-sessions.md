@@ -13,9 +13,22 @@
 
 `rho --import-session 路径` 只读打开一个显式指定的普通文件，打印副本 ID。不运行 Pi 的根目录搬迁脚本，不扫描原目录。先检查 cwd；缺失时可显式加 `--use-current-cwd` 将副本绑定当前项目，已存在的其他项目不可借此覆盖。重名加 `-1`、`-2` 等，发布仍要求目标不存在；已经在本项目正确位置的原生文件不复制。
 
-参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。尚不支持带压缩、分支摘要和 context_edit 的日志。
+参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，不代表已经实现自动压缩或生成摘要。
 
 扫描按 LF 分行，最后一条完整记录可无 LF；忽略语法损坏行，恢复时报告行号。只在下次成功写入时隔开旧末行，不截断它。拒绝重复 ID、缺失/前向/循环父项和没有配齐结果的可执行工具调用。单记录 32 MiB、最多 131072 个条目、ID 合计 8 MiB、内存历史与导入各限 64 MiB；显式打开通过偏移索引选取父链，不整文件读入内存。
+
+### 分支上的上下文编辑
+
+用 RPC 的 `get_entries` 查找原始条目 ID；`get_messages` 返回当前投影。退出持有日志的会话后，显式选择完整 ID 或本项目日志路径，传入一个 JSON 值。命令成功时只打印新编辑的 ID，不向提供方发请求，也不执行历史调用。
+
+```sh
+printf '%s\n' '{"content":"只保留结论"}' | rho --session SESSION_ID --context-edit ENTRY_ID
+printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
+```
+
+- 追加一条记录，不改写来源。`null` 隐藏；再次替换仍用**原始** ID，只有活动父链上最后一次编辑生效。可编辑用户、助手、工具结果和自定义消息的 `content`（字符串或该角色支持的块数组）；助手和工具结果的字符串转换成文本块。编辑不改模型、用量、工具结果详情等元数据。不能编辑系统指令、别的分支或已在保留区之前的内容。不可新造调用身份。写入前在独占锁内验证完整投影，失败不以原文替代；持久化结果未知时遵循下文故障规则。
+- 这不是删除、脱敏或撤回。原始记录仍在日志、`get_entries`、旧分支、输出文件或已生成的摘要中。隐藏工具调用不会把它的结果配给更早的同名 ID；仅隐藏结果时，请求仍补缺失结果。恢复时先按原记录验证工具配对，编辑与摘要均不能掩盖未确认的调用。
+- 仅最新 `compaction` 贡献摘要，再按 `firstKeptEntryId` 保留原条目和检查点后的内容；指向自身表示不保留旧条目。被保留的旧检查点 ID 仍可查询但不重复发送摘要。后续编辑可以指向保留区内的早期消息。v1 的 `firstKeptEntryIndex` 计入头行，迁移为条目 ID；边界之前有损坏条目无法确认下标时拒绝迁移，之后的坏尾保留。模型和等级来自完整活动父链，摘要以普通用户消息包装，记录中的 `systemMessage` 不能覆盖本次系统指令或工具。遇到无效边界、错误分支或无法核实的投影，拒绝恢复，不通过 `-c` 猜另一个会话。
 
 ### 历史与模型请求
 
@@ -29,8 +42,10 @@
 
 ## 验证
 
-`zig build install replay test -Doptimize=ReleaseSmall -p zig-out/ReleaseSmall`。仅运行会话进程样本：`python3 -B tests/e2e.py zig-out/ReleaseSmall/bin/rho zig-out/ReleaseSmall/test/rho -k jsonl`。测试在隔离 HOME 内生成记录和本机 HTTP 请求，不读真实会话或密钥。`tests/bench.py` 的 `journal` 是两次脚本化回复和一次实际 read，`restore_1000` 是打开 1000 条合成消息到首个 RPC 状态响应，均包含进程启动。
+`zig build install replay test -Doptimize=ReleaseSmall -p zig-out/ReleaseSmall`。`python3 -B tests/compare_context.py /path/to/pinned-pi zig-out/ReleaseSmall/bin/rho` 将 256 组分支和压缩组合逐条与固定 Pi 的 `buildSessionProjection` 核对，同时检查原始条目和叶 ID。仅差分脚本需要能加载 TypeScript 的 Node 与已安装依赖的 Pi 检出。仅运行会话进程样本：`python3 -B tests/e2e.py zig-out/ReleaseSmall/bin/rho zig-out/ReleaseSmall/test/rho -k jsonl`。测试在隔离 HOME 内生成记录和本机 HTTP 请求，不读真实会话或密钥。`tests/bench.py` 的 `journal` 是两次脚本化回复和一次实际 read，`restore_1000` 是打开 1000 条合成消息到首个 RPC 状态响应，均包含进程启动。
 
 [原始数据](measurements/m2-sessions-macos-arm64.json) · `712474b`，Apple M5 / macOS 27.3 arm64，Zig 0.17.1。每项每档预热 5 次、交错 50 次。ReleaseSmall 签名后 **516,320 B**（比引入日志前增加 56,480 B，包含 JSONL 索引、投影、迁移及写入检查），ReleaseFast 752,816 B；无新增随包动态库。ReleaseSmall 热启动 `--version` P50/P95 为 3.2792/3.6768 ms，空 RPC 状态 3.1464/3.3544 ms，带日志读工具重放 2.7756/3.0189 ms，恢复 1000 条到首个状态响应 9.4081/9.9606 ms。10 个空闲进程的单实例 physical footprint 中位数 1,736,704 B。未测冷启动、实际推理或断电恢复。
 
 后续 [请求投影 `ef50038` 原始数据](measurements/m2-projection-macos-arm64.json)：同机同工具链，ReleaseSmall 570,896 B，ReleaseFast 851,408 B。ReleaseSmall `--version` P50/P95 3.3094/3.7740 ms，空 RPC 3.2680/3.7023 ms，两轮回环 HTTP 含一次 read 5.6676/6.1970 ms。
+
+[分支投影 `030bf94`](measurements/m3-context-macos-arm64.json)：ReleaseSmall 661,840 B，ReleaseFast 968,032 B，ReleaseSmall 恢复 1000 条至首个 RPC 应答 P50/P95 9.6250/10.6553 ms。[管理命令 A/B](measurements/m3-context-edit-ab-macos-arm64.json)：临时 37,371,912 B 日志，首条 `omit` 加 190 条各 192 KiB 的 user；`printf null | /usr/bin/time -l rho --session trial --context-edit 0`，每次恢复同一合成输入，交错顺序，预热 5 次、每版 50 次。相较本 PR 初版 `77d2c35`，只构建编辑后投影，进程最大 RSS 中位数从 88,522,752 降至 47,611,904 B，含进程与同步写入的 P50 从 282.4716 降至 190.0858 ms。RSS 包含共享页，不等于私有内存。

@@ -60,7 +60,7 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 ./zig-out/bin/rho -c -p '再看配置加载'
 ```
 
-上例假设已设置本机服务。`--session ID或路径` 打开当前目录的已有 Rho 日志；`--session-id ID` **只新建**，冲突即失败。`--import-session 文件` 只读打开来源，另建兼容副本，不自动打开 Pi 目录。恢复会把历史内容发给当前选择的模型；请只使用可信来源。[格式、导入与故障恢复](docs/m2-sessions.md)。
+上例假设已设置本机服务。`--session ID或路径` 打开当前目录的已有 Rho 日志；`--session-id ID` **只新建**，冲突即失败。`--import-session 文件` 只读打开来源，另建兼容副本，不自动打开 Pi 目录。恢复会把当前分支的上下文发给所选模型；请只使用可信来源。`--session 完整ID --context-edit 条目ID` 从管道读取 JSON `null` 或 `{"content":"替代文本"}`，只追加对当前分支的修改，**不会删除原文**。[格式、导入与故障恢复](docs/m2-sessions.md)。
 
 ### 检索文件
 

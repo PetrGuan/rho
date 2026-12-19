@@ -56,7 +56,7 @@
 | `get_tree` | 否 | — | — |
 | `get_last_assistant_text` | 是 | — | text 或 null；跳过没有文本的失败、取消和工具消息 |
 | `set_session_name` | 否 | name | — |
-| `get_messages` | 是 | — | messages；当前会话消息视图，不是原始日志 |
+| `get_messages` | 是 | — | messages；[活动分支的消息投影](m2-sessions.md#分支上的上下文编辑)，含有效的上下文替换、compactionSummary、branchSummary，不是原始日志 |
 | `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
 
 ### 运行和轮次边界
