@@ -310,7 +310,7 @@ class ReloadCases:
 
     def test_reload_transient_private_ancestor_invalidates_project_discovery(self):
         active=self.resource_home()
-        for mode in ('leaf','parent','link','chain','missing','directory'):
+        for mode in ('leaf','parent','link','chain','missing','directory','sticky'):
             with self.subTest(mode=mode):self.change_ancestor(active,mode)
 
     def change_ancestor(self,active,mode):
@@ -319,13 +319,18 @@ class ReloadCases:
         other=root/'other';other.mkdir(mode=0o700);alias=root/'alias';current=root/'current'
         if mode=='leaf':backup.chmod(0o755)
         if mode=='parent':shared.chmod(0o775)
-        switching=mode in ('link','chain','missing','directory')
-        if mode=='directory':current.mkdir();current.chmod(0o755)
+        switching=mode in ('link','chain','missing','directory','sticky')
+        if mode=='sticky':
+            from pathlib import Path
+            from uuid import uuid4
+            current=Path('/private/tmp')/('rho-test-'+uuid4().hex)
+        elif mode=='directory':current.mkdir();current.chmod(0o755)
         elif mode!='missing':current.symlink_to(other if switching else backup,target_is_directory=True)
         if mode=='chain':alias.symlink_to('current',target_is_directory=True)
         else:alias=current
         work=backup/'exports';work.mkdir();put(backup/'.git/HEAD','ref: refs/heads/main')
         skills=backup/'.agents/skills';skills.mkdir(parents=True)
+        stash=root/'stash';stash.mkdir()
         self.script.write_text(pack(dict(responses=[answer('ok')])))
         parent,child=socket.socketpair()
         env=dict(self.env,RHO_CODING_AGENT_DIR=str(alias),RHO_TEST_PROJECT_FD=str(child.fileno()))
@@ -341,12 +346,14 @@ class ReloadCases:
                 if mode=='directory':current.rename(root/'original')
                 if mode in ('link','chain'):current.unlink()
                 if switching:current.symlink_to(backup,target_is_directory=True)
-                skill(skills/'transient','private')
-                parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!')
-                (skills/'transient').rename(root/'saved')
+                try:
+                    skill(skills/'transient','private')
+                    parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!')
+                    (skills/'transient').rename(stash/'saved')
+                finally:
+                    if switching:current.unlink()
                 if mode=='leaf':backup.chmod(0o755)
                 if mode=='parent':shared.chmod(0o775)
-                if switching:current.unlink()
                 if mode in ('link','chain'):current.symlink_to(other,target_is_directory=True)
                 if mode=='directory':(root/'original').rename(current)
                 parent.sendall(b'!')

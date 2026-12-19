@@ -234,7 +234,13 @@ pub const Reserved = struct {
                 const z = try std.posix.toPosixPath(prefix);
                 var info: c.Stat = undefined;
                 if (c.fstatat(c.AT.FDCWD, &z, &info, c.AT.SYMLINK_NOFOLLOW) != 0) switch (c.errno(-1)) {
-                    .NOENT, .NOTDIR, .ACCES, .PERM, .NAMETOOLONG, .LOOP => return,
+                    .NOENT => {
+                        // A missing entry can be created and removed even in a root-owned sticky parent.
+                        const parent = std.fs.path.dirname(prefix) orelse return error.ResourceRootsChanged;
+                        try self.decisions.append(a, try identity(parent, false) orelse return error.ResourceRootsChanged);
+                        return;
+                    },
+                    .NOTDIR, .ACCES, .PERM, .NAMETOOLONG, .LOOP => return,
                     else => return error.StatFailed,
                 };
                 if (!c.S.ISLNK(info.mode)) {
