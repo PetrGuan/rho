@@ -39,6 +39,12 @@ rho --mode rpc --model MODEL --base-url http://127.0.0.1:8080/v1 \
 
 ## 实测
 
+### 缓存未命中
+
+`c950483`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-cache-macos-arm64.json) ReleaseSmall 923,728 B（对 `7bc2cec` +880 B），ReleaseFast 1,460,736 B；[headless](measurements/m3-cache-headless-macos-arm64.json) 882,816 B（+16,256 B）。默认关闭预热时[交错各 150 次](measurements/m3-cache-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4057/3.8515 → 3.4187/3.8576 ms，PTY 首帧 4.5285/5.2503 → 4.5622/5.0447 ms。
+
+[查询压力样本](measurements/m3-cache-loop-macos-arm64.json)：已恢复的会话，用户与助手交替，8 个实际响应模型，首轮后的每次助手用量均可推断未命中。各预热查询 5 次，实测 50 次。1,000 条查询 P50/P95 2.8646/2.9561 ms，10,000 条 27.6185/28.0155 ms；后者核对 4,999 次未命中及单列估价，预跑后与实测结束时 physical footprint 均约 16.9 MiB。样本与下方初次计量实测不同，不作同场耗时差分。
+
 ### 空闲预热
 
 `df1a705`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-warm-macos-arm64.json) ReleaseSmall 922,848 B（对 `6c0218e` +18,624 B，+2.06%），ReleaseFast 1,444,320 B；[headless](measurements/m3-warm-headless-macos-arm64.json) 866,560 B。默认关闭时[交错各 150 次](measurements/m3-warm-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.3832/3.7825 → 3.3948/3.7652 ms，PTY 首帧 4.5242/5.0312 → 4.5173/5.0381 ms。
