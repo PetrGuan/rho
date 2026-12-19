@@ -89,8 +89,10 @@ def main():
     source = args.pi.resolve()/'packages/coding-agent/src/core/tools/edit-diff.ts'
     samples = list(cases())
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp).resolve()
-        env = isolated(work)
+        home = Path(tmp).resolve()
+        work = home/'project'
+        work.mkdir(mode=0o700)
+        env = isolated(home)
         node = [shutil.which('node'),'--input-type=module','-e',REFERENCE,source.as_uri()]
         output = subprocess.check_output(node, input=pack(samples).encode(), cwd=work, env=env, timeout=30)
         expected = [json.loads(line) for line in output.split(b'\n') if line]

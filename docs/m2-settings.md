@@ -4,7 +4,7 @@
 
 ## 用户级与项目级
 
-用户目录优先级是 `--agent-dir`、`RHO_CODING_AGENT_DIR`、`~/.rho/agent`。使用独立的用户私有目录（`0700`）和文件（`0600`），不跟随链接或复用 Pi 目录。不要把该目录放进工作树；在 HOME 本身启动时默认不加载位于树内的用户层，可指定外部目录。只读取缺省值不建档。
+用户目录优先级是 `--agent-dir`、`RHO_CODING_AGENT_DIR`、`~/.rho/agent`。使用独立的用户私有目录（`0700`）和文件（`0600`），不跟随链接或复用 Pi 目录。不要把该目录放进工作树；在 HOME 本身启动时默认不加载位于树内的用户层，可指定外部目录。启动树与当前、默认用户状态目录或 Pi 状态目录重叠时，拒绝建立 `edit` / `write` 授权，以免模型留下下一次启动才生效的用户级决定。此限制不能约束显式授权的 Shell。只读取缺省值不建档。
 
 `settings.json` 接受 UTF-8 JSON 对象（可带 BOM），上限 8 MiB。程序依次应用内置默认值、用户层、经信任的 `<cwd>/.rho/settings.json`、CLI。运行时的可用字段以 [config.zig](../src/config.zig) 的 `View.apply` 和 [cli.zig](../src/cli.zig) 的工具选择逻辑为准，不是下方五份 Pi schema 的全集。
 
@@ -17,7 +17,7 @@
 | `steeringMode`、`followUpMode` | `one-at-a-time`（默认）或 `all`。 |
 | `defaultProjectTrust` | 仅用户层：`ask`（默认，无确认通道时拒绝）、`always` 或 `never`。 |
 
-`--set-settings` 和 `--set-project-settings` 是独立管理操作。参数是变更部分的 JSON，不是展开后的整份配置。锁定目录后重读、校验、递归合并显式键，数组整体替换，再由[同卷原子替换](m2-files.md)提交。已有未知字段保留不代表已生效；请勿在参数或设置中放密钥。`queueMode`、`websockets`、`showCacheMissNotices`、旧 `skills` 对象和 `retry.maxDelayMs` 只在内存迁移，显式保存时才写回当前层。损坏或权限不安全的状态不会用默认值覆盖。
+`--set-settings` 和 `--set-project-settings` 是独立管理操作。参数是变更部分的 JSON，不是展开后的整份配置。锁定目录后重读、校验、递归合并显式键，数组整体替换，再由[同卷原子替换](m2-files.md)提交。已有未知字段保留不代表已生效；请勿在参数或设置中放密钥。`queueMode`、`websockets`、`showCacheMissNotices`、旧 `skills` 对象和 `retry.maxDelayMs` 只在内存迁移，显式保存时才写回当前层。损坏或权限不安全的状态不会用默认值覆盖。旧 `skills` 对象含不能无损映射的额外字段时会拒绝迁移，而不是把字段删掉。
 
 `--approve` 只信任本次启动的项目资源；`--no-approve` 优先拒绝。通过 `--trust-project yes|no|clear` 单独修改用户 `trust.json` 中当前工作目录的决定。按规范路径寻找最近的祖先决定，`clear` 恢复继承；`status` 只显示记忆决定。临时覆盖不保存，项目设置不能记录自己的信任；即使受信任也不执行配置命令、不安装包或启动 JS 扩展。内部信任钩子按顺序取第一个明确投票，只有 `remember` 才写回；没有 UI 时不读取 stdin 求证。此决定和 `--allow-effects` 完全分开。
 

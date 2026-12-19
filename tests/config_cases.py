@@ -143,6 +143,49 @@ class ConfigCases:
         for patch in (dict(localBaseUrl='http://example.com/v1'),dict(allowEffects=['write']),dict(defaultModel=12),dict(defaultTools=['-read','ls'])):
             self.assertIn('user settings.json',self.manage('--set-settings',pack(patch),fail=True))
 
+    def test_grants_cannot_cover_default_or_custom_state(self):
+        self.env['HOME']=str(self.wd)
+        self.env.pop('PI_CODING_AGENT_DIR',None)
+        for flags in ([], ['--agent-dir',str(self.wd.parent/'external')]):
+            self.assertIn('outside the project',self.manage(*flags,'--allow-effects','write','--mode','rpc',fail=True))
+        self.manage('--no-tools','--allow-effects','write','--mode','rpc')
+        self.assertFalse((self.wd/'.rho').exists())
+        self.user_home()
+        link = self.wd.parent/'alias'
+        link.symlink_to(self.wd)
+        self.env['PI_CODING_AGENT_DIR']=str(link/'not-created')
+        self.assertIn('PiStateIsReadOnly',self.manage('--allow-effects','write','--mode','rpc',fail=True))
+
+    def test_pi_dir_aliases_and_unknown_legacy_skills_are_not_overwritten(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as private:
+            original=Path(private)/'agent'
+            original.mkdir(mode=0o700)
+            self.env['PI_CODING_AGENT_DIR']=str(original)
+            self.assertIn('PiStateIsReadOnly',self.manage('--agent-dir',str(original),'--set-settings','{}',fail=True))
+            alias=Path(private)/'alias'
+            alias.symlink_to(original)
+            self.env['PI_CODING_AGENT_DIR']=str(alias)
+            self.assertIn('PiStateIsReadOnly',self.manage('--agent-dir',str(original/'nested'),'--set-settings','{}',fail=True))
+            self.assertFalse(list(original.iterdir()))
+        self.env.pop('PI_CODING_AGENT_DIR')
+        state=self.user_home()
+        state.mkdir(parents=True,mode=0o700)
+        cfg=state/'settings.json'
+        data=pack(dict(skills=dict(customDirectories=['s'],futureOption=True))).encode()
+        cfg.write_bytes(data)
+        cfg.chmod(0o600)
+        self.assertIn('user settings.json',self.manage('--set-settings','{"theme":"other"}',fail=True))
+        self.assertEqual(cfg.read_bytes(),data)
+
+    def test_rpc_reports_configured_independent_queue_modes(self):
+        self.user_home()
+        for s,f in [('all','one-at-a-time'),('one-at-a-time','all')]:
+            self.manage('--set-settings',pack(dict(steeringMode=s,followUpMode=f)))
+            reply=subprocess.run([self.app,'--mode','rpc'],input=b'{"type":"get_state"}\n',cwd=self.wd,env=self.env,
+                                 capture_output=True,check=True,timeout=4)
+            data=json.loads(reply.stdout)['data']
+            self.assertEqual((data['steeringMode'],data['followUpMode']),(s,f))
+
     def test_state_rejects_links_project_paths_and_pi_data(self):
         state=self.user_home()
         pi=state.parent.parent/'.pi/agent'

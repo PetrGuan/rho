@@ -4,52 +4,42 @@ const c = std.c;
 const os = @import("../platform.zig");
 const path = @import("../platform/path.zig");
 const limits = @import("../limits.zig");
+const unicode = @import("../platform/unicode.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const Location = struct {
     name: Bytes,
     project: bool = false,
+    pi: ?c.Stat = null,
 
     pub fn agent(a: Allocator, cwd: Bytes, option: ?Bytes) !?Location {
         const home = if (c.getenv("HOME")) |p| std.mem.span(p) else null;
         const base = option orelse if (c.getenv("RHO_CODING_AGENT_DIR")) |p| std.mem.span(p) else null;
-        const raw = if (base) |given| blk: {
-            if (given.len == 0) return error.InvalidAgentDir;
-            if (std.mem.cutPrefix(u8, given, "~/")) |suffix| break :blk try std.fs.path.join(a, &.{ home orelse return error.NoHome, suffix });
-            break :blk given;
-        } else blk: {
-            const h = home orelse return null;
-            if (!std.fs.path.isAbsolute(h)) return null;
-            break :blk try std.fs.path.join(a, &.{ h, ".rho/agent" });
-        };
-        if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidAgentDir;
-        var full = try std.fs.path.resolveAlloc(a, &.{ cwd, raw });
-        if (std.mem.startsWith(u8, full, "/tmp/") or std.mem.startsWith(u8, full, "/var/")) full = try std.mem.concat(a, u8, &.{ "/private", full });
-        if (full.len <= 1 or full.len >= std.posix.PATH_MAX) return error.InvalidAgentDir;
-        try protectPi(full);
-        if (std.mem.cutPrefix(u8, full, cwd)) |tail| {
-            if (tail.len == 0 or tail[0] == '/' or cwd.len == 1) {
-                if (base != null) return error.AgentDirInProject;
-                return null; // Running in HOME must not promote project-owned settings to user authority.
-            }
+        if (base == null and (home == null or !std.fs.path.isAbsolute(home.?))) return null;
+        const full = try resolve(a, cwd, base orelse "~/.rho/agent");
+        const pi = try protectPi(a, cwd, full);
+        if (try under(a, full, cwd)) {
+            if (base != null) return error.AgentDirInProject;
+            return null;
         }
-        return .{ .name = full };
+        return .{ .name = full, .pi = pi };
     }
 
     pub fn local(a: Allocator, cwd: Bytes) !Location {
-        return .{ .name = try std.fs.path.join(a, &.{ cwd, ".rho" }), .project = true };
+        const name = try std.fs.path.join(a, &.{ cwd, ".rho" });
+        return .{ .name = name, .project = true, .pi = try protectPi(a, cwd, name) };
     }
 
     /// Missing data never creates a directory. Only explicit stores pass create=true.
     pub fn open(self: Location, create: bool) !?Directory {
-        if (create) try protectPi(self.name);
         const launch = try path.lookup(c.AT.FDCWD, ".") orelse return error.ProjectChanged;
         var fd = try std.posix.openat(c.AT.FDCWD, if (self.project) "." else "/", os.search_dir, 0);
         defer _ = c.close(fd);
         var parts = std.mem.tokenizeScalar(u8, if (self.project) ".rho" else self.name, '/');
         while (parts.next()) |part| {
             const parent = try path.stat(fd);
+            if (self.pi) |pi| if (path.sameFile(parent, pi)) return error.PiStateIsReadOnly;
             if (!self.project) {
                 if (path.sameFile(parent, launch)) return error.AgentDirInProject;
                 if ((parent.uid != 0 and parent.uid != c.geteuid()) or (parent.mode & 0o022 != 0 and parent.mode & 0o1000 == 0)) return error.UnsafeStateDirectory;
@@ -71,6 +61,7 @@ pub const Location = struct {
         errdefer _ = c.close(final);
         const root: path.Root = .{ .fd = final, .cwd = self.name };
         try root.verify();
+        if (self.pi) |pi| if (path.sameFile(try path.stat(final), pi)) return error.PiStateIsReadOnly;
         if (!self.project) {
             const info = try os.requireWriteDirectory(final);
             if (path.sameFile(info, launch)) return error.AgentDirInProject;
@@ -80,13 +71,69 @@ pub const Location = struct {
     }
 };
 
-fn protectPi(name: Bytes) !void {
+fn resolve(a: Allocator, cwd: Bytes, name: Bytes) !Bytes {
+    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name)) return error.InvalidAgentDir;
+    const input = if (std.mem.cutPrefix(u8, name, "~/")) |tail| blk: {
+        const home = std.mem.span(c.getenv("HOME") orelse return error.NoHome);
+        if (!std.fs.path.isAbsolute(home) or !std.unicode.utf8ValidateSlice(home)) return error.InvalidAgentDir;
+        break :blk try std.fs.path.join(a, &.{ home, tail });
+    } else name;
+    var full = try std.fs.path.resolveAlloc(a, &.{ cwd, input });
+    if (std.mem.startsWith(u8, full, "/tmp/") or std.mem.startsWith(u8, full, "/var/")) full = try std.mem.concat(a, u8, &.{ "/private", full });
+    if (full.len <= 1 or full.len >= std.posix.PATH_MAX) return error.InvalidAgentDir;
+    return full;
+}
+
+fn under(a: Allocator, name: Bytes, directory: Bytes) !bool {
+    const base = try unicode.normalize(a, directory, .path_key);
+    const tail = std.mem.cutPrefix(u8, try unicode.normalize(a, name, .path_key), base) orelse return false;
+    return tail.len == 0 or tail[0] == '/' or base.len == 1;
+}
+
+fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
     var parts = std.mem.tokenizeScalar(u8, name, '/');
     while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
-    if (c.getenv("PI_CODING_AGENT_DIR")) |raw| {
-        const base = std.mem.trimEnd(u8, std.mem.span(raw), "/");
-        if (base.len > 0 and name.len >= base.len and std.ascii.eqlIgnoreCase(name[0..base.len], base) and (name.len == base.len or name[base.len] == '/')) return error.PiStateIsReadOnly;
+    const raw = c.getenv("PI_CODING_AGENT_DIR") orelse return null;
+    if (raw[0] == 0) return null;
+    const base = try resolve(a, cwd, std.mem.span(raw));
+    if (try under(a, name, base)) return error.PiStateIsReadOnly;
+    const z = try std.posix.toPosixPath(base);
+    var info: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, &z, &info, 0) == 0) return info;
+    if (c.errno(-1) != .NOENT) return error.PiStateIsReadOnly;
+    return null;
+}
+
+fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
+    if (try under(a, dir, cwd) or try under(a, cwd, dir)) return true;
+    // An alias can lead to a real project even when the last few directories are absent.
+    var prefix = dir;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    while (prefix.len > 1) {
+        const z = try std.posix.toPosixPath(prefix);
+        if (c.realpath(&z, &buf)) |resolved| {
+            const actual = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), dir[prefix.len..] });
+            return try under(a, actual, cwd) or try under(a, cwd, actual);
+        }
+        if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
+        prefix = std.fs.path.dirname(prefix) orelse break;
     }
+    return false;
+}
+
+/// Even an ignored or overridden default store can become authoritative next run.
+pub fn checkFileScope(a: Allocator, cwd: Bytes, user: ?Location) !void {
+    if (user) |location| if (try overlaps(a, cwd, location.name)) return error.AgentDirInProject;
+    if (c.getenv("HOME")) |_| {
+        for ([_]Bytes{ "~/.rho/agent", "~/.pi/agent" }) |name| {
+            const dir = try resolve(a, cwd, name);
+            if (try overlaps(a, cwd, dir)) return error.AgentDirInProject;
+        }
+    }
+    if (c.getenv("PI_CODING_AGENT_DIR")) |value| if (value[0] != 0) {
+        const dir = try resolve(a, cwd, std.mem.span(value));
+        if (try overlaps(a, cwd, dir)) return error.PiStateIsReadOnly;
+    };
 }
 
 pub const Directory = struct {

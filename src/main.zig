@@ -78,7 +78,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
-    const startup = try config.start(a, cwd, &options, null);
+    const startup = try config.start(a, gpa, cwd, &options, null);
     if (startup.handled) return 0;
     if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     const model = options.model orelse if (replay) "mock" else "";

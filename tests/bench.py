@@ -175,8 +175,10 @@ def main():
     report['stream']=[json.loads(s) for s in re.findall('RHO_METRIC (.*)',probe.stderr)]
     assert len(report['stream']) == 3
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp).resolve()
-        env = isolated(work)
+        home = Path(tmp).resolve()
+        work = home/'project'
+        work.mkdir(mode=0o700)
+        env = isolated(home)
         case = load('read')
         (work/'example.txt').write_text(case['input'])
         (work/'script').write_text(pack(dict(responses=case['responses'])))

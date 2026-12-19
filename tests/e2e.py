@@ -85,8 +85,10 @@ class Case(ConfigCases, SearchCases, unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.wd = Path(directory.name).resolve()
-        self.env = isolated(self.wd)
+        home = Path(directory.name).resolve()
+        self.wd = home/'project'
+        self.wd.mkdir(mode=0o700)
+        self.env = dict(isolated(home), TMPDIR=str(self.wd))
         self.script = self.wd / 'replay.json'
         self.env['RHO_TEST_SCRIPT'] = str(self.script)
 
@@ -701,6 +703,8 @@ class Case(ConfigCases, SearchCases, unittest.TestCase):
         _, _, events = self.replay([read_call('a\u3000dir/f'), CASES['read'][1]])
         self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
         for given, actual in [("d'écran.txt", 'd’écran.txt'), ('~/a\u3000b', 'a b')]:
+            if given.startswith('~/'):
+                self.env['HOME'] = str(self.wd)
             (self.wd/actual).write_text('variant')
             _, req, _ = self.replay([read_call(given), CASES['read'][1]])
             self.assertEqual(req[-1]['messages'][-1]['content'], 'variant')

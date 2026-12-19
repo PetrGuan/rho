@@ -39,6 +39,9 @@ fn migrate(a: Allocator, data: *Value) !void {
         _ = data.object.orderedRemove("showCacheMissNotices");
     }
     if (data.object.get("skills")) |skills| if (skills == .object) {
+        for (skills.object.keys()) |key| {
+            if (!std.mem.eql(u8, key, "enableSkillCommands") and !std.mem.eql(u8, key, "customDirectories")) return error.UnsupportedLegacySkills;
+        }
         if (skills.object.get("enableSkillCommands")) |old| try default(a, data, "enableSkillCommands", old);
         if (skills.object.get("customDirectories")) |dirs| {
             if (dirs != .array) return error.InvalidSetting;
@@ -157,8 +160,11 @@ fn manageTrust(a: Allocator, user: ?Location, cwd: Bytes, command: cli.TrustComm
 
 pub const Startup = struct { user: ?Location, trusted: bool = false, handled: bool = false };
 
-pub fn start(a: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler) !Startup {
-    const user = try Location.agent(a, cwd, options.agent_dir);
+pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler) !Startup {
+    const user = try Location.agent(owned, cwd, options.agent_dir);
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
     const local = try Location.local(a, cwd);
     const done: Startup = .{ .user = user, .handled = true };
     if (options.management) |cmd| switch (cmd) {
@@ -184,10 +190,15 @@ pub fn start(a: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler
     }
     // The no-resource fast path is not permission to load a directory that appears later.
     if (trusted and needs) load(a, local, &view) catch |err| return source(err, error.InvalidProjectSettings);
-    if (options.model == null) options.model = view.model;
-    if (options.base_url == null) options.base_url = view.base_url;
+    if (options.model == null) if (view.model) |value| {
+        options.model = try owned.dupe(u8, value);
+    };
+    if (options.base_url == null) if (view.base_url) |value| {
+        options.base_url = try owned.dupe(u8, value);
+    };
     if (!options.explicit_thinking) options.thinking = view.thinking;
     try options.selectTools(view.tools);
+    if (options.allow_write and (options.tools.contains(.edit) or options.tools.contains(.write))) try @import("store/directory.zig").checkFileScope(a, cwd, user);
     options.steering = view.steering;
     options.follow_up = view.follow_up;
     return .{ .user = user, .trusted = trusted and needs };
