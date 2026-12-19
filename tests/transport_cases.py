@@ -205,13 +205,14 @@ class TransportCases:
     def test_transport_tls_refuses_redirect_and_error_body_without_forwarding_or_retry(self):
         cert=self.cert()
         with endpoint(lambda peer,i:peer.reply('unexpected')) as sink:
-            for status,reason in [(307,'RedirectRejected'),(401,'AuthorizationRejected'),(429,'RateLimited'),(503,'HttpServerError')]:
+            for status,reason in [(303,'RedirectRejected'),(307,'RedirectRejected'),(401,'AuthorizationRejected'),(429,'RateLimited'),(503,'HttpServerError')]:
                 with endpoint(lambda peer,i: peer.reply(FAKE+' '+batch(('bash',dict(command='touch never'))),status,sink.url),cert) as srv:
                     env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
                     p=self.transport('--model','openai/mock','--allow-effects','shell','--mode','json','-p','inspect',probe=True,env=env)
                     self.assertEqual((p.returncode,p.stderr),(0,b''))
                     events=list(map(json.loads,p.stdout.splitlines()))
                     self.assertEqual(events[-3]['message']['errorMessage'],reason)
+                    self.assertEqual(events[-3]['message'].get('requestOutcomeUnknown',False),status in (303,307,503))
                     self.assertEqual(sum(e['type']=='agent_settled' for e in events),1)
                     self.assertEqual(srv.auth,[['Bearer '+FAKE]])
                     self.assertFalse((self.wd/'never').exists())

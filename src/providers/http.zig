@@ -126,7 +126,12 @@ pub const Http = struct {
             var sent: c_long = 0;
             const measured = c.curl_easy_getinfo(handle, c.CURLINFO_REQUEST_SIZE, &sent) == c.CURLE_OK;
             const code = state.status() catch 0;
-            decoder.request_sent = (!measured or sent > 0 or code != 0) and !(code >= 300 and code < 500 and code != 408);
+            // A redirect can point to the result of an already accepted POST (303).
+            const rejected = switch (code) {
+                400, 401, 403, 404, 405, 413, 415, 417, 422, 429 => true,
+                else => false,
+            };
+            decoder.request_sent = (!measured or sent > 0 or code != 0) and !rejected;
         }
         try state.perform();
         return null;
