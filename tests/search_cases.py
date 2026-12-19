@@ -42,10 +42,12 @@ class SearchCases:
         self.assertTrue(self.search('ls',path='missing')[2])
         (d/'a\nb').touch()
         (d/'a\\nb').touch()
+        (d/'a"b').mkdir()
         text, _, failed = self.search('ls')
         self.assertFalse(failed)
         self.assertIn('"a\\nb"',text.splitlines())
         self.assertIn('"a\\\\nb"',text.splitlines())
+        self.assertIn('"a\\"b"/',text.splitlines())
 
     def test_find_root_relative_glob_smart_case_dotfiles_and_ignores(self):
         root = self.wd/'src/Upper[1]'
@@ -151,6 +153,15 @@ class SearchCases:
             p, req, _ = self.replay([batch(('grep',dict(path='x',pattern='needle'))),CASES['read'][1]],['-t','grep','-p','find'])
             self.assertEqual(p.returncode,0,p.stderr)
             self.assertEqual(req[1]['messages'][-1]['content'],'x:1: needle')
+            tools = self.wd/'tools'
+            tools.mkdir()
+            (tools/'rg').symlink_to('/usr/bin/true')
+            link.unlink()
+            link.symlink_to(tools)
+            for suffix in ('/', '//', '/.'):
+                self.env['PATH'] = str(link)+suffix
+                p, req, _ = self.replay([CASES['read'][1]],['-t','grep','-p','find'])
+                self.assertEqual((p.returncode, req), (1,[]))
 
     def test_search_refuses_links_and_untrusted_programs(self):
         d = self.wd/'tree'

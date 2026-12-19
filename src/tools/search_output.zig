@@ -33,7 +33,11 @@ pub const Rows = struct {
     long: bool = false,
 
     pub fn addName(self: *Rows, name: Bytes) !void {
-        try self.add(try displayName(self.a, name));
+        if (std.mem.cutSuffix(u8, name, "/")) |dir| {
+            const escaped = try displayName(self.a, dir);
+            if (escaped.len != dir.len) return self.add(try self.a.print("{s}/", .{escaped}));
+        } else return self.add(try displayName(self.a, name));
+        try self.add(name);
     }
 
     pub fn add(self: *Rows, line: Bytes) !void {

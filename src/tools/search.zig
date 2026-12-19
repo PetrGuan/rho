@@ -229,11 +229,16 @@ const Binary = struct {
         var dirs = std.mem.splitScalar(u8, std.mem.span(c.getenv("PATH") orelse return error.MissingExecutable), ':');
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         var resolved: [std.posix.PATH_MAX]u8 = undefined;
-        while (dirs.next()) |dir| {
-            if (!std.fs.path.isAbsolute(dir)) continue;
-            const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
-            // Check the PATH entry as written before a project symlink can erase its origin.
+        while (dirs.next()) |raw| {
+            if (!std.fs.path.isAbsolute(raw)) continue;
+            const trimmed = std.mem.trimEnd(u8, raw, "/");
+            const dir: Bytes = if (trimmed.len == 0) "/" else trimmed;
+            // A link in the directory and a link in the executable can cross different roots.
             checkDirs(dir, root, true) catch continue;
+            const z = std.posix.toPosixPath(dir) catch continue;
+            const real_dir = std.mem.span(c.realpath(&z, &resolved) orelse continue);
+            checkDirs(real_dir, root, false) catch continue;
+            const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ real_dir, name }, 0) catch continue;
             const canonical = std.mem.span(c.realpath(path.ptr, &resolved) orelse continue);
             const info = inspect(canonical, root) catch continue;
             return .{ .info = info, .path = try a.dupeSentinel(u8, canonical, 0), .ripgrep = std.mem.eql(u8, name, "rg") };
