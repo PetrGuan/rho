@@ -88,6 +88,20 @@ class CompactionCases:
         self.assertEqual(requests[3]['messages'][-1],requests[1]['messages'][-1]);self.assertEqual(requests[4]['messages'][-1]['content'],'from example\n')
         self.assertFalse((self.wd/'never').exists());self.assertFalse(self.logs())
 
+    def test_compact_memory_truncated_results_stay_raw_but_are_not_in_the_retained_view(self):
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        for flags in (('--no-session',),('--session-id','disk')):
+            script=dict(responses=[summary('old'),batch(('write',dict(path='never',content='no')),finish='length'),summary('memo')])
+            with self.rpc(*flags,'--allow-effects','write',script=script) as c:
+                ask(c,'old '*80);ask(c,'new request');c.call('compact')
+                rows=c.call('get_entries')['entries']
+                self.assertEqual(rows[-2]['message']['role'],'toolResult')
+                view=c.call('get_messages')
+                self.assertEqual([m['role'] for m in view['messages']],['compactionSummary','user','assistant'])
+                self.assertEqual(view['messages'][-1]['stopReason'],'length')
+                c.call('clone');self.assertEqual(c.call('get_messages'),view)
+            self.assertFalse((self.wd/'never').exists())
+
     def test_compact_memory_failure_does_not_mutate_the_previous_view_or_drop_input(self):
         from recovery_cases import REFUSED,events
         from transport_cases import endpoint

@@ -20,7 +20,7 @@ def run(app,work,env,flags,bits):
     if bits&1:replies.append(batch(('read',dict(path='file'))))
     replies.append(text('first answer '+'A'*120))
     if bits&2:replies.append(batch(('read',dict(path='file'))))
-    replies.append(text('second answer '+'B'*80))
+    replies.append(batch(('read',dict(path='never')),finish='length') if bits&4 else text('second answer '+'B'*80))
     snapshots=[]
     with Server(replies) as peer,sp.Popen([app,'--mode','rpc','--model','m','--base-url',peer.url,*flags],cwd=work,env=env,
             stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
@@ -61,7 +61,7 @@ def main(app):
         for keep in (1,15,25,36,48,70,99,1000):
             sp.run([app,'--set-settings',pack(dict(compaction=dict(keepRecentTokens=keep)))],cwd=work,env=env,
                    stdin=sp.DEVNULL,capture_output=True,timeout=6,check=True)
-            for bits in range(4):
+            for bits in range(8):
                 files=set(home.rglob('*.jsonl'))
                 expected=run(app,work,env,('--no-session',),bits)
                 assert set(home.rglob('*.jsonl'))==files

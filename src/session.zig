@@ -285,7 +285,7 @@ pub const Session = struct {
                     if (t.summary == null) return;
                     break :blk try @import("compaction.zig").branch(s, a, t, &self.move, &self.usage) orelse return;
                 },
-                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus, null)).finish(s, a, &self.move.history, &self.usage),
+                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus, null, 0)).finish(s, a, &self.move.history, &self.usage),
             };
             try self.publish(cp);
         }
@@ -573,7 +573,14 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled) if (self.journal) |j| try j.requireBatch(self.model, self.title, batch.items.len + 1);
+        if (self.compaction.enabled) {
+            if (self.journal) |j| {
+                try j.requireBatch(self.model, self.title, batch.items.len + 1);
+            } else {
+                const needed = try self.batchBytes(batch.items);
+                try @import("store/memory.zig").require(self.history.bytes, 0, needed);
+            }
+        }
         for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
     }
 
@@ -746,12 +753,15 @@ pub const Session = struct {
         };
         for (edits) |row| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .edit = row } });
     }
+    pub fn batchBytes(self: *Session, batch: []const msg.Message) !usize {
+        // Even an empty answer promotes the model identity and stop metadata.
+        var needed = try msg.Entry.ownedSize(self.gpa, .{ .role = .assistant, .provider = self.model.provider, .api = @import("providers/chat_context.zig").api, .model = self.model.id, .thinkingLevel = self.model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
+        for (batch) |m| needed +|= try msg.Entry.ownedSize(self.gpa, m);
+        return needed;
+    }
     fn requireRetryRoom(self: *Session) !void {
         if (self.journal) |j| try j.requireRows(1);
-        // Even an empty answer promotes the model identity and stop metadata.
-        const minimum = try msg.Entry.init(self.gpa, .{ .role = .assistant, .provider = self.model.provider, .api = @import("providers/chat_context.zig").api, .model = self.model.id, .thinkingLevel = self.model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
-        defer minimum.pool.deinit();
-        limits.check(self.history.bytes, @sizeOf(msg.Entry) + minimum.pool.queryCapacity(), limits.max.history) catch return error.HistoryLimitExceeded;
+        limits.check(self.history.bytes, try self.batchBytes(&.{}), limits.max.history) catch return error.HistoryLimitExceeded;
     }
     test "retry admission includes mandatory deep-owned answer metadata" {
         const t = std.testing;
@@ -772,7 +782,7 @@ pub const Session = struct {
     fn continuationSource(self: *Session) ?usize {
         var cursor = std.mem.reverseIterator(self.history.entries.items);
         while (cursor.next()) |entry| {
-            if (entry.hidden or entry.message.role == .system or entry.message.role == .toolResult) continue;
+            if (entry.hidden or entry.memory == .keep or entry.message.role == .system or entry.message.role == .toolResult) continue;
             if (entry.message.role == .assistant and entry.message.stopReason != .toolUse) return null;
             return entry.source;
         }
@@ -784,7 +794,7 @@ pub const Session = struct {
             var check = std.heap.ArenaAllocator.init(self.gpa);
             defer check.deinit();
             if (try recovery.threshold(self, check.allocator())) {
-                const outcome = try recovery.compact(self, .threshold, null, null);
+                const outcome = try recovery.compact(self, .threshold, .{ .before = initial.? });
                 try self.cancel.check();
                 if (outcome == .failed) return error.AutoCompactionFailed;
             }
@@ -826,7 +836,7 @@ pub const Session = struct {
                         break;
                     };
                 }
-                if (self.compaction.enabled) try self.requireRetryRoom();
+                if (self.compaction.enabled and self.journal != null) try self.requireRetryRoom();
                 turns += 1;
                 last = try self.respond(a, &observed);
             }
@@ -864,7 +874,7 @@ pub const Session = struct {
                         try self.omitAttempt(a, first_result - 1);
                     }
                     _ = pool.reset(.free_all);
-                    const outcome = try recovery.compact(self, kind, first_result - 1, if (kind == .recover) trigger else tool_source);
+                    const outcome = try recovery.compact(self, kind, .{ .after = .{ .answer = first_result - 1, .protect = if (kind == .recover) trigger else tool_source } });
                     if (continuing and outcome == .failed and !self.cancel.stopped()) return error.AutoCompactionFailed;
                     const again = if (kind == .recover) outcome == .committed else continuing or (last.stopReason == .stop and (self.pendingCount() != 0 or next == .again));
                     if (!again or self.cancel.stopped() or outcome == .failed) return self.settleAnswer(last);

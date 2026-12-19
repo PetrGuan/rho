@@ -199,6 +199,13 @@ pub const Entry = struct {
         const origin = self.memory_origin orelse session;
         return a.print("{s}-{d}", .{ &origin, number });
     }
+    pub fn ownedSize(gpa: Allocator, m: Message) !usize {
+        const item = try init(gpa, m);
+        defer item.pool.deinit();
+        const size = @sizeOf(Entry) + item.pool.queryCapacity();
+        if (size > limits.max.record) return error.HistoryLimitExceeded;
+        return size;
+    }
     pub fn init(gpa: Allocator, m: Message) !Entry {
         try limits.check(0, m.content.len, limits.max.blocks);
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -232,11 +239,21 @@ pub const History = struct {
     excluded: usize = 0,
     checkpoint: ?usize = null,
 
+    /// Like transcript.Turns: a truncated call's error result remains raw, not projected.
+    pub const Retained = struct {
+        truncated: bool = false,
+        pub fn accept(self: *Retained, entry: Entry) bool {
+            if (entry.message.role == .assistant) self.truncated = entry.message.stopReason == .length;
+            if (entry.message.role == .toolResult and self.truncated) return false;
+            return !entry.hidden and entry.memory != .keep and entry.message.role != .system;
+        }
+    };
     /// Memory checkpoints preserve physical ordinals. Rebuild live system/tool declarations next turn.
     pub fn applyCheckpoint(self: *History, index: usize) void {
         const first = self.entries.items[index].memory.keep;
+        var retained: Retained = .{};
         for (self.entries.items[0..index], 0..) |entry, i| {
-            if (i < first or entry.message.role == .system or entry.memory == .keep) self.hide(i);
+            if (i < first or !retained.accept(entry)) self.hide(i);
         }
         self.checkpoint = index;
     }

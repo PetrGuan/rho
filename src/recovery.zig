@@ -91,13 +91,37 @@ fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !v
     try change.publish(cp);
 }
 
+pub const Point = union(enum) {
+    before: msg.Message,
+    after: struct { answer: usize, protect: ?usize },
+};
+
+fn memoryReserve(s: *Session, a: Allocator, point: Point) !usize {
+    if (s.journal != null or (point == .after and point.after.protect == null)) return 0;
+    const binding = @import("tools/runner.zig").Binding.pin(&s.cwd, &s.writes);
+    var batch: std.ArrayList(msg.Message) = .empty;
+    try batch.append(a, try msg.Message.text(a, .system, s.system));
+    try msg.declare(a, &.{}, &batch, try s.declarations(a, binding));
+    if (point == .before) try batch.append(a, point.before);
+    var needed = try s.batchBytes(batch.items);
+    if (point == .before) {
+        s.gate.lock();
+        defer s.gate.unlock();
+        const n = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
+        for (s.steering.items.items[0..n]) |item| needed +|= @sizeOf(msg.Entry) + item.pool.queryCapacity();
+    }
+    return needed;
+}
+
 /// Run inside the prompt's reservation. The response event is also a reader fence:
 /// the RPC owner must have finished any borrowed snapshot before the old view is freed.
-pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Outcome {
+pub fn compact(s: *Session, action: Action, point: Point) !Outcome {
+    const protect = if (point == .after) point.after.protect else null;
     var change: Session.Change = .{ .s = s, .pool = std.heap.ArenaAllocator.init(s.gpa), .action = .{ .compact = "" }, .previous = s.leaf(), .generation = s.generation };
     defer change.dispose();
     const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
-    const inputs = summary.prepare(s, change.pool.allocator(), "", protect) catch |err| switch (err) {
+    const a = change.pool.allocator();
+    const inputs = summary.prepare(s, a, "", protect, try memoryReserve(s, a, point)) catch |err| switch (err) {
         error.AlreadyCompacted, error.NothingToCompact => return .nothing,
         error.LimitExceeded, error.HistoryLimitExceeded => {
             try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
@@ -108,7 +132,7 @@ pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Ou
     };
     // Checkpoint, restored system and at least one new answer for continuation.
     if (s.journal) |j| {
-        if (answer == null) {
+        if (point == .before) {
             // A pre-prompt checkpoint cannot spend the slots needed for the pending turn.
             s.gate.lock();
             defer s.gate.unlock();
@@ -128,12 +152,12 @@ pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Ou
         return .failed;
     };
     // prompt() returns borrowed content even if a trailing note moved the cut past it.
-    if (s.journal != null) if (answer) |i| {
-        const entry = &change.move.history.entries.items[i];
+    if (s.journal != null and point == .after) {
+        const entry = &change.move.history.entries.items[point.after.answer];
         s.releaseAnswer();
         s.compacted_answer = entry.pool;
         entry.pool = std.heap.ArenaAllocator.init(s.gpa);
-    };
+    }
     try s.sink.emit(.{ .type = .compaction_end, .reason = reason, .aborted = false, .willRetry = action == .recover and !s.cancel.stopped(), .result = .{ .compaction = wire.Raw{ .bytes = change.reply.data.? } } });
     return .committed;
 }

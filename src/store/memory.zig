@@ -29,21 +29,26 @@ pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize)
     return .{ .bytes = raw };
 }
 
+pub fn require(used: usize, checkpoint: usize, reserve: usize) !void {
+    limits.check(used, checkpoint +| reserve, limits.max.history) catch return error.HistoryLimitExceeded;
+}
+
 /// Stage just the new entry; old arenas stay owned by history even after the cut.
-pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, cancel: *const os.Cancel) !Journal.Checkpoint {
+pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, reserve: usize, cancel: *const os.Cancel) !Journal.Checkpoint {
     const items = history.entries.items;
     if (plan.first >= items.len) return error.MissingSource;
-    _ = try stage.append(gpa, .{ .role = .compactionSummary, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } });
+    _ = stage.append(gpa, .{ .role = .compactionSummary, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
     const entry = &stage.entries.items[0];
     entry.source = items.len;
     entry.memory = .{ .keep = plan.first };
-    limits.check(history.bytes, stage.bytes, limits.max.history) catch return error.HistoryLimitExceeded;
+    try require(history.bytes, stage.bytes, reserve);
+    var filter: msg.History.Retained = .{};
     const retained = try a.alloc(msg.Entry, 1 + @min(history.count(), items.len - plan.first));
     retained[0] = entry.*;
     var count: usize = 1;
     for (items[plan.first..]) |item| {
         try cancel.check();
-        if (item.hidden or item.memory == .keep or item.message.role == .system) continue;
+        if (!filter.accept(item)) continue;
         retained[count] = item;
         count += 1;
     }

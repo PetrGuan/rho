@@ -143,6 +143,91 @@ const Harness = struct {
     }
 };
 
+test "continueRun after a memory cut protects the newly queued follow-up, not the checkpoint" {
+    const Peer = struct {
+        n: usize = 0,
+        fn send(ctx: *anyopaque, r: Request, d: *chat.Decoder) !?msg.Message {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.n += 1;
+            const old: [2000]u8 = @splat('A');
+            if (self.n == 3) return error.ContextLengthExceeded;
+            if (self.n == 5) {
+                try t.expect(std.mem.find(u8, r.body, "follow-up") != null);
+                try t.expect(std.mem.find(u8, r.body, old[0..200]) == null);
+            }
+            try d.feed(if (self.n == 1) "data: {\"choices\":[{\"delta\":{\"content\":\"" ++ &old ++ "\"},\"finish_reason\":\"stop\"}]}\n\n" else text_response);
+            return null;
+        }
+    };
+    var peer: Peer = .{};
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .model = .{ .id = "m" }, .system = "s", .compaction = .{ .enabled = true, .keepRecentTokens = 1 }, .provider = .{ .ctx = &peer, .send = Peer.send } };
+    defer s.deinit();
+    _ = try s.prompt(prompt);
+    {
+        var job = try Session.Change.init(&s, .{ .compact = "" });
+        defer job.deinit();
+        try job.prepare();
+        const result = try job.apply();
+        defer result.deinit(s.gpa);
+    }
+    try s.queue(.follow_up, .{ .role = .user, .content = &.{.{ .text = "follow-up" }} });
+    const answer = try s.continueRun();
+    try t.expectEqual(5, peer.n);
+    try t.expectEqual(msg.Stop.stop, answer.stopReason.?);
+}
+
+test "memory checkpoint admission covers the smallest owned row and the actual recovery continuation" {
+    const cap = @import("limits.zig").max.history;
+    const large: [4096]u8 = @splat('S');
+    const input: [12000]u8 = @splat('X');
+    const Peer = struct {
+        s: *Session = undefined,
+        n: usize = 0,
+        room: usize = 0,
+        end: bool = false,
+        fn observe(ctx: *anyopaque, e: events.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (e.type == .entry_appended) self.s.history.bytes = cap - self.room;
+            if (e.type == .compaction_end) {
+                self.end = true;
+                try t.expectEqual(false, e.willRetry.?);
+                try t.expectEqualStrings("HistoryLimitExceeded", e.errorMessage.?);
+            }
+        }
+        fn send(ctx: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.n += 1;
+            if (self.n == 2) return error.ContextLengthExceeded;
+            try d.feed(if (self.n == 3) "data: {\"choices\":[{\"delta\":{\"content\":\"" ++ &large ++ "\"},\"finish_reason\":\"stop\"}]}\n\n" else text_response);
+            return null;
+        }
+    };
+    var peer: Peer = .{};
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .model = .{ .id = "m" }, .system = "s", .compaction = .{ .enabled = true, .keepRecentTokens = 1 }, .provider = .{ .ctx = &peer, .send = Peer.send } };
+    defer s.deinit();
+    peer.s = &s;
+    const listeners = [_]events.Listener{.{ .ctx = &peer, .notify = Peer.observe }};
+    try s.bind(.{ .listeners = &listeners });
+    _ = try s.prompt(.{ .role = .user, .content = &.{.{ .text = &input }} });
+    {
+        const used = s.history.bytes;
+        defer s.history.bytes = used;
+        s.history.bytes = cap - @sizeOf(msg.Entry);
+        var job = try Session.Change.init(&s, .{ .compact = "" });
+        defer job.deinit();
+        try t.expectError(error.HistoryLimitExceeded, job.prepare());
+        try t.expectEqual(1, peer.n);
+    }
+    const candidate = try msg.Entry.init(t.allocator, .{ .role = .compactionSummary, .summary = &large, .details = .{ .bytes = "{\"readFiles\":[],\"modifiedFiles\":[]}" } });
+    defer candidate.pool.deinit();
+    peer.room = @sizeOf(msg.Entry) + candidate.pool.queryCapacity();
+    _ = try s.prompt(prompt);
+    try t.expectEqual(3, peer.n);
+    try t.expect(peer.end and s.history.checkpoint == null);
+    try t.expect(s.history.entries.items[s.leaf().?].memory == .omit);
+    try t.expectEqual(msg.Role.user, s.history.lastRole().?);
+}
+
 test "known result budget exhaustion stops before assistant commit and dispatch" {
     var h: Harness = .{ .mode = .bad, .input = read_response };
     var s = h.make(t.allocator);

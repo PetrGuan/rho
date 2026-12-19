@@ -9,6 +9,7 @@ const wire = @import("protocol/wire.zig");
 const limits = @import("limits.zig");
 const planning = @import("store/compaction.zig");
 const Journal = @import("store/journal.zig").Journal;
+const memory = @import("store/memory.zig");
 const cli = @import("cli.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -184,12 +185,12 @@ pub fn systemContext(s: *Session, a: Allocator) !planning.System {
 }
 
 /// Prepare both inputs before the first paid call. A split is not two history summaries.
-pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize) !Inputs {
+pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve: usize) !Inputs {
     if (s.journal) |j| if (j.file == null) return error.NothingToCompact;
     const system = try systemContext(s, a);
     const path: planning.Path = .{ .gpa = s.gpa, .journal = s.journal, .raw = s.history.entries.items, .memory_id = s.memory_id };
     const plan = try planning.prepare(a, path, try s.history.visible(a), s.model, system, s.compaction.keepRecentTokens, protect, &s.cancel);
-    if (s.journal) |j| try j.requireRows(1) else limits.check(s.history.bytes, @sizeOf(msg.Entry), limits.max.history) catch return error.HistoryLimitExceeded;
+    if (s.journal) |j| try j.requireRows(1);
     var previous = plan.previous;
     if (previous) |value| {
         var suffix: Text = .{ .a = a };
@@ -199,7 +200,16 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize) !Inputs
     const history = try summaryRequest(s, a, plan.history, previous, focus, history_focus);
     const prefix = try summaryRequest(s, a, plan.prefix, null, focus, prefix_focus);
     if (history == null and prefix == null) return error.NothingToCompact;
-    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix };
+    if (s.journal == null) {
+        // Include the file lists and fixed split marker even for one-character answers.
+        var minimum = Text{ .a = a };
+        try minimum.add(if (history == null) previous orelse "No prior history." else "x");
+        if (prefix != null) try minimum.add(split_marker ++ "x");
+        try minimum.files(plan.details);
+        const cost = try msg.Entry.ownedSize(s.gpa, .{ .role = .compactionSummary, .summary = minimum.bytes.items, .details = .{ .bytes = try wire.encode(a, plan.details) } });
+        try memory.require(s.history.bytes, cost, reserve);
+    }
+    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix, .reserve = reserve };
 }
 
 pub const Inputs = struct {
@@ -207,6 +217,7 @@ pub const Inputs = struct {
     previous: ?Bytes,
     history: ?Bytes,
     prefix: ?Bytes,
+    reserve: usize,
 
     pub fn finish(self: Inputs, s: *Session, a: Allocator, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
         if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
@@ -219,7 +230,7 @@ pub const Inputs = struct {
         try result.files(self.plan.details);
         try s.cancel.check();
         if (s.journal) |j| return j.previewCheckpoint(a, self.plan, result.bytes.items, usage.*, projected, &s.cancel);
-        return @import("store/memory.zig").preview(s.gpa, a, &s.history, s.memory_id, self.plan, result.bytes.items, usage.*, projected, &s.cancel);
+        return memory.preview(s.gpa, a, &s.history, s.memory_id, self.plan, result.bytes.items, usage.*, projected, self.reserve, &s.cancel);
     }
 };
 
