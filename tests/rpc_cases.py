@@ -156,6 +156,14 @@ class RpcCases:
             for kind,n in [('agent_settled',2),('agent_end',2),('tool_execution_start',1),('turn_end',3)]:
                 self.assertEqual(sum(e['type']==kind for e in c.seen),n)
 
+    def test_rpc_lazy_session_id_can_still_match_a_unique_prefix(self):
+        self.saved('--session-id','work-old')
+        with self.rpc('--session-id','work') as c:
+            self.assertNotIn('sessionFile',c.call('get_state'))
+            self.assertFalse(c.call('switch_session',sessionPath='work')['cancelled'])
+            self.assertEqual(c.call('get_state')['sessionId'],'work-old')
+        self.assertEqual([p.name for p in self.logs()],['work-old.jsonl'])
+
     def test_rpc_import_and_branch_switch_do_not_rewrite_source_or_projected_entries(self):
         source=self.wd/'external.jsonl'
         rows=[dict(type='session',version=3,id='legacy',cwd=str(self.wd/'gone')),
@@ -372,7 +380,10 @@ class RpcCases:
                         proc.stdin.write(b'{"type":"new_session","parentSession":"x","id":"bad"}\n{"type":"switch_session","id":"missing"}\n')
                         proc.stdin.write(b'{"type":"switch_session","sessionPath":"/other/log.jsonl","id":"outside"}\n')
                         current=next(path for path in self.logs() if path.stem==ident)
-                        for key,target in [('same-id',ident),('same-path',str(current.parent)+'/./'+current.name)]:
+                        cases=[('same-id',ident),('same-path',str(current.parent)+'/./'+current.name),('absent','not-saved')]
+                        upper=current.with_name(current.stem.upper()+'.jsonl')
+                        if upper.exists() and upper.samefile(current): cases.append(('alias',str(upper)))
+                        for key,target in cases:
                             proc.stdin.write((pack(dict(type='switch_session',sessionPath=target,id=key))+'\n').encode())
                     if case=='queued':
                         proc.stdin.write(b'{"type":"prompt","message":"later","streamingBehavior":"followUp","id":"q"}\n')
@@ -401,7 +412,10 @@ class RpcCases:
                     self.assertEqual(len(big['data']['messages'][0]['content'][0]['text']),2*1024*1024)
                     self.assertEqual(sum(r.get('id')=='a' for r in events),int(case not in ('eof','overloaded')))
                     if case=='bad-switch':
-                        self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing','outside','same-id','same-path')],['ParentSessionUnsupported','MissingField','UseImportSession','SessionBusy','SessionBusy'])
+                        self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing','outside')],['ParentSessionUnsupported','MissingField','UseImportSession'])
+                        for key,_ in cases:
+                            row,=[r for r in events if r.get('id')==key]
+                            self.assertEqual(row['error'],'SessionNotFound' if key=='absent' else 'SessionBusy')
                     if case=='queued':
                         answer,=[r for r in events if r.get('id')=='q']
                         self.assertEqual(answer['data'],{'disposition':'queued'})

@@ -19,9 +19,7 @@ pub fn target(a: std.mem.Allocator, v: std.json.Value, new: bool, journal: ?*con
     }
     const path = try wire.str(v, "sessionPath") orelse return error.MissingField;
     const j = journal orelse return error.InMemorySession;
-    const id = (try j.checkChoice(a, path)) orelse path;
-    // The current ID is reserved through handoff, including lazy log creation.
-    if (std.mem.eql(u8, j.id, id)) return error.SessionBusy;
+    _ = try j.checkChoice(a, path);
     return path;
 }
 
@@ -37,7 +35,8 @@ pub const Stream = struct {
     count: usize = 0,
     checked: usize = 0,
     draining: bool = false,
-    fence: bool = false,
+    fence: ?usize = null,
+    future_prompt: bool = false,
     bytes: usize = 0,
     eof: bool = false,
 
@@ -60,7 +59,13 @@ pub const Stream = struct {
         const payload = self.frames[self.first];
         self.first = (self.first + 1) % self.frames.len;
         self.count -= 1;
-        if (self.checked == 0) self.fence = false;
+        if (self.fence) |i| {
+            if (i == 0) {
+                self.fence = null;
+                self.future_prompt = false;
+                self.checked = 0;
+            } else self.fence = i - 1;
+        }
         self.checked -|= 1;
         self.bytes -= payload.payload.len;
         return payload;
@@ -93,18 +98,19 @@ pub const Stream = struct {
     pub fn started(self: *Stream) void {
         self.draining = false;
         self.checked = 0;
-        self.fence = false;
+        self.fence = null;
+        self.future_prompt = false;
     }
     fn preempt(self: *Stream) void {
         // Only commands overtaken by this cancellation belong to the old busy run.
-        for (0..self.checked) |i| self.frames[(self.first + i) % self.frames.len].busy_generation = self.session.generation;
+        for (0..(self.fence orelse self.checked)) |i| self.frames[(self.first + i) % self.frames.len].busy_generation = self.session.generation;
         self.draining = true;
         self.session.abort();
     }
     pub fn beforeContinuation(self: *Stream) !bool {
         if (self.draining) return false;
         try self.controls();
-        return self.checked != 0;
+        return (self.fence orelse self.checked) != 0;
     }
     fn controls(self: *Stream) !void {
         if (self.draining) return;
@@ -112,7 +118,7 @@ pub const Stream = struct {
             self.overloaded = !self.eof and os.signalStatus() == 0;
             self.preempt();
         };
-        if (self.fence) return;
+        if (self.future_prompt) return;
         while (self.checked < self.count) {
             const frame = &self.frames[(self.first + self.checked) % self.frames.len];
             const raw = frame.payload;
@@ -136,7 +142,12 @@ pub const Stream = struct {
                         self.checked += 1;
                         continue;
                     };
-                    self.fence = true;
+                    // A successful switch cancels the old run, and on failure a following
+                    // abort still targets it. Only a new prompt can change that target.
+                    if (self.fence == null) self.fence = self.checked;
+                }
+                if (self.fence != null and std.mem.eql(u8, k, "prompt")) {
+                    self.future_prompt = true;
                     return;
                 }
                 if (std.mem.eql(u8, k, "abort")) {
