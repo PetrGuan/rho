@@ -178,6 +178,19 @@ class RetryCases:
                 if proc.poll() is None:proc.kill()
         self.assertEqual(len(srv.requests),1)
 
+    def test_retry_json_sync_failure_survives_broken_retry_or_settlement_output(self):
+        self.retry_settings();self.script.write_text(pack(dict(responses=[''])))
+        for when in ('auto_retry_start','auto_retry_end','keep_stdout'):
+            p=sp.run([self.replay_app,'--mode','json','--session-id',when,'-p','test'],env=dict(self.env,RHO_TEST_RETRY_SYNC=when),
+                     cwd=self.wd,stdin=sp.DEVNULL,capture_output=True,timeout=6)
+            self.assertEqual(p.returncode,1);self.assertIn(b'sync failed',p.stderr)
+            events=list(map(json.loads,p.stdout.splitlines()))
+            self.assertEqual(events[-1]['type'],'agent_settled' if when=='keep_stdout' else when)
+            if when=='keep_stdout':self.assertEqual(events[-1]['error'],'SessionSyncFailed')
+            log=next(f for f in self.logs() if f.stem==when)
+            self.assertEqual(file_rows(log)[-1]['type'],'context_edit')
+            self.assertNotIn('entry_appended',[e['type'] for e in events])
+
     def test_retry_rechecks_the_locked_log_after_wait_before_a_new_request(self):
         self.retry_settings(baseDelayMs=500)
         with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv,self.rpc(

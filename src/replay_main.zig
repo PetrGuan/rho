@@ -12,6 +12,16 @@ pub fn checkpointSynced() void {
     }
 }
 
+var syncs: usize = 0;
+/// A test peer can fail the third append's sync (input, refusal, omission).
+pub fn sessionSync(fd: c_int) c_int {
+    if (std.c.getenv("RHO_TEST_RETRY_SYNC") != null) {
+        syncs += 1;
+        if (syncs == 3) return -1;
+    }
+    return std.c.fsync(fd);
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     return @import("main.zig").start(init, true);
 }

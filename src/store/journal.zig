@@ -69,7 +69,8 @@ const File = struct {
         if (cancel) |token| try token.check();
         self.poisoned = true;
         if (prefix.len != 0) os.write(self.fd, prefix) catch return error.SessionWriteOutcomeUnknown;
-        try emit(self.fd, bytes, os.write, c.fsync);
+        const root = @import("root");
+        try emit(self.fd, bytes, os.write, if (@hasDecl(root, "sessionSync")) root.sessionSync else c.fsync);
         const after = tree.stat(self.fd) catch return error.SessionWriteOutcomeUnknown;
         if (after.size != expected or !tree.sameFile(self.info, after)) return error.SessionWriteOutcomeUnknown;
         self.info = after;

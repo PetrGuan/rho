@@ -172,6 +172,9 @@ pub const Replay = struct {
             };
         }
         try self.trace(.{ .type = .event, .event = event });
+        if (std.c.getenv("RHO_TEST_RETRY_SYNC")) |when| if (std.mem.eql(u8, std.mem.span(when), @tagName(event.type))) {
+            _ = std.c.close(1);
+        };
         if (self.script.full_on_retry and event.type == .auto_retry_start) {
             const s = self.bound.?;
             s.commits.lock();
@@ -196,7 +199,7 @@ pub const Replay = struct {
         const stream = try self.claim();
         try self.trace(.{ .type = .request, .body = wire.Raw{ .bytes = req.body } });
         if (self.script.cancel_on_request == self.issued) return error.Aborted;
-        if (self.script.full_on_retry and self.issued == 1) {
+        if ((self.script.full_on_retry or std.c.getenv("RHO_TEST_RETRY_SYNC") != null) and self.issued == 1) {
             decoder.retry_after_ms = 0;
             return error.RateLimited;
         }

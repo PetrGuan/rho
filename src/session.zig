@@ -640,7 +640,8 @@ pub const Session = struct {
         var attempt: u8 = 0;
         const outcome = self.drive(initial, &runner, &attempt);
         if (outcome) |_| {} else |err| {
-            if (err != error.WriteFailed) self.finishRetry(&attempt, @errorName(err)) catch |emit_err| return runner.write_error orelse emit_err;
+            // A secondary output failure must not mask the original recovery diagnostic.
+            if (err != error.WriteFailed) self.finishRetry(&attempt, @errorName(err)) catch {};
         }
         // File recovery takes precedence even when the event sink or history has failed.
         if (runner.write_error) |err| return err;

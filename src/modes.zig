@@ -62,7 +62,10 @@ pub const Output = struct {
 
     stream: ?*Stream = null,
     json_run_open: bool = false,
+    broken: bool = false,
     pub fn line(self: *Output, value: anytype) !void {
+        if (self.broken) return error.WriteFailed;
+        errdefer self.broken = true;
         var buffer: [8192]u8 = undefined;
         var dest: Line = .{ .stream = self.stream, .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = drain } } };
         try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &dest.writer);
@@ -107,9 +110,9 @@ pub const Output = struct {
             last = self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] }) catch |err| {
                 // RPC has its own worker-failure path. JSON must close the accepted
                 // run once, but must never append to a broken protocol frame.
-                if (self.json_run_open and err != error.WriteFailed) {
+                if (self.json_run_open and !self.broken) {
                     self.json_run_open = false;
-                    try self.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (self.session.request_uncertain) @as(?bool, true) else null });
+                    self.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (self.session.request_uncertain) @as(?bool, true) else null }) catch {};
                 }
                 return err;
             };
