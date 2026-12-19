@@ -178,7 +178,7 @@ const Ui = struct {
                 else if (reasoning > 0)
                     try std.fmt.bufPrint(&buf, "[Summary usage: {d} reasoning tokens; total unknown]\r\n", .{reasoning})
                 else
-                    "[Summary usage: total unknown]\r\n");
+                    "[Summary usage: no nonzero total reported]\r\n");
             };
             if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             if (self.out.session.request_uncertain) {

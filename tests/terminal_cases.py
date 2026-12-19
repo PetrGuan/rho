@@ -274,8 +274,10 @@ class TerminalCases:
         src=self.prepare_summary(split()[:3]);prior=src.read_bytes()
         partial='data: '+pack(dict(choices=[dict(delta=dict(content='partial'),finish_reason='length')],
                                   usage=dict(completion_tokens_details=dict(reasoning_tokens=7))))+'\n\n'
-        with terminal(self,'--session','context',script=dict(responses=[partial])) as t:
-            t.until(READY);t.send(b'/compact\r');t.until(b'7 reasoning tokens; total unknown');t.until(b'IncompleteSummary');t.until(READY);t.send(b'\x04')
+        zero='data: '+pack(dict(choices=[dict(finish_reason='content_filter')],usage=dict(total_tokens=0)))+'\n\n'
+        with terminal(self,'--session','context',script=dict(responses=[partial,zero])) as t:
+            t.until(READY);t.send(b'/compact\r');t.until(b'7 reasoning tokens; total unknown');t.until(b'IncompleteSummary');t.until(READY)
+            t.send(b'/compact\r');t.until(b'no nonzero total reported');t.until(b'InvalidFinishReason');t.until(READY);t.send(b'\x04')
         self.assertNotIn(b'0 tokens',t.data);self.assertEqual(src.read_bytes(),prior)
 
     def test_pty_compact_returns_to_editor_and_updates_resume_only_after_commit(self):
