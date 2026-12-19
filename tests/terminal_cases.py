@@ -201,6 +201,7 @@ class TerminalCases:
             t.until(READY);t.send(b'draft\x1b[200~old');t.until(b'draft')
             t.proc.send_signal(signal.SIGTSTP);t.stopped()
             self.assertEqual(t.original,termios.tcgetattr(t.slave))
+            t.send(b'tail\x1b[201~')  # stale bytes arriving while the shell owns the tty
             t.proc.send_signal(signal.SIGCONT);t.until(ENTER);t.until(b'draft')
             t.send(b' fresh\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         request,=[e['body'] for e in t.trace if e['type']=='request']

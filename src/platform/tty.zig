@@ -90,6 +90,9 @@ pub const Terminal = struct {
         _ = c.close(self.fd);
     }
     pub fn start(self: *Terminal) !void {
+        return self.acquire(false);
+    }
+    fn acquire(self: *Terminal, resuming: bool) !void {
         if (self.raw) return;
         if (active != null) return error.TerminalBusy;
         if (!registered) {
@@ -106,6 +109,11 @@ pub const Terminal = struct {
         self.raw = true;
         active = self;
         errdefer self.stop() catch {};
+        // On fg, drop bytes queued while the shell owned input. TCSAFLUSH would
+        // also wait for blocked output; use TCSANOW + input-only flush instead.
+        if (resuming) while (sys.tcflush(self.fd, sys.TCIFLUSH) != 0) {
+            if (c.errno(-1) != .INTR) return error.TerminalModeFailed;
+        };
         if (self.ansi) {
             self.negotiated = true;
             self.keyboard = false;
@@ -149,7 +157,7 @@ pub const Terminal = struct {
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 20);
         }
-        if (os.signalStatus() == 0) try self.start();
+        if (os.signalStatus() == 0) try self.acquire(true);
     }
     pub fn cursor(self: *Terminal, show: bool) !void {
         if (!self.ansi or self.cursor_hidden != show) return;
