@@ -2,7 +2,7 @@
 
 [返回使用示例](../README.md#允许修改文件) · [需求 #17](https://github.com/PetrGuan/rho/issues/17) · [工具规则](design-spec.md#s9) · [权限边界](design-spec.md#s13)
 
-这是 macOS arm64 开发版的一部分，不是完整 M2。只接通了 `-p` 和 JSON 模式的文件修改。另见[后续接入的 Shell](m2-shell.md)。本切片没有交互确认、项目配置加载、可写的会话存储或外部授权宿主；[授权总单 #153](https://github.com/PetrGuan/rho/issues/153) 仍有前置工作。
+这是 macOS arm64 开发版的一部分，不是完整 M2。只接通了 `-p` 和 JSON 模式的文件修改。另见[后续接入的 Shell](m2-shell.md)。项目配置另见[设置与项目信任](m2-settings.md)。本切片没有交互确认、可写的会话存储或外部授权宿主；[授权总单 #153](https://github.com/PetrGuan/rho/issues/153) 仍有前置工作。
 
 ## 用户能授权什么
 
@@ -16,10 +16,10 @@
 
 | 工作单 | 上游 → Rho | 边界 |
 |---|---|---|
-| [#67](https://github.com/PetrGuan/rho/issues/67) | [path-utils.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/path-utils.ts#L31-L105) → [path.zig](../src/tools/path.zig) | `read` / `edit` 只有未找到才试 NFD、弯引号、Unicode 空格和 AM/PM 变体。`write` 始终按原拼写。`~/` 和本机 `file://` 仍须在授权树内；不接受远程主机、编码的 `/`、NUL、`..` 或符号链接。显式 `@file` 不做模糊查找。 |
+| [#67](https://github.com/PetrGuan/rho/issues/67) | [path-utils.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/path-utils.ts#L31-L105) → [path.zig](../src/platform/path.zig) | `read` / `edit` 只有未找到才试 NFD、弯引号、Unicode 空格和 AM/PM 变体。`write` 始终按原拼写。`~/` 和本机 `file://` 仍须在授权树内；不接受远程主机、编码的 `/`、NUL、`..` 或符号链接。显式 `@file` 不做模糊查找。 |
 | [#68](https://github.com/PetrGuan/rho/issues/68) | [file-mutation-queue.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/file-mutation-queue.ts#L17-L89) → [mutation_queue.zig](../src/tools/mutation_queue.zig) | 按模型声明的槽位而非分片到达顺序登记。工作线程解析所有候选的词法键和真实路径键，等同一文件或有父子关系的目标处理完才选择路径；兄弟文件仍可并行。别名仅作排队键，绝不按 `realpath` 结果打开。按大小写折叠和 NFD 保守串行，大小写敏感卷上也可能多等。 |
 | [#69](https://github.com/PetrGuan/rho/issues/69) | [edit.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/edit.ts#L102-L227)、[edit-diff.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/edit-diff.ts#L343-L407) → [edit.zig](../src/tools/edit.zig)、[diff.zig](../src/tools/diff.zig) | 对外只声明 `path` 和 `edits` 数组。兼容单对象、对象或数组的 JSON 字符串和顶层 `oldText` / `newText`；并存时追加，坏字段不丢弃。保留原始调用参数，替换数量发回模型，行号、显示 diff 和统一补丁保留在事件及内存消息中。 |
-| [#17](https://github.com/PetrGuan/rho/issues/17) | [write.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/write.ts#L62-L88) → [mutation.zig](../src/tools/mutation.zig)、[replace.zig](../src/tools/replace.zig) | 不原地截断。新建目录、文件的初始模式为 `0700`、`0600`，受 umask 约束。已有目标必须可读写、属当前用户、单硬链接、没有特殊权限或文件标志。替换保留模式位，使用系统 `fcopyfile` 复制 ACL 和扩展属性；文件 inode 会变化。 |
+| [#17](https://github.com/PetrGuan/rho/issues/17) | [write.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/write.ts#L62-L88) → [mutation.zig](../src/tools/mutation.zig)、[replace.zig](../src/platform/replace.zig) | 不原地截断。新建目录、文件的初始模式为 `0700`、`0600`，受 umask 约束。已有目标必须可读写、属当前用户、单硬链接、没有特殊权限或文件标志。替换保留模式位，使用系统 `fcopyfile` 复制 ACL 和扩展属性；文件 inode 会变化。 |
 
 `edit` 在去掉 UTF-8 BOM、统一为 LF 的同一份原文上匹配。任一替换需要模糊匹配时，使用同一份 NFKC、标点和行尾空白规范化的文本，只重建触及的行。已精确命中的范围按原文边界映射，若组合字符跨越切点等情况使映射不可靠，返回 `UnstableEditBoundary`，不改用另一处看似等价的匹配。**这些行上的其他兼容字符和行尾空白也可能变化**。其余区域按原始字节拼接，保留 BOM 和混合换行。模糊归一化后有歧义也拒绝。Rho 还拒绝自重叠匹配（如 `aaa` 中的 `aa`）。线性前缀匹配避免重复文本上的二次扫描。非 ASCII 规范化按需加载系统 CoreFoundation。
 

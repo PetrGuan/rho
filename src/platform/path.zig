@@ -1,7 +1,7 @@
 //! Model paths, not user-supplied @attachments. Pi core/tools/path-utils.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const c = std.c;
-const unicode = @import("../platform/unicode.zig");
+const unicode = @import("unicode.zig");
 const os = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;

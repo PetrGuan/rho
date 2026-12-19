@@ -12,6 +12,12 @@ pub const help =
     \\       rho --mode rpc       (preview: get_state and new_session only)
     \\  -p, --print            Print the last answer and exit; also used with pipes
     \\      --mode MODE        text (default), json events or RPC preview
+    \\      --agent-dir DIR    User state (overrides RHO_CODING_AGENT_DIR; default ~/.rho/agent)
+    \\  -a, --approve          Load .rho/settings.json for this run only; does not grant effects
+    \\ -na, --no-approve       Ignore project settings for this run (takes precedence)
+    \\      --trust-project status|yes|no|clear   Inspect or remember trust; no model request
+    \\      --set-settings JSON   Merge a user settings patch, then exit
+    \\      --set-project-settings JSON   Merge settings only for a trusted project
     \\      --model ID         Local Chat Completions model ID
     \\      --base-url URL     Explicit loopback HTTP API base (no credentials)
     \\  -t, --tools LIST       Select read,bash,edit,write,ls,find,grep or +/- names
@@ -34,10 +40,14 @@ pub const help =
 pub const Mode = enum { interactive, text, json, rpc };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
 const Tool = enum { read, bash, edit, write, ls, find, grep };
-const Tools = std.EnumSet(Tool);
-const defaults = Tools.initMany(&.{ .read, .bash, .edit, .write });
+pub const Tools = std.EnumSet(Tool);
+pub const defaults = Tools.initMany(&.{ .read, .bash, .edit, .write });
 const Option = struct { name: Bytes, value: ?Bytes };
 pub const Flag = struct { name: Bytes, boolean: bool };
+
+pub const TrustCommand = enum { status, yes, no, clear };
+pub const Management = union(enum) { trust: TrustCommand, user: Bytes, project: Bytes };
+pub const QueueMode = enum { @"one-at-a-time", all };
 
 pub const Options = struct {
     show_help: bool = false,
@@ -48,8 +58,16 @@ pub const Options = struct {
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
     invalid_thinking: bool = false,
+    explicit_thinking: bool = false,
+    agent_dir: ?Bytes = null,
+    trust: ?bool = null,
+    management: ?Management = null,
+    steering: QueueMode = .@"one-at-a-time",
+    follow_up: QueueMode = .@"one-at-a-time",
     needs_resources: bool = false,
     tools: Tools = defaults,
+    tool_input: ?Bytes = null,
+    excluded: Tools = .empty,
     allow_write: bool = false,
     allow_shell: bool = false,
     system: ?Bytes = null,
@@ -58,6 +76,11 @@ pub const Options = struct {
     messages: Args = .empty,
     resume_flags: Args = .empty,
     unknown: std.ArrayList(Option) = .empty,
+
+    pub fn selectTools(self: *Options, base: Tools) !void {
+        const selected = if (self.tool_input) |input| try toolList(input, false, base) else base;
+        self.tools = selected.intersectWith(self.excluded.complement());
+    }
 
     pub fn mode(self: Options, in_tty: bool, out_tty: bool) Mode {
         if (self.selected == .rpc or self.selected == .json) return self.selected.?;
@@ -103,7 +126,7 @@ fn take(argv: []const Bytes, i: *usize) !Bytes {
     return argv[i.*];
 }
 
-fn toolList(list: Bytes, exclude: bool) !Tools {
+pub fn toolList(list: Bytes, exclude: bool, base: Tools) !Tools {
     var result: Tools = .empty;
     var modifiers: ?bool = null;
     var it = std.mem.tokenizeScalar(u8, list, ',');
@@ -112,7 +135,7 @@ fn toolList(list: Bytes, exclude: bool) !Tools {
         if (entry.len == 0) continue;
         const signed = entry[0] == '+' or entry[0] == '-';
         if ((exclude and signed) or (modifiers != null and modifiers.? != signed)) return error.UnsupportedToolList;
-        if (modifiers == null and signed) result = defaults;
+        if (modifiers == null and signed) result = base;
         modifiers = signed;
         if (eql(entry, "*")) {
             result = .full;
@@ -127,7 +150,6 @@ fn toolList(list: Bytes, exclude: bool) !Tools {
 /// Lists live in arena, individual arguments borrow argv.
 pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     var o: Options = .{};
-    var excluded: Tools = .empty;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const start = i;
@@ -151,13 +173,24 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
                 if (!starts(next, "@") and (!starts(next, "-") or starts(next, "---")))
                     try o.messages.append(arena, try take(argv, &i));
             }
+        } else if (eql(arg, "--agent-dir")) {
+            o.agent_dir = try take(argv, &i);
+        } else if (member(arg, &.{ "--trust-project", "--set-settings", "--set-project-settings" })) {
+            if (o.management != null) return error.ConflictingManagementCommands;
+            const value = try take(argv, &i);
+            if (eql(arg, "--trust-project")) {
+                o.management = .{ .trust = std.meta.stringToEnum(TrustCommand, value) orelse return error.InvalidTrustCommand };
+            } else o.management = if (eql(arg, "--set-settings")) .{ .user = value } else .{ .project = value };
         } else if (eql(arg, "--model")) {
             o.model = try take(argv, &i);
         } else if (eql(arg, "--base-url")) {
             o.base_url = try take(argv, &i);
         } else if (eql(arg, "--thinking")) {
             const level = try take(argv, &i);
-            if (std.meta.stringToEnum(Thinking, level)) |t| o.thinking = t else o.invalid_thinking = true;
+            if (std.meta.stringToEnum(Thinking, level)) |t| {
+                o.thinking = t;
+                o.explicit_thinking = true;
+            } else o.invalid_thinking = true;
         } else if (eql(arg, "--system-prompt")) {
             o.system = try take(argv, &i);
             remember = true;
@@ -171,8 +204,11 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             _ = try take(argv, &i);
             o.needs_resources = true;
             remember = true;
-        } else if (member(arg, &.{ "--approve", "-a", "--no-approve", "-na", "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
-            if (eql(arg, "--approve") or eql(arg, "-a")) o.needs_resources = true;
+        } else if (eql(arg, "--approve") or eql(arg, "-a")) {
+            if (o.trust == null) o.trust = true;
+        } else if (eql(arg, "--no-approve") or eql(arg, "-na")) {
+            o.trust = false;
+        } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
             // Never persist this in resume_flags or accept it through extension options.
@@ -181,13 +217,13 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
                 if (eql(category, "write")) o.allow_write = true else if (eql(category, "shell")) o.allow_shell = true else return error.UnsupportedEffect;
             }
         } else if (member(arg, &.{ "-nt", "--no-tools", "--no-builtin-tools", "-nbt" })) {
-            excluded = .full;
+            o.excluded = .full;
             remember = true;
         } else if (member(arg, &.{ "--tools", "-t", "--exclude-tools", "-xt" })) {
             const tools = try take(argv, &i);
             const exclude = eql(arg, "--exclude-tools") or eql(arg, "-xt");
-            const list = try toolList(tools, exclude);
-            if (exclude) excluded = excluded.unionWith(list) else o.tools = list;
+            const list = try toolList(tools, exclude, defaults);
+            if (exclude) o.excluded = o.excluded.unionWith(list) else o.tool_input = tools;
             remember = true;
         } else if (starts(arg, "--")) {
             const kv = std.mem.cutScalar(u8, arg[2..], '=');
@@ -202,7 +238,8 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else try o.positional(arena, arg);
         if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
     }
-    o.tools = o.tools.intersectWith(excluded.complement());
+    try o.selectTools(defaults);
+    if (o.management != null and (o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;
     if (o.selected == .rpc and (o.files.items.len != 0 or o.messages.items.len != 0)) return error.RpcTakesStdin;
     return o;
 }
@@ -265,6 +302,8 @@ test "tool selection cannot grant writes, exclusions win, resume cannot inherit 
     try t.expect(!(try parse(a, &.{ "-t", "write,edit", "--", "--allow-effects", "write" })).allow_write);
     try t.expectEqual(0, (try parse(a, &.{ "--no-tools", "-t", "*", "--allow-effects", "write" })).tools.count());
     try t.expectError(error.UnsupportedToolList, parse(a, &.{ "-t", "read,+write" }));
+    const approval = try parse(a, &.{ "--approve", "--no-approve", "--approve", "--agent-dir", "other" });
+    try t.expect(!approval.trust.? and approval.resume_flags.items.len == 0);
     const both = try parse(a, &.{ "--allow-effects", "shell,write", "-t", "bash" });
     try t.expect(both.allow_shell and both.allow_write and both.tools.count() == 1);
     try t.expect(!(try parse(a, both.resume_flags.items)).allow_shell);

@@ -20,6 +20,7 @@ import unittest
 
 from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream
 from search_cases import SearchCases
+from config_cases import ConfigCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -78,7 +79,9 @@ def expected_requests(data):
     return reqs
 
 
-class Case(SearchCases, unittest.TestCase):
+class Case(ConfigCases, SearchCases, unittest.TestCase):
+    app = APP
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

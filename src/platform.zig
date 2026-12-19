@@ -80,21 +80,29 @@ test "writes need a local mount enforcing ownership" {
     try std.testing.expect(!enforcesOwnership(0));
 }
 
-/// Staging changes where ACLs would be inherited, and cleanup needs exclusive control
-/// of directory entries. Do not strip a user's ACL or try to infer it from mode bits.
-pub fn requireWriteDirectory(fd: c_int) !c.Stat {
+pub fn requireOwnedVolume(fd: c_int) !void {
     var volume: sys.struct_statfs = undefined;
     if (sys.fstatfs(fd, &volume) != 0 or !enforcesOwnership(volume.f_flags)) return error.UnsupportedWriteVolume;
-    var info: c.Stat = undefined;
-    if (c.fstat(fd, &info) != 0) return error.StatFailed;
-    if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o022 != 0) return error.SharedWriteDirectory;
-    if (info.mode & 0o300 != 0o300 or info.flags & (sys.UF_IMMUTABLE | sys.SF_IMMUTABLE | sys.UF_APPEND | sys.SF_APPEND) != 0) return error.AccessDenied;
+}
+
+pub fn requireNoAcl(fd: c_int) !void {
     if (sys.acl_get_fd_np(fd, sys.ACL_TYPE_EXTENDED)) |acl| {
         _ = sys.acl_free(acl);
         return error.DirectoryAclUnsupported;
     }
     // Darwin returns ENOENT for an open descriptor with no extended ACL.
     if (c.errno(-1) != .NOENT) return error.DirectoryAclUnavailable;
+}
+
+/// Staging changes where ACLs would be inherited, and cleanup needs exclusive control
+/// of directory entries. Do not strip a user's ACL or try to infer it from mode bits.
+pub fn requireWriteDirectory(fd: c_int) !c.Stat {
+    try requireOwnedVolume(fd);
+    var info: c.Stat = undefined;
+    if (c.fstat(fd, &info) != 0) return error.StatFailed;
+    if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o022 != 0) return error.SharedWriteDirectory;
+    if (info.mode & 0o300 != 0o300 or info.flags & (sys.UF_IMMUTABLE | sys.SF_IMMUTABLE | sys.UF_APPEND | sys.SF_APPEND) != 0) return error.AccessDenied;
+    try requireNoAcl(fd);
     return info;
 }
 

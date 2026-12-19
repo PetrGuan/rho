@@ -2,7 +2,7 @@
 const std = @import("std");
 const os = @import("../platform.zig");
 const limits = @import("../limits.zig");
-const tree = @import("path.zig");
+const tree = @import("../platform/path.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const max_bytes = 50 * 1024;

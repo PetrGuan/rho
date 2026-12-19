@@ -1,6 +1,6 @@
 const std = @import("std");
 const t = std.testing;
-const replace = @import("replace.zig");
+const replace = @import("../platform/replace.zig");
 const Target = replace.Target;
 const os = @import("../platform.zig");
 
