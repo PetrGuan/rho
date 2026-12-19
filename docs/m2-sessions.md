@@ -53,6 +53,8 @@ rho --set-settings '{"compaction":{"enabled":true,"contextWindow":128000,"reserv
 - 恢复前追加 `context_edit(null)`，一并隐藏该助手消息和配对的工具结果。原始记录、终止原因及用量保留。被截断的工具不执行。自动续轮的切点不能越过触发本次请求的输入或待续工具批次；不能把附件图片替换为摘要后当作原问题重发。恢复后的上下文估算值（含摘要包装）必须严格小于原值和窗口，否则返回 `ContextNotReduced`，不提交也不重发。恢复只重建本次系统指令和工具声明，新的插话等到正常轮次边界再处理。摘要失败、取消、没有可压缩内容均不自动重发，也不撤销已确认的隐藏记录。没有可总结内容时不发 `compaction_start`。写入开始后取消可能晚于提交，以[结束事件](rpc.md)和日志为准。压缩期间可显式排队，`willRetry:false` 不代表没有其他输入。
 - `python3 -B tests/compare_recovery.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 对照 80 组输入、缓存、截断、阈值和实际发送的请求上限。估算沿用会话投影规则，不假设与供应商分词完全一致。
 
+[实测 `fec915f`](measurements/m3-overflow-macos-arm64.json) · [标准版与 headless](measurements/m3-overflow-headless-macos-arm64.json) · [交错 A/B](measurements/m3-overflow-ab-macos-arm64.json)。macOS arm64，Zig 0.17.1。ReleaseSmall 756,864 B，headless 718,560 B，标准版恢复 1000 条到首次状态 P50/P95 9.5989/9.9394 ms。同机与 `c2b904d` 各交错 150 次，首次 `get_state` P50/P95 3.3036/3.8115 → 3.2900/3.6404 ms，PTY 首帧 4.3518/5.0207 → 4.3471/4.8872 ms。这里测默认策略下的热启动，不是压缩请求的端到端耗时。
+
 ### 离开分支的摘要
 
 终端 `/tree-summary ID` 或 [RPC `rho_navigate_tree`](rpc.md#在当前日志内切换分支) 的 `summarize:true` 请求当前模型总结离开的一侧。默认 `/tree ID` 仍不发请求。只取旧叶到最近共同祖先之间的内容，排除共同祖先和目标分支。选 user 或自定义消息时，目标是它的父项；如果这条消息在离开的路径上，其投影仍属于摘要输入。它的原始文本仅返回草稿，不代为提交。
