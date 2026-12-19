@@ -540,7 +540,8 @@ pub const Session = struct {
         return saved;
     }
 
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding) !void {
+    const Prepared = enum { ready, queue_empty, queue_full };
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, queued: bool) !Prepared {
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
             if (!entry.hidden and entry.message.role == .system) break;
@@ -565,9 +566,10 @@ pub const Session = struct {
             q.claimed = 0;
             self.gate.unlock();
         };
-        if (self.hooks.preflight) |check| for (batch.items[batch.items.len - claimed ..]) |queued| {
+        if (queued and claimed == 0) return .queue_empty;
+        if (self.hooks.preflight) |check| for (batch.items[batch.items.len - claimed ..]) |input| {
             try self.cancel.check();
-            check(self.hooks.ctx, queued, &self.cancel) catch |err| switch (err) {
+            check(self.hooks.ctx, input, &self.cancel) catch |err| switch (err) {
                 error.OutOfMemory, error.Aborted => return err,
                 else => return error.QueuedInputRejected,
             };
@@ -575,15 +577,24 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled) {
-            if (self.journal) |j| {
-                try j.requireBatch(self.model, self.title, batch.items.len + 1);
-            } else {
-                const needed = try self.batchBytes(batch.items);
-                try @import("store/memory.zig").require(self.history.bytes, 0, needed);
-            }
+        if (self.compaction.enabled) self.checkBatch(batch.items) catch |err| {
+            if (queued and err == error.HistoryLimitExceeded) return .queue_full;
+            return err;
+        };
+        // An acknowledged checkpoint can be followed by a queue mode change. Announce
+        // this new run only after claiming a stable prefix and admitting its full size.
+        if (queued) {
+            try self.sink.emit(.{ .type = .agent_start });
+            try self.sink.emit(.{ .type = .turn_start });
+            try self.cancel.check();
         }
         for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
+        return .ready;
+    }
+
+    fn checkBatch(self: *Session, batch: []const msg.Message) !void {
+        if (self.journal) |j| try j.requireBatch(self.model, self.title, batch.len + 1);
+        try @import("store/memory.zig").require(self.history.bytes, 0, try self.batchBytes(batch));
     }
 
     pub fn declarations(self: *Session, arena: Allocator, binding: tools.Binding) ![]const msg.Declaration {
@@ -805,7 +816,7 @@ pub const Session = struct {
         var follow = initial == null and self.history.lastRole() == .assistant;
         var last: msg.Message = undefined;
         var turns: usize = 0;
-        var restart: enum { none, refusal, recovery, continuation } = .none;
+        var restart: enum { none, refusal, recovery, continuation, queued } = .none;
         var trigger = if (initial == null and self.compaction.enabled) self.continuationSource() else null;
         var recovered = false;
         while (true) {
@@ -814,11 +825,12 @@ pub const Session = struct {
             const a = pool.allocator();
             var observed: recovery.Observed = .{};
             const resubmitting = restart == .recovery;
-            if (restart != .none) try self.sink.emit(.{ .type = .agent_start });
-            if ((restart == .none or restart == .continuation) and turns > 0 and turns < limits.max.turns) {
+            const queued = restart == .queued;
+            if (restart != .none and !queued) try self.sink.emit(.{ .type = .agent_start });
+            if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) {
                 if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
             }
-            try self.sink.emit(.{ .type = .turn_start });
+            if (!queued) try self.sink.emit(.{ .type = .turn_start });
             if (turns == limits.max.turns) {
                 // Close the lifecycle without allowing a runaway model another request.
                 const failure: msg.Message = .{ .role = .assistant, .stopReason = .@"error", .errorMessage = "Turn limit reached", .timestamp = os.nowMs(.REALTIME) };
@@ -828,17 +840,25 @@ pub const Session = struct {
                 // A refused request has already committed its inputs and previous tools.
                 if (restart != .refusal) {
                     const start = self.history.entries.items.len;
-                    if (resubmitting or restart == .continuation) try self.cancel.check();
+                    if (restart != .none) try self.cancel.check();
                     // A recovery rebuilds system/tool declarations only; new steering waits.
                     const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
-                    try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding);
+                    switch (try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, queued)) {
+                        .ready => {},
+                        .queue_empty => return self.settleAnswer(last),
+                        .queue_full => {
+                            try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = "Queued input retained: HistoryLimitExceeded" });
+                            return last;
+                        },
+                    }
                     if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
                         if (entry.message.role == .system) continue;
                         trigger = entry.source;
                         break;
                     };
                 }
-                if (self.compaction.enabled and self.journal != null) try self.requireRetryRoom();
+                // A first publication can include startup entries in addition to this batch.
+                if (self.compaction.enabled) if (self.journal) |j| try j.requireRows(1);
                 turns += 1;
                 last = try self.respond(a, &observed);
             }
@@ -883,7 +903,7 @@ pub const Session = struct {
                     base = self.history.entries.items.len;
                     follow = kind != .recover and !continuing;
                     trigger = tool_source;
-                    restart = if (kind == .recover) .recovery else .continuation;
+                    restart = if (kind == .recover) .recovery else if (follow and next != .again) .queued else .continuation;
                     continue;
                 }
             }

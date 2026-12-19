@@ -234,13 +234,28 @@ test "an automatic memory checkpoint cannot crowd out an accepted follow-up or e
         s: *Session = undefined,
         calls: usize = 0,
         room: usize,
-        late: bool,
+        when: enum { early, late, mode_change },
+        starts: usize = 0,
         failed: bool = false,
         fn observe(ctx: *anyopaque, e: events.Event) !void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (e.type == .turn_end and self.calls == 2) self.s.history.bytes = @import("limits.zig").max.history - self.room;
-            if (self.calls == 2 and (if (self.late) e.type == .compaction_start else e.type == .turn_end)) try self.s.queue(.follow_up, prompt);
-            if (e.type == .compaction_end) {
+            if (e.type == .agent_start) self.starts += 1;
+            if (self.calls == 2 and (if (self.when == .late) e.type == .compaction_start else e.type == .turn_end)) {
+                try self.s.queue(.follow_up, prompt);
+                if (self.when == .mode_change) try self.s.queue(.follow_up, .{ .role = .user, .content = &.{.{ .text = &summary }} });
+            }
+            if (self.when == .mode_change) {
+                if (e.type == .compaction_end) {
+                    try t.expect(e.result != null);
+                    self.s.setQueueMode(.follow_up, true);
+                }
+                if (e.type == .agent_settled and self.calls == 3) {
+                    try t.expect(!e.aborted.?);
+                    try t.expectEqualStrings("Queued input retained: HistoryLimitExceeded", e.errorMessage.?);
+                    self.failed = true;
+                }
+            } else if (e.type == .compaction_end) {
                 try t.expect(!e.willRetry.? and e.result == null);
                 try t.expectEqualStrings("HistoryLimitExceeded", e.errorMessage.?);
                 self.failed = true;
@@ -258,8 +273,8 @@ test "an automatic memory checkpoint cannot crowd out an accepted follow-up or e
         }
     };
     const room = try msg.Entry.ownedSize(t.allocator, .{ .role = .compactionSummary, .summary = &summary, .details = .{ .bytes = "{\"readFiles\":[],\"modifiedFiles\":[]}" } });
-    for ([_]bool{ false, true }) |late| {
-        var peer: Peer = .{ .room = room, .late = late };
+    for (std.enums.values(@FieldType(Peer, "when"))) |when| {
+        var peer: Peer = .{ .room = room + @as(usize, if (when == .mode_change) 6144 else 0), .when = when };
         var s: Session = .{ .gpa = t.allocator, .cwd = "/", .model = .{ .id = "m" }, .system = "s", .compaction = .{ .enabled = true, .contextWindow = 8192, .reserveTokens = 1024, .keepRecentTokens = 2 }, .provider = .{ .ctx = &peer, .send = Peer.send } };
         defer s.deinit();
         peer.s = &s;
@@ -268,7 +283,9 @@ test "an automatic memory checkpoint cannot crowd out an accepted follow-up or e
         _ = try s.prompt(prompt);
         const answer = try s.prompt(prompt);
         try t.expectEqualStrings("good", answer.content[0].text);
-        try t.expect(peer.failed and s.history.checkpoint == null and s.pendingCount() == 1);
+        try t.expect(peer.failed and (s.history.checkpoint != null) == (when == .mode_change));
+        try t.expectEqual(@as(usize, if (when == .mode_change) 2 else 1), s.pendingCount());
+        try t.expectEqual(2, peer.starts);
         try t.expectEqual(3, peer.calls);
     }
 }

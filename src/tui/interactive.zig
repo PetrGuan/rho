@@ -453,6 +453,10 @@ const Ui = struct {
                 if (e.type == .tool_execution_start) try t.write(if (effect) " requested]\r\n" else " running]\r\n") else try t.write(if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
             },
             .agent_settled => {
+                if (e.errorMessage) |why| {
+                    try t.display(why, false);
+                    try self.newline();
+                }
                 const aborted = e.aborted orelse false;
                 if (aborted) {
                     self.completed = false;
