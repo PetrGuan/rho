@@ -278,6 +278,19 @@ class TerminalCases:
         self.assertFalse([e for e in t.trace if e['type']=='request'])
         self.assertEqual(before,src.read_bytes())
 
+    def test_pty_branch_summary_preserves_leading_and_trailing_spaces_in_ids(self):
+        from context_cases import message
+        from compaction_cases import answer,summary
+        for name,key in [('leading',' x'),('trailing','x ')]:
+            rows=[answer('x',None,'different root'),message('common',None,'user','shared private text'),
+                  answer(key,'common','shared reply'),message('old',key,'user','old task')]
+            log=self.context_log(rows,name=name)
+            with terminal(self,'--session',name,script=dict(responses=[summary('handoff')])) as t:
+                t.until(READY);t.send(b'/tree-summary '+key.encode()+b'\r');t.until(b'Branch summary saved');t.until(READY);t.send(b'\x04')
+            req,=[pack(r['body']) for r in t.trace if r['type']=='request']
+            self.assertNotIn('shared private text',req);self.assertNotIn('shared reply',req)
+            self.assertEqual(json.loads(log.read_bytes().splitlines()[-1])['parentId'],key)
+
     def test_pty_branch_summary_leaves_draft_unsent(self):
         from branch_summary_cases import siblings
         from compaction_cases import summary

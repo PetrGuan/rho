@@ -237,7 +237,11 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
         var row = std.heap.ArenaAllocator.init(s.gpa);
         defer row.deinit();
         var part: Text = .{ .a = row.allocator() };
-        try part.message(items[i].message);
+        part.message(items[i].message) catch |err| {
+            if (err != error.LimitExceeded) return err;
+            if (parts.items.len == 0) return error.BranchSummaryTooLarge;
+            break;
+        };
         if (part.bytes.items.len == 0) continue;
         const cost = try chars(part.bytes.items) + @as(usize, if (parts.items.len == 0) 0 else 2);
         if (cost > remaining) {

@@ -232,7 +232,10 @@ const Ui = struct {
         const summarize = std.mem.eql(u8, command, "/tree-summary") or std.mem.startsWith(u8, command, "/tree-summary ");
         if (summarize or std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
             try self.newline();
-            const id = try cli.trimPipe(if (summarize) command["/tree-summary".len..] else command["/tree".len..]);
+            // Entry IDs are opaque. Only the first separating space belongs to the command.
+            const verb: Bytes = if (summarize) "/tree-summary" else "/tree";
+            const argument = text[std.mem.find(u8, text, verb).? + verb.len ..];
+            const id = std.mem.cutPrefix(u8, argument, " ") orelse "";
             self.tree(id, summarize) catch |err| switch (err) {
                 error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
                 else => {

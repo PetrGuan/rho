@@ -110,6 +110,14 @@ class BranchSummaryCases:
                 self.assertEqual(c.call('rho_navigate_tree',entryId='user',summarize=True,ok=False,**extra),'BranchSummaryTooLarge')
             self.assertFalse(any(r['type']=='request' for r in c.trace));self.assertEqual(src.read_bytes(),before)
 
+    def test_branch_summary_one_oversized_old_message_does_not_hide_a_short_newer_reply(self):
+        rows=[answer('target',None,'target'),message('old','target','user','X'*(8*1048576)),answer('recent','old','recent reply')]
+        self.context_log(rows)
+        with self.rpc('--session','context',script=dict(responses=[summary('ok')])) as c:
+            self.assertIn('summaryEntry',c.call('rho_navigate_tree',entryId='target',summarize=True))
+        req,=[pack(r['body']) for r in c.trace if r['type']=='request']
+        self.assertIn('recent reply',req);self.assertNotIn('X'*100,req)
+
     def test_branch_summary_empty_label_deletes_the_original_and_nested_calls_supply_only_paths(self):
         rows=siblings();rows.insert(4,label('mark','dest','target','before'))
         call=dict(type='toolCall',id='q',name='codemode',arguments={})
