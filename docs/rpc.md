@@ -47,7 +47,7 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 命令矩阵
 
-[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 22 项支持或部分支持、11 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 23 项支持或部分支持、10 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
 
 ```sh
 python3 -B tests/check_rpc.py /path/to/pinned-pi
@@ -75,7 +75,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `get_available_thinking_levels` | 是 | — | levels；本地协议可传的等级，不证明后端支持 |
 | `set_steering_mode` | 是 | mode | all / one-at-a-time，当前进程 |
 | `set_follow_up_mode` | 是 | mode | all / one-at-a-time，当前进程 |
-| `compact` | 否 | customInstructions? | — |
+| `compact` | 部分 | customInstructions? | 有日志且空闲时手动生成摘要；返回 summary、firstKeptEntryId、tokensBefore、estimatedTokensAfter、usage、details |
 | `set_auto_compaction` | 否 | enabled | — |
 | `set_auto_retry` | 否 | enabled | — |
 | `abort_retry` | 否 | — | — |
@@ -93,6 +93,10 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `set_session_name` | 是 | name | 空闲时更新标题；已有文件立即追加，未建档时随第一条对话保存 |
 | `get_messages` | 是 | — | messages；[活动分支的消息投影](m2-sessions.md#分支上的上下文编辑)，含有效的上下文替换、compactionSummary、branchSummary，不是原始日志 |
 | `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
+
+### 手动摘要
+
+`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage`，请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 中止；有排队输入时不启动压缩，不丢弃队列。自动阈值尚未开启。
 
 ### 在当前日志内切换分支
 

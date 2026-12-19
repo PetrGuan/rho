@@ -26,6 +26,7 @@ from context_cases import ContextCases
 from fork_cases import ForkCases
 from tree_cases import TreeCases
 from client_cases import ClientCases
+from compaction_cases import CompactionCases
 from rpc_cases import RpcCases
 from transport_cases import TransportCases
 from terminal_cases import TerminalCases,HeadlessCases
@@ -97,7 +98,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE

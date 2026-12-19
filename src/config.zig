@@ -89,6 +89,7 @@ const View = struct {
     base_url: ?Bytes = null,
     thinking: cli.Thinking = .off,
     block_images: bool = false,
+    keep_recent_tokens: u32 = 20000,
     tools: cli.Tools = cli.defaults,
     steering: cli.QueueMode = .@"one-at-a-time",
     follow_up: cli.QueueMode = .@"one-at-a-time",
@@ -107,6 +108,10 @@ const View = struct {
             // A project may restrict image transmission, never relax the user's restriction.
             self.block_images = self.block_images or value.bool;
         }
+        if (!project) if (wire.field(try child(data, "compaction"), "keepRecentTokens")) |v| {
+            if (v != .integer or v.integer < 1 or v.integer > std.math.maxInt(u32)) return error.InvalidSetting;
+            self.keep_recent_tokens = @intCast(v.integer);
+        };
         if (data.object.get("defaultTools")) |values| {
             if (values != .array or values.array.items.len > 256) return error.InvalidSetting;
             var names: std.ArrayList(Bytes) = .empty;
@@ -220,6 +225,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     };
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
+    options.keep_recent_tokens = view.keep_recent_tokens;
     try options.selectTools(view.tools);
     if ((options.allow_write or options.confirm_effects) and (options.tools.contains(.edit) or options.tools.contains(.write))) {
         @import("store/directory.zig").checkFileScope(a, cwd, user) catch |err| {

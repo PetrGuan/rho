@@ -41,7 +41,7 @@ pub const Options = struct {
     prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -100,7 +100,7 @@ const Controller = struct {
     closing: bool = false,
     question: ?Question = null,
     preflight: ?Reply = null,
-    navigation: ?Reply = null,
+    change: ?Reply = null,
     reported: std.ArrayList(Diagnostic) = .empty,
 
     fn bind(self: *Controller) !void {
@@ -179,22 +179,41 @@ const Controller = struct {
         if (event.type == .agent_settled) self.settled = true;
         self.job.release();
     }
-    fn finishNavigation(self: *Controller) !void {
-        var reply = self.navigation.?;
-        self.navigation = null;
+    fn startChange(self: *Controller, r: *Reply, action: Session.Action) !void {
+        const pending = try r.hold();
+        self.job.startChange(action) catch |err| {
+            pending.release();
+            return err;
+        };
+        self.change = pending;
+        self.out.stream.?.started();
+        if (action == .compact) try self.out.line(.{ .type = .compaction_start, .reason = .manual });
+    }
+    fn finishChange(self: *Controller) !void {
+        var reply = self.change.?;
+        self.change = null;
+        const compact = eq(reply.command, "compact");
         defer reply.release();
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
         defer pool.deinit();
-        const draft = self.job.finishNavigation(pool.allocator()) catch |err| {
-            if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
+        const result = self.job.finishChange(pool.allocator()) catch |err| {
+            if (compact) {
+                try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = err == error.Aborted, .willRetry = false, .errorMessage = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
+                if (!self.job.active()) self.s.request_uncertain = false;
+            } else if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
             try reply.fail(@errorName(err));
             if (self.job.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             return;
         };
-        try reply.success(.{ .cancelled = false, .editorText = draft });
+        if (compact) {
+            const raw: wire.Raw = .{ .bytes = result.? };
+            try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = false, .willRetry = false, .result = raw });
+            return reply.success(raw);
+        }
+        try reply.success(.{ .cancelled = false, .editorText = result });
     }
     fn pump(self: *Controller) !void {
-        if (self.navigation != null) return self.finishNavigation();
+        if (self.change != null) return self.finishChange();
         // Do not admit another prompt between the last continuation decision and settlement.
         while (try self.take()) |e| {
             try self.deliver(e);
@@ -343,14 +362,14 @@ const Controller = struct {
     }
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
-        if (self.navigation != null) switch (kind) {
+        if (self.change != null) switch (kind) {
             .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
             else => return error.Busy,
         };
         // Full tree reads and branch changes must not delay a question, drop
         // accepted input or take effect from a command overtaken by cancellation.
         switch (kind) {
-            .get_tree, .set_session_name, .rho_navigate_tree, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            .compact, .get_tree, .set_session_name, .rho_navigate_tree, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
             else => {},
         }
         switch (kind) {
@@ -365,8 +384,10 @@ const Controller = struct {
                 try r.success(removed);
             },
             .get_state => {
-                var state = try views.state(a, self.out, self.job.active() and self.navigation == null, self.preflight != null);
-                if (self.navigation != null) state.isNavigating = true;
+                var state = try views.state(a, self.out, self.job.active() and self.change == null, self.preflight != null);
+                if (self.change) |pending| {
+                    if (eq(pending.command, "compact")) state.isCompacting = true else state.isNavigating = true;
+                }
                 try r.success(state);
             },
             .get_tree => try r.success(try @import("rpc_tree.zig").build(a, self.out)),
@@ -377,12 +398,9 @@ const Controller = struct {
             .rho_navigate_tree => {
                 if (wire.field(v, "summarize")) |flag| if (flag != .bool or flag.bool) return error.SummarizationUnsupported;
                 const label = if (wire.field(v, "label") != null) try cli.trimPipe(try required(v, "label")) else null;
-                const pending = try r.hold();
-                errdefer pending.release();
-                try self.job.navigate(try required(v, "entryId"), label);
-                self.navigation = pending;
-                self.out.stream.?.started();
+                try self.startChange(r, .{ .tree = .{ .id = try required(v, "entryId"), .label = label } });
             },
+            .compact => try self.startChange(r, .{ .compact = try wire.str(v, "customInstructions") orelse "" }),
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
@@ -458,7 +476,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
     var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
     defer if (self.preflight) |r| r.release();
-    defer if (self.navigation) |r| r.release();
+    defer if (self.change) |r| r.release();
     defer self.finishQuestion(null, false) catch {};
     const outcome = drive(&self);
     if (self.job.deinit()) |err| switch (err) {

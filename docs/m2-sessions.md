@@ -13,7 +13,7 @@
 
 `rho --import-session 路径` 只读打开一个显式指定的普通文件，打印副本 ID。不运行 Pi 的根目录搬迁脚本，不扫描原目录。先检查 cwd；缺失时可显式加 `--use-current-cwd` 将副本绑定当前项目，已存在的其他项目不可借此覆盖。重名加 `-1`、`-2` 等，发布仍要求目标不存在；已经在本项目正确位置的原生文件不复制。
 
-参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，不代表已经实现自动压缩或生成摘要。
+参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，手动压缩见下文；尚未自动压缩或生成离开分支的摘要。
 
 扫描按 LF 分行，最后一条完整记录可无 LF；忽略语法损坏行，恢复时报告行号。只在下次成功写入时隔开旧末行，不截断它。拒绝重复 ID、缺失/前向/循环父项和没有配齐结果的可执行工具调用。单记录 32 MiB、最多 131072 个条目、ID 合计 8 MiB、内存历史与导入各限 64 MiB；显式打开通过偏移索引选取父链，不整文件读入内存。
 
@@ -29,6 +29,15 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 - 追加一条记录，不改写来源。`null` 隐藏；再次替换仍用**原始** ID，只有活动父链上最后一次编辑生效。可编辑用户、助手、工具结果和自定义消息的 `content`（字符串或该角色支持的块数组）；助手和工具结果的字符串转换成文本块。编辑不改模型、用量、工具结果详情等元数据。不能编辑系统指令、别的分支或已在保留区之前的内容。不可新造调用身份。写入前在独占锁内验证完整投影，失败不以原文替代；持久化结果未知时遵循下文故障规则。
 - 这不是删除、脱敏或撤回。原始记录仍在日志、`get_entries`、旧分支、输出文件或已生成的摘要中。隐藏工具调用不会把它的结果配给更早的同名 ID；仅隐藏结果时，请求仍补缺失结果。恢复时先按原记录验证工具配对，编辑与摘要均不能掩盖未确认的调用。
 - 仅最新 `compaction` 贡献摘要，再按 `firstKeptEntryId` 保留原条目和检查点后的内容；指向自身表示不保留旧条目。被保留的旧检查点 ID 仍可查询但不重复发送摘要。后续编辑可以指向保留区内的早期消息。v1 的 `firstKeptEntryIndex` 计入头行，迁移为条目 ID；边界之前有损坏条目无法确认下标时拒绝迁移，之后的坏尾保留。模型和等级来自完整活动父链，摘要以普通用户消息包装，记录中的 `systemMessage` 不能覆盖本次系统指令或工具。遇到无效边界、错误分支或无法核实的投影，拒绝恢复，不通过 `-c` 猜另一个会话。
+
+### 手动压缩
+
+有实际日志且空闲时，使用终端 `/compact [关注点]` 或 RPC `{"type":"compact","customInstructions":"保留测试结果"}`。**会把当前分支的部分内容提交给当前模型，可能产生一到两次费用。** 没有待总结的历史、刚完成压缩、忙碌或内存会话不发摘要请求。默认保留约 20,000 个 token 的近期上下文；`rho --set-settings '{"compaction":{"keepRecentTokens":4000}}'` 修改用户偏好（正整数）。这个估算不是供应商的 tokenizer。
+
+- 从投影尾部按 UTF-16 长度除以四估算，图片按 1200 token；保留边界指向原条目，不是替换记录。只在同一模型且用量晚于最后的模型变更、编辑和压缩时采用已知用量，否则按当前系统与工具声明、可见消息重新估算。不会只因为尾部有标签或元数据就丢掉未发送的输入。
+- 历史和半轮前缀需要时分两次生成；已存在的摘要只交给历史更新，没有新历史时直接沿用。摘要请求不带工具声明、推理块或图片数据。工具结果仅取前约 2000 个 UTF-16 单位，保留完整码点；文件清单按可见调用、结果中的嵌套调用和已有非扩展摘要的记录合并。清单描述的是调用参数，不证明每项写入都成功。
+- 只接受非空且正常结束的文本。若返回工具调用、截断、中止或失败，不执行工具也不提交检查点。正式写入前先重建并检查压缩后的投影；同步并核对文件后才安装。原始日志不缩短。取消不能撤销已发出的请求或已开始的持久化，不自动重试。
+- `python3 -B tests/compare_compaction.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 核对保留 ID、估算、文件清单、实际分段和请求次数。提示措辞与 Pi 不完全相同，当前 system 从本次启动重建；用量按已返回的两段汇总。尚不自动处理超窗，不支持内存历史压缩。
 
 ### 历史与模型请求
 

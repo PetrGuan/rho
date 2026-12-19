@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /compact [focus]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -161,24 +161,34 @@ const Ui = struct {
             }
             return;
         }
-        try self.run.navigate(id, null);
+        try self.run.startChange(.{ .tree = .{ .id = id } });
         try self.reporter.set(.working);
         try t.write("[Selecting branch · Ctrl+C to cancel]\r\n");
     }
-    fn finishTree(self: *Ui) !void {
+    fn finishChange(self: *Ui) !void {
+        const compact = self.run.change.?.action == .compact;
         var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
         defer pool.deinit();
         self.redraw = true;
         self.restoring = true;
-        const draft = self.run.finishNavigation(pool.allocator()) catch |err| {
-            if (self.run.active() or err == error.OutOfMemory) return err;
+        const draft = self.run.finishChange(pool.allocator()) catch |err| {
+            if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
+            if (self.out.session.request_uncertain) {
+                try self.term.display(modes.request_warning, true);
+                self.warned = true;
+                self.out.session.request_uncertain = false;
+            }
             try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
             if (err == error.Aborted) return self.term.write("[Cancelled]\r\n");
-            try self.term.write("[Tree: ");
+            try self.term.write(if (compact) "[Compaction: " else "[Tree: ");
             try self.term.write(@errorName(err));
             return self.term.write("]\r\n");
         };
         try self.reporter.sync(false);
+        if (compact) {
+            try self.reporter.set(.done);
+            return self.term.write("[Compacted · original entries kept]\r\n");
+        }
         try self.reporter.set(.idle);
         if (draft) |text| try self.editor.loadDraft(text);
         try self.term.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
@@ -194,6 +204,18 @@ const Ui = struct {
         if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
             self.stopping = true;
             return;
+        }
+        if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
+            try self.newline();
+            if (self.out.session.journal == null) {
+                self.editor.reset();
+                return self.term.write("[Compaction requires a session log]\r\n");
+            }
+            self.warned = false;
+            try self.run.startChange(.{ .compact = try cli.trimPipe(command[8..]) });
+            self.editor.reset();
+            try self.reporter.set(.working);
+            return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
         }
         if (std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
             try self.newline();
@@ -301,7 +323,7 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        if (self.run.navigation != null or self.restoring) switch (k) {
+        if (self.run.change != null or self.restoring) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
@@ -415,7 +437,7 @@ const Ui = struct {
         }
     }
     fn event(self: *Ui) !void {
-        if (self.run.navigation != null) return self.finishTree();
+        if (self.run.change != null) return self.finishChange();
         const e = self.run.next() catch |err| blk: {
             if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
             self.completed = false;

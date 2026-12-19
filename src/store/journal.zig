@@ -538,6 +538,53 @@ pub const Journal = struct {
         std.mem.swap(msg.History, history, &move.history);
     }
 
+    pub const Checkpoint = struct { id: Bytes, raw: Bytes, result: Bytes };
+
+    /// Preview against a private node table. The new cut always names an existing
+    /// entry, so the read-only ID map can stay shared until the final append.
+    pub fn previewCheckpoint(self: *const Journal, a: Allocator, plan: @import("compaction.zig").Plan, summary: Bytes, usage: ?msg.Usage, system_tokens: u64, history: *msg.History, cancel: *const os.Cancel) !Checkpoint {
+        try self.check();
+        const id = try freshId(a);
+        if (self.index.ids.contains(id)) return error.DuplicateEntryId;
+        var buf: [32]u8 = undefined;
+        const raw = try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = self.index.parentValue(self.index.leaf()), .timestamp = try os.timestamp(&buf), .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .usage = usage, .details = plan.details });
+        try wire.validate(a, raw, limits.max.record);
+        var view = self.index;
+        const count = view.nodes.items.len;
+        try limits.check(count, 1, limits.max.tokens);
+        try limits.check(view.id_bytes, id.len, limits.max.frame);
+        const nodes = try a.alloc(records.Node, count + 1);
+        @memcpy(nodes[0..count], view.nodes.items);
+        nodes[count] = .{ .id = id, .kind = .compaction, .parent = view.leaf(), .offset = 0, .len = raw.len, .line = view.lines + 1 };
+        view.nodes = .fromOwnedSlice(nodes);
+        view.current = count;
+        var problem: usize = 0;
+        _ = try transcript.restore(self.gpa, a, &view, self.source(), 3, history, &problem, .{ .draft = raw, .cancel = cancel });
+        const after = try @import("compaction.zig").tokens(history.entries.items, null, system_tokens, count);
+        const result = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .estimatedTokensAfter = after, .usage = usage, .details = plan.details });
+        try wire.validate(a, result, limits.max.record);
+        return .{ .id = id, .raw = raw, .result = result };
+    }
+
+    pub fn commitCheckpoint(self: *Journal, checkpoint: Checkpoint, history: *msg.History, projected: *msg.History) !void {
+        try self.check();
+        const file = self.file orelse return error.UnsavedSession;
+        const count = self.index.nodes.items.len;
+        errdefer self.index.rollback(count);
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const owned = self.pool.allocator();
+        var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines + 1, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        try self.index.add(owned, .{ .id = try owned.dupe(u8, checkpoint.id), .kind = .compaction, .parent = self.index.leaf(), .offset = try std.math.add(usize, batch.start, batch.bytes.items.len), .len = checkpoint.raw.len, .line = batch.line });
+        try batch.bytes.appendSlice(a, checkpoint.raw);
+        try batch.bytes.append(a, '\n');
+        if (os.signalStatus() != 0) return error.Aborted;
+        try self.flush(batch);
+        std.mem.swap(msg.History, history, projected);
+    }
+
     /// Offline management: open and lock an exact log, materialize only the new projection.
     /// The returned ID borrows this journal. No model, tool or session hooks run.
     pub fn editFile(self: *Journal, choice: Bytes, target: Bytes, input: Bytes, cancel: *const os.Cancel) !Bytes {
