@@ -9,7 +9,6 @@ const instructions = @import("instructions.zig");
 const templates = @import("templates.zig");
 const frontmatter = @import("frontmatter.zig");
 const limits = @import("limits.zig");
-const Location = @import("store/directory.zig").Location;
 const Reserved = @import("store/directory.zig").Reserved;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
@@ -387,7 +386,7 @@ const Scan = struct {
 };
 
 /// Explicit files win over default files; user commands cannot be replaced by project data.
-pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?Location, bound: ?Bytes, paths: rules.Settings, reserved: Reserved) !void {
+pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?tree.Root, project: ?tree.Root, bound: ?Bytes, paths: rules.Settings, reserved: Reserved) !void {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const tmp = pool.allocator();
@@ -396,20 +395,11 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
     for (options.prompt_paths.items) |path| try scan.explicit(.prompt, path);
     for (options.skill_paths.items) |path| try scan.explicit(.skill, path);
     if (!options.no_templates or !options.no_skills) {
-        if (user) |location| {
-            const name = try std.posix.toPosixPath(location.name);
-            if (try tree.lookup(c.AT.FDCWD, &name) != null) if (try location.open(false)) |dir| {
-                defer dir.close();
-                try scan.defaults(dir.root, .user, options, paths.user);
-            };
-        }
+        if (user) |dir| try scan.defaults(dir, .user, options, paths.user);
         if (@hasDecl(@import("root"), "userResourcesLoaded")) @import("root").userResourcesLoaded();
         if (bound) |root| {
             if (!options.no_skills) try scan.ancestors(root, paths.project);
-            if (try (try Location.local(tmp, cwd)).open(false)) |dir| {
-                defer dir.close();
-                try scan.defaults(dir.root, .project, options, paths.project);
-            }
+            if (project) |dir| try scan.defaults(dir, .project, options, paths.project);
         }
     }
     std.mem.sort(Command, scan.commands.items, {}, struct {

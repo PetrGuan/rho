@@ -110,7 +110,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     if (options.context_edit != null and edit_input.len == 0) return error.ExpectedContextEditJson;
     const explicit_model = options.model != null;
     const launch = options;
-    const startup = try config.start(a, gpa, cwd, &options, null);
+    var startup = try config.start(a, gpa, cwd, &options, null);
+    defer startup.close();
     if (startup.handled) return 0;
     const configured = options;
     const defaults: rpc.Defaults = .{ .model = options.model orelse if (replay) "mock" else "", .thinking = @tagName(options.thinking), .explicit_model = explicit_model, .explicit_thinking = options.explicit_thinking };
@@ -168,7 +169,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             }
         } else if (choice != null) return error.NoUserState;
     }
-    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults, startup, &launch, &configured);
+    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults, &startup, &launch, &configured);
     if (journal) |*book| try book.finish();
     return outcome;
 }
@@ -181,7 +182,7 @@ fn sessionError(err: anyerror, line: usize) anyerror {
     return err;
 }
 
-fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults, startup: config.Startup, launch: *const cli.Options, configured: *const cli.Options) !u8 {
+fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults, startup: *config.Startup, launch: *const cli.Options, configured: *const cli.Options) !u8 {
     if (headless and mode == .interactive) return error.HeadlessRequiresMode;
     const model = options.model orelse if (replay) "mock" else "";
     const provider_id = options.provider.?;
@@ -235,6 +236,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
 
     var sources = try @import("resource_state.zig").State.init(gpa, cwd, system.items, defaults.model, launch, configured, startup, model);
     defer sources.deinit();
+    startup.close();
     if (sources.current.catalog.warnings.len != 0) try os.write(2, sources.current.catalog.warnings);
     if (options.tools.contains(.read)) registry[0].ctx = &sources.current.readable;
 

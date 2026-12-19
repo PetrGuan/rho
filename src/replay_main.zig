@@ -4,6 +4,9 @@ const std = @import("std");
 pub fn checkpointSynced() void {
     barrier("RHO_TEST_CHECKPOINT_FD");
 }
+pub fn settingsLoaded() void {
+    barrier("RHO_TEST_SETTINGS_FD");
+}
 pub fn userResourcesLoaded() void {
     barrier("RHO_TEST_RESOURCES_FD");
 }

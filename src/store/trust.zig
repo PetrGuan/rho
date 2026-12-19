@@ -19,8 +19,8 @@ fn validate(data: std.json.Value) !void {
 }
 
 const Saved = struct { root: Bytes, allow: bool };
-fn nearest(a: Allocator, user: ?Location, cwd: Bytes) !?Saved {
-    const data = try document.load(a, user, "trust.json");
+fn nearest(a: Allocator, user: ?Location, cwd: Bytes, pin: ?*const document.Pin) !?Saved {
+    const data = if (pin) |snapshot| try snapshot.read(a, "trust.json") else try document.load(a, user, "trust.json");
     try validate(data);
     var current: ?Bytes = cwd;
     while (current) |name| : (current = std.fs.path.dirname(name)) {
@@ -30,7 +30,7 @@ fn nearest(a: Allocator, user: ?Location, cwd: Bytes) !?Saved {
 }
 
 pub fn saved(a: Allocator, user: ?Location, cwd: Bytes) !?bool {
-    return if (try nearest(a, user, cwd)) |vote| vote.allow else null;
+    return if (try nearest(a, user, cwd, null)) |vote| vote.allow else null;
 }
 
 pub fn put(a: Allocator, user: ?Location, cwd: Bytes, value: ?bool) !void {
@@ -47,6 +47,7 @@ pub const Options = struct {
     explicit: ?bool = null,
     policy: Policy = .ask,
     needs_trust: bool,
+    pin: ?*const document.Pin = null,
     handlers: []const Handler = &.{},
     ui: ?Handler = null,
 };
@@ -60,12 +61,12 @@ fn accept(a: Allocator, user: ?Location, cwd: Bytes, decision: Decision) !?Bytes
 /// Return the upper bound for named project resources. A saved child vote cannot trust a parent.
 pub fn resolve(a: Allocator, user: ?Location, cwd: Bytes, opts: Options) !?Bytes {
     if (opts.explicit) |allow| return if (allow) "/" else null;
-    if (!opts.needs_trust) return if (try saved(a, user, cwd) orelse true) cwd else null;
+    if (!opts.needs_trust) return if (try nearest(a, user, cwd, opts.pin)) |vote| (if (vote.allow) vote.root else null) else cwd;
     for (opts.handlers) |h| {
         const vote = try h.decide(h.ctx, cwd);
         if (vote.allow != null) return accept(a, user, cwd, vote);
     }
-    if (try nearest(a, user, cwd)) |vote| return if (vote.allow) vote.root else null;
+    if (try nearest(a, user, cwd, opts.pin)) |vote| return if (vote.allow) vote.root else null;
     return switch (opts.policy) {
         .always => "/",
         .never => null,

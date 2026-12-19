@@ -176,6 +176,37 @@ class ReloadCases:
             finally:
                 if proc.poll() is None:proc.kill()
 
+    def test_reload_pin_covers_settings_to_discovery_including_absent_roots(self):
+        from rpc_cases import Client
+        for i,change in enumerate(('replace','appear','filter','trust','project')):
+            root=self.wd/str(i);work=root/'work';work.mkdir(parents=True);private=root/'state'
+            if change!='appear':private.mkdir(mode=0o700)
+            if change=='project':put(work/'.rho/settings.json','{}')
+            if change=='trust':put(private/'trust.json',pack({str(work):True}))
+            self.script.write_text(pack(dict(responses=[])))
+            opts=[] if change=='trust' else ['--approve']
+            parent,child=socket.socketpair()
+            with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session','--agent-dir',private,*opts],cwd=work,
+                    env=dict(self.env,RHO_TEST_SETTINGS_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                    stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                c=Client(proc);parent.settimeout(4)
+                try:
+                    self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!');self.assertFalse(names(c))
+                    key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
+                    if change=='replace':private.rename(root/'old')
+                    if change in ('replace','appear'):private.mkdir(mode=0o700)
+                    base=work/'.rho' if change in ('project','trust') else private
+                    skill(base/'skills/private','must not activate')
+                    if change=='trust':put(private/'trust.json',pack({str(work):False}))
+                    else:put(base/'settings.json',pack(dict(skills=['-skills/private'])))
+                    parent.sendall(b'!');reply=c.until('response',key)
+                    self.assertEqual(reply.get('error'),'ResourceRootsChanged',(change,reply))
+                    self.assertEqual(c.call('get_commands',ok=False),'ResourceReloadRequired')
+                    key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                    self.assertEqual(c.until('response',key)['data']['count'],0);c.finish();self.assertFalse(proc.stderr.read())
+                finally:
+                    if proc.poll() is None:proc.kill()
+
     def test_reload_shared_loose_files_are_scoped_to_direct_skill_directories(self):
         self.resource_home();base=self.wd/'.agents/skills/demo'
         put(base/'entry.md','---\ndescription: first level\n---\nbody')

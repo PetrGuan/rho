@@ -179,10 +179,10 @@ const View = struct {
     }
 };
 
-fn load(a: Allocator, location: ?Location, view: *View) !void {
-    var data = try document.load(a, location, "settings.json");
+fn load(a: Allocator, pin: *const document.Pin, view: *View) !void {
+    var data = try pin.read(a, "settings.json");
     try migrate(a, &data, false);
-    try view.apply(a, data, if (location) |place| place.project else false);
+    try view.apply(a, data, if (pin.location) |place| place.project else false);
 }
 
 /// Only explicit dirty keys (recursively for nested objects) override the locked reread.
@@ -229,7 +229,23 @@ fn manageTrust(a: Allocator, user: ?Location, cwd: Bytes, command: cli.TrustComm
     try os.write(1, if (decision) |allow| (if (allow) "trusted\n" else "denied\n") else "undecided\n");
 }
 
-pub const Startup = struct { user: ?Location, project_root: ?Bytes = null, resources: rules.Settings = .{}, handled: bool = false };
+pub const Startup = struct {
+    user: ?Location,
+    project_root: ?Bytes = null,
+    resources: rules.Settings = .{},
+    handled: bool = false,
+    global: document.Pin = .{},
+    local: document.Pin = .{},
+    pub fn close(self: *Startup) void {
+        self.local.close();
+        self.global.close();
+    }
+    pub fn verify(self: *const Startup) !void {
+        try self.global.verify();
+        if (self.project_root != null and self.local.location == null and try tree.lookup(std.c.AT.FDCWD, ".rho") != null) return error.ResourceRootsChanged;
+        try self.local.verify();
+    }
+};
 
 pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler) !Startup {
     const user = try Location.agent(owned, cwd, options.agent_dir);
@@ -249,8 +265,11 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
         },
         .project => {},
     };
+    var result: Startup = .{ .user = user };
+    errdefer result.close();
     var view: View = .{};
-    load(a, user, &view) catch |err| return source(err, error.InvalidUserSettings);
+    result.global = document.Pin.open(user, options.trust == null) catch |err| return source(err, error.InvalidUserSettings);
+    load(a, &result.global, &view) catch |err| return source(err, error.InvalidUserSettings);
     const user_view = view;
     if (options.openai_shorthand and (user == null or user_view.base_url != null)) return error.AmbiguousProvider;
     if (user_view.provider != .local) {
@@ -260,15 +279,19 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
     // Context files may be present without .rho. Decide trust before probing their names.
     const discover = needs or !options.no_context_files or !options.no_skills;
-    const project_root = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = discover, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
+    const project_root = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = discover, .ui = ui, .pin = &result.global }) catch |err| return source(err, error.InvalidTrustStore);
     const trusted = project_root != null;
     if (options.management) |cmd| {
         if (!trusted) return error.ProjectNotTrusted;
         save(a, try Location.local(a, cwd), cmd.project) catch |err| return source(err, error.InvalidProjectSettings);
+        result.close();
         return done;
     }
     // The no-resource fast path is not permission to load a directory that appears later.
-    if (trusted and needs) load(a, try Location.local(a, cwd), &view) catch |err| return source(err, error.InvalidProjectSettings);
+    if (trusted and needs) {
+        result.local = document.Pin.open(try Location.local(owned, cwd), false) catch |err| return source(err, error.InvalidProjectSettings);
+        load(a, &result.local, &view) catch |err| return source(err, error.InvalidProjectSettings);
+    }
     const provider = options.provider orelse user_view.provider;
     options.provider = provider;
     // An endpoint and model for a paid provider must both originate outside the project.
@@ -296,7 +319,9 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     options.steering = view.steering;
     options.follow_up = view.follow_up;
-    return .{ .user = user, .project_root = if (discover) project_root else null, .resources = .{ .user = try view.resources.user.own(owned), .project = try view.resources.project.own(owned) } };
+    result.project_root = if (discover) project_root else null;
+    result.resources = .{ .user = try view.resources.user.own(owned), .project = try view.resources.project.own(owned) };
+    return result;
 }
 
 test "migration is idempotent; nested patches retain unknown, unrelated and explicitly set keys" {

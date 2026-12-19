@@ -24,21 +24,23 @@ const Snapshot = struct {
     system: Bytes = "",
     default_system: Bytes = "",
 
-    fn build(self: *Snapshot, state: *const State, options: *const cli.Options, startup: config.Startup, model: Bytes) !void {
+    fn build(self: *Snapshot, state: *const State, options: *const cli.Options, startup: *const config.Startup, model: Bytes) !void {
         const a = self.pool.allocator();
         const cwd = state.cwd;
+        if (@hasDecl(@import("root"), "settingsLoaded")) @import("root").settingsLoaded();
+        try startup.verify();
         const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
         const reserved = if (discover and startup.project_root != null) try dirs.projectResources(a, cwd, startup.user) else null;
         defer if (reserved) |roots| roots.close();
         const bound = if (reserved != null) startup.project_root else null;
         var system: std.ArrayList(u8) = .empty;
         try system.appendSlice(a, state.preamble);
-        if (!options.no_context_files) @import("instructions.zig").append(a, state.gpa, &system, cwd, startup.user, bound) catch |err| switch (err) {
+        if (!options.no_context_files) @import("instructions.zig").append(a, state.gpa, &system, cwd, startup.global.root(), bound) catch |err| switch (err) {
             error.Aborted, error.OutOfMemory => return err,
             else => return error.InvalidContextFile,
         };
         const excluded = reserved orelse dirs.Reserved{ .pi = if (startup.user) |u| u.pi else null };
-        try resources.load(&self.catalog, a, state.gpa, cwd, options, startup.user, bound, startup.resources, excluded);
+        try resources.load(&self.catalog, a, state.gpa, cwd, options, startup.global.root(), startup.local.root(), bound, startup.resources, excluded);
         if (options.tools.contains(.read)) {
             for (self.catalog.commands) |cmd| if (cmd.source == .skill and !cmd.document.manual) {
                 try self.readable.put(a, cmd.sourceInfo.path, cmd.document.raw);
@@ -50,6 +52,7 @@ const Snapshot = struct {
         self.system = try instructions(a, self.prefix, provider, model, cwd);
         self.default_system = if (options.selected != .rpc or std.mem.eql(u8, model, state.default_model)) self.system else try instructions(a, self.prefix, provider, state.default_model, cwd);
         if (reserved) |roots| try roots.verify(a, cwd, startup.user);
+        try startup.verify();
     }
 };
 
@@ -76,7 +79,7 @@ pub const State = struct {
     current: Snapshot,
     ready: bool = true,
 
-    pub fn init(gpa: Allocator, cwd: Bytes, preamble: Bytes, default_model: Bytes, flags: *const cli.Options, initial: *const cli.Options, startup: config.Startup, model: Bytes) !State {
+    pub fn init(gpa: Allocator, cwd: Bytes, preamble: Bytes, default_model: Bytes, flags: *const cli.Options, initial: *const cli.Options, startup: *const config.Startup, model: Bytes) !State {
         var state = State{ .gpa = gpa, .cwd = cwd, .preamble = preamble, .default_model = default_model, .flags = flags, .initial = initial, .current = .{ .pool = std.heap.ArenaAllocator.init(gpa) } };
         errdefer state.deinit();
         // Repeated RPC reloads have a reply channel. Only initial launch writes diagnostics here.
@@ -109,9 +112,10 @@ pub const State = struct {
         var options = self.flags.*;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const startup = try config.start(scratch.allocator(), self.gpa, self.cwd, &options, null);
+        var startup = try config.start(scratch.allocator(), self.gpa, self.cwd, &options, null);
+        defer startup.close();
         try checkBinding(self.initial, &options);
-        try candidate.build(self, &options, startup, s.model.id);
+        try candidate.build(self, &options, &startup, s.model.id);
         try root.verify();
         if (s.journal) |j| try j.check();
         if (os.signalStatus() != 0) return error.Aborted;

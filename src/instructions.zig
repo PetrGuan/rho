@@ -6,7 +6,6 @@ const std = @import("std");
 const c = std.c;
 const os = @import("platform.zig");
 const tree = @import("platform/path.zig");
-const dirs = @import("store/directory.zig");
 const limits = @import("limits.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
@@ -231,17 +230,15 @@ pub fn escape(a: Allocator, out: *std.ArrayList(u8), text: Bytes) !void {
     };
 }
 
-pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd: Bytes, user: ?dirs.Location, bound: ?Bytes) !void {
+pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd: Bytes, user: ?tree.Root, bound: ?Bytes) !void {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const a = pool.allocator();
     var list: std.ArrayList(Directory) = .empty;
     defer for (list.items) |scope| scope.root.close();
-    if (user) |location| {
-        const name = try std.posix.toPosixPath(location.name);
-        if (try tree.lookup(c.AT.FDCWD, &name) != null) if (try location.open(false)) |dir| {
-            _ = try addDirectory(a, &list, dir.root, true);
-        };
+    if (user) |root| {
+        const fd = try std.posix.openat(root.fd, ".", os.search_dir, 0);
+        _ = try addDirectory(a, &list, .{ .fd = fd, .cwd = root.cwd }, true);
     }
     const global = list.items.len;
     if (bound) |root| try ancestors(a, &list, cwd, root);
