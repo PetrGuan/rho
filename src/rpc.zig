@@ -347,6 +347,12 @@ const Controller = struct {
             .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
             else => return error.Busy,
         };
+        // Full tree reads and branch changes must not delay a question, drop
+        // accepted input or take effect from a command overtaken by cancellation.
+        switch (kind) {
+            .get_tree, .set_session_name, .rho_navigate_tree, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            else => {},
+        }
         switch (kind) {
             .prompt, .steer, .follow_up => try self.submit(a, r, kind, v),
             .abort => {
@@ -363,17 +369,12 @@ const Controller = struct {
                 if (self.navigation != null) state.isNavigating = true;
                 try r.success(state);
             },
-            .get_tree => {
-                if (self.job.active()) return error.Busy;
-                try r.success(try @import("rpc_tree.zig").build(a, self.out));
-            },
+            .get_tree => try r.success(try @import("rpc_tree.zig").build(a, self.out)),
             .set_session_name => {
-                if (self.job.active() or r.busy_generation != null or self.question != null) return error.Busy;
                 try self.s.rename(try cli.trimPipe(try required(v, "name")));
                 try r.success(@as(?bool, null));
             },
             .rho_navigate_tree => {
-                if (self.job.active() or r.busy_generation != null or self.question != null) return error.Busy;
                 if (wire.field(v, "summarize")) |flag| if (flag != .bool or flag.bool) return error.SummarizationUnsupported;
                 const label = if (wire.field(v, "label") != null) try cli.trimPipe(try required(v, "label")) else null;
                 const pending = try r.hold();
@@ -389,8 +390,6 @@ const Controller = struct {
             .new_session, .switch_session => try self.replace(a, r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s), null),
             .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out, self.job.active()) }),
             .fork, .clone => {
-                // Never cut an in-flight batch or run replacement from inside its turn_end.
-                if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy;
                 const target: branch.Selection = if (kind == .clone) .{ .entryId = try views.currentId(a, self.out), .position = .at } else .{
                     .entryId = try required(v, "entryId"),
                     .position = if (wire.field(v, "position") != null) std.meta.stringToEnum(branch.Position, try required(v, "position")) orelse return error.InvalidForkPosition else .before,

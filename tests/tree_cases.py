@@ -115,9 +115,11 @@ class TreeCases:
         self.saved('--session-id','old');log,=self.logs();before=log.read_bytes()
         with self.rpc('--session','old',script=dict(rpc_hooks=True)) as c:
             c.call('steer',message='pending')
+            self.assertEqual(c.call('get_tree',ok=False),'Busy')
             self.assertEqual(c.call('set_session_name',name='lost',ok=False),'Busy')
             self.assertEqual(c.call('clear_queue')['steering'],['pending'])
             c.send('prompt',message='/confirm');c.until('extension_ui_request')
+            self.assertEqual(c.call('get_tree',ok=False),'Busy')
             self.assertEqual(c.call('set_session_name',name='lost',ok=False),'Busy')
             c.call('abort')
             self.assertNotIn('sessionName',c.call('get_state'))
