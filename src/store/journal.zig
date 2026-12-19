@@ -30,6 +30,7 @@ const File = struct {
     fd: c_int,
     info: c.Stat,
     poisoned: bool = false,
+    fold_case: bool = false,
 
     fn open(location: dirs.Location, name: [:0]const u8, create: bool) !File {
         const dir = try location.open(create) orelse return error.SessionNotFound;
@@ -41,7 +42,8 @@ const File = struct {
             else => return err,
         };
         errdefer _ = c.close(fd);
-        const file: File = .{ .dir = dir, .name = name, .fd = fd, .info = try tree.stat(fd) };
+        const sys = @import("system");
+        const file: File = .{ .dir = dir, .name = name, .fd = fd, .info = try tree.stat(fd), .fold_case = sys.fpathconf(dir.root.fd, sys._PC_CASE_SENSITIVE) == 0 };
         try file.check();
         return file;
     }
@@ -206,6 +208,11 @@ pub const Journal = struct {
         const dir = try self.location.open(false) orelse return;
         defer dir.close();
         if (try tree.lookup(dir.root.fd, self.name.ptr) != null) return error.SessionAlreadyExists;
+    }
+
+    pub fn owns(self: *const Journal, id: Bytes) bool {
+        const file = self.file orelse return false;
+        return if (file.fold_case) std.ascii.eqlIgnoreCase(self.id, id) else std.mem.eql(u8, self.id, id);
     }
 
     /// A path names exactly one log; an ID may need a directory lookup to disambiguate.

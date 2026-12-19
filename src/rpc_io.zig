@@ -12,14 +12,17 @@ const Frame = struct { payload: []u8, busy_generation: ?u64 = null };
 const backlog = limits.max.queued_bytes + 8192;
 
 /// Shared non-I/O preflight. An invalid replacement is never a barrier to cancellation.
-pub fn target(a: std.mem.Allocator, v: std.json.Value, new: bool, journal: ?*const @import("store/journal.zig").Journal) !?Bytes {
+pub fn target(a: std.mem.Allocator, v: std.json.Value, new: bool, s: *Session) !?Bytes {
     if (new) {
         if (wire.field(v, "parentSession") != null) return error.ParentSessionUnsupported;
         return null;
     }
     const path = try wire.str(v, "sessionPath") orelse return error.MissingField;
-    const j = journal orelse return error.InMemorySession;
-    _ = try j.checkChoice(a, path);
+    const j = s.journal orelse return error.InMemorySession;
+    const id = (try j.checkChoice(a, path)) orelse path;
+    s.commits.lock();
+    defer s.commits.unlock();
+    if (j.owns(id)) return error.SessionBusy;
     return path;
 }
 
@@ -137,7 +140,7 @@ pub const Stream = struct {
             if (kind) |k| {
                 const new = std.mem.eql(u8, k, "new_session");
                 if (new or std.mem.eql(u8, k, "switch_session")) {
-                    _ = target(pool.allocator(), v, new, self.session.journal) catch |err| {
+                    _ = target(pool.allocator(), v, new, self.session) catch |err| {
                         if (err == error.OutOfMemory) return err;
                         self.checked += 1;
                         continue;

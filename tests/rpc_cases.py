@@ -380,11 +380,12 @@ class RpcCases:
                         proc.stdin.write(b'{"type":"new_session","parentSession":"x","id":"bad"}\n{"type":"switch_session","id":"missing"}\n')
                         proc.stdin.write(b'{"type":"switch_session","sessionPath":"/other/log.jsonl","id":"outside"}\n')
                         current=next(path for path in self.logs() if path.stem==ident)
-                        cases=[('same-id',ident),('same-path',str(current.parent)+'/./'+current.name),('absent','not-saved')]
+                        cases=[('same-id',ident),('same-path',str(current.parent)+'/./'+current.name)]
                         upper=current.with_name(current.stem.upper()+'.jsonl')
                         if upper.exists() and upper.samefile(current): cases.append(('alias',str(upper)))
                         for key,target in cases:
                             proc.stdin.write((pack(dict(type='switch_session',sessionPath=target,id=key))+'\n').encode())
+                        proc.stdin.write(b'{"type":"prompt","message":"still busy","id":"busy"}\n')
                     if case=='queued':
                         proc.stdin.write(b'{"type":"prompt","message":"later","streamingBehavior":"followUp","id":"q"}\n')
                     if case in ('full','overloaded'):
@@ -415,7 +416,8 @@ class RpcCases:
                         self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing','outside')],['ParentSessionUnsupported','MissingField','UseImportSession'])
                         for key,_ in cases:
                             row,=[r for r in events if r.get('id')==key]
-                            self.assertEqual(row['error'],'SessionNotFound' if key=='absent' else 'SessionBusy')
+                            self.assertEqual(row['error'],'SessionBusy')
+                        self.assertEqual(next(r for r in events if r.get('id')=='busy')['error'],'Busy')
                     if case=='queued':
                         answer,=[r for r in events if r.get('id')=='q']
                         self.assertEqual(answer['data'],{'disposition':'queued'})

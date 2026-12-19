@@ -302,7 +302,7 @@ const Controller = struct {
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
             .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
-            .new_session, .switch_session => try self.replace(r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s.journal)),
+            .new_session, .switch_session => try self.replace(r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s)),
             .set_steering_mode, .set_follow_up_mode => {
                 const mode = std.meta.stringToEnum(cli.QueueMode, try required(v, "mode")) orelse return error.InvalidQueueMode;
                 self.s.setQueueMode(if (kind == .set_steering_mode) .steer else .follow_up, mode == .all);
