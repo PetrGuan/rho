@@ -108,7 +108,9 @@ const Child = struct {
                 delay = @min(delay, remaining);
             }
             if (self.exited) |exit| {
-                const grace = 100 - (time - @max(exit, activity));
+                // Continuous writes can postpone the idle deadline, but never forever.
+                var grace = 100 - (time - @max(exit, activity));
+                if (timeout_ms == null) grace = @min(grace, 2000 - (time - exit));
                 if (grace <= 0) return .inherited;
                 delay = @min(delay, grace);
             }
@@ -156,6 +158,8 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
     var fds: [2]c_int = undefined;
     if (c.pipe(&fds) != 0) return error.PipeFailed;
     defer _ = c.close(fds[0]);
+    _ = os.live_children.fetchAdd(1, .acq_rel);
+    defer _ = os.live_children.fetchSub(1, .acq_rel);
     const pid = blk: {
         defer _ = c.close(fds[1]);
         if (fds[0] < 3 or fds[1] < 3 or c.fcntl(fds[0], sys.F_SETFL, @as(c_int, sys.O_NONBLOCK)) < 0) return error.PipeFailed;
@@ -166,11 +170,15 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
     const code = try child.reap();
     const reason = try outcome;
     // Drain what was already in the pipe, but do not wait forever on a detached process.
-    for (0..16) |_| {
-        if (child.closed) break;
+    const cleanup = try now();
+    while (!child.closed) {
+        const left = 250 - ((try now()) - cleanup);
+        if (left <= 0) return error.ProcessOutcomeUnknown;
         var p = [_]c.pollfd{.{ .fd = child.pipe, .events = c.POLL.IN, .revents = 0 }};
-        if (c.poll(&p, 1, 10) <= 0) break;
-        _ = try child.drain(capture);
+        const n = c.poll(&p, 1, @intCast(left));
+        if (n < 0 and c.errno(n) == .INTR) continue;
+        if (n <= 0) return error.ProcessOutcomeUnknown;
+        _ = child.drain(capture) catch return error.ProcessOutcomeUnknown;
     }
     return .{
         .reason = reason,

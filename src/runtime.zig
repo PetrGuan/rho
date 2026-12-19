@@ -103,7 +103,7 @@ pub const Mailbox = struct {
     issued: u64 = 0,
     serving: u64 = 0,
 
-    const Slot = struct { closed: bool = false, final: ?Result = null };
+    const Slot = struct { closed: bool = false, final: ?Result = null, preview_index: ?usize = null };
 
     pub fn init(gpa: std.mem.Allocator, cancel: *os.Cancel, first: Ticket, count: usize) !Mailbox {
         if (count == 0 or count > limits.max.tasks or first.operation > std.math.maxInt(u64) - (count - 1)) return error.LimitExceeded;
@@ -153,11 +153,21 @@ pub const Mailbox = struct {
             if (self.slots[i].closed) return;
             if (!wait and self.cancel.stopped()) return;
             try self.cancel.check();
+            if (!wait) if (self.slots[i].preview_index) |pos| {
+                const old = self.ring[pos].content.update;
+                const other_bytes = self.queued_bytes - old.len;
+                if (data.len > limits.max.queued_bytes - other_bytes) return;
+                self.ring[pos].content.update = try self.gpa.dupe(u8, data);
+                self.gpa.free(old);
+                self.queued_bytes = other_bytes + data.len;
+                return;
+            };
             if (self.updates < limits.max.events and data.len <= limits.max.queued_bytes - self.queued_bytes) break;
             if (!wait) return;
             self.gate.wait();
         }
         const copy = try self.gpa.dupe(u8, data);
+        if (!wait) self.slots[i].preview_index = (self.head + self.len) % self.ring.len;
         self.updates += 1;
         self.queued_bytes += data.len;
         self.enqueue(.{ .index = i, .content = .{ .update = copy } });
@@ -200,6 +210,7 @@ pub const Mailbox = struct {
         defer self.gate.wake();
         if (self.len == 0) return null;
         const p = self.ring[self.head];
+        if (self.slots[p.index].preview_index == self.head) self.slots[p.index].preview_index = null;
         self.head = (self.head + 1) % self.ring.len;
         self.len -= 1;
         if (p.content == .update) {
@@ -216,6 +227,29 @@ pub const Mailbox = struct {
 
 const t = std.testing;
 const sample: Ticket = .{ .generation = 2, .run = 1, .operation = 9 };
+
+test "a slow listener receives the latest bounded preview and all ordinary updates" {
+    var cancel: os.Cancel = .{};
+    var q = try Mailbox.init(t.allocator, &cancel, sample, 1);
+    defer q.deinit();
+    try q.post(sample, "first");
+    for (0..limits.max.events + 1) |_| try q.preview(sample, "stale");
+    try q.preview(sample, "latest");
+    try t.expectEqual(2, q.len);
+    try t.expectEqual(11, q.queued_bytes);
+    for ([_]Bytes{ "first", "latest" }) |s| {
+        const p = q.next().?;
+        defer p.deinit(t.allocator);
+        try t.expectEqualStrings(s, p.content.update);
+    }
+    try q.preview(sample, "last");
+    q.finish(sample, .{ .text = "done" }, true);
+    const update = q.next().?;
+    defer update.deinit(t.allocator);
+    try t.expectEqualStrings("last", update.content.update);
+    try t.expectEqualStrings("done", q.next().?.content.terminal.text);
+    try t.expectEqual(0, q.queued_bytes);
+}
 
 test "result resolves before FIFO drain, after-end data and stale generations cannot publish" {
     var cancel: os.Cancel = .{};

@@ -265,13 +265,13 @@ pub const Runner = struct {
     }
 
     /// Recheck the live registry, grant and rewritten arguments after *all* before hooks.
-    fn authorize(self: Runner, job: *Job) !void {
+    fn authorize(self: Runner, job: *Job, siblings: bool) !void {
         const tool = job.tool orelse return;
         try self.checkCurrent(job);
         const a = job.pool.allocator();
         if (tool.execute == readFile) {
-            // A lexical scope denial must block sibling writes. Actual I/O stays on the worker.
-            _ = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
+            const path = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
+            if (siblings) if (self.binding.writes) |scope| try path.preflight(a, scope.root, .read, self.cancel);
         }
         if (tool.execute == runShell) job.command = try Command.parse(self.binding.writes.?.root, job.args);
         if (tool.execute != changeFile) return;
@@ -279,6 +279,7 @@ pub const Runner = struct {
         const scope = self.binding.writes orelse return error.WriteNotAuthorized;
         const request = try a.create(mutation.Request);
         request.* = try mutation.Request.init(a, scope, self.binding.cwd, kind, job.args);
+        if (siblings) try request.path.preflight(a, scope.root, if (kind == .edit) .edit else .write, self.cancel);
         job.change = request;
     }
 
@@ -417,7 +418,7 @@ pub const Runner = struct {
             if (mutating) {
                 var rejected = false;
                 for (jobs) |*job| {
-                    self.authorize(job) catch |err| {
+                    self.authorize(job, jobs.len > 1) catch |err| {
                         if (err == error.OutOfMemory) return err;
                         job.immediate = .failure(@errorName(err));
                     };

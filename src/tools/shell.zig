@@ -59,7 +59,7 @@ pub const Command = struct {
         const status: Bytes = switch (result.reason) {
             .exited => if (result.exit_code == 0) "" else try a.print("Command exited with code {d}", .{result.exit_code}),
             .aborted => "Command aborted",
-            .inherited => try a.print("The shell exited with code {d}; background processes held output open after 100 ms of silence. Stopped the process group.", .{result.exit_code}),
+            .inherited => try a.print("The shell exited with code {d}; background processes exceeded the output grace period. Stopped the process group.", .{result.exit_code}),
             .timeout => blk: {
                 const message = try a.print("Command timed out after {d} seconds", .{seconds(self.timeout_ms.?)});
                 if (result.exited_after_ms) |at| {

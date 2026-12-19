@@ -4,6 +4,7 @@ const sys = @import("system");
 
 // No allocator, I/O or application callbacks in the signal handler. Main owns cleanup.
 var signal_status: std.atomic.Value(u8) = .init(0);
+pub var live_children: std.atomic.Value(u32) = .init(0);
 
 fn interrupt(sig: c.SIG) callconv(.c) void {
     const status: u8 = switch (sig) {
@@ -11,7 +12,8 @@ fn interrupt(sig: c.SIG) callconv(.c) void {
         .TERM => 143,
         else => 1,
     };
-    if (signal_status.swap(status, .monotonic) != 0) c._exit(status);
+    // A repeated signal must not strand a detached child in the middle of group cleanup.
+    if (signal_status.swap(status, .acq_rel) != 0 and live_children.load(.acquire) == 0) c._exit(status);
 }
 
 pub fn installSignals() void {

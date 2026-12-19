@@ -322,6 +322,12 @@ class Case(unittest.TestCase):
             p, req, _ = self.replay([batch(action, ('bash',invalid)),end], ['--allow-effects','shell',*PROMPT])
             self.assertEqual(p.returncode,0,p.stderr)
             self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+        (self.wd/'link').symlink_to('../not-readable')
+        (self.wd/'redirect').symlink_to('..')
+        for path in ('link', 'redirect/other'):
+            p, req, _ = self.replay([batch(action,('read',dict(path=path))),end], ['--allow-effects','shell',*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
         p, _, _ = self.replay([batch(action,finish='length')], ['--allow-effects','shell',*PROMPT])
         self.assertEqual(p.returncode,1)
         self.assertFalse((self.wd/'marker').exists())
@@ -377,6 +383,24 @@ class Case(unittest.TestCase):
         self.assertIn('shell exited with code 3',text)
         self.assertEqual((data['reason'],data['exit_code']),('timeout',3))
 
+    def test_background_output_without_a_deadline_cannot_wait_forever(self):
+        ticker = 'import time;\nfor i in range(450):print("tick",flush=True);time.sleep(.012)'
+        _, data, _ = self.shell(f'{shlex.quote(sys.executable)} -c {shlex.quote(ticker)} & sleep .2; exit 4')
+        self.assertEqual((data['exit_code'],data['reason']),(4,'inherited'))
+        self.assertLess(data['wall_time_seconds'],4)
+
+    def test_unknown_subtree_stops_later_side_effects(self):
+        # The short-lived child opts out of the original group and keeps the pipe open.
+        worker = 'import os,time;os.setpgid(0,0);print("started",flush=True);time.sleep(1.2)'
+        first = ('bash',dict(command=f'{shlex.quote(sys.executable)} -c {shlex.quote(worker)} & wait',timeout=.4))
+        later = ('bash',dict(command='touch later'))
+        p, req, events = self.replay([batch(first,later)], ['--allow-effects','shell',*PROMPT])
+        self.assertEqual((p.returncode,len(req)),(1,1))
+        self.assertIn(b'command outcome unknown',p.stderr)
+        self.assertFalse((self.wd/'later').exists())
+        self.assertEqual(events[-1]['type'],'agent_settled')
+        self.assertTrue(events[-1]['aborted'])
+
     def test_shell_output_spill_and_multibyte_boundaries(self):
         text, data, details = self.shell('seq 1 3000')
         self.assertTrue(text.startswith('1001\n'))
@@ -392,7 +416,7 @@ class Case(unittest.TestCase):
         self.assertTrue(data['truncated'] and details['truncation']['lastLinePartial'])
         self.assertTrue(data['output'].startswith('HEAD') and data['output'].endswith('TAIL�\n'))
         self.assertIn('bytes omitted',data['output'])
-        self.assertLessEqual(len(data['output'].encode()),1024*1024+100)
+        self.assertLessEqual(len(data['output'].encode()),1024*1024)
         self.assertLessEqual(details['truncation']['outputBytes'],50*1024)
         self.assertEqual(data['raw_bytes'],len(source))
         self.assertEqual(details['truncation']['totalBytes'],len(source)+2)
@@ -405,7 +429,7 @@ class Case(unittest.TestCase):
         self.assertTrue(data['output'].endswith('3000\n'))
 
     def test_shell_sigterm_kills_foreground_and_background_before_return(self):
-        cmd = 'sleep 10 & echo "$!" > child; printf ready; wait; touch unreachable'
+        cmd = 'sleep 10 & echo "$!" > joining; mv joining child; printf ready; wait; touch unreachable'
         self.script.write_text(pack(dict(responses=[batch(('bash',dict(command=cmd)))])))
         with subprocess.Popen([REPLAY,'--allow-effects','shell','--mode','json',*PROMPT], cwd=self.wd,env=self.env,
                               stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:

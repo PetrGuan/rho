@@ -67,6 +67,29 @@ pub const Path = struct {
         return .{ .input = input, .name = try relative(cwd, input) };
     }
 
+    /// A forbidden existing target invalidates sibling effects. Missing names may be
+    /// created by an earlier call. No path selected here is trusted at execution time.
+    pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, cancel: *const os.Cancel) !void {
+        const names: []const Bytes = if (access == .write) &.{self.name} else try self.candidates(a);
+        for (names) |name| {
+            const parent = Parent.open(root.fd, name, false, cancel) catch |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+            defer parent.close();
+            const z = try std.posix.toPosixPath(parent.leaf);
+            const info = try lookup(parent.dir, &z) orelse continue;
+            if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+            if (access != .read) {
+                try checkReplaceable(info);
+                _ = try os.requireWriteDirectory(parent.dir);
+            }
+            const mode: c_uint = if (access == .read) c.R_OK else c.R_OK | c.W_OK;
+            if (c.faccessat(parent.dir, &z, mode, c.AT.SYMLINK_NOFOLLOW) != 0) return error.AccessDenied;
+            return;
+        }
+    }
+
     pub fn display(self: Path, a: Allocator, cwd: Bytes, found: Bytes) !Bytes {
         if (std.mem.eql(u8, self.name, found)) return self.input;
         if (std.mem.cutPrefix(u8, self.input, "file://")) |url| {
@@ -133,6 +156,13 @@ pub fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
         .ACCES, .PERM => error.AccessDenied,
         else => error.StatFailed,
     };
+}
+
+pub fn checkReplaceable(info: c.Stat) !void {
+    if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+    if (info.nlink != 1) return error.MultipleHardLinks;
+    if (info.uid != c.geteuid() or info.mode & 0o200 == 0) return error.AccessDenied;
+    if (info.flags != 0 or info.mode & 0o7000 != 0) return error.UnsupportedFileMetadata;
 }
 
 pub fn sameFile(a: c.Stat, b: c.Stat) bool {

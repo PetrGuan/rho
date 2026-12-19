@@ -198,9 +198,11 @@ fn Accumulator(comptime File: type) type {
         pub fn full(self: *const Self, a: Allocator) !Full {
             const buf = self.retained.items;
             if (self.bytes <= 2 * half) return .{ .output = buf, .truncated = false };
-            var head: usize = half;
+            // Include the omission notice itself in the 1 MiB output budget.
+            const side = half - 32;
+            var head: usize = side;
             while (head > 0 and !std.unicode.utf8ValidateSlice(buf[0..head])) head -= 1;
-            const tail = buf[boundary(buf, buf.len - half)..];
+            const tail = buf[boundary(buf, buf.len - side)..];
             return .{ .output = try a.print("{s}\n\n[... {d} bytes omitted ...]\n\n{s}", .{ buf[0..head], self.bytes - head - tail.len, tail }), .truncated = true };
         }
     };

@@ -118,10 +118,7 @@ pub const Target = struct {
             if (create) return target;
             return error.FileNotFound;
         };
-        if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
-        if (info.nlink != 1) return error.MultipleHardLinks;
-        if (info.uid != c.geteuid() or info.mode & 0o200 == 0) return error.AccessDenied;
-        if (info.flags != 0 or info.mode & 0o7000 != 0) return error.UnsupportedFileMetadata;
+        try tree.checkReplaceable(info);
         const fd = std.posix.openatZ(parent.dir, &z, .{
             .ACCMODE = .RDWR,
             .CLOEXEC = true,
