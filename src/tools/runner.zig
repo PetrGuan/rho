@@ -460,7 +460,9 @@ pub const Runner = struct {
     pub fn dispatch(self: *Runner, arena: Allocator, calls: []const msg.Call, parent: ?Bytes) ![]rt.Result {
         try limits.check(0, calls.len, limits.max.blocks);
         var serial = false;
-        var mutating = false;
+        // A result hook can issue a child write even if every declared sibling is read-only.
+        const nested_effects = self.hooks.after != null and self.binding.writes != null;
+        var mutating = nested_effects;
         for (calls, 0..) |c, i| {
             if (c.id.len == 0 or c.name.len == 0) return error.InvalidTool;
             for (calls[0..i]) |prior| if (std.mem.eql(u8, prior.id, c.id)) return error.DuplicateToolId;
@@ -486,7 +488,7 @@ pub const Runner = struct {
             }
             if (mutating) {
                 for (jobs) |*job| {
-                    self.authorize(job, jobs.len > 1) catch |err| {
+                    self.authorize(job, jobs.len > 1 or nested_effects) catch |err| {
                         if (err == error.OutOfMemory) return err;
                         job.immediate = .failure(@errorName(err));
                     };

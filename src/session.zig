@@ -348,9 +348,12 @@ pub const Session = struct {
             self.gate.unlock();
         };
         if (self.hooks.preflight) |check| for (batch.items[batch.items.len - claimed ..]) |queued| {
-            if (self.cancel.stopped()) return error.QueuedInputRejected;
-            check(self.hooks.ctx, queued, &self.cancel) catch |err| return if (err == error.OutOfMemory) err else error.QueuedInputRejected;
-            if (self.cancel.stopped()) return error.QueuedInputRejected;
+            try self.cancel.check();
+            check(self.hooks.ctx, queued, &self.cancel) catch |err| switch (err) {
+                error.OutOfMemory, error.Aborted => return err,
+                else => return error.QueuedInputRejected,
+            };
+            try self.cancel.check();
         };
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;

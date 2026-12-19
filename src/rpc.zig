@@ -149,7 +149,7 @@ const Controller = struct {
             return first;
         }
         return self.job.take() catch |err| {
-            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected);
+            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.Aborted);
             if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err) });
             self.settled = true;

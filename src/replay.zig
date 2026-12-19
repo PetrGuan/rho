@@ -25,6 +25,7 @@ const Script = struct {
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
     reject_input: ?Bytes = null,
+    wait_input: ?Bytes = null,
     replacement_text: ?Bytes = null,
     turn_note: []const Bytes = &.{},
     veto_switch: bool = false,
@@ -99,7 +100,10 @@ pub const Replay = struct {
         if (self.script.reject_input) |bad| for (input.content) |part| {
             if (part == .text and std.mem.eql(u8, part.text, bad)) return error.ScriptedPreflightFailure;
         };
-        if (self.script.wait_first_preflight) {
+        const wait = if (self.script.wait_input) |text| for (input.content) |part| {
+            if (part == .text and std.mem.eql(u8, part.text, text)) break true;
+        } else false else false;
+        if (self.script.wait_first_preflight or wait) {
             self.script.wait_first_preflight = false;
             var none: [0]std.c.pollfd = .{};
             while (!cancel.stopped()) _ = std.c.poll(&none, 0, 10);

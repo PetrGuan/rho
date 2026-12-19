@@ -122,6 +122,17 @@ class RpcCases:
         self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
         self.assertEqual(sum(e['type']=='agent_start' for e in c.seen),1)
 
+    def test_rpc_abort_during_queue_preflight_is_not_a_policy_failure(self):
+        with self.rpc('--no-session',script=dict(wait_input='waiting')) as c:
+            c.call('steer',message='waiting')
+            c.call('prompt',message='first')
+            c.until('turn_start')
+            c.call('abort')
+            self.assertEqual(c.seen[-2],dict(type='agent_settled',aborted=True,error='Aborted'))
+            self.assertEqual(c.call('clear_queue')['steering'],['waiting'])
+            self.assertEqual(c.call('get_messages')['messages'],[])
+        self.assertFalse(any(e['type']=='request' for e in c.trace))
+
     def test_rpc_queue_preflight_has_the_same_policy_and_does_not_drop_rejected_input(self):
         with self.rpc('--no-session',script=dict(reject_input='denied',responses=[stream([dict(content='ok')])])) as c:
             self.assertEqual(c.call('prompt',message='denied',ok=False),'ScriptedPreflightFailure')

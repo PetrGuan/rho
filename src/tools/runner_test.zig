@@ -222,7 +222,7 @@ test "a denied outer effect batch cannot be reintroduced by a sibling's nested r
     var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
     defer scope.queue.gate.deinit();
     var cancel: os.Cancel = .{};
-    const owner: Owner = .{ .cwd = cwd, .writes = &scope, .registry = &.{ tools.write, .{ .declaration = probe, .execute = Client.run } } };
+    const owner: Owner = .{ .cwd = cwd, .writes = &scope, .registry = &.{ tools.read, tools.write, .{ .declaration = probe, .execute = Client.run } } };
     var r = runner(&cancel, &owner);
     const raw = (try r.dispatch(a, &.{example}, null))[0];
     try t.expect(raw.usage.?.overflowed.?);
@@ -234,6 +234,11 @@ test "a denied outer effect batch cannot be reintroduced by a sibling's nested r
     for (result) |out| try t.expect(out.is_error);
     try t.expectEqualStrings("Mutation batch rejected before execution", result[0].text);
     for ([_][]const u8{ "top", "hidden" }) |name| try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, name, .{}));
+    const outside: msg.Call = .{ .id = "bad-read", .name = "read", .arguments = .{ .bytes = "{\"path\":\"../outside\"}" } };
+    const no_writers = try r.dispatch(a, &.{ example, outside }, null);
+    try t.expectEqualStrings("Mutation batch rejected before execution", no_writers[0].text);
+    try t.expectEqualStrings("OutsideWorktree", no_writers[1].text);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "hidden", .{}));
     try t.expect(!(try r.dispatch(a, &.{example}, null))[0].is_error);
     try t.expectEqualStrings("unexpected", try tmp.dir.readFileAlloc(t.io, "hidden", a, .limited(32)));
 }
