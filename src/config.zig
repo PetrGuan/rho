@@ -21,7 +21,7 @@ fn child(data: Value, key: Bytes) !Value {
 fn default(a: Allocator, data: *Value, key: Bytes, value: Value) !void {
     if (!data.object.contains(key)) try data.object.put(a, key, value);
 }
-fn migrate(a: Allocator, data: *Value) !void {
+fn migrate(a: Allocator, data: *Value, saving: bool) !void {
     if (data.object.get("queueMode")) |old| {
         try default(a, data, "steeringMode", old);
         _ = data.object.orderedRemove("queueMode");
@@ -38,9 +38,12 @@ fn migrate(a: Allocator, data: *Value) !void {
         try data.object.put(a, "notices", notices);
         _ = data.object.orderedRemove("showCacheMissNotices");
     }
-    if (data.object.get("skills")) |skills| if (skills == .object) {
+    if (data.object.get("skills")) |skills| if (skills == .object) legacy: {
         for (skills.object.keys()) |key| {
-            if (!std.mem.eql(u8, key, "enableSkillCommands") and !std.mem.eql(u8, key, "customDirectories")) return error.UnsupportedLegacySkills;
+            if (!std.mem.eql(u8, key, "enableSkillCommands") and !std.mem.eql(u8, key, "customDirectories")) {
+                if (saving) return error.UnsupportedLegacySkills;
+                break :legacy;
+            }
         }
         if (skills.object.get("enableSkillCommands")) |old| try default(a, data, "enableSkillCommands", old);
         if (skills.object.get("customDirectories")) |dirs| {
@@ -115,14 +118,14 @@ const View = struct {
 
 fn load(a: Allocator, location: ?Location, view: *View) !void {
     var data = try document.load(a, location, "settings.json");
-    try migrate(a, &data);
+    try migrate(a, &data, false);
     try view.apply(a, data, if (location) |place| place.project else false);
 }
 
 /// Only explicit dirty keys (recursively for nested objects) override the locked reread.
 fn save(a: Allocator, location: Location, raw: Bytes) !void {
     var patch = try document.object(a, raw);
-    try migrate(a, &patch);
+    try migrate(a, &patch, true);
     for (patch.object.keys()) |key| {
         if (std.mem.eql(u8, key, "allowEffects") or std.mem.eql(u8, key, "apiKey")) return error.InvalidSetting;
         if (location.project and (std.mem.eql(u8, key, "localBaseUrl") or std.mem.eql(u8, key, "defaultProjectTrust"))) return error.InvalidSetting;
@@ -131,7 +134,7 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
     try check.apply(a, patch, location.project);
     var transaction = try document.Edit.begin(a, location, "settings.json");
     defer transaction.close();
-    try migrate(a, &transaction.data);
+    try migrate(a, &transaction.data, true);
     check = .{};
     try check.apply(a, transaction.data, location.project);
     try merge(a, &transaction.data, patch);
@@ -165,7 +168,6 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const a = pool.allocator();
-    const local = try Location.local(a, cwd);
     const done: Startup = .{ .user = user, .handled = true };
     if (options.management) |cmd| switch (cmd) {
         .trust => |command| {
@@ -185,11 +187,11 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     const trusted = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
     if (options.management) |cmd| {
         if (!trusted) return error.ProjectNotTrusted;
-        save(a, local, cmd.project) catch |err| return source(err, error.InvalidProjectSettings);
+        save(a, try Location.local(a, cwd), cmd.project) catch |err| return source(err, error.InvalidProjectSettings);
         return done;
     }
     // The no-resource fast path is not permission to load a directory that appears later.
-    if (trusted and needs) load(a, local, &view) catch |err| return source(err, error.InvalidProjectSettings);
+    if (trusted and needs) load(a, try Location.local(a, cwd), &view) catch |err| return source(err, error.InvalidProjectSettings);
     if (options.model == null) if (view.model) |value| {
         options.model = try owned.dupe(u8, value);
     };
@@ -212,9 +214,9 @@ test "migration is idempotent; nested patches retain unknown, unrelated and expl
     var data = try document.object(a,
         \\{"queueMode":"all","steeringMode":"one-at-a-time","showCacheMissNotices":false,"notices":{"cacheMisses":true},"retry":{"maxDelayMs":8,"provider":{"maxRetryDelayMs":42,"other":7}},"unknown":true}
     );
-    try migrate(a, &data);
+    try migrate(a, &data, true);
     const once = try wire.encode(a, data);
-    try migrate(a, &data);
+    try migrate(a, &data, true);
     try t.expectEqualStrings(once, try wire.encode(a, data));
     try merge(a, &data, try document.object(a, "{\"retry\":{\"provider\":{\"timeoutMs\":20}}}"));
     try t.expectEqualStrings("one-at-a-time", data.object.get("steeringMode").?.string);

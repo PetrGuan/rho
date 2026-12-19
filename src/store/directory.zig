@@ -96,7 +96,7 @@ fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
     const raw = c.getenv("PI_CODING_AGENT_DIR") orelse return null;
     if (raw[0] == 0) return null;
     const base = try resolve(a, cwd, std.mem.span(raw));
-    if (try under(a, name, base)) return error.PiStateIsReadOnly;
+    if (try under(a, name, base) or try under(a, try canonical(a, name), try canonical(a, base))) return error.PiStateIsReadOnly;
     const z = try std.posix.toPosixPath(base);
     var info: c.Stat = undefined;
     if (c.fstatat(c.AT.FDCWD, &z, &info, 0) == 0) return info;
@@ -104,26 +104,34 @@ fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
     return null;
 }
 
-fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
-    if (try under(a, dir, cwd) or try under(a, cwd, dir)) return true;
-    // An alias can lead to a real project even when the last few directories are absent.
+/// Resolve the longest existing ancestor before creating anything. Missing suffixes
+/// may denote the same future directory even when their parents use different aliases.
+fn canonical(a: Allocator, dir: Bytes) !Bytes {
     var prefix = dir;
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     while (prefix.len > 1) {
         const z = try std.posix.toPosixPath(prefix);
         if (c.realpath(&z, &buf)) |resolved| {
-            const actual = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), dir[prefix.len..] });
-            return try under(a, actual, cwd) or try under(a, cwd, actual);
+            return std.mem.concat(a, u8, &.{ std.mem.span(resolved), dir[prefix.len..] });
         }
-        if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
+        if (c.errno(-1) != .NOENT or try path.lookup(c.AT.FDCWD, &z) != null) return error.InvalidAgentDir;
         prefix = std.fs.path.dirname(prefix) orelse break;
     }
-    return false;
+    return dir;
+}
+
+fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
+    if (try under(a, dir, cwd) or try under(a, cwd, dir)) return true;
+    const actual = try canonical(a, dir);
+    return try under(a, actual, cwd) or try under(a, cwd, actual);
 }
 
 /// Even an ignored or overridden default store can become authoritative next run.
 pub fn checkFileScope(a: Allocator, cwd: Bytes, user: ?Location) !void {
     if (user) |location| if (try overlaps(a, cwd, location.name)) return error.AgentDirInProject;
+    if (c.getenv("RHO_CODING_AGENT_DIR")) |value| if (value[0] != 0) {
+        if (try overlaps(a, cwd, try resolve(a, cwd, std.mem.span(value)))) return error.AgentDirInProject;
+    };
     if (c.getenv("HOME")) |_| {
         for ([_]Bytes{ "~/.rho/agent", "~/.pi/agent" }) |name| {
             const dir = try resolve(a, cwd, name);

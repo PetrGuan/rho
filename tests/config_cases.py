@@ -150,7 +150,10 @@ class ConfigCases:
             self.assertIn('outside the project',self.manage(*flags,'--allow-effects','write','--mode','rpc',fail=True))
         self.manage('--no-tools','--allow-effects','write','--mode','rpc')
         self.assertFalse((self.wd/'.rho').exists())
-        self.user_home()
+        external = self.user_home()
+        self.env['RHO_CODING_AGENT_DIR']=str(self.wd/'state')
+        self.assertIn('outside the project',self.manage('--agent-dir',str(external),'--allow-effects','write','--mode','rpc',fail=True))
+        self.env.pop('RHO_CODING_AGENT_DIR')
         link = self.wd.parent/'alias'
         link.symlink_to(self.wd)
         self.env['PI_CODING_AGENT_DIR']=str(link/'not-created')
@@ -166,6 +169,8 @@ class ConfigCases:
             alias.symlink_to(original)
             self.env['PI_CODING_AGENT_DIR']=str(alias)
             self.assertIn('PiStateIsReadOnly',self.manage('--agent-dir',str(original/'nested'),'--set-settings','{}',fail=True))
+            self.env['PI_CODING_AGENT_DIR']=str(alias/'future')
+            self.assertIn('PiStateIsReadOnly',self.manage('--agent-dir',str(original/'future'),'--set-settings','{}',fail=True))
             self.assertFalse(list(original.iterdir()))
         self.env.pop('PI_CODING_AGENT_DIR')
         state=self.user_home()
@@ -174,6 +179,7 @@ class ConfigCases:
         data=pack(dict(skills=dict(customDirectories=['s'],futureOption=True))).encode()
         cfg.write_bytes(data)
         cfg.chmod(0o600)
+        self.manage('--mode','rpc')
         self.assertIn('user settings.json',self.manage('--set-settings','{"theme":"other"}',fail=True))
         self.assertEqual(cfg.read_bytes(),data)
 
@@ -193,6 +199,7 @@ class ConfigCases:
         (pi/'settings.json').write_text('{}')
         (pi/'settings.json').chmod(0o600)
         before=(pi/'settings.json').read_bytes()
+        self.assertEqual(self.manage('--trust-project','status',directory=pi),'undecided\n')
         alias=state.parent.parent/'link'
         alias.symlink_to(pi)
         for path in (self.wd/'fake',pi,alias):
