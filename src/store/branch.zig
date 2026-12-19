@@ -131,7 +131,8 @@ pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection:
         const user = index.nodes.items[entry];
         result.text = try userText(arena, try user.read(row.allocator(), source)) orelse return error.ExpectedUserMessage;
         leaf = user.parent;
-    } else try checkCut(arena, index, entry);
+    }
+    if (leaf) |cut| try checkCut(arena, index, cut);
     const path = try index.branch(arena, leaf);
     // A compaction cut on a removed label means the next retained entry, possibly itself.
     var redirects: std.AutoHashMapUnmanaged(usize, usize) = .empty;

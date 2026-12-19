@@ -85,6 +85,35 @@ class ForkCases:
         with self.rpc('--session',str(child)) as c:
             self.assertEqual(c.call('get_state')['messageCount'],2)
 
+    def test_rpc_fork_before_and_at_check_the_same_truncated_cut_across_branches(self):
+        calls=[dict(type='toolCall',id=key,name='read',arguments={}) for key in ('one','two')]
+        rows=[message('a',None,'assistant',calls,stopReason='length'),
+              message('first','a','toolResult','x',toolCallId='one',toolName='read'),
+              label('metadata','first','a','partial'),
+              message('second','metadata','toolResult','y',toolCallId='two',toolName='read'),
+              message('other','first','user','pending')]
+        log=self.context_log(rows)
+        with self.rpc('--session','context') as c:
+            for key,position in [('first','at'),('other','before')]:
+                self.assertEqual(c.call('fork',entryId=key,position=position,ok=False),'IncompleteSessionTurn')
+                self.assertEqual(c.call('get_state')['sessionId'],'context')
+        self.assertEqual(self.logs(),[log])
+
+    def test_rpc_fork_picker_large_scan_is_idle_only(self):
+        rows=[message('a',None,'user','other',padding='x'*1048576),message('b',None,'user','visible')]
+        self.context_log(rows)
+        with Server(['']) as srv,self.rpc('--session','context','--model','m','--base-url',srv.url) as c:
+            c.call('prompt',message='wait');self.assertTrue(srv.entered.wait(3))
+            self.assertEqual(c.call('get_fork_messages',ok=False),'Busy')
+            c.call('abort')
+            self.assertEqual([m['text'] for m in c.call('get_fork_messages')['messages']],['other','visible','wait'])
+        self.assertEqual(len(srv.requests),1)
+        with self.rpc('--no-session',script=dict(history_room=1048576,wait_first_preflight=True)) as c:
+            c.send('prompt',message='wait')
+            self.assertEqual(c.call('get_fork_messages',ok=False),'Busy')
+            c.call('abort')
+            self.assertEqual(c.call('get_fork_messages'),dict(messages=[]))
+
     def test_rpc_fork_before_first_prompt_is_lazy_and_keeps_parent(self):
         log=self.context_log([message('first',None,'user',[dict(type='text',text='A'),dict(type='text',text='月')]),
                               message('answer','first','assistant','B',stopReason='stop'),edit('edit','answer','first','other')])
@@ -229,6 +258,7 @@ class ForkCases:
         with Server(['']) as srv,self.rpc('--session','source','--base-url',srv.url) as c:
             user=c.call('get_fork_messages')['messages'][0]
             c.call('prompt',message='busy');self.assertTrue(srv.entered.wait(3))
+            self.assertEqual(c.call('get_fork_messages')['messages'][0],user)
             self.assertEqual(c.call('fork',entryId=user['entryId'],ok=False),'Busy')
             self.assertEqual(c.call('clone',ok=False),'Busy')
             self.assertEqual(c.call('get_state')['sessionId'],'source');c.call('abort')

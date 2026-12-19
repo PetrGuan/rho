@@ -95,13 +95,25 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
 }
 
 pub const ForkMessage = struct { entryId: Bytes, text: Bytes };
-pub fn forkMessages(a: Allocator, out: *Output) ![]const ForkMessage {
+pub fn forkMessages(a: Allocator, out: *Output, running: bool) ![]const ForkMessage {
     const s = out.session;
     var list: std.ArrayList(ForkMessage) = .empty;
     var used: usize = 0;
+    s.commits.lock();
+    defer s.commits.unlock();
+    // The command owner also has to process abort. Bound work before reading the first row.
+    const live_limit = 1024 * 1024;
     if (s.journal) |j| {
-        s.commits.lock();
-        defer s.commits.unlock();
+        if (running) {
+            var remaining: usize = live_limit;
+            var rows: usize = 0;
+            for (j.index.nodes.items) |node| {
+                if (node.role != .user) continue;
+                if (node.len > remaining or rows == limits.max.events) return error.Busy;
+                remaining -= node.len;
+                rows += 1;
+            }
+        }
         try j.check();
         for (j.index.nodes.items) |node| {
             if (node.role != .user) continue;
@@ -116,7 +128,8 @@ pub fn forkMessages(a: Allocator, out: *Output) ![]const ForkMessage {
         }
         try j.check();
     } else {
-        for (try messages(a, s), 1..) |item, n| {
+        if (running and s.history.bytes > live_limit) return error.Busy;
+        for (s.history.entries.items, 1..) |item, n| {
             if (item.message.role != .user) continue;
             const text = try userText(a, item.message);
             if (text.len == 0) continue;
