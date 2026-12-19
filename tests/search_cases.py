@@ -1,6 +1,7 @@
 """File search tests use only a temporary tree and explicitly selected installed tools."""
 from pathlib import Path
 import shutil
+import tempfile
 import unittest
 
 from contract import CASES, batch
@@ -39,6 +40,12 @@ class SearchCases:
         self.assertTrue(self.search('ls',path='tree/Z')[2])
         self.assertTrue(self.search('ls',path='../out')[2])
         self.assertTrue(self.search('ls',path='missing')[2])
+        (d/'a\nb').touch()
+        (d/'a\\nb').touch()
+        text, _, failed = self.search('ls')
+        self.assertFalse(failed)
+        self.assertIn('"a\\nb"',text.splitlines())
+        self.assertIn('"a\\\\nb"',text.splitlines())
 
     def test_find_root_relative_glob_smart_case_dotfiles_and_ignores(self):
         root = self.wd/'src/Upper[1]'
@@ -70,6 +77,7 @@ class SearchCases:
         self.assertEqual(self.search('grep',pattern='MATCH',ignoreCase=True,limit=4)[1],{})
         self.assertEqual(self.search('grep',pattern='m.tch',literal=True),('No matches found',{},False))
         self.assertTrue(self.search('grep',pattern='[')[2])
+        self.assertTrue(self.search('grep',path='tree/f',pattern='match',glob='[z-a]')[2])
         (d/'utf16').write_bytes('before\rprogress\r\nneedle 中文\r\nafter'.encode('utf-16'))
         self.assertEqual(self.search('grep',path='tree/utf16',pattern='needle',context=1),
                          ('utf16-1- before\rprogress\nutf16:2: needle 中文\nutf16-3- after',{},False))
@@ -129,6 +137,20 @@ class SearchCases:
         self.assertEqual(details['truncation']['totalLines'],150)
         self.assertTrue(details['linesTruncated'])
         self.assertNotIn('�',text)
+
+    @unittest.skipUnless(shutil.which('rg'), 'optional ripgrep not installed')
+    def test_trusted_tool_installed_through_a_directory_link(self):
+        with tempfile.TemporaryDirectory() as install:
+            real = Path(install).resolve()
+            link = real/'opt'
+            link.symlink_to(real/'version')
+            (real/'version/bin').mkdir(parents=True)
+            (real/'version/bin/rg').symlink_to(Path(shutil.which('rg')).resolve())
+            self.env['PATH'] = str(link/'bin')
+            (self.wd/'x').write_text('needle')
+            p, req, _ = self.replay([batch(('grep',dict(path='x',pattern='needle'))),CASES['read'][1]],['-t','grep','-p','find'])
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertEqual(req[1]['messages'][-1]['content'],'x:1: needle')
 
     def test_search_refuses_links_and_untrusted_programs(self):
         d = self.wd/'tree'

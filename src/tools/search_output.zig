@@ -12,6 +12,15 @@ pub const max_limit = 10000;
 pub const Input = struct { label: Bytes, path: Bytes };
 pub const Kind = enum { ls, find, grep };
 
+fn displayName(a: Allocator, path: Bytes) !Bytes {
+    if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidUtf8;
+    // Quote the whole name when a control byte or literal escape could look like a new row.
+    for (path) |byte| {
+        if (byte < 32 or byte == 127 or byte == '"' or byte == '\\') return wire.encode(a, path);
+    }
+    return path;
+}
+
 pub const Rows = struct {
     a: Allocator,
     kind: Kind,
@@ -22,6 +31,10 @@ pub const Rows = struct {
     kept: usize = 0,
     more: bool = false,
     long: bool = false,
+
+    pub fn addName(self: *Rows, name: Bytes) !void {
+        try self.add(try displayName(self.a, name));
+    }
 
     pub fn add(self: *Rows, line: Bytes) !void {
         if (!std.unicode.utf8ValidateSlice(line)) return error.InvalidUtf8;
@@ -152,7 +165,7 @@ pub const Stream = struct {
             if (end == data.len) return;
             const line = self.frame.items;
             if (self.rows.kind == .find) {
-                if (self.rows.lines == self.rows.limit) self.rows.more = true else try self.rows.add(std.mem.cutPrefix(u8, line, "./") orelse line);
+                if (self.rows.lines == self.rows.limit) self.rows.more = true else try self.rows.addName(std.mem.cutPrefix(u8, line, "./") orelse line);
             } else try self.event(line);
             self.frame.clearRetainingCapacity();
             pos = end + 1;
@@ -186,7 +199,7 @@ pub const Stream = struct {
             const marker: Bytes = if (prefix.len < body.len) "... [truncated]" else "";
             if (marker.len > 0) self.rows.long = true;
             const sep: u8 = if (hit and before_limit) ':' else '-';
-            try self.rows.add(try a.print("{s}{c}{d}{c} {s}{s}", .{ path, sep, number, sep, prefix, marker }));
+            try self.rows.add(try a.print("{s}{c}{d}{c} {s}{s}", .{ try displayName(a, path), sep, number, sep, prefix, marker }));
         }
         if (hit and before_limit) {
             self.matches += 1;
