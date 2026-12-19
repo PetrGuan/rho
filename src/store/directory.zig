@@ -158,12 +158,23 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
 /// Private state and its descendants never act as a project resource layer.
 pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool {
     path.checkModelWrite(cwd) catch return false;
-    if (user) |location| if (try under(a, cwd, location.name)) return false;
-    if (c.getenv("RHO_CODING_AGENT_DIR")) |value| if (value[0] != 0) {
-        if (try under(a, cwd, try canonical(a, try resolve(a, cwd, std.mem.span(value))))) return false;
-    };
-    _ = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) false else err;
-    return true;
+    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) false else err;
+    const state = if (user) |location| try location.open(false) else null;
+    defer if (state) |dir| dir.close();
+    const agent = if (state) |dir| try path.stat(dir.root.fd) else null;
+    if (agent == null and pi == null) return true;
+    // Data-volume firmlinks can give the same directory two unrelated absolute paths.
+    var cur = try path.Root.launch(cwd);
+    defer cur.close();
+    while (true) {
+        const info = try path.stat(cur.fd);
+        if (agent) |private| if (path.sameFile(info, private)) return false;
+        if (pi) |private| if (path.sameFile(info, private)) return false;
+        const parent = std.fs.path.dirname(cur.cwd) orelse return true;
+        const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
+        cur.close();
+        cur = .{ .cwd = parent, .fd = fd };
+    }
 }
 
 /// Even an ignored or overridden default store can become authoritative next run.

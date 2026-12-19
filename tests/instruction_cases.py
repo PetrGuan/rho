@@ -100,6 +100,27 @@ class InstructionCases:
         self.assertEqual(self.instructions(self.wd,'-a'),[(str(lower),'fallback')])
         self.assertFalse(self.logs())
 
+    def test_instructions_rejects_indirect_links_even_if_the_final_file_is_eligible(self):
+        self.user_home();note=put(self.wd/'notes.md','not public')
+        folder=self.wd/'docs';folder.mkdir();(folder/'current.md').symlink_to(note)
+        sp.run(['/bin/chmod','+a','user:nobody allow search,add_file,delete_child',folder],check=True,timeout=4)
+        link=self.wd/'AGENTS.md';link.symlink_to('docs/current.md');self.instructions(self.wd,'-a',fail=True)
+        link.unlink();(self.wd/'alias.md').symlink_to(note);link.symlink_to('alias.md');self.instructions(self.wd,'-a',fail=True)
+        link.unlink();link.symlink_to('docs/../notes.md');self.instructions(self.wd,'-a',fail=True)
+        link.unlink();link.symlink_to('notes.md');self.assertEqual(self.instructions(self.wd,'-a'),[(str(link),'not public')])
+
+    def test_instructions_state_firmlink_alias_uses_actual_directory_identity(self):
+        agent=self.wd.parent/'user-state';agent.mkdir(mode=0o700);work=agent/'exports';work.mkdir()
+        alternate=Path('/System/Volumes/Data')/str(agent).lstrip('/')
+        self.assertTrue(os.path.samefile(agent,alternate))
+        put(agent/'AGENTS.md','user');put(work/'notes.md','not public');(work/'AGENTS.md').symlink_to('notes.md')
+        self.assertEqual(self.instructions(work,'--agent-dir',str(alternate),'--approve'),[(str(alternate/'AGENTS.md'),'user')])
+
+    def test_instructions_explicit_state_overrides_invalid_environment(self):
+        root=self.user_home();root.mkdir(parents=True,mode=0o700);path=put(self.wd/'AGENTS.md','project')
+        self.env['RHO_CODING_AGENT_DIR']='/'
+        self.assertEqual(self.instructions(self.wd,'--agent-dir',str(root),'--approve'),[(str(path),'project')])
+
     def test_instructions_acl_stops_ancestor_discovery_before_reading_its_files(self):
         self.user_home();parent=self.wd/'shared';cwd=parent/'child';cwd.mkdir(parents=True)
         put(self.wd/'AGENTS.md','above');put(parent/'shared.md','not public');(parent/'AGENTS.md').symlink_to('shared.md')

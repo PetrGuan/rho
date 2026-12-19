@@ -18,7 +18,6 @@ fn eq(a: Bytes, b: Bytes) bool {
 
 const Directory = struct {
     root: tree.Root,
-    info: c.Stat,
     markdown: bool,
     selected: ?File = null,
 };
@@ -26,6 +25,7 @@ const Directory = struct {
 const File = struct {
     name: [:0]const u8,
     target: [:0]const u8,
+    link: ?Bytes = null,
     fd: c_int,
     info: c.Stat,
 
@@ -73,7 +73,7 @@ fn addDirectory(a: Allocator, list: *std.ArrayList(Directory), root: tree.Root, 
     }
     try limits.check(list.items.len, 1, 128);
     try root.verify();
-    try list.append(a, .{ .root = root, .info = info, .markdown = markdown });
+    try list.append(a, .{ .root = root, .markdown = markdown });
     return true;
 }
 
@@ -86,11 +86,13 @@ fn ancestors(a: Allocator, list: *std.ArrayList(Directory), cwd: Bytes, bound: B
     }
 }
 
-fn directoryAt(path: Bytes, scopes: []const Directory) !?usize {
-    const z = try std.posix.toPosixPath(path);
-    const info = try tree.lookup(c.AT.FDCWD, &z) orelse return null;
-    for (scopes, 0..) |scope, i| if (tree.sameFile(scope.info, info)) return i;
-    return null;
+fn readLink(fd: c_int, name: [:0]const u8, buf: []u8) !Bytes {
+    const n = c.readlinkat(fd, name.ptr, buf.ptr, buf.len);
+    if (n <= 0 or n >= buf.len) return error.InvalidContextFile;
+    const text = buf[0..@intCast(n)];
+    const leaf = std.fs.path.basename(text);
+    if (!std.unicode.utf8ValidateSlice(text) or text[text.len - 1] == '/' or eq(leaf, ".") or eq(leaf, "..")) return error.InvalidContextFile;
+    return text;
 }
 
 fn candidate(a: Allocator, scope: Directory, scopes: []const Directory, user_fd: ?c_int) !?File {
@@ -98,27 +100,29 @@ fn candidate(a: Allocator, scope: Directory, scopes: []const Directory, user_fd:
         const info = try tree.lookup(scope.root.fd, name) orelse continue;
         if (c.S.ISREG(info.mode)) return .{ .name = name, .target = name, .fd = scope.root.fd, .info = info };
         if (!c.S.ISLNK(info.mode)) continue;
-        // Resolve only for selection. The eventual read is relative to an already pinned
-        // directory, with NOFOLLOW on the final name, never through the project link.
-        const source = try std.posix.toPosixPath(try std.fs.path.join(a, &.{ scope.root.cwd, name }));
+        // Resolve exactly one link against pinned names. Never traverse an unverified intermediate.
         var buf: [std.posix.PATH_MAX]u8 = undefined;
-        const dest = std.mem.span(c.realpath(&source, &buf) orelse {
-            if (c.errno(-1) == .NOENT) continue;
-            return error.InvalidContextFile;
-        });
-        if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidContextFile;
-        const index = try directoryAt(std.fs.path.dirname(dest) orelse return error.InvalidContextFile, scopes) orelse return error.InvalidContextFile;
-        const parent = scopes[index];
+        const raw = try readLink(scope.root.fd, name, &buf);
+        const dest = try localPath(a, scope.root.cwd, raw);
+        const directory = std.fs.path.dirname(dest) orelse return error.InvalidContextFile;
+        const parent = for (scopes) |p| {
+            if (eq(p.root.cwd, directory)) break p;
+        } else return error.InvalidContextFile;
         // A project link cannot select a different file in the private agent directory.
         if (parent.root.fd == user_fd and scope.root.fd != user_fd) return error.InvalidContextFile;
         const base = std.fs.path.basename(dest);
-        for (names) |allowed| {
-            if (eq(base, allowed)) break;
-        } else if (!parent.markdown or base.len == 0 or base[0] == '.' or !std.ascii.endsWithIgnoreCase(base, ".md")) return error.InvalidContextFile;
+        if (base.len == 0 or base[0] == '.' or !std.ascii.endsWithIgnoreCase(base, ".md")) return error.InvalidContextFile;
         const target = try a.dupeSentinel(u8, base, 0);
-        const found = try tree.lookup(parent.root.fd, target) orelse return error.FileChanged;
+        const found = try tree.lookup(parent.root.fd, target) orelse continue;
+        if (c.S.ISLNK(found.mode)) return error.InvalidContextFile;
         if (!c.S.ISREG(found.mode)) continue;
-        return .{ .name = name, .target = target, .fd = parent.root.fd, .info = found };
+        if (!parent.markdown) {
+            for (names) |allowed| {
+                const named = try tree.lookup(parent.root.fd, allowed) orelse continue;
+                if (tree.sameFile(named, found)) break;
+            } else return error.InvalidContextFile;
+        }
+        return .{ .name = name, .target = target, .link = try a.dupe(u8, raw), .fd = parent.root.fd, .info = found };
     }
     return null;
 }
@@ -129,7 +133,16 @@ fn metadata(a: Allocator, fd: c_int, name: [:0]const u8) !?Bytes {
     return std.mem.trim(u8, try file.read(a, 4096), " \t\r\n");
 }
 
-fn gitPath(a: Allocator, base: Bytes, raw: Bytes) !Bytes {
+fn localPath(a: Allocator, base: Bytes, raw: Bytes) !Bytes {
+    // A lexical x/.. is not equivalent to the actual parent when x is a link.
+    var parts = std.mem.tokenizeScalar(u8, raw, '/');
+    var descending = false;
+    while (parts.next()) |part| {
+        if (eq(part, ".")) continue;
+        if (eq(part, "..")) {
+            if (descending) return error.InvalidContextFile;
+        } else descending = true;
+    }
     const full = try std.fs.path.resolveAlloc(a, &.{ base, raw });
     if (std.mem.startsWith(u8, full, "/tmp/") or std.mem.startsWith(u8, full, "/var/")) return std.mem.concat(a, u8, &.{ "/private", full });
     return full;
@@ -144,7 +157,7 @@ fn shadow(a: Allocator, chain: []const Directory) !?usize {
         if (!c.S.ISREG(info.mode)) return null;
         const pointer = (try metadata(a, scope.root.fd, ".git")) orelse return null;
         const raw = std.mem.cutPrefix(u8, pointer, "gitdir: ") orelse return null;
-        const gitdir = try gitPath(a, scope.root.cwd, std.mem.trim(u8, raw, " \t"));
+        const gitdir = try localPath(a, scope.root.cwd, std.mem.trim(u8, raw, " \t"));
         const containers = std.fs.path.dirname(gitdir) orelse return null;
         const common = std.fs.path.dirname(containers) orelse return null;
         if (!eq(std.fs.path.basename(containers), "worktrees") or !eq(std.fs.path.basename(common), ".git")) return null;
@@ -161,7 +174,7 @@ fn shadow(a: Allocator, chain: []const Directory) !?usize {
         defer head.close();
         if (!c.S.ISREG((try tree.lookup(head.dir, "HEAD") orelse return null).mode)) return null;
         const back = try metadata(a, head.dir, "commondir") orelse return null;
-        if (!eq(common, try gitPath(a, gitdir, back))) return null;
+        if (!eq(common, try localPath(a, gitdir, back))) return null;
         return main;
     }
     return null;
@@ -171,8 +184,12 @@ fn render(a: Allocator, out: *std.ArrayList(u8), scope: Directory, source: File,
     const path = try std.fs.path.join(a, &.{ scope.root.cwd, source.name });
     const body = try source.read(a, left.*);
     left.* -= @intCast(source.info.size);
-    var selected: c.Stat = undefined;
-    if (c.fstatat(scope.root.fd, source.name.ptr, &selected, 0) != 0 or !tree.sameFile(source.info, selected)) return error.FileChanged;
+    const current = try tree.lookup(source.fd, source.target.ptr) orelse return error.FileChanged;
+    if (!tree.sameFile(source.info, current)) return error.FileChanged;
+    if (source.link) |link| {
+        var buf: [std.posix.PATH_MAX]u8 = undefined;
+        if (!eq(link, try readLink(scope.root.fd, source.name, &buf))) return error.FileChanged;
+    }
     try limits.append(a, out, "\n\n<project_instructions path=\"", limits.max.frame);
     for (path) |ch| switch (ch) {
         '&' => try out.appendSlice(a, "&amp;"),
@@ -226,6 +243,9 @@ pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd:
     var left: usize = budget;
     for (list.items) |scope| if (scope.selected) |file| try render(a, &section, scope, file, &left);
     try limits.append(a, &section, "\n</project_context>", limits.max.frame);
-    for (list.items) |scope| try scope.root.verify();
+    for (list.items) |scope| {
+        try scope.root.verify();
+        if (!trustedDirectory(scope.root.fd, try tree.stat(scope.root.fd))) return error.InvalidContextFile;
+    }
     try limits.append(owned, system, section.items, limits.max.frame);
 }
