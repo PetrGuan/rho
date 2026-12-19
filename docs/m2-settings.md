@@ -33,6 +33,8 @@
 
 [Pi 发现与去重](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/resource-loader.ts#L214-L309) · [系统提示渲染](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/system-prompt.ts#L92-L101)。`python3 -B tests/compare_instructions.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 用合成目录和回环服务核对 64 份实际指令段落。
 
+[实测 `e5a385c`](measurements/m3-instructions-macos-arm64.json) · [标准版与 headless](measurements/m3-instructions-headless-macos-arm64.json) · [默认启动交错 A/B](measurements/m3-instructions-ab-macos-arm64.json)。ReleaseSmall 标准版 791,904 B、headless 737,616 B。同机对照 `38d1f4f`，每版各 150 次，首次 `get_state` P50/P95 3.3979/3.8515 → 3.4354/3.8264 ms，PTY 首帧 4.4920/5.0356 → 4.5296/4.9910 ms。没有指令文件的热启动样本，不包含读满 1 MiB 的成本。
+
 ## Pi 上游对照，不是 Rho 运行时依赖
 
 固定 [Pi `fae621042`](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent) 的以下定义是上游真源。`https://pi.dev/schemas/` 是 **Pi 的 `$id` 前缀**，不是 Rho 地址。[generate-schemas.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/scripts/generate-schemas.ts#L33-L151) 和 [generate-references.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/scripts/generate-references.ts#L160-L197) 分别从源定义生成机器可读文件与字段说明，不能把生成文档作为第二套独立默认值。
