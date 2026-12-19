@@ -32,3 +32,5 @@
 `zig build install replay test -Doptimize=ReleaseSmall -p zig-out/ReleaseSmall`。仅运行会话进程样本：`python3 -B tests/e2e.py zig-out/ReleaseSmall/bin/rho zig-out/ReleaseSmall/test/rho -k jsonl`。测试在隔离 HOME 内生成记录和本机 HTTP 请求，不读真实会话或密钥。`tests/bench.py` 的 `journal` 是两次脚本化回复和一次实际 read，`restore_1000` 是打开 1000 条合成消息到首个 RPC 状态响应，均包含进程启动。
 
 [原始数据](measurements/m2-sessions-macos-arm64.json) · `712474b`，Apple M5 / macOS 27.3 arm64，Zig 0.17.1。每项每档预热 5 次、交错 50 次。ReleaseSmall 签名后 **516,320 B**（比引入日志前增加 56,480 B，包含 JSONL 索引、投影、迁移及写入检查），ReleaseFast 752,816 B；无新增随包动态库。ReleaseSmall 热启动 `--version` P50/P95 为 3.2792/3.6768 ms，空 RPC 状态 3.1464/3.3544 ms，带日志读工具重放 2.7756/3.0189 ms，恢复 1000 条到首个状态响应 9.4081/9.9606 ms。10 个空闲进程的单实例 physical footprint 中位数 1,736,704 B。未测冷启动、实际推理或断电恢复。
+
+后续 [请求投影 `ef50038` 原始数据](measurements/m2-projection-macos-arm64.json)：同机同工具链，ReleaseSmall 570,896 B，ReleaseFast 851,408 B。ReleaseSmall `--version` P50/P95 3.3094/3.7740 ms，空 RPC 3.2680/3.7023 ms，两轮回环 HTTP 含一次 read 5.6676/6.1970 ms。

@@ -129,12 +129,13 @@ test "an oversized same-model signature fails the request, not the restored hist
     defer pool.deinit();
     const a = pool.allocator();
     const bytes = try a.alloc(u8, @import("../limits.zig").max.frame + 1);
-    @memset(bytes, 'x');
     for ([_]bool{ false, true }) |legacy| {
+        @memset(bytes, 'x');
         const prefix: Bytes = if (legacy) "{\"type\":\"reasoning.encrypted\",\"id\":\"r\",\"data\":\"" else "[{\"type\":\"reasoning.summary\",\"summary\":\"";
         const suffix: Bytes = if (legacy) "\"}" else "\"}]";
         @memcpy(bytes[0..prefix.len], prefix);
         @memcpy(bytes[bytes.len - suffix.len ..], suffix);
+        try wire.validate(a, bytes, bytes.len);
         var detail = call("a");
         if (legacy) detail.call.thoughtSignature = bytes else detail = .{ .thinking = .{ .thinking = "", .thinkingSignature = bytes } };
         const parts = [_]msg.Block{ detail, .{ .text = "ok" } };
