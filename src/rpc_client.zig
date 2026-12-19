@@ -18,7 +18,7 @@ pub const Response = struct { command: Bytes, success: bool, data: ?Bytes, messa
 pub const Outcome = union(enum) { response: Response, failed: Failure };
 pub const Handler = struct { ctx: *anyopaque, complete: *const fn (*anyopaque, u64, Outcome) void };
 pub const Event = struct { kind: Bytes, raw: Bytes, ui_id: ?Bytes = null };
-pub const Listener = struct { ctx: *anyopaque, notify: *const fn (*anyopaque, Event) void };
+pub const Listener = struct { ctx: *anyopaque, notify: *const fn (*anyopaque, Event) void, rejected: ?*const fn (*anyopaque, Bytes) void = null };
 pub const Disposition = enum { started, handled, queued };
 const Subscription = struct { id: u64, listener: Listener };
 const Pending = struct {
@@ -32,7 +32,47 @@ const Pending = struct {
         self.handler.complete(self.handler.ctx, self.id, result);
     }
 };
-const Frame = struct { id: ?u64, bytes: []u8, pos: usize = 0 };
+const Reserve = enum { none, abort, ui };
+const control_bytes = 8192;
+const Frame = struct { id: ?u64, bytes: []u8, pos: usize = 0, reserve: Reserve };
+
+// Bound the encoded size (including JSON escapes and our ID) during serialization,
+// without preallocating eight MiB for every small query.
+const Builder = struct {
+    gpa: Allocator,
+    writer: std.Io.Writer,
+    data: std.ArrayList(u8) = .empty,
+    failure: anyerror = error.InvalidCommand,
+    fn append(self: *Builder, data: Bytes) std.Io.Writer.Error!void {
+        limits.append(self.gpa, &self.data, data, limits.max.frame) catch |err| {
+            self.failure = err;
+            return error.WriteFailed;
+        };
+    }
+    fn drain(w: *std.Io.Writer, data: []const Bytes, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Builder = @fieldParentPtr("writer", w);
+        try self.append(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data, 0..) |part, i| {
+            const count = if (i + 1 == data.len) splat else 1;
+            if (part.len == 0) continue;
+            for (0..count) |_| try self.append(part);
+            n += part.len * count;
+        }
+        return n;
+    }
+    fn encode(gpa: Allocator, prefix: Bytes, v: anytype) ![]u8 {
+        var buf: [4096]u8 = undefined;
+        var self: Builder = .{ .gpa = gpa, .writer = .{ .buffer = &buf, .vtable = &.{ .drain = drain } } };
+        defer self.data.deinit(gpa);
+        try self.data.appendSlice(gpa, prefix);
+        std.json.Stringify.value(v, .{ .emit_null_optional_fields = false }, &self.writer) catch return self.failure;
+        self.writer.flush() catch return self.failure;
+        try self.data.append(gpa, '\n');
+        return self.data.toOwnedSlice(gpa);
+    }
+};
 // A []u8 field alone would also accept a JSON array of byte values.
 const String = struct {
     text: Bytes,
@@ -67,12 +107,20 @@ pub const Client = struct {
     listeners: std.ArrayList(Subscription) = .empty,
     pumping: bool = false,
     ended: ?Failure = null,
+    write_failed: bool = false,
     eof_at: ?i64 = null,
     closed: bool = false,
     can_wait: bool = true,
 
     /// The caller owns the returned client and must not copy it or reap its child.
     pub fn spawn(gpa: Allocator, options: Options) !Client {
+        // Use the CLI parser: --mode can also be the literal value of another flag.
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        defer pool.deinit();
+        for (options.args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.BadArgument;
+        const args = try @import("cli.zig").parse(pool.allocator(), options.args);
+        if ((args.selected != null and args.selected != .rpc) or args.show_help or args.show_version or args.print or args.context_edit != null or args.management != null or args.messages.items.len != 0 or args.files.items.len != 0 or (args.session != null and (args.session.? == .list or args.session.? == .import))) return error.InvalidRpcArguments;
+        try args.resolveFlags(&.{});
         return .{ .gpa = gpa, .child = try process.Child.spawn(gpa, options), .reader = .{ .kind = .jsonl, .allocator = gpa, .jsonl_limit = limits.max.history } };
     }
     pub fn exitStatus(self: *const Client) ?Exit {
@@ -86,7 +134,7 @@ pub const Client = struct {
         return self.serial;
     }
     fn connected(self: *const Client) !void {
-        if (self.closed or self.ended != null or self.eof_at != null or self.child.status != null) return error.Disconnected;
+        if (self.closed or self.ended != null or self.write_failed or self.eof_at != null or self.child.status != null) return error.Disconnected;
     }
     /// Listener contexts must live through the current dispatch, even if unsubscribed in it.
     pub fn subscribe(self: *Client, listener: Listener) !u64 {
@@ -103,10 +151,21 @@ pub const Client = struct {
             return;
         };
     }
-    fn enqueue(self: *Client, id: ?u64, data: []u8) !void {
-        try limits.check(self.frames.items.len, 1, limits.max.events);
-        try limits.check(self.bytes, data.len, limits.max.queued_bytes + 1);
-        try self.frames.append(self.gpa, .{ .id = id, .bytes = data });
+    fn enqueue(self: *Client, id: ?u64, data: []u8, kind: Reserve) !void {
+        // One small abort and one UI response can always join a full ordinary FIFO.
+        var reserve = if (data.len <= control_bytes) kind else Reserve.none;
+        var count = self.frames.items.len;
+        var used = self.bytes;
+        for (self.frames.items) |f| if (f.reserve != .none) {
+            count -= 1;
+            used -= f.bytes.len;
+            if (f.reserve == kind) reserve = .none;
+        };
+        if (reserve == .none) {
+            try limits.check(count, 1, limits.max.events);
+            try limits.check(used, data.len, limits.max.queued_bytes + 1);
+        }
+        try self.frames.append(self.gpa, .{ .id = id, .bytes = data, .reserve = reserve });
         self.bytes += data.len;
     }
     fn drop(self: *Client, index: usize) void {
@@ -121,25 +180,29 @@ pub const Client = struct {
         if (self.pumping) return error.Reentrant;
         if (timeout_ms == 0) return error.InvalidTimeout;
         const deadline = try process.now() + timeout_ms;
-        try limits.check(self.pending.items.len, 1, limits.max.events);
+        try limits.check(self.pending.items.len, 1, limits.max.events + 1);
         var pool = std.heap.ArenaAllocator.init(self.gpa);
         defer pool.deinit();
         const a = pool.allocator();
-        const raw = try wire.encode(a, command);
-        try wire.validate(a, raw, limits.max.frame);
+        const id = try self.nextId();
+        var buf: [48]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&buf, "{{\"id\":\"req_{d}\"", .{id});
+        const bytes = try Builder.encode(self.gpa, prefix, command);
+        errdefer self.gpa.free(bytes);
+        const raw = bytes[prefix.len .. bytes.len - 1];
         if (raw.len < 2 or raw[0] != '{' or std.mem.findAny(u8, raw, "\r\n") != null) return error.InvalidCommand;
         const meta = try decode(Envelope, a, raw);
         const name = meta.type.text;
         if (name.len == 0 or name.len > 64 or meta.id.bytes.len != 0 or eq(name, "extension_ui_response")) return error.InvalidCommand;
-        const id = try self.nextId();
+        const abort = eq(name, "abort") and bytes.len <= control_bytes;
+        if (!abort and self.pending.items.len >= limits.max.events) return error.LimitExceeded;
         var p: Pending = .{ .id = id, .len = name.len, .deadline = deadline, .handler = handler };
         @memcpy(p.name[0..p.len], name);
-        const bytes = try self.gpa.print("{{\"id\":\"req_{d}\",{s}\n", .{ id, raw[1..] });
-        errdefer self.gpa.free(bytes);
+        bytes[prefix.len] = ',';
         try wire.validate(a, bytes[0 .. bytes.len - 1], limits.max.frame);
         try self.pending.append(self.gpa, p);
         errdefer _ = self.pending.pop();
-        try self.enqueue(id, bytes);
+        try self.enqueue(id, bytes, if (abort) .abort else .none);
         if (eq(name, "prompt") or eq(name, "steer") or eq(name, "follow_up")) self.can_wait = false;
         return id;
     }
@@ -147,12 +210,9 @@ pub const Client = struct {
     pub fn answer(self: *Client, ui_id: Bytes, confirmed: ?bool) !void {
         try self.connected();
         if (ui_id.len == 0 or ui_id.len > limits.max.frame or !std.unicode.utf8ValidateSlice(ui_id)) return error.InvalidUiId;
-        const raw = try wire.encode(self.gpa, .{ .type = .extension_ui_response, .id = ui_id, .confirmed = confirmed, .cancelled = if (confirmed == null) @as(?bool, true) else null });
-        defer self.gpa.free(raw);
-        try limits.check(0, raw.len, limits.max.frame);
-        const bytes = try std.mem.concat(self.gpa, u8, &.{ raw, "\n" });
+        const bytes = try Builder.encode(self.gpa, "", .{ .type = .extension_ui_response, .id = ui_id, .confirmed = confirmed, .cancelled = if (confirmed == null) @as(?bool, true) else null });
         errdefer self.gpa.free(bytes);
-        try self.enqueue(null, bytes);
+        try self.enqueue(null, bytes, .ui);
     }
     fn find(self: *Client, id: u64) ?usize {
         for (self.pending.items, 0..) |p, i| if (p.id == id) return i;
@@ -165,6 +225,20 @@ pub const Client = struct {
         self.child.closeOutput();
         while (self.frames.items.len != 0) self.drop(self.frames.items.len - 1);
         while (self.pending.pop()) |p| p.complete(.{ .failed = why });
+    }
+    fn stopWriting(self: *Client) void {
+        self.write_failed = true;
+        self.child.closeInput();
+        while (self.frames.items.len != 0) self.drop(self.frames.items.len - 1);
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            if (self.pending.items[i].sent) {
+                i += 1;
+                continue;
+            }
+            self.pending.swapRemove(i).complete(.{ .failed = .write_failed });
+        }
+        if (self.pending.items.len == 0) self.fail(.write_failed);
     }
     fn expire(self: *Client, now: i64) void {
         var i: usize = 0;
@@ -183,7 +257,7 @@ pub const Client = struct {
             };
             p.complete(.{ .failed = .timeout });
             // Never splice another command onto a partial JSON line or resend its prefix.
-            if (partial) return self.fail(.write_failed);
+            if (partial) return self.stopWriting();
         }
     }
     pub fn onFrame(self: *Client, _: Bytes, raw: Bytes) !void {
@@ -191,6 +265,10 @@ pub const Client = struct {
         var pool = std.heap.ArenaAllocator.init(self.gpa);
         defer pool.deinit();
         const a = pool.allocator();
+        wire.validate(a, raw, self.reader.jsonl_limit) catch |err| return switch (err) {
+            error.LimitExceeded, error.OutOfMemory => err,
+            else => error.InvalidRpcRecord,
+        };
         const meta = try decode(Envelope, a, raw);
         const kind = meta.type.text;
         if (eq(kind, "response")) {
@@ -219,7 +297,10 @@ pub const Client = struct {
         const rest = f.bytes[f.pos..];
         const n = c.write(self.child.input, rest.ptr, rest.len);
         if (n < 0 and (c.errno(n) == .INTR or c.errno(n) == .AGAIN)) return;
-        if (n <= 0) return self.drain(if (try self.child.observe()) .process_exited else .write_failed);
+        if (n <= 0) {
+            if (try self.child.observe()) return self.drain(.process_exited);
+            return self.stopWriting();
+        }
         f.pos += @intCast(n);
         if (f.pos == f.bytes.len) {
             if (f.id) |id| self.pending.items[self.find(id).?].sent = true;
@@ -255,6 +336,7 @@ pub const Client = struct {
         self.expire(now);
         if (self.ended != null) return;
         if (try self.child.observe()) return self.drain(.process_exited);
+        if (self.write_failed and self.pending.items.len == 0) return self.fail(.write_failed);
         var delay: i64 = @min(max_wait_ms, 25);
         for (self.pending.items) |p| delay = @min(delay, p.deadline - now);
         if (self.eof_at) |eof| {
@@ -373,6 +455,7 @@ const Wait = struct {
             },
             .response => |value| {
                 if (!value.success) {
+                    if (self.listener.rejected) |reject| reject(self.listener.ctx, value.message.?);
                     self.failure = error.CommandRejected;
                     return;
                 }
@@ -387,6 +470,14 @@ const Wait = struct {
         }
     }
 };
+
+test "RPC mode cannot be overridden but an option may literally contain --mode" {
+    const t = std.testing;
+    for ([_][]const Bytes{ &.{ "--mode", "json" }, &.{ "--base-url", "http://127.0.0.1:1/v1", "--mode", "text" }, &.{ "--set-settings", "{}" }, &.{ "--context-edit", "u", "--session", "s" } }) |args| {
+        try t.expectError(error.InvalidRpcArguments, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = args }));
+    }
+    try t.expectError(error.SpawnFailed, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = &.{ "--system-prompt", "--mode" } }));
+}
 
 test "registration and frame allocation succeed or leave no pending callback" {
     const t = std.testing;
@@ -437,9 +528,22 @@ test "client rejects caller IDs, malformed fields, token inheritance and excess 
     try t.expectError(error.InvalidRpcRecord, client.onFrame("", "{\"type\":[97]}"));
     for (0..limits.max.events) |_| _ = try client.send(.{ .type = .get_state }, handler, 100);
     try t.expectError(error.LimitExceeded, client.send(.{ .type = .get_state }, handler, 100));
+    _ = try client.send(.{ .type = .abort }, handler, 100);
+    try client.answer("ui", null);
+    try t.expectEqual(limits.max.events + 2, client.frames.items.len);
     client.expire(std.math.maxInt(i64));
-    try t.expectEqual(limits.max.events, count);
+    try t.expectEqual(limits.max.events + 1, count);
+    try t.expectEqual(1, client.frames.items.len);
+    client.drop(0);
+    const payload = try t.allocator.alloc(u8, limits.max.frame);
+    defer t.allocator.free(payload);
+    @memset(payload, 'a');
+    try t.expectError(error.LimitExceeded, client.send(.{ .type = .prompt, .message = payload }, handler, 100));
     try t.expectEqual(0, client.bytes);
     try t.expectEqual(0, client.pendingCount());
     try t.expect(client.ended == null);
+    try client.enqueue(null, try t.allocator.alloc(u8, limits.max.queued_bytes + 1), .none);
+    try client.answer("ui", true);
+    _ = try client.send(.{ .type = .abort }, handler, 100);
+    try t.expectEqual(3, client.frames.items.len);
 }

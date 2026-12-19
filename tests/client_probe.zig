@@ -26,6 +26,9 @@ const State = struct {
         if (eq(e.kind, "ready")) self.ready = true;
         if (e.ui_id) |id| self.client.answer(id, false) catch @panic("ui response");
     }
+    fn rejected(_: *anyopaque, message: Bytes) void {
+        row(.{ .rejected = message });
+    }
     fn response(_: *anyopaque, id: u64, result: rpc.Outcome) void {
         switch (result) {
             .response => |r| row(.{ .id = id, .reply = r.command, .ok = r.success, .data = if (r.data) |raw| raw[0..@min(raw.len, 512)] else "", .size = if (r.data) |raw| raw.len else 0 }),
@@ -50,7 +53,7 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
     }
     var state: State = .{ .client = &client };
     const handler: rpc.Handler = .{ .ctx = &state, .complete = State.response };
-    const listener: rpc.Listener = .{ .ctx = &state, .notify = State.event };
+    const listener: rpc.Listener = .{ .ctx = &state, .notify = State.event, .rejected = State.rejected };
     state.once = try client.subscribe(.{ .ctx = &state, .notify = State.first });
     if (std.mem.startsWith(u8, kind, "prompt")) {
         const disposition = client.promptAndWait("hello", listener, if (eq(kind, "prompt_timeout")) 300 else 4000) catch |err| {
@@ -78,6 +81,9 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
             @memset(large, 'x');
             break :blk try client.send(.{ .type = .prompt, .message = large }, handler, 200);
         } else try client.send(.{ .type = .get_state }, handler, if (eq(kind, "late")) 150 else 3000);
+        if (eq(kind, "half")) while (!state.ready) {
+            if (!try client.step(100)) return error.MissingReady;
+        };
         const two = try client.send(.{ .type = .clear_queue }, handler, 3000);
         row(.{ .one = one, .two = two });
         if (eq(kind, "close")) return;

@@ -36,7 +36,10 @@ if mode.startswith('prompt'):
         if mode!='prompt_timeout':send(dict(type='agent_settled'))
         send(reply(one,disposition='started'))
     sys.stdin.buffer.read();sys.exit(0)
+if mode=='half':
+    os.close(0);send(dict(type='ready'));time.sleep(.22);send(reply(one,done=True));sys.exit(0)
 two=read()
+if mode=='deep': os.write(1,b'{"type":"oversize","extra":'+b'['*129+b'0'+b']'*129+b'}\n');sys.exit(0)
 if mode=='exit': sys.exit(43)
 if mode=='signal': os.kill(os.getpid(),15)
 if mode=='closed_output': os.close(1);time.sleep(.3);os._exit(0)
@@ -102,6 +105,14 @@ class ClientCases:
         self.assertIn(dict(id=rows[0]['one'],failed='process_exited'),rows)
         self.assertEqual(rows[-1],dict(exit=43))
 
+    def test_client_broken_input_still_drains_earlier_written_requests(self):
+        rows=self.drive_client('half')
+        ids=next(r for r in rows if 'one' in r)
+        self.assertIn(dict(id=ids['two'],failed='write_failed'),rows)
+        ack,=[r for r in rows if r.get('id')==ids['one']]
+        self.assertEqual((ack['reply'],json.loads(ack['data'])),('get_state',dict(done=True)))
+        self.assertEqual(len((self.wd/'requests').read_text().splitlines()),1)
+
     def test_client_partial_frame_timeout_does_not_append_the_next_command(self):
         rows=self.drive_client('partial')
         self.assertIn(dict(id=rows[0]['one'],failed='timeout'),rows)
@@ -113,6 +124,9 @@ class ClientCases:
             rows=self.drive_client(mode)
             self.assertIn(dict(step_error='InvalidRpcRecord'),rows)
             self.assertEqual([r['failed'] for r in rows if 'failed' in r],['protocol_error']*2)
+        deep=self.drive_client('deep')
+        self.assertIn(dict(step_error='LimitExceeded'),deep)
+        self.assertFalse(any('event' in r for r in deep))
         rows=self.drive_client('large')
         self.assertEqual([r['reply'] for r in rows if 'reply' in r],['get_state','clear_queue'])
         self.assertGreater(next(r['size'] for r in rows if 'size' in r),9*1048576)
@@ -122,7 +136,9 @@ class ClientCases:
         self.assertEqual([r['event'] for r in rows if 'event' in r],['agent_start','message_update','agent_end','agent_settled'])
         self.assertIn(dict(disposition='started'),rows)
         self.assertIn(dict(disposition='handled'),self.drive_client('prompt_handled'))
-        self.assertIn(dict(prompt_error='CommandRejected'),self.drive_client('prompt_rejected'))
+        rejected=self.drive_client('prompt_rejected')
+        self.assertIn(dict(prompt_error='CommandRejected'),rejected)
+        self.assertIn(dict(rejected='rejected'),rejected)
         rows=self.drive_client('prompt_timeout')
         self.assertIn(dict(prompt_error='SettlementTimeout'),rows)
         self.assertIn(dict(retry='UnattributableRun'),rows)
