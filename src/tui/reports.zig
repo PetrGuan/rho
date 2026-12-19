@@ -124,7 +124,8 @@ pub const Reports = struct {
         self.last = state;
     }
     pub fn negotiated(self: *Reports) !void {
-        if (!self.term.pending_attributes or self.term.status_disabled) return;
+        if (!self.term.status_pending) return;
+        self.term.status_pending = false;
         self.term.status_supported = true;
         try self.set(self.state);
     }
@@ -148,8 +149,18 @@ pub const Reports = struct {
         // A deleted ID could otherwise become a prefix match for an unrelated session.
         const target = try j.filePath(a);
         try args.appendSlice(a, &.{ exe, "--agent-dir", agent, "--session", target, "--provider", self.s.model.provider });
-        if (self.s.model.id.len > 0) try args.appendSlice(a, &.{ "--model", self.s.model.id });
+        try args.appendSlice(a, &.{ "--expect-model", self.s.model.id });
         if (opts.base_url) |base| try args.appendSlice(a, &.{ "--base-url", base });
+        // A one-time trust decision is not restored, but losing that layer or
+        // changing settings must not re-enable a tool or image transmission.
+        var excluded: std.ArrayList(Bytes) = .empty;
+        for (std.enums.values(cli.Tool)) |tool| {
+            for (self.s.registry) |entry| {
+                if (std.mem.eql(u8, entry.declaration.name, @tagName(tool))) break;
+            } else try excluded.append(a, @tagName(tool));
+        }
+        if (excluded.items.len > 0) try args.appendSlice(a, &.{ "--exclude-tools", try std.mem.join(a, ",", excluded.items) });
+        if (opts.block_images) try args.append(a, "--block-images");
         try args.appendSlice(a, opts.resume_flags.items);
         return encode(buf, self.token.?, args.items, self.s.cwd);
     }
@@ -164,7 +175,7 @@ pub const Reports = struct {
     pub fn sync(self: *Reports, force: bool) !void {
         if (self.token == null) return;
         const j = self.s.journal orelse return self.clear();
-        if (j.file == null) return self.clear();
+        if (j.file == null or j.saved.provider == null or j.saved.model == null or !std.mem.eql(u8, @tagName(j.saved.provider.?), self.s.model.provider) or !std.mem.eql(u8, j.saved.model.?, self.s.model.id)) return self.clear();
         if (!force and self.reported == self.s.generation) return;
         var buf: [limit]u8 = undefined;
         var valid = true;

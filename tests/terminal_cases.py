@@ -163,7 +163,9 @@ class TerminalCases:
         with terminal(self,'--no-session','--name',title,script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
             t.until(READY)
             self.assertEqual(statuses(t),[])
-            t.send(b'\x1b]7501;?\x1b\\\x1b[?1;2c')
+            t.send(b'\x1b[?1;2c')
+            t.until(b'\x1b[>4;2m')
+            t.send(b'\x1b]7501;?\x1b\\')
             t.until(b'state=idle:app=rho');t.send(b'private prompt\r');t.challenge();t.send(b'\r')
             t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         rows=statuses(t)
@@ -200,6 +202,41 @@ class TerminalCases:
         self.assertEqual(json.loads(check.stdout)['data']['sessionId'],'work')
         self.assertNotIn(b'\x1b]',check.stdout)
         self.assertEqual([r['state'] for r in statuses(t)],['idle','working','done','clear'])
+
+    def test_pty_resume_keeps_effective_project_restrictions_without_regranting_trust(self):
+        token='synthetic-resume-key'
+        self.env['OSC7577_TOKEN']=token
+        self.manage('--approve','--set-project-settings',pack(dict(images=dict(blockImages=True),defaultTools=['read'])))
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        (self.wd/'one.png').write_bytes(base64.b64decode(png))
+        limits=['--request-timeout-ms','5000','--header-timeout-ms','3500','--idle-timeout-ms','2000']
+        with terminal(self,'--approve',*limits,'@one.png','check',controlling=True,script=dict(responses=[CASES['read'][1]])) as t:
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        (_,argv),_=commands(t,token)
+        self.assertNotIn('--approve',argv)
+        self.assertIn('--block-images',argv)
+        self.assertEqual(argv[-len(limits):],limits)
+        self.manage('--set-settings',pack(dict(defaultTools=['read','ls'])))
+        p,req,_=self.saved(*argv[1:])
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual([tool['function']['name'] for tool in req[0]['tools']],['read'])
+        self.assertNotIn(png,pack(req))
+        self.assertIn('Image reading is disabled.',pack(req))
+
+    def test_pty_stale_route_is_not_an_explicit_model_override(self):
+        token='synthetic-resume-key'
+        self.env['OSC7577_TOKEN']=token
+        with terminal(self,'--model','openai/old','--session-id','shared',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'cloud\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        (_,argv),_=commands(t,token)
+        self.assertIn('--expect-model',argv)
+        self.assertNotIn('--model',argv)
+        self.assertEqual(self.saved(*argv[1:])[0].returncode,0)
+        for route in ['openai/different','local/old']:
+            self.assertEqual(self.saved('--session','shared','--model',route,prompt='private')[0].returncode,0)
+            log,=self.logs();before=log.read_bytes()
+            self.assertIn('explicitly choose',self.manage(*argv[1:],'--mode','rpc',fail=True))
+            self.assertEqual(log.read_bytes(),before)
 
     def test_pty_resume_clear_when_constraints_cannot_be_reported(self):
         token='synthetic-terminal-key'

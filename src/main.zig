@@ -138,7 +138,10 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
                 const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
                 try book.warnDamaged();
                 if (options.session_name == null) options.session_name = prior.title;
-                if (!explicit_model and book.file != null) {
+                if (options.expected_model) |expected| {
+                    if (prior.provider != options.provider or prior.model == null or !std.mem.eql(u8, prior.model.?, expected)) return error.ExplicitModelRequired;
+                    options.model = expected;
+                } else if (!explicit_model and book.file != null) {
                     const name = try prior.resumeModel(@tagName(options.provider.?), defaults.model);
                     options.model = try a.dupe(u8, name);
                 }
