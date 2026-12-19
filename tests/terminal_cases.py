@@ -198,6 +198,20 @@ class TerminalCases:
         self.assertEqual(list(map(leaf,commands(t,token))),[ids[0],None,ids[3],ids[4],None])
         self.assertFalse((self.wd/'never').exists())
 
+    def test_pty_termination_during_approval_does_not_restore_incomplete_work(self):
+        token='synthetic-key'
+        self.env['OSC7577_TOKEN']=token
+        op=batch(('write',dict(path='never',content='not approved')))
+        with terminal(self,'--session-id','check','--base-url','http://127.0.0.1:8001/v1',
+                      script=dict(responses=[op]),controlling=True,status=143) as t:
+            t.until(READY);t.send(b'change\r');t.challenge();t.proc.terminate()
+        self.assertIsNone(commands(t,token)[-1])
+        self.assertFalse((self.wd/'never').exists())
+        log,=self.logs()
+        result=json.loads(log.read_bytes().splitlines()[-1])['message']
+        self.assertEqual((result['role'],result['isError']),('toolResult',True))
+        self.manage('--session','check','--mode','rpc')
+
     def test_pty_resume_is_authenticated_and_excludes_effect_grants_and_prompts(self):
         token='synthetic-terminal-key'
         self.env['OSC7577_TOKEN']=token
