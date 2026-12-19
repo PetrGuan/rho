@@ -376,7 +376,7 @@ class SessionCases:
         png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
         picture=dict(type='image',data=png,mimeType='image/png')
         mixed=[dict(type='text',text='start'),picture,picture,dict(type='text',text='end')]
-        details=[dict(type='reasoning.encrypted',id='r1',data='opaque-detail')]
+        details=[dict(type='reasoning.encrypted',id='r1',data='opaque-detail',meta=[{'a':1,'b':2}])]
         legacy=dict(type='reasoning.encrypted',id='r2',data='call-signature')
         thought=dict(type='thinking',thinking='',thinkingSignature=' \n'+pack(details)+'\r\n',redacted=True)
         call=dict(type='toolCall',id='call|item',name='read',arguments={},thoughtSignature='  '+pack(legacy)+'\t')
@@ -384,7 +384,7 @@ class SessionCases:
         more.append(dict(legacy,signature='distinct-signature'))
         other=dict(thought,thinkingSignature=pack(more))
         messages=[dict(role='user',content=mixed+[picture,dict(type='text',text='Image reading is disabled.')]),
-                  dict(role='assistant',provider='local',api='openai-completions',model='a',stopReason='toolUse',content=[thought,other,call,dict(call,id='extra|2',thoughtSignature=pack(dict(reversed(list(details[0].items())))))]),
+                  dict(role='assistant',provider='local',api='openai-completions',model='a',stopReason='toolUse',content=[thought,other,call,dict(call,id='extra|2',thoughtSignature=pack(dict(reversed(list(dict(details[0],meta=[{'b':2,'a':1}]).items())))))]),
                   dict(role='toolResult',toolName='read',toolCallId=call['id'],content=mixed),
                   dict(role='toolResult',toolName='read',toolCallId='extra|2',content=[picture])]
         rows=[dict(type='session',version=3,id='mixed',cwd=str(self.wd))]

@@ -92,25 +92,24 @@ const Reasoning = struct {
     hidden: ?Bytes = null,
     details: std.ArrayList(u8) = .empty,
     encrypted: std.StringHashMapUnmanaged(void) = .empty,
+    has_legacy: bool = false,
 
     fn addDetails(self: *Reasoning, a: Allocator, body: Bytes) !void {
-        try limits.append(a, &self.details, if (self.details.items.len == 0) "[" else ",", limits.max.frame);
-        try limits.append(a, &self.details, body, limits.max.frame);
+        if (body.len + 2 > limits.max.frame - self.details.items.len) return error.ReasoningSignatureTooLarge;
+        try self.details.append(a, if (self.details.items.len == 0) '[' else ',');
+        try self.details.appendSlice(a, body);
     }
 
     fn add(self: *Reasoning, a: Allocator, part: msg.Thought) !void {
         const signature = std.mem.trim(u8, part.thinkingSignature orelse return, " \t\r\n");
         var field: Bytes = signature;
         if (signature.len > 0 and (signature[0] == '[' or signature[0] == '{')) {
-            const value = signatures.parsed(a, signature) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                return;
-            };
+            const value = try signatures.parsed(a, signature) orelse return;
             if (signatures.valid(value)) {
                 try self.addDetails(a, signature[1 .. signature.len - 1]);
-                for (value.array.items) |item| {
+                if (self.has_legacy) for (value.array.items) |item| {
                     if (try signatures.encryptedKey(a, item)) |key| try self.encrypted.put(a, key, {});
-                }
+                };
                 return;
             }
             const opaque_value = (wire.str(value, "reasoning_opaque") catch return) orelse return;
@@ -182,6 +181,12 @@ const Projection = struct {
         const same = self.model.same(m);
         var text: std.ArrayList(u8) = .empty;
         var reasoning: Reasoning = .{};
+        if (same) for (m.content) |part| {
+            if (part == .call and part.call.thoughtSignature != null) {
+                reasoning.has_legacy = true;
+                break;
+            }
+        };
         var calls: std.ArrayList(RequestCall) = .empty;
         var legacy: std.ArrayList(signatures.Legacy) = .empty;
         for (m.content) |part| switch (part) {

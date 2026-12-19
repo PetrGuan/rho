@@ -47,9 +47,16 @@ pub fn valid(value: Value) bool {
 }
 
 pub const Legacy = struct { key: Bytes, raw: Bytes };
-pub fn parsed(a: Allocator, raw: Bytes) !Value {
-    try wire.validate(a, raw, limits.max.frame);
-    return std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false });
+pub fn parsed(a: Allocator, raw: Bytes) !?Value {
+    wire.validate(a, raw, limits.max.frame) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.LimitExceeded => return error.ReasoningSignatureTooLarge,
+        else => return null,
+    };
+    return std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return null;
+    };
 }
 
 pub fn encryptedKey(a: Allocator, v: Value) !?Bytes {
@@ -57,8 +64,14 @@ pub fn encryptedKey(a: Allocator, v: Value) !?Bytes {
     const id = try wire.str(v, "id") orelse return null;
     const data = (try wire.str(v, "data")).?;
     if (id.len == 0 or data.len == 0) return null;
-    // Sort the temporary decoded fields, not the original wire payload. A signature,
-    // format, index or additional field can distinguish items with matching ID/data.
+    // The temporary tree has already passed wire.validate's depth check.
+    order(v);
+    return try wire.encode(a, v);
+}
+
+fn order(v: Value) void {
+    if (v == .array) for (v.array.items) |item| order(item);
+    if (v != .object) return;
     const Order = struct {
         keys: []const Bytes,
         pub fn lessThan(self: @This(), x: usize, y: usize) bool {
@@ -67,16 +80,13 @@ pub fn encryptedKey(a: Allocator, v: Value) !?Bytes {
     };
     var fields = v.object;
     fields.sortUnstable(Order{ .keys = fields.keys() });
-    return try wire.encode(a, Value{ .object = fields });
+    for (fields.values()) |field| order(field);
 }
 
 pub fn legacy(a: Allocator, input: Bytes) !?Legacy {
     const raw = std.mem.trim(u8, input, " \t\r\n");
     if (raw.len == 0 or raw[0] != '{') return null;
-    const v = parsed(a, raw) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return null;
-    };
+    const v = try parsed(a, raw) orelse return null;
     return .{ .key = try encryptedKey(a, v) orelse return null, .raw = raw };
 }
 

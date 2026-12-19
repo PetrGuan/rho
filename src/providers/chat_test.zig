@@ -124,6 +124,28 @@ test "Pi's UTF-16 shortening vectors and three-part reasoning identity" {
     }
 }
 
+test "an oversized same-model signature fails the request, not the restored history" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const bytes = try a.alloc(u8, @import("../limits.zig").max.frame + 1);
+    @memset(bytes, 'x');
+    for ([_]bool{ false, true }) |legacy| {
+        const prefix: Bytes = if (legacy) "{\"type\":\"reasoning.encrypted\",\"id\":\"r\",\"data\":\"" else "[{\"type\":\"reasoning.summary\",\"summary\":\"";
+        const suffix: Bytes = if (legacy) "\"}" else "\"}]";
+        @memcpy(bytes[0..prefix.len], prefix);
+        @memcpy(bytes[bytes.len - suffix.len ..], suffix);
+        var detail = call("a");
+        if (legacy) detail.call.thoughtSignature = bytes else detail = .{ .thinking = .{ .thinking = "", .thinkingSignature = bytes } };
+        const parts = [_]msg.Block{ detail, .{ .text = "ok" } };
+        var history: msg.History = .{};
+        defer history.deinit(t.allocator);
+        _ = try history.append(t.allocator, .{ .role = .assistant, .model = "m", .provider = "local", .api = "openai-completions", .stopReason = if (legacy) .toolUse else .stop, .content = &parts });
+        try t.expectError(error.ReasoningSignatureTooLarge, chat.request(a, .{ .id = "m" }, history.entries.items));
+        _ = try chat.request(a, .{ .id = "other" }, history.entries.items);
+    }
+}
+
 test "text-only requests replace runs of images without rewriting the mixed result" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
