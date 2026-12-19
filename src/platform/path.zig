@@ -1,7 +1,7 @@
 //! Model paths, not user-supplied @attachments. Pi core/tools/path-utils.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const c = std.c;
-const unicode = @import("../platform/unicode.zig");
+const unicode = @import("unicode.zig");
 const os = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -154,6 +154,18 @@ pub fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
         .ACCES, .PERM => error.AccessDenied,
         else => error.StatFailed,
     };
+}
+
+/// These components remain reserved even with an overridden or missing HOME.
+pub fn checkModelWrite(name: Bytes) !void {
+    var parts = std.mem.tokenizeScalar(u8, name, '/');
+    var rho = false;
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
+        if (rho and std.ascii.eqlIgnoreCase(part, "agent")) return error.AgentDirInProject;
+        rho = std.ascii.eqlIgnoreCase(part, ".rho");
+    }
 }
 
 pub fn checkReplaceable(info: c.Stat) !void {

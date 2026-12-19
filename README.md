@@ -22,7 +22,19 @@ zig build test
 ```
 
 - `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 目前仅支持 `get_state` 和 `new_session`。
-- **只连接显式指定的本机 HTTP 服务**。提示和文件内容会交给该服务。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。
+- **只连接由 CLI 或用户设置显式指定的本机 HTTP 服务**。提示和文件内容会交给该服务。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。
+
+### 保存偏好与项目信任
+
+以下管理命令不请求模型。默认用户目录为 `~/.rho/agent`，项目设置位于 `.rho/settings.json`，未获信任时不加载。`--approve` 仅本次信任，`--no-approve` 强制拒绝。记忆决定可用 `--trust-project yes|no|clear` 修改；**项目受信任不等于授权模型修改文件或执行命令**。
+
+```sh
+./zig-out/bin/rho --set-settings '{"defaultModel":"MODEL_ID","localBaseUrl":"http://127.0.0.1:8080/v1"}'
+./zig-out/bin/rho --trust-project status
+./zig-out/bin/rho --approve --set-project-settings '{"defaultThinkingLevel":"low"}'
+```
+
+[优先级、迁移与写回规则](docs/m2-settings.md)。不要在设置或命令行参数中存放密钥。
 
 ### 检索文件
 

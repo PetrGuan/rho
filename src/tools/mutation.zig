@@ -5,8 +5,8 @@ const wire = @import("../protocol/wire.zig");
 const rt = @import("../runtime.zig");
 const os = @import("../platform.zig");
 const limits = @import("../limits.zig");
-const tree = @import("path.zig");
-const replace = @import("replace.zig");
+const tree = @import("../platform/path.zig");
+const replace = @import("../platform/replace.zig");
 const editor = @import("edit.zig");
 const queue = @import("mutation_queue.zig");
 const Allocator = std.mem.Allocator;
@@ -40,9 +40,11 @@ pub const Request = struct {
     pub fn init(a: Allocator, scope: *Scope, cwd: Bytes, kind: Kind, args: std.json.Value) !Request {
         try scope.require(cwd, kind);
         const spelling = try wire.str(args, "path") orelse return error.MissingPath;
+        const path = try tree.Path.parse(a, cwd, spelling);
+        try tree.checkModelWrite(try std.fs.path.join(a, &.{ cwd, path.name }));
         return .{
             .scope = scope,
-            .path = try tree.Path.parse(a, cwd, spelling),
+            .path = path,
             .action = switch (kind) {
                 .write => blk: {
                     const data = try wire.str(args, "content") orelse return error.MissingContent;

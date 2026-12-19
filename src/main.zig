@@ -1,5 +1,6 @@
 const std = @import("std");
 const cli = @import("cli.zig");
+const config = @import("config.zig");
 const os = @import("platform.zig");
 const limits = @import("limits.zig");
 const attachments = @import("attachments.zig");
@@ -19,6 +20,10 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
     const status = run(init, replay) catch |err| blk: {
         os.write(2, "rho: ") catch {};
         os.write(2, switch (err) {
+            error.InvalidUserSettings => "cannot read, validate or update user settings.json; check JSON and private permissions",
+            error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
+            error.InvalidTrustStore => "cannot read, validate or update user trust.json",
+            error.NoUserState, error.AgentDirInProject => "choose a private --agent-dir outside the project and Pi directories",
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and --base-url http://127.0.0.1:PORT/v1 (see --help)",
             error.RipgrepUnavailable => "grep requires a trusted rg executable outside the project on PATH",
             error.FdUnavailable => "find requires a trusted fd executable outside the project on PATH",
@@ -61,7 +66,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidUtf8;
         s.* = v;
     }
-    const options = try cli.parse(a, args);
+    var options = try cli.parse(a, args);
     if (options.show_version or options.show_help) {
         try os.write(1, if (options.show_version) cli.version else cli.help);
         return 0;
@@ -70,10 +75,12 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
-    if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    const startup = try config.start(a, gpa, cwd, &options, null);
+    if (startup.handled) return 0;
+    if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     const model = options.model orelse if (replay) "mock" else "";
     if (mode != .rpc and !replay and (options.base_url == null or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
     var provider = if (replay) try @import("replay.zig").Replay.init(a) else try Local.init(a, options.base_url);
@@ -124,6 +131,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         .provider = .{ .ctx = &provider, .send = Transport.send },
         .registry = registry[0..count],
         .writes = if (scope) |*s| s else null,
+        .steering = .{ .mode = if (options.steering == .all) .all else .one },
+        .follow_up = .{ .mode = if (options.follow_up == .all) .all else .one },
     };
     defer agent.deinit();
     var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
@@ -149,6 +158,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
 
 test {
     _ = cli;
+    _ = config;
+    _ = @import("store/trust.zig");
     _ = Local;
     _ = @import("replay.zig");
     _ = @import("protocol/wire.zig");

@@ -1,0 +1,38 @@
+# M2 · 设置与项目信任
+
+[配置 #3](https://github.com/PetrGuan/rho/issues/3) · [并发写回 #71](https://github.com/PetrGuan/rho/issues/71) · [信任 #4](https://github.com/PetrGuan/rho/issues/4) · [引导 #72](https://github.com/PetrGuan/rho/issues/72) · [对照源 #132](https://github.com/PetrGuan/rho/issues/132)
+
+## 用户级与项目级
+
+用户目录优先级是 `--agent-dir`、`RHO_CODING_AGENT_DIR`、`~/.rho/agent`。使用独立的用户私有目录（`0700`）和文件（`0600`），不跟随链接或复用 Pi 目录。不要把该目录放进工作树；在 HOME 本身启动时默认不加载位于树内的用户层，可指定外部目录。启动树与当前、默认用户状态目录或 Pi 状态目录重叠时，拒绝建立 `edit` / `write` 授权，以免模型留下下一次启动才生效的用户级决定。此限制不能约束显式授权的 Shell。未设置 HOME 时也不能通过模型文件工具修改 `.pi` 或 `.rho/agent` 路径。只读取缺省值不建档。
+
+`settings.json` 接受 UTF-8 JSON 对象（可带 BOM），上限 8 MiB。程序依次应用内置默认值、用户层、经信任的 `<cwd>/.rho/settings.json`、CLI。运行时的可用字段以 [config.zig](../src/config.zig) 的 `View.apply` 和 [cli.zig](../src/cli.zig) 的工具选择逻辑为准，不是下方五份 Pi schema 的全集。
+
+| 字段 | 规则 |
+|---|---|
+| `defaultProvider`、`defaultModel` | 当前提供方 `local`，模型不猜测。CLI `--model` 优先。 |
+| `localBaseUrl` | 只取用户层的明确回环地址或 CLI `--base-url`。项目不能把请求转向其他端点。 |
+| `defaultThinkingLevel` | `off`（默认）、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
+| `defaultTools` | 名称数组整体替换；纯 `+名称` / `-名称` 数组按顺序修改上一层。CLI 排除优先。选择不会授予写入或执行命令的权限。 |
+| `steeringMode`、`followUpMode` | `one-at-a-time`（默认）或 `all`。 |
+| `defaultProjectTrust` | 仅用户层：`ask`（默认，无确认通道时拒绝）、`always` 或 `never`。 |
+
+`--set-settings` 和 `--set-project-settings` 是独立管理操作。参数是变更部分的 JSON，不是展开后的整份配置。锁定目录后重读、校验、递归合并显式键，数组整体替换，再由[同卷原子替换](m2-files.md)提交。已有未知字段保留不代表已生效；请勿在参数或设置中放密钥。`queueMode`、`websockets`、`showCacheMissNotices`、旧 `skills` 对象和 `retry.maxDelayMs` 只在内存迁移，显式保存时才写回当前层。损坏或权限不安全的状态不会用默认值覆盖。旧 `skills` 对象含不能无损映射的额外字段时会拒绝迁移，而不是把字段删掉。
+
+`--approve` 只信任本次启动的项目资源；`--no-approve` 优先拒绝。通过 `--trust-project yes|no|clear` 单独修改用户 `trust.json` 中当前工作目录的决定。按规范路径寻找最近的祖先决定，`clear` 恢复继承；`status` 只显示记忆决定。临时覆盖不保存，项目设置不能记录自己的信任；即使受信任也不执行配置命令、不安装包或启动 JS 扩展。内部信任钩子按顺序取第一个明确投票，只有 `remember` 才写回；没有 UI 时不读取 stdin 求证。此决定和 `--allow-effects` 完全分开。
+
+## Pi 上游对照，不是 Rho 运行时依赖
+
+固定 [Pi `fae621042`](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent) 的以下定义是上游真源。`https://pi.dev/schemas/` 是 **Pi 的 `$id` 前缀**，不是 Rho 地址。[generate-schemas.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/scripts/generate-schemas.ts#L33-L151) 和 [generate-references.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/scripts/generate-references.ts#L160-L197) 分别从源定义生成机器可读文件与字段说明，不能把生成文档作为第二套独立默认值。
+
+| Pi 产物 | 从 `packages/coding-agent/` 起的输入 |
+|---|---|
+| `schemas/settings.schema.json` | `src/core/settings-schema.ts`、`src/core/settings-defaults.ts` |
+| `schemas/keybindings.schema.json` | `src/core/keybindings-schema.ts` |
+| `schemas/mcp.schema.json` | `src/core/mcp-config-schema.ts` |
+| `schemas/models.schema.json`、`docs/models-configuration.md` | `src/core/model-config.ts`、`src/core/pi-ai-schemas.ts`、`../ai/src/providers/{model-schema,compat-schema}.ts` |
+| `schemas/theme.schema.json` | `src/modes/interactive/theme/theme-schema.ts` |
+
+可选核对：`python3 -B tests/check_config.py /path/to/pi`。需要固定 SHA 的干净检出、已安装依赖和支持直接载入 TypeScript 及 `registerHooks` 的 Node。脚本不写入上游；两次独立进程重新生成并与已提交的 6 份输出逐字节比较，检查本地 `$ref` 缺失、未使用定义以及引用点的 `default`、`deprecated`、`description`。`zig build test` 不需要 Node。
+
+[PR #162](https://github.com/PetrGuan/rho/pull/162) 产品提交 `fec12f5`，Apple M5、macOS 27.3、Zig 0.17.1。四档 `zig build install replay test` 开启 APFS 选测，分别 75 项 Zig 和 57 项进程测试通过。`tests/check_config.py` 的两次渲染与固定检出完全相同。`python3 -B tests/bench.py` 退出 0，[原始测量](measurements/m2-settings-macos-arm64.json)中 ReleaseSmall 为 459,840 B、热启动 P50 3.3531 ms、RPC 首次 `get_state` P50 3.1721 ms。

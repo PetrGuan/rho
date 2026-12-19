@@ -1,0 +1,228 @@
+//! Read defaults without creating files. The effective view is never used as a save payload.
+// Pi core/settings-manager.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const cli = @import("cli.zig");
+const os = @import("platform.zig");
+const tree = @import("platform/path.zig");
+const wire = @import("protocol/wire.zig");
+const document = @import("store/document.zig");
+const trust = @import("store/trust.zig");
+const Location = @import("store/directory.zig").Location;
+const Local = @import("providers/local.zig").Local;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Value = std.json.Value;
+
+fn child(data: Value, key: Bytes) !Value {
+    const result = data.object.get(key) orelse return .{ .object = .empty };
+    if (result != .object) return error.InvalidSetting;
+    return result;
+}
+fn default(a: Allocator, data: *Value, key: Bytes, value: Value) !void {
+    if (!data.object.contains(key)) try data.object.put(a, key, value);
+}
+fn migrate(a: Allocator, data: *Value, saving: bool) !void {
+    if (data.object.get("queueMode")) |old| {
+        try default(a, data, "steeringMode", old);
+        _ = data.object.orderedRemove("queueMode");
+    }
+    if (data.object.get("websockets")) |old| {
+        if (old != .bool) return error.InvalidSetting;
+        try default(a, data, "transport", .{ .string = if (old.bool) "websocket" else "sse" });
+        _ = data.object.orderedRemove("websockets");
+    }
+    if (data.object.get("showCacheMissNotices")) |old| {
+        if (old != .bool) return error.InvalidSetting;
+        var notices = try child(data.*, "notices");
+        for ([_]Bytes{ "cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops" }) |key| try default(a, &notices, key, old);
+        try data.object.put(a, "notices", notices);
+        _ = data.object.orderedRemove("showCacheMissNotices");
+    }
+    if (data.object.get("skills")) |skills| if (skills == .object) legacy: {
+        for (skills.object.keys()) |key| {
+            if (!std.mem.eql(u8, key, "enableSkillCommands") and !std.mem.eql(u8, key, "customDirectories")) {
+                if (saving) return error.UnsupportedLegacySkills;
+                break :legacy;
+            }
+        }
+        if (skills.object.get("enableSkillCommands")) |old| try default(a, data, "enableSkillCommands", old);
+        if (skills.object.get("customDirectories")) |dirs| {
+            if (dirs != .array) return error.InvalidSetting;
+            try data.object.put(a, "skills", dirs);
+        } else _ = data.object.orderedRemove("skills");
+    };
+    if (data.object.getPtr("retry")) |retry| {
+        if (retry.* != .object) return error.InvalidSetting;
+        if (retry.object.get("maxDelayMs")) |old| {
+            if (old != .integer and old != .float) return error.InvalidSetting;
+            var provider = try child(retry.*, "provider");
+            if ((provider.object.get("maxRetryDelayMs") orelse Value.null) == .null) try provider.object.put(a, "maxRetryDelayMs", old);
+            try retry.object.put(a, "provider", provider);
+            _ = retry.object.orderedRemove("maxDelayMs");
+        }
+    }
+}
+
+fn merge(a: Allocator, base: *Value, patch: Value) !void {
+    for (patch.object.keys(), patch.object.values()) |key, value| {
+        if (base.object.getPtr(key)) |prior| {
+            if (prior.* == .object and value == .object) {
+                try merge(a, prior, value);
+                continue;
+            }
+        }
+        try base.object.put(a, key, value);
+    }
+}
+
+fn field(data: Value, key: Bytes) !?Bytes {
+    const v = data.object.get(key) orelse return null;
+    if (v != .string or v.string.len == 0 or v.string.len > 4096) return error.InvalidSetting;
+    for (v.string) |byte| if (byte < 32 or byte == 127) return error.InvalidSetting;
+    return v.string;
+}
+
+const View = struct {
+    model: ?Bytes = null,
+    base_url: ?Bytes = null,
+    thinking: cli.Thinking = .off,
+    tools: cli.Tools = cli.defaults,
+    steering: cli.QueueMode = .@"one-at-a-time",
+    follow_up: cli.QueueMode = .@"one-at-a-time",
+    policy: trust.Policy = .ask,
+
+    fn apply(self: *View, a: Allocator, data: Value, project: bool) !void {
+        if (try field(data, "defaultProvider")) |name| if (!std.mem.eql(u8, name, "local")) return error.UnsupportedProvider;
+        if (try field(data, "defaultModel")) |name| self.model = name;
+        if (try field(data, "defaultThinkingLevel")) |level| self.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSetting;
+        if (try field(data, "steeringMode")) |mode| self.steering = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
+        if (try field(data, "followUpMode")) |mode| self.follow_up = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
+        if (data.object.get("defaultTools")) |values| {
+            if (values != .array or values.array.items.len > 256) return error.InvalidSetting;
+            var names: std.ArrayList(Bytes) = .empty;
+            for (values.array.items) |v| {
+                if (v != .string or v.string.len == 0 or std.mem.findAny(u8, v.string, ", \t\r\n") != null) return error.InvalidSetting;
+                try names.append(a, v.string);
+            }
+            self.tools = try cli.toolList(try std.mem.join(a, ",", names.items), false, self.tools);
+        }
+        if (!project) {
+            if (try field(data, "defaultProjectTrust")) |policy| self.policy = std.meta.stringToEnum(trust.Policy, policy) orelse return error.InvalidSetting;
+            if (try field(data, "localBaseUrl")) |url| {
+                _ = try Local.init(a, url);
+                self.base_url = url;
+            }
+        }
+    }
+};
+
+fn load(a: Allocator, location: ?Location, view: *View) !void {
+    var data = try document.load(a, location, "settings.json");
+    try migrate(a, &data, false);
+    try view.apply(a, data, if (location) |place| place.project else false);
+}
+
+/// Only explicit dirty keys (recursively for nested objects) override the locked reread.
+fn save(a: Allocator, location: Location, raw: Bytes) !void {
+    var patch = try document.object(a, raw);
+    try migrate(a, &patch, true);
+    for (patch.object.keys()) |key| {
+        if (std.mem.eql(u8, key, "allowEffects") or std.mem.eql(u8, key, "apiKey")) return error.InvalidSetting;
+        if (location.project and (std.mem.eql(u8, key, "localBaseUrl") or std.mem.eql(u8, key, "defaultProjectTrust"))) return error.InvalidSetting;
+    }
+    var check: View = .{};
+    try check.apply(a, patch, location.project);
+    var transaction = try document.Edit.begin(a, location, "settings.json");
+    defer transaction.close();
+    try migrate(a, &transaction.data, true);
+    check = .{};
+    try check.apply(a, transaction.data, location.project);
+    try merge(a, &transaction.data, patch);
+    check = .{};
+    try check.apply(a, transaction.data, location.project);
+    try transaction.save(a);
+}
+
+fn source(err: anyerror, layer: anyerror) anyerror {
+    return switch (err) {
+        error.OutOfMemory, error.Aborted, error.StateBusy, error.NoUserState, error.AgentDirInProject, error.PiStateIsReadOnly, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => err,
+        else => layer,
+    };
+}
+
+fn manageTrust(a: Allocator, user: ?Location, cwd: Bytes, command: cli.TrustCommand) !void {
+    if (command != .status) try trust.put(a, user, cwd, switch (command) {
+        .yes => true,
+        .no => false,
+        .clear => null,
+        .status => unreachable,
+    });
+    const decision = try trust.saved(a, user, cwd);
+    try os.write(1, if (decision) |allow| (if (allow) "trusted\n" else "denied\n") else "undecided\n");
+}
+
+pub const Startup = struct { user: ?Location, trusted: bool = false, handled: bool = false };
+
+pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler) !Startup {
+    const user = try Location.agent(owned, cwd, options.agent_dir);
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const done: Startup = .{ .user = user, .handled = true };
+    if (options.management) |cmd| switch (cmd) {
+        .trust => |command| {
+            if (options.trust != null) return error.InvalidManagementOptions;
+            manageTrust(a, user, cwd, command) catch |err| return source(err, error.InvalidTrustStore);
+            return done;
+        },
+        .user => |patch| {
+            save(a, user orelse return error.NoUserState, patch) catch |err| return source(err, error.InvalidUserSettings);
+            return done;
+        },
+        .project => {},
+    };
+    var view: View = .{};
+    load(a, user, &view) catch |err| return source(err, error.InvalidUserSettings);
+    const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
+    const trusted = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
+    if (options.management) |cmd| {
+        if (!trusted) return error.ProjectNotTrusted;
+        save(a, try Location.local(a, cwd), cmd.project) catch |err| return source(err, error.InvalidProjectSettings);
+        return done;
+    }
+    // The no-resource fast path is not permission to load a directory that appears later.
+    if (trusted and needs) load(a, try Location.local(a, cwd), &view) catch |err| return source(err, error.InvalidProjectSettings);
+    if (options.model == null) if (view.model) |value| {
+        options.model = try owned.dupe(u8, value);
+    };
+    if (options.base_url == null) if (view.base_url) |value| {
+        options.base_url = try owned.dupe(u8, value);
+    };
+    if (!options.explicit_thinking) options.thinking = view.thinking;
+    try options.selectTools(view.tools);
+    if (options.allow_write and (options.tools.contains(.edit) or options.tools.contains(.write))) try @import("store/directory.zig").checkFileScope(a, cwd, user);
+    options.steering = view.steering;
+    options.follow_up = view.follow_up;
+    return .{ .user = user, .trusted = trusted and needs };
+}
+
+test "migration is idempotent; nested patches retain unknown, unrelated and explicitly set keys" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var data = try document.object(a,
+        \\{"queueMode":"all","steeringMode":"one-at-a-time","showCacheMissNotices":false,"notices":{"cacheMisses":true},"retry":{"maxDelayMs":8,"provider":{"maxRetryDelayMs":42,"other":7}},"unknown":true}
+    );
+    try migrate(a, &data, true);
+    const once = try wire.encode(a, data);
+    try migrate(a, &data, true);
+    try t.expectEqualStrings(once, try wire.encode(a, data));
+    try merge(a, &data, try document.object(a, "{\"retry\":{\"provider\":{\"timeoutMs\":20}}}"));
+    try t.expectEqualStrings("one-at-a-time", data.object.get("steeringMode").?.string);
+    const provider = data.object.get("retry").?.object.get("provider").?;
+    try t.expectEqual(42, provider.object.get("maxRetryDelayMs").?.integer);
+    try t.expectEqual(7, provider.object.get("other").?.integer);
+    try t.expectEqual(20, provider.object.get("timeoutMs").?.integer);
+    try t.expect(data.object.get("unknown").?.bool and data.object.get("notices").?.object.get("cacheMisses").?.bool);
+}

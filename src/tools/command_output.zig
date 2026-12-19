@@ -2,7 +2,7 @@
 const std = @import("std");
 const c = std.c;
 const os = @import("../platform.zig");
-const tree = @import("path.zig");
+const tree = @import("../platform/path.zig");
 const utf8 = @import("utf8.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;

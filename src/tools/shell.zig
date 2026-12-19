@@ -5,7 +5,7 @@ const os = @import("../platform.zig");
 const rt = @import("../runtime.zig");
 const wire = @import("../protocol/wire.zig");
 const output = @import("command_output.zig");
-const Root = @import("path.zig").Root;
+const Root = @import("../platform/path.zig").Root;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 

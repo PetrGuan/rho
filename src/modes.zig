@@ -145,8 +145,8 @@ pub const Output = struct {
                 .messageCount = self.session.history.entries.items.len,
                 .pendingMessageCount = 0,
                 .thinkingLevel = self.session.model.thinking,
-                .steeringMode = "one-at-a-time",
-                .followUpMode = "one-at-a-time",
+                .steeringMode = if (self.session.steering.mode == .all) @as(Bytes, "all") else "one-at-a-time",
+                .followUpMode = if (self.session.follow_up.mode == .all) @as(Bytes, "all") else "one-at-a-time",
             } });
         } else if (std.mem.eql(u8, kind, "new_session")) {
             try self.session.reset();
