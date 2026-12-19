@@ -8,12 +8,17 @@ const wire = @import("protocol/wire.zig");
 const limits = @import("limits.zig");
 const Bytes = []const u8;
 
+const Frame = struct { payload: []u8, busy_generation: ?u64 = null };
+const backlog = limits.max.queued_bytes + 8192;
+
 pub const Stream = struct {
     session: *Session,
     framer: wire.Framer,
     buffer: [16384]u8 = undefined,
     rest: Bytes = "",
-    frames: [limits.max.events][]u8 = undefined,
+    // One additional control frame and 8 KiB of lookahead before overload cancels the run.
+    frames: [limits.max.events + 1]Frame = undefined,
+    overloaded: bool = false,
     first: usize = 0,
     count: usize = 0,
     checked: usize = 0,
@@ -24,30 +29,30 @@ pub const Stream = struct {
         return .{ .session = session, .framer = .{ .allocator = session.gpa, .kind = .jsonl, .recover_jsonl = true } };
     }
     pub fn deinit(self: *Stream) void {
-        while (self.pop()) |payload| self.session.gpa.free(payload);
+        while (self.pop()) |frame| self.session.gpa.free(frame.payload);
         self.framer.deinit();
     }
     pub fn onFrame(self: *Stream, _: Bytes, payload: Bytes) !void {
         try limits.check(self.count, 1, self.frames.len);
-        try limits.check(self.bytes, payload.len, limits.max.queued_bytes);
-        self.frames[(self.first + self.count) % self.frames.len] = try self.session.gpa.dupe(u8, payload);
+        try limits.check(self.bytes, payload.len, backlog);
+        self.frames[(self.first + self.count) % self.frames.len] = .{ .payload = try self.session.gpa.dupe(u8, payload) };
         self.bytes += payload.len;
         self.count += 1;
     }
-    pub fn pop(self: *Stream) ?[]u8 {
+    pub fn pop(self: *Stream) ?Frame {
         if (self.count == 0) return null;
         const payload = self.frames[self.first];
         self.first = (self.first + 1) % self.frames.len;
         self.count -= 1;
         self.checked -|= 1;
-        self.bytes -= payload.len;
+        self.bytes -= payload.payload.len;
         return payload;
     }
     pub fn buffered(self: *const Stream) bool {
         return self.eof or self.count != 0 or self.rest.len != 0;
     }
     fn room(self: *const Stream) bool {
-        return !self.eof and self.count < self.frames.len and (self.count == 0 or self.bytes + self.framer.size < limits.max.queued_bytes);
+        return !self.eof and self.count < self.frames.len and (self.count == 0 or self.bytes + self.framer.size < backlog);
     }
     /// Consume the current read buffer before requesting another one. Never re-enter a command.
     pub fn receive(self: *Stream) !void {
@@ -61,7 +66,7 @@ pub const Stream = struct {
             self.rest = self.buffer[0..n];
         }
         while (self.rest.len != 0 and self.room()) {
-            const bytes = if (self.count == 0) self.rest.len else @min(self.rest.len, limits.max.queued_bytes - self.bytes - self.framer.size);
+            const bytes = if (self.count == 0) self.rest.len else @min(self.rest.len, backlog - self.bytes - self.framer.size);
             const part = self.rest[0..bytes];
             const n = if (std.mem.findScalar(u8, part, '\n')) |i| i + 1 else part.len;
             try self.framer.feed(part[0..n], self);
@@ -73,9 +78,15 @@ pub const Stream = struct {
             self.session.abort();
             return;
         }
-        // Do not apply an abort for a future prompt to the current generation.
+        defer if (!self.room() and !self.session.cancel.stopped()) {
+            self.overloaded = true;
+            self.session.abort();
+        };
+        // During backpressure an observed prompt belongs to this busy run. It cannot
+        // start a fresh run if an urgent abort settles the worker before FIFO dispatch.
         while (self.checked < self.count) {
-            const raw = self.frames[(self.first + self.checked) % self.frames.len];
+            const frame = &self.frames[(self.first + self.checked) % self.frames.len];
+            const raw = frame.payload;
             var pool = std.heap.ArenaAllocator.init(self.session.gpa);
             defer pool.deinit();
             const v = wire.parse(pool.allocator(), raw) catch |err| {
@@ -85,7 +96,8 @@ pub const Stream = struct {
             };
             const kind = wire.str(v, "type") catch null;
             if (kind) |k| {
-                if (std.mem.eql(u8, k, "prompt") or std.mem.eql(u8, k, "switch_session") or std.mem.eql(u8, k, "new_session")) return;
+                if (std.mem.eql(u8, k, "switch_session") or std.mem.eql(u8, k, "new_session")) return;
+                if (std.mem.eql(u8, k, "prompt")) frame.busy_generation = self.session.generation;
                 if (std.mem.eql(u8, k, "abort")) {
                     _ = wire.str(v, "id") catch {
                         self.checked += 1;

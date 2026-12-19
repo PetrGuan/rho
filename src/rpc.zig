@@ -46,6 +46,7 @@ const Reply = struct {
     id: ?Bytes,
     command: Bytes,
     answered: bool = false,
+    busy_generation: ?u64 = null,
     fn success(self: *Reply, data: anytype) !void {
         self.answered = true;
         try self.out.line(.{ .type = .response, .id = self.id, .command = self.command, .success = true, .data = data });
@@ -120,6 +121,7 @@ const Controller = struct {
     fn take(self: *Controller) !?events.Event {
         return self.job.take() catch |err| {
             const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget);
+            if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err) });
             self.settled = true;
             if (recoverable) return null;
@@ -219,7 +221,8 @@ const Controller = struct {
                 },
             }
         }
-        if (kind == .prompt and !self.job.active()) return self.start(r, m);
+        if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
+        if (kind == .prompt and !self.job.active() and r.busy_generation == null) return self.start(r, m);
         if (kind == .prompt and behavior == null) return error.Busy;
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
         try self.s.queue(delivery, m);
@@ -315,11 +318,11 @@ const Controller = struct {
             },
         }
     }
-    pub fn onFrame(self: *Controller, _: Bytes, payload: Bytes) !void {
+    fn command(self: *Controller, busy_generation: ?u64, payload: Bytes) !void {
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
         defer pool.deinit();
         const a = pool.allocator();
-        var reply: Reply = .{ .out = self.out, .id = null, .command = "parse" };
+        var reply: Reply = .{ .out = self.out, .id = null, .command = "parse", .busy_generation = busy_generation };
         const v = wire.parse(a, payload) catch |err| {
             if (err == error.OutOfMemory) return err;
             return reply.fail("Invalid JSON command");
@@ -366,6 +369,10 @@ fn drive(self: *Controller) !void {
     defer self.out.stream = null;
     try self.bind();
     while (!self.closing or self.job.active() or self.question != null) {
+        if (io.overloaded) {
+            io.overloaded = false;
+            try os.write(2, "rho: RPC input backlog full during output backpressure; cancelled active run\n");
+        }
         switch (try self.job.wait(0, io.buffered())) {
             .event => try self.pump(),
             .stop => break,
@@ -374,9 +381,9 @@ fn drive(self: *Controller) !void {
                     if (err == error.Aborted) break;
                     return err;
                 };
-                if (io.pop()) |payload| {
-                    defer self.s.gpa.free(payload);
-                    try self.onFrame("", payload);
+                if (io.pop()) |frame| {
+                    defer self.s.gpa.free(frame.payload);
+                    try self.command(frame.busy_generation, frame.payload);
                 } else if (io.eof) break;
             },
         }
@@ -386,5 +393,5 @@ fn drive(self: *Controller) !void {
 
 test {
     _ = views;
-    _ = @import("run_channel.zig");
+    _ = Run;
 }

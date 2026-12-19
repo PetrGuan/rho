@@ -32,7 +32,18 @@ pub const Queue = struct {
     mode: enum { one, all } = .one,
     items: std.ArrayList(msg.Entry) = .empty,
     bytes: usize = 0,
+    claimed: usize = 0,
 
+    fn available(self: *const Queue) []const msg.Entry {
+        return self.items.items[self.claimed..];
+    }
+    fn drop(self: *Queue, item: msg.Entry) void {
+        self.bytes -= item.pool.queryCapacity() + @sizeOf(msg.Entry);
+        item.pool.deinit();
+    }
+    fn clearPending(self: *Queue) void {
+        while (self.items.items.len > self.claimed) self.drop(self.items.pop().?);
+    }
     fn clear(self: *Queue, gpa: Allocator) void {
         for (self.items.items) |item| item.pool.deinit();
         self.items.deinit(gpa);
@@ -48,8 +59,8 @@ pub const Queue = struct {
         self.bytes += bytes;
     }
     fn texts(self: *const Queue, a: Allocator) ![]const Bytes {
-        const items = try a.alloc(Bytes, self.items.items.len);
-        for (self.items.items, items) |item, *dest| {
+        const items = try a.alloc(Bytes, self.available().len);
+        for (self.available(), items) |item, *dest| {
             dest.* = "";
             for (item.message.content) |part| if (part == .text) {
                 dest.* = try a.dupe(u8, part.text);
@@ -58,14 +69,10 @@ pub const Queue = struct {
         }
         return items;
     }
-    fn select(self: *Queue, arena: Allocator, out: *std.ArrayList(msg.Message), consume: bool) !void {
-        const n = if (self.mode == .all) self.items.items.len else @min(1, self.items.items.len);
-        for (self.items.items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
-        if (consume) for (0..n) |_| {
-            const first = self.items.orderedRemove(0);
-            self.bytes -= first.pool.queryCapacity() + @sizeOf(msg.Entry);
-            first.pool.deinit();
-        };
+    fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message)) !void {
+        const items = self.available();
+        const n = if (self.mode == .all) items.len else @min(1, items.len);
+        for (items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
     }
 };
 
@@ -172,7 +179,7 @@ pub const Session = struct {
     pub fn pendingCount(self: *Session) usize {
         self.gate.lock();
         defer self.gate.unlock();
-        return self.steering.items.items.len + self.follow_up.items.items.len;
+        return self.steering.available().len + self.follow_up.available().len;
     }
     pub const Queued = struct { steering: []const Bytes, followUp: []const Bytes };
     pub fn queueSnapshot(self: *Session, a: Allocator, clear: bool) !Queued {
@@ -180,8 +187,8 @@ pub const Session = struct {
         defer self.gate.unlock();
         const result: Queued = .{ .steering = try self.steering.texts(a), .followUp = try self.follow_up.texts(a) };
         if (clear) {
-            self.steering.clear(self.gpa);
-            self.follow_up.clear(self.gpa);
+            self.steering.clearPending();
+            self.follow_up.clearPending();
         }
         return result;
     }
@@ -195,8 +202,8 @@ pub const Session = struct {
         self.gate.lock();
         defer self.gate.unlock();
         var list: std.ArrayList(msg.Message) = .empty;
-        const target = if (self.steering.items.items.len != 0) &self.steering else &self.follow_up;
-        try target.select(a, &list, false);
+        const target = if (self.steering.available().len != 0) &self.steering else &self.follow_up;
+        try target.select(a, &list);
         return list.items;
     }
 
@@ -247,10 +254,19 @@ pub const Session = struct {
     }
 
     fn commit(self: *Session, m: msg.Message) !msg.Message {
+        return self.commitFrom(m, null);
+    }
+    fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue) !msg.Message {
         var value = m;
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
         const saved = try self.record(value);
+        if (source) |q| {
+            self.gate.lock();
+            defer self.gate.unlock();
+            q.drop(q.items.orderedRemove(0));
+            q.claimed -= 1;
+        }
         try self.sink.emit(.{ .type = .message_end, .message = saved });
         return saved;
     }
@@ -261,13 +277,23 @@ pub const Session = struct {
             if (entry.message.role == .system) break;
         } else try batch.append(arena, try msg.Message.text(arena, .system, self.system));
         if (initial) |input| try batch.append(arena, input);
-        {
+        // Keep uncommitted inputs in their original slots. Clear-queue only takes the unclaimed suffix.
+        var claimed: usize = 0;
+        const source: ?*Queue = blk: {
             self.gate.lock();
             defer self.gate.unlock();
-            if (self.steering.items.items.len != 0) {
-                try self.steering.select(arena, &batch, true);
-            } else if (allow_follow_up) try self.follow_up.select(arena, &batch, true);
-        }
+            const q = if (self.steering.items.items.len != 0) &self.steering else if (allow_follow_up) &self.follow_up else break :blk null;
+            const first = batch.items.len;
+            try q.select(arena, &batch);
+            claimed = batch.items.len - first;
+            q.claimed = claimed;
+            break :blk q;
+        };
+        defer if (source) |q| {
+            self.gate.lock();
+            q.claimed = 0;
+            self.gate.unlock();
+        };
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;
         for (self.registry) |tool| {
@@ -276,7 +302,7 @@ pub const Session = struct {
             count += 1;
         }
         try msg.declare(arena, self.history.entries.items, &batch, decls[0..count]);
-        for (batch.items) |m| _ = try self.commit(m);
+        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
     }
 
     fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {

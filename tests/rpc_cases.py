@@ -320,12 +320,21 @@ class RpcCases:
     def test_rpc_recoverable_history_failure_keeps_prior_messages_available(self):
         with self.rpc('--no-session',script=dict(append_on_bind=True,history_room=16384,responses=[stream([dict(content='after')])])) as c:
             self.assertEqual(c.next()['type'],'entry_appended')
+            c.call('steer',message='pending')
             self.assertEqual(c.call('prompt',message='x'*65536),dict(disposition='started'))
             self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
             messages=c.call('get_messages')['messages']
             self.assertEqual(messages[0]['content'][0]['text'],'bound')
             self.assertFalse(any(m['role']=='user' for m in messages))
             self.assertEqual(len(c.call('get_entries')['entries']),len(messages))
+            self.assertEqual(c.call('clear_queue'),dict(steering=['pending'],followUp=[]))
+            c.call('set_steering_mode',mode='all')
+            for text in ['kept','x'*32768,'tail']:
+                c.call('steer',message=text)
+            c.call('prompt',message='short')
+            self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
+            self.assertEqual(c.call('clear_queue')['steering'],['x'*32768,'tail'])
+            self.assertEqual([m['content'][0]['text'] for m in c.call('get_messages')['messages'] if m['role']=='user'],['short','kept'])
             c.call('new_session')
             c.call('prompt',message='again')
             self.assertFalse(c.until('agent_settled')['aborted'])
@@ -337,7 +346,7 @@ class RpcCases:
               dict(type='message',id='big',parentId=None,message=dict(role='user',content='x'*(2*1024*1024)))]
         source.write_text('\n'.join(map(pack,rows)))
         command='echo $$ > pid; echo ready; sleep 30'
-        for eof in (False,True):
+        for case in ('abort','eof','queued','full','overloaded'):
             ident=self.manage('--import-session',str(source)).strip()
             with Server([batch(('bash',dict(command=command)))]) as peer, sp.Popen([self.app,'--mode','rpc','--model','m',
                      '--base-url',peer.url,'--session',ident,'--allow-effects','shell'],cwd=self.wd,env=self.env,
@@ -359,11 +368,15 @@ class RpcCases:
                         piece=os.read(proc.stdout.fileno(),1024)
                         self.assertTrue(piece)
                         seen+=piece
-                    if eof:
+                    if case=='queued':
+                        proc.stdin.write(b'{"type":"prompt","message":"later","streamingBehavior":"followUp","id":"q"}\n')
+                    if case in ('full','overloaded'):
+                        proc.stdin.write(b'{"type":"get_state"}\n'*(256 if case=='full' else 257))
+                    if case=='eof':
                         proc.stdin.close()
                         proc.stdin=None
                     else:
-                        proc.stdin.write(b'{"type":"abort","id":"a"}\n')
+                        if case!='overloaded': proc.stdin.write(b'{"type":"abort","id":"a"}\n')
                         proc.stdin.flush()
                     # Wait for real process termination before letting the response finish.
                     deadline=time.monotonic()+3
@@ -373,11 +386,19 @@ class RpcCases:
                         time.sleep(.01)
                     else: self.fail('child still active behind response backpressure')
                     rest,err=proc.communicate(timeout=6)
-                    self.assertEqual((proc.returncode,err),(0,b''))
+                    self.assertEqual(proc.returncode,0,err)
+                    if case=='overloaded': self.assertIn(b'backlog full',err)
+                    else: self.assertFalse(err,err)
                     events=list(map(json.loads,(seen+rest).splitlines()))
                     big,=[r for r in events if r.get('id')=='big']
                     self.assertEqual(len(big['data']['messages'][0]['content'][0]['text']),2*1024*1024)
-                    self.assertEqual(sum(r.get('id')=='a' for r in events),int(not eof))
+                    self.assertEqual(sum(r.get('id')=='a' for r in events),int(case not in ('eof','overloaded')))
+                    if case=='queued':
+                        answer,=[r for r in events if r.get('id')=='q']
+                        self.assertEqual(answer['data'],{'disposition':'queued'})
+                    self.assertEqual(len(peer.requests),1)
+                    if case in ('full','overloaded'):
+                        self.assertEqual(sum(r.get('command')=='get_state' for r in events),256 if case=='full' else 257)
                     self.assertEqual(sum(r['type']=='agent_settled' and r['aborted'] for r in events),1)
                 finally:
                     if proc.poll() is None:

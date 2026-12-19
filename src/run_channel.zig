@@ -147,12 +147,31 @@ pub const Run = struct {
         try t.expect(!run.active());
     }
 
+    test "buffered input cannot starve a ready borrowed event" {
+        const t = std.testing;
+        const Stub = struct {
+            fn work() void {}
+        };
+        var r: Run = .{ .session = undefined, .thread = try std.Thread.spawn(.{}, Stub.work, .{}) };
+        defer r.thread.?.join();
+        try r.initPipe();
+        defer for (r.fds) |fd| {
+            _ = c.close(fd);
+        };
+        r.signal();
+        try t.expectEqual(.input, try r.wait(-1, true));
+        try t.expectEqual(.event, try r.wait(-1, true));
+    }
+
     pub const Ready = enum { input, event, stop };
     pub fn wait(self: *Run, fd: c_int, buffered: bool) !Ready {
         var fds = [_]c.pollfd{ .{ .fd = fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.active()) self.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
         while (os.signalStatus() == 0) {
             // A signal can be delivered to a different thread; do not sleep past shutdown.
-            if (buffered and (!self.active() or !self.event_first)) return .input;
+            if (buffered and (!self.active() or !self.event_first)) {
+                self.event_first = true;
+                return .input;
+            }
             const n = c.poll(&fds, fds.len, if (buffered) 0 else 200);
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
