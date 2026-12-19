@@ -116,9 +116,13 @@ pub const Parser = struct {
             const byte = input[start];
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
-            if (self.state == .control_esc and byte != '\\' and byte != '\r' and byte != '\n') {
+            if (self.state == .control_esc and byte != '\\') {
+                // This ESC arrived after handoff. Only now do we know it was
+                // not ST; expire it against its original arrival time.
                 self.reset();
-                if (byte == '[' or byte == 'O' or byte == ']' or byte == 'P' or byte == '_' or byte == '^' or byte == 'X') self.begin(.esc);
+                self.begin(.esc);
+                try self.expire(now, sink);
+                if (self.state == .esc and control(byte) != null and byte != '\r' and byte != '\n') self.reset();
                 break;
             }
             if (self.state != .pasting and self.state != .control and byte != '\r' and byte != '\n' and (control(byte) != null or (self.used != 0 and byte & 0xc0 != 0x80))) {
@@ -385,6 +389,20 @@ test "an ESC before the handoff still owns its suffix after an unterminated OSC"
         try p.expire(40, &q);
         for (suffix) |byte| try p.feed(&.{byte}, 50, &q);
         try p.feed("x", 70, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
+}
+
+test "a fresh ESC after a stale OSC expires unless it completes ST" {
+    for ([_]bool{ false, true }) |st| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = if (st) &.{.{ .text = "x" }} else &.{ .escape, .{ .text = "x" } } };
+        try p.feed("\x1b]7501;?", 0, &q);
+        p.discardPartial();
+        try p.feed("\x1b", 100, &q);
+        try p.expire(200, &q);
+        try p.feed(if (st) "\\x" else "x", 201, &q);
         try std.testing.expectEqual(q.wanted.len, q.index);
     }
 }

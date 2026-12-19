@@ -217,6 +217,16 @@ class TerminalCases:
                 self.assertEqual(log.read_bytes(),before);t.send(b'\x03\x04')
             self.assertFalse([e for e in t.trace if e['type']=='request'])
 
+    def test_pty_tree_fresh_escape_after_osc_expires_before_new_text(self):
+        from context_cases import message
+        self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
+            time.sleep(.06);t.send(b'\x1b');time.sleep(.1);t.send(b'x\r')
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        req,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(req['messages'][-1]['content'][0]['text'],'x')
+
     def test_pty_tree_stale_sequence_cannot_swallow_a_new_clear(self):
         from context_cases import message
         rows=[message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')]
