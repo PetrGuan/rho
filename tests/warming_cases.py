@@ -129,6 +129,45 @@ class WarmingCases:
             ask(c,'no input');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'inactive')
             self.assertEqual(len(peer.requests),1)
 
+    def test_warm_preemption_does_not_block_status_behind_storage_checks(self):
+        self.user_home();self.saved('--session-id','destination')
+        for command in ('prompt','steer','switch_session','new_session','rho_reload'):
+            for cancel in (False,True):
+                with self.subTest(command=command,cancel=cancel):self.handoff_after_check(command,cancel)
+
+    def handoff_after_check(self,command,cancel):
+        self.script.write_text(pack(dict(responses=[relay(byok()),relay(dict(prompt_tokens=1,completion_tokens=1))])))
+        parent,child=socket.socketpair();source=command.replace('_','')+str(cancel)
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--model','m','--base-url','http://127.0.0.1:1/v1',
+                '--session-id',source,'--cache-warming',policy(100)],env=dict(self.env,RHO_TEST_WARM_CHECK_FD=str(child.fileno())),
+                pass_fds=(child.fileno(),),cwd=self.wd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                ask(c,'initial');c.until('cache_warm_start');self.assertEqual(parent.recv(1),b'!')
+                key=c.send(command,message='new input',sessionPath='destination')
+                state=c.call('get_state');self.assertEqual(state['cacheWarming']['state'],'refreshing')
+                self.assertEqual(state['sessionId'],source);self.assertFalse(any(r.get('id')==key for r in c.seen))
+                self.assertEqual(c.call('prompt',message='cannot overtake',ok=False),'Busy')
+                if cancel:
+                    stop=c.send('abort');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'refreshing')
+                parent.sendall(b'!');result=c.until('response',key)
+                if cancel:
+                    self.assertEqual(result['error'],'Aborted');self.assertTrue(c.until('response',stop)['success'])
+                    self.assertEqual(c.call('get_state')['sessionId'],source)
+                else:
+                    self.assertTrue(result['success'],result)
+                    if command=='prompt':
+                        self.assertEqual(result['data']['disposition'],'started');c.until('agent_settled')
+                        self.assertEqual(c.call('get_messages')['messages'][-2]['content'][0]['text'],'new input')
+                    if command=='steer':self.assertEqual(c.call('clear_queue')['steering'],['new input'])
+                    if command=='switch_session':self.assertEqual(c.call('get_state')['sessionId'],'destination')
+                    if command=='new_session':self.assertNotEqual(c.call('get_state')['sessionId'],source)
+                self.assertFalse(any(r['type']=='entry_appended' for r in c.seen))
+                self.assertEqual(sum(r['type']=='agent_start' for r in c.seen),1+int(command=='prompt' and not cancel))
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
     def test_warm_sync_keeps_status_responsive_and_confirmed_usage_survives_late_abort(self):
         self.user_home();self.script.write_text(pack(dict(responses=[relay(byok()),warm_reply()])))
         for fail in (False,True):

@@ -133,7 +133,9 @@ pub fn refresh(s: *Session, owned: Allocator) !Receipt {
     try plan.window.check();
     if (s.journal) |j| {
         if (j.file == null) return error.UnsavedSession;
+        if (@hasDecl(@import("root"), "warmCheck")) @import("root").warmCheck();
         try j.check();
+        try s.cancel.check();
         try j.requireRows(3); // Leave room for at least another user/assistant pair.
     } else try limits.check(s.history.bytes, 128 * 1024, limits.max.history);
     const allowed = if (warmer.decide) |decide| try decide(warmer.ctx, plan.decision, &s.cancel) else plan.decision.warm;
