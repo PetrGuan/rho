@@ -10,14 +10,23 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const api = "openai-completions";
+// Pi coding-agent/core/messages.ts (MIT, Earendil Inc.). Stored summaries are user data.
+pub fn summaryFrame(role: msg.Role) struct { prefix: Bytes, suffix: Bytes } {
+    return switch (role) {
+        .compactionSummary => .{ .prefix = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n", .suffix = "\n</summary>" },
+        .branchSummary => .{ .prefix = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n", .suffix = "</summary>" },
+        else => unreachable,
+    };
+}
 pub const Model = struct {
     id: Bytes,
     provider: Bytes = "local",
     thinking: Bytes = "off",
     require_finish: bool = true,
-    images: enum { enabled, text_only, blocked } = .enabled,
+    output_limit: ?u32 = null,
+    images: msg.ImageProjection = .enabled,
 
-    fn same(self: Model, m: msg.Message) bool {
+    pub fn same(self: Model, m: msg.Message) bool {
         return eq(api, m.api orelse "") and eq(self.id, m.model orelse "") and eq(self.provider, m.provider orelse "");
     }
 };
@@ -145,12 +154,10 @@ fn image(a: Allocator, item: msg.Image) !Input {
     return .{ .type = .image_url, .image_url = .{ .url = try a.print("data:{s};base64,{s}", .{ item.mimeType, item.data }) } };
 }
 
-fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
+pub fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
     if (model.images == .enabled) return m.content;
     const note: Bytes = if (model.images == .blocked) "Image reading is disabled." else if (m.role == .toolResult) "(tool image omitted: model does not support images)" else "(image omitted: model does not support images)";
-    for (m.content) |part| {
-        if (part == .image) break;
-    } else return m.content;
+    if (!m.hasImages()) return m.content;
     var out: std.ArrayList(msg.Block) = .empty;
     var previous = false;
     for (m.content) |part| {
@@ -159,6 +166,45 @@ fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
         previous = placeholder;
     }
     return out.items;
+}
+
+fn projectReasoning(a: Allocator, m: msg.Message, out: *RequestMessage) !void {
+    var legacy: std.ArrayList(signatures.Legacy) = .empty;
+    if (m.stopReason == .toolUse) for (m.content) |part| {
+        if (part != .call) continue;
+        if (part.call.thoughtSignature) |signature| {
+            if (try signatures.legacy(a, signature)) |detail| try legacy.append(a, detail);
+        }
+    };
+    var reasoning: Reasoning = .{ .has_legacy = legacy.items.len != 0 };
+    for (m.content) |part| if (part == .thinking) {
+        try reasoning.add(a, part.thinking);
+    };
+    try reasoning.apply(a, out, legacy.items);
+}
+
+/// Count the outgoing fields, not discarded signatures, foreign thinking or truncated calls.
+pub fn assistantChars(a: Allocator, model: Model, m: msg.Message) !u64 {
+    const chars = std.unicode.calcUtf16LeLen;
+    var units: u64 = 0;
+    var metadata = false;
+    for (m.content) |part| switch (part) {
+        .text => |text| units += try chars(text),
+        .thinking => metadata = true,
+        .call => |call| if (m.stopReason == .toolUse) {
+            units += try chars(call.name) + try chars(call.arguments.bytes);
+            metadata = metadata or call.thoughtSignature != null;
+        },
+        .image => return error.InvalidAssistantBlock,
+    };
+    if (units == 0 or !metadata or !model.same(m)) return units;
+    var out = RequestMessage{ .role = .assistant, .content = .{ .bytes = "null" } };
+    try projectReasoning(a, m, &out);
+    inline for (.{ "reasoning_content", "reasoning", "reasoning_text", "reasoning_opaque" }) |field| {
+        if (@field(out, field)) |text| units += try chars(text);
+    }
+    if (out.reasoning_details) |details| units += try chars(details.bytes);
+    return units;
 }
 
 const Projection = struct {
@@ -180,30 +226,19 @@ const Projection = struct {
         if (m.stopReason == .@"error" or m.stopReason == .aborted) return;
         const same = self.model.same(m);
         var text: std.ArrayList(u8) = .empty;
-        var reasoning: Reasoning = .{};
         var calls: std.ArrayList(RequestCall) = .empty;
-        var legacy: std.ArrayList(signatures.Legacy) = .empty;
         for (m.content) |part| switch (part) {
             .text => |t| try text.appendSlice(self.a, t),
             .thinking => {},
             .call => |c| if (m.stopReason == .toolUse) {
                 try calls.append(self.a, try self.addCall(c, same));
-                if (same) if (c.thoughtSignature) |signature| {
-                    if (try signatures.legacy(self.a, signature)) |detail| try legacy.append(self.a, detail);
-                };
             },
             .image => return error.InvalidAssistantBlock,
         };
         // Chat Completions requires assistant content or calls, even with reasoning metadata.
         if (text.items.len == 0 and calls.items.len == 0) return;
         var out: RequestMessage = .{ .role = .assistant, .content = .{ .bytes = if (text.items.len == 0) "null" else try wire.encode(self.a, text.items) }, .tool_calls = if (calls.items.len != 0) calls.items else null };
-        if (same) {
-            reasoning.has_legacy = legacy.items.len != 0;
-            for (m.content) |part| if (part == .thinking) {
-                try reasoning.add(self.a, part.thinking);
-            };
-            try reasoning.apply(self.a, &out, legacy.items);
-        }
+        if (same) try projectReasoning(self.a, m, &out);
         try self.messages.append(self.a, out);
     }
     fn user(self: *Projection, m: msg.Message) !void {
@@ -257,7 +292,20 @@ const Projection = struct {
     }
 };
 
+/// Cache identity for token accounting, not authentication.
+pub fn contextKey(system: Bytes, tools: []const msg.Declaration) u64 {
+    const hash = std.hash.Wyhash.hash;
+    var key = hash(0, system);
+    for (tools) |tool| {
+        key = hash(hash(hash(key, tool.name), tool.description), tool.parameters.bytes);
+    }
+    return key & std.math.maxInt(u53); // Exact even in a JavaScript JSON reader.
+}
+
 pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Bytes {
+    return project(arena, model, history, null);
+}
+pub fn project(arena: Allocator, model: Model, history: []const msg.Entry, usage: ?*msg.Usage) !Bytes {
     const active = try msg.replay(arena, history);
     const tools = try arena.alloc(RequestTool, active.items.len);
     for (tools, active.items) |*t, d| t.* = .{ .function = d };
@@ -265,6 +313,9 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     var system: std.ArrayList(u8) = .empty;
     for (history) |entry| {
         const m = entry.message;
+        if (usage) |u| if (u.imageProjection == null and m.hasImages()) {
+            u.imageProjection = model.images;
+        };
         if (m.role != .system and m.role != .toolResult) try projection.finish();
         switch (m.role) {
             .system => for (m.content) |b| {
@@ -274,10 +325,8 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
             },
             .user, .custom => try projection.user(m),
             .compactionSummary, .branchSummary => {
-                // Pi coding-agent/core/messages.ts (MIT, Earendil Inc.). Never install stored system instructions.
-                const fmt: Bytes = if (m.role == .compactionSummary) "The conversation history before this point was compacted into the following summary:\n\n<summary>\n" else "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
-                const suffix: Bytes = if (m.role == .compactionSummary) "\n</summary>" else "</summary>";
-                const body = try std.mem.concat(arena, u8, &.{ fmt, m.summary orelse return error.InvalidSummary, suffix });
+                const frame = summaryFrame(m.role);
+                const body = try std.mem.concat(arena, u8, &.{ frame.prefix, m.summary orelse return error.InvalidSummary, frame.suffix });
                 try projection.user(try msg.Message.text(arena, .user, body));
             },
             .assistant => try projection.assistant(m),
@@ -286,7 +335,18 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     }
     try projection.finish();
     if (system.items.len != 0) try projection.messages.insert(arena, 0, .{ .role = .system, .content = .{ .bytes = try wire.encode(arena, system.items) } });
-    const encoded = try wire.encode(arena, .{ .model = model.id, .messages = projection.messages.items, .stream = true, .stream_options = .{ .include_usage = true }, .reasoning_effort = if (eq(model.thinking, "off")) null else @as(?Bytes, model.thinking), .tools = if (tools.len == 0) null else @as(?[]const RequestTool, tools) });
+    if (usage) |u| u.contextKey = contextKey(system.items, active.items);
+    const local = eq(model.provider, "local");
+    const encoded = try wire.encode(arena, .{
+        .model = model.id,
+        .messages = projection.messages.items,
+        .stream = true,
+        .stream_options = .{ .include_usage = true },
+        .max_tokens = if (local) model.output_limit else null,
+        .max_completion_tokens = if (local) null else model.output_limit,
+        .reasoning_effort = if (eq(model.thinking, "off")) null else @as(?Bytes, model.thinking),
+        .tools = if (tools.len == 0) null else @as(?[]const RequestTool, tools),
+    });
     try limits.check(0, encoded.len, limits.max.record);
     return encoded;
 }

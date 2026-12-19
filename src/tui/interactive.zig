@@ -393,6 +393,17 @@ const Ui = struct {
     fn render(self: *Ui, e: events.Event) !void {
         const t = self.term;
         switch (e.type) {
+            .compaction_start => try t.write("[Compacting context · Ctrl+C cancels]\r\n"),
+            .compaction_end => {
+                if (e.errorMessage) |reason| {
+                    try t.write("[Compaction: ");
+                    try t.display(reason, false);
+                    try t.write("]\r\n");
+                } else if (e.result != null) {
+                    try self.reporter.sync(false);
+                    try t.write(if (e.willRetry == true) "[Context compacted · retrying]\r\n" else "[Context compacted]\r\n");
+                }
+            },
             .auto_retry_start => {
                 var buf: [128]u8 = undefined;
                 try t.write(try std.fmt.bufPrint(&buf, "[Request not accepted · retry {d}/{d} in {d} ms · Ctrl+C cancels]\r\n", .{ e.attempt.?, e.maxAttempts.?, e.delayMs.? }));
@@ -459,7 +470,7 @@ const Ui = struct {
     fn event(self: *Ui) !void {
         if (self.run.change != null) return self.finishChange();
         const e = self.run.next() catch |err| blk: {
-            if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
+            if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected and err != error.AutoCompactionFailed)) return err;
             self.completed = false;
             try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
             try self.term.write(if (err == error.Aborted) "[Cancelled]" else @errorName(err));

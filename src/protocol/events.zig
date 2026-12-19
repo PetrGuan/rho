@@ -31,8 +31,21 @@ const Appended = union(enum) {
     }
 };
 
+pub const Reason = enum { threshold, overflow };
+const Result = union(enum) {
+    tool: ToolView,
+    compaction: wire.Raw,
+    pub fn jsonStringify(self: Result, w: *std.json.Stringify) !void {
+        switch (self) {
+            inline else => |value| try w.write(value),
+        }
+    }
+};
+
 pub const Event = struct {
-    type: enum { agent_start, turn_start, message_start, message_update, message_end, tool_execution_start, tool_execution_update, tool_execution_end, turn_end, agent_end, agent_settled, entry_appended, auto_retry_start, auto_retry_end },
+    type: enum { agent_start, turn_start, message_start, message_update, message_end, tool_execution_start, tool_execution_update, tool_execution_end, turn_end, agent_end, agent_settled, entry_appended, auto_retry_start, auto_retry_end, compaction_start, compaction_end },
+    reason: ?Reason = null,
+    requestOutcomeUnknown: ?bool = null,
     message: ?msg.Message = null,
     textReplaced: ?bool = null,
     entry: ?Appended = null,
@@ -50,7 +63,7 @@ pub const Event = struct {
     toolCallId: ?Bytes = null,
     args: ?wire.Raw = null,
     partialResult: ?ToolView = null,
-    result: ?ToolView = null,
+    result: ?Result = null,
     durationMs: ?i64 = null,
     isError: ?bool = null,
     aborted: ?bool = null,

@@ -75,6 +75,14 @@ pub const Output = struct {
     pub fn notify(ctx: *anyopaque, event: events.Event) !void {
         const self: *Output = @ptrCast(@alignCast(ctx));
         if (self.mode == .json or self.mode == .rpc) try self.line(event);
+        if (self.mode == .text and event.type == .compaction_end) {
+            if (event.errorMessage) |reason| {
+                try os.write(2, "Compaction: ");
+                try os.write(2, reason);
+                try os.write(2, "\n");
+            }
+            if (event.requestOutcomeUnknown == true) try os.write(2, request_warning);
+        }
         if (self.mode == .json) switch (event.type) {
             .agent_start => self.json_run_open = true,
             .agent_settled => self.json_run_open = false,

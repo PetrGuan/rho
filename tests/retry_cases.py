@@ -201,22 +201,25 @@ class RetryCases:
             self.assertEqual([e['success'] for e in c.seen if e['type']=='auto_retry_end'],[False])
         self.assertEqual(len(srv.requests),1);self.assertEqual(prior,moved.read_bytes())
 
+    def reserve_log_rows(self,log,count):
+        header,*old=file_rows(log)
+        remaining=8*1048576-sum(len(r['id'].encode()) for r in old)-32*count
+        with log.open('w') as f:
+            f.write(pack(header)+'\n');i=0
+            while remaining:
+                size=min(remaining,1024);entry=f'pad-{i}'.ljust(size,'x');self.assertEqual(len(entry),size)
+                f.write(pack(dict(type='custom',id=entry,parentId=None))+'\n');remaining-=size;i+=1
+            for row in old:f.write(pack(row)+'\n')
+        return old
+
     def test_retry_disk_id_budget_exhaustion_is_recoverable_before_and_after_omission(self):
         self.retry_settings(baseDelayMs=0)
         for extra,mode in ((0,'rpc'),(1,'rpc'),(1,'json')):
             key=f'budget-{extra}-{mode}'
             self.saved('--session-id',key,'--model','m')
             log=next(p for p in self.logs() if p.stem==key)
-            header,*old=file_rows(log)
             # Exactly room for a freshly rebuilt system, user, refused assistant and optional edit.
-            remaining=8*1048576-sum(len(r['id']) for r in old)-32*(3+extra)
-            with log.open('w') as f:
-                f.write(pack(header)+'\n')
-                i=0
-                while remaining:
-                    size=min(remaining,1024);entry=f'pad-{i}'.ljust(size,'x');self.assertEqual(len(entry),size)
-                    f.write(pack(dict(type='custom',id=entry,parentId=None))+'\n');remaining-=size;i+=1
-                for row in old:f.write(pack(row)+'\n')
+            old=self.reserve_log_rows(log,3+extra)
             if mode=='json':
                 with endpoint(lambda peer,i:reject(peer)) as srv:
                     p=sp.run([self.app,'--model','m','--base-url',srv.url,'--session',key,'--mode','json','-p','budget'],

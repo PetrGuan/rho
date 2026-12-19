@@ -88,7 +88,7 @@ def capture(app):
                 assert command('clear_queue')==dict(steering=['interrupt'],followUp=['next'])
                 command('abort')
                 command('set_auto_retry',enabled=False);command('abort_retry')
-                unsupported={'set_model':dict(provider='local',modelId='other'),'set_auto_compaction':dict(enabled=True),
+                unsupported={'set_model':dict(provider='local',modelId='other'),
                              'bash':dict(command='touch never',excludeFromContext=True),
                              'export_html':dict(outputPath='never')}
                 before=log.read_bytes()
@@ -110,6 +110,8 @@ def capture(app):
                 assert command('prompt','agent_settled',message='inspect')==dict(disposition='started')
                 assert len(peer.requests)==2 and not samples['prompt']['stdout'][-1]['aborted']
                 assert samples['prompt']['stdout'][1]['type']=='agent_start'
+                # Auto usage carries a cwd-dependent context key. Keep the default prompt example deterministic.
+                command('set_auto_compaction',enabled=True)
                 assert log.read_bytes()==before
                 c.write(b'{"id":"unknown","type":"not_a_command"}\n{bad}\n')
                 unknown,invalid=c.next(),c.next()

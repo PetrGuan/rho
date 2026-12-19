@@ -41,7 +41,7 @@ pub const Options = struct {
     prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -96,6 +96,7 @@ const Controller = struct {
     options: Options,
     queued: usize = 0,
     settled: bool = true,
+    auto_compacting: bool = false,
     fatal: bool = false,
     closing: bool = false,
     question: ?Question = null,
@@ -153,7 +154,7 @@ const Controller = struct {
             return first;
         }
         return self.job.take() catch |err| {
-            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.Aborted);
+            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.AutoCompactionFailed or err == error.Aborted);
             if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
             self.settled = true;
@@ -165,10 +166,13 @@ const Controller = struct {
     fn deliver(self: *Controller, event: events.Event) !void {
         errdefer self.fatal = true;
         if ((event.type == .agent_end and event.willRetry != true) or event.type == .agent_settled) self.out.stream.?.draining = true;
+        if (event.type == .compaction_start) self.auto_compacting = true;
+        if (event.type == .compaction_end) self.auto_compacting = false;
+        if ((event.type == .compaction_start or event.type == .agent_start) and !self.s.cancel.stopped()) self.out.stream.?.draining = false;
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
-        if (event.type == .turn_end or event.type == .entry_appended) {
+        if (event.type == .turn_end or event.type == .entry_appended or event.type == .compaction_end) {
             const io = self.out.stream.?;
             // Include commands prefetched while answering queries at the boundary,
             // but do not let a continuously writing client hold the worker forever.
@@ -226,31 +230,40 @@ const Controller = struct {
         if (previous != index.leaf()) try self.out.line(.{ .type = .session_tree, .previousLeafId = index.parentValue(previous), .leafId = index.parentValue(index.leaf()) });
         try reply.success(result.treeData());
     }
-    fn pump(self: *Controller) !void {
-        if (self.change != null) {
-            const outcome = self.finishChange();
-            if (self.change_abort) |held| {
-                self.change_abort = null;
-                var reply = held;
-                defer reply.release();
-                outcome catch |err| {
-                    if (err != error.WriteFailed) try reply.fail(@errorName(err));
-                    return err;
-                };
-                return reply.success(@as(?bool, null));
-            }
-            return outcome;
+    fn failAppliedAbort(self: *Controller, err: anyerror) !void {
+        const raw = self.out.stream.?.takeAbort() orelse return;
+        var pool = std.heap.ArenaAllocator.init(self.s.gpa);
+        defer pool.deinit();
+        const command_data = try wire.parse(pool.allocator(), raw);
+        var reply: Reply = .{ .out = self.out, .command = try required(command_data, "type"), .id = try wire.str(command_data, "id") };
+        try reply.fail(@errorName(err));
+    }
+    fn finishAbort(self: *Controller, outcome: anyerror!void) !void {
+        if (outcome) |_| {} else |err| {
+            if (!self.out.broken) self.failAppliedAbort(err) catch {};
         }
+        var reply = self.change_abort orelse return outcome;
+        self.change_abort = null;
+        defer reply.release();
+        outcome catch |err| {
+            if (err != error.WriteFailed) reply.fail(@errorName(err)) catch {};
+            return err;
+        };
+        try reply.success(@as(?bool, null));
+    }
+    fn pump(self: *Controller) !void {
+        if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
-        while (try self.take()) |e| {
+        while (self.take() catch |err| return self.finishAbort(err)) |e| {
             const omission = e.type == .entry_appended and e.entry.? == .edit;
             try self.deliver(e);
             if (omission) return; // A cancellable backoff can follow the last edit.
             switch (e.type) {
-                .turn_end, .entry_appended, .agent_end, .agent_settled => continue,
+                .turn_end, .entry_appended, .agent_end, .agent_settled, .compaction_end => continue,
                 else => return,
             }
         }
+        try self.finishAbort({});
         // A fully delivered settlement and joined worker need no later pipe-loss warning.
         self.s.request_uncertain = false;
     }
@@ -406,13 +419,24 @@ const Controller = struct {
             .abort => {
                 // A checkpoint can already be in fsync. Do not block state queries
                 // or claim a cancellation outcome before that worker has joined.
-                if (self.change != null) {
-                    if (self.change_abort != null) return error.AlreadyAborting;
+                if (self.change_abort != null) return error.AlreadyAborting;
+                if (self.change != null or self.auto_compacting) {
                     self.change_abort = try r.hold();
                     self.s.abort();
                     return;
                 }
                 try self.abort();
+                try r.success(@as(?bool, null));
+            },
+            .set_auto_compaction => {
+                if (self.job.active() or r.busy_generation != null) return error.Busy;
+                const enabled = wire.field(v, "enabled") orelse return error.MissingField;
+                if (enabled != .bool) return error.InvalidCompactionSettings;
+                if (enabled.bool) {
+                    if (self.s.journal == null) return error.InMemorySession;
+                    try self.s.compaction.validate();
+                }
+                self.s.compaction.enabled = enabled.bool;
                 try r.success(@as(?bool, null));
             },
             .set_auto_retry => {
@@ -433,6 +457,7 @@ const Controller = struct {
             },
             .get_state => {
                 var state = try views.state(a, self.out, self.job.active() and self.change == null, self.preflight != null);
+                state.isCompacting = self.auto_compacting;
                 if (self.change) |pending| {
                     if (eq(pending.command, "compact")) state.isCompacting = true else {
                         state.isNavigating = true;

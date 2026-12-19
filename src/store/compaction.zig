@@ -7,7 +7,8 @@ const limits = @import("../limits.zig");
 const os = @import("../platform.zig");
 const records = @import("records.zig");
 const Journal = @import("journal.zig").Journal;
-const Model = @import("../providers/chat.zig").Model;
+const context = @import("../providers/chat_context.zig");
+const Model = context.Model;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -16,6 +17,8 @@ const chars = std.unicode.calcUtf16LeLen;
 
 pub const Details = struct { readFiles: []const Bytes, modifiedFiles: []const Bytes };
 pub const Plan = struct {
+    model: Model,
+    system: System,
     firstKeptEntryId: Bytes,
     tokensBefore: u64,
     history: []const Entry,
@@ -29,22 +32,32 @@ pub fn includesCall(reason: ?msg.Stop, part: msg.Block) bool {
     return reason == .toolUse and part == .call and part.call.argumentsError == null;
 }
 
-fn estimate(m: msg.Message) !u64 {
+fn estimate(a: Allocator, model: Model, m: msg.Message, projected: bool) !u64 {
+    if (m.role == .assistant) return (try context.assistantChars(a, model, m) + 3) / 4;
     var count: u64 = if (m.summary) |s| try chars(s) else 0;
-    for (m.content) |part| count += switch (part) {
+    // Manual Pi estimates count the summary alone. Auto limits include the request wrapper.
+    if (projected and (m.role == .compactionSummary or m.role == .branchSummary)) {
+        const frame = context.summaryFrame(m.role);
+        count += try chars(frame.prefix) + try chars(frame.suffix);
+    }
+    for (try context.blocks(a, model, m)) |part| count += switch (part) {
         .text => |s| try chars(s),
-        .thinking => |t| try chars(t.thinking),
         .image => 4800,
-        .call => |call| if (includesCall(m.stopReason, part)) try chars(call.name) + try chars(call.arguments.bytes) else 0,
+        .thinking, .call => return error.InvalidSummaryInput,
     };
     return (count + 3) / 4;
 }
 
-fn usage(m: msg.Message, model: Model) u64 {
+pub const System = struct { tokens: u64, key: ?u64 = null };
+
+fn usage(m: msg.Message, model: Model, images: bool, key: ?u64) u64 {
     if (m.role != .assistant or m.stopReason == .@"error" or m.stopReason == .aborted) return 0;
     if (!std.mem.eql(u8, m.model orelse "", model.id) or !std.mem.eql(u8, m.provider orelse "", model.provider)) return 0;
+    if (m.api != null and !model.same(m)) return 0;
     const info = m.usage orelse return 0;
-    if (info.overflowed orelse false) return 0;
+    if (key != null and info.contextKey != key) return 0;
+    if (images and info.imageProjection != model.images) return 0;
+    if ((info.overflowed orelse false) or (info.contextIncomplete orelse false)) return 0;
     if (info.totalTokens != 0) return info.totalTokens;
     return info.input +| info.output +| info.cacheRead +| info.cacheWrite;
 }
@@ -68,15 +81,17 @@ const Visible = struct {
 };
 
 /// Only a same-model assistant recorded after the last invalidation is an anchor.
-pub fn tokens(items: []const msg.Entry, model: ?Model, system_tokens: u64, last_change: ?usize) !u64 {
-    var total: u64 = system_tokens;
+pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize) !u64 {
+    var total = system.tokens;
     var visible: Visible = .{};
+    var images = false;
     for (items) |*item| {
         if (!visible.accept(item)) continue;
-        const measured = if (model) |route| usage(item.message, route) else 0;
+        images = images or item.message.hasImages();
+        const measured = usage(item.message, model, images, system.key);
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
             total = measured;
-        } else total +|= try estimate(item.message);
+        } else total +|= try estimate(a, model, item.message, system.key != null);
     }
     return @min(total, std.math.maxInt(i64));
 }
@@ -188,7 +203,7 @@ fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *con
 }
 
 const Cut = struct { physical: usize, starts_turn: bool };
-fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.Cancel) !Cut {
+fn boundary(a: Allocator, model: Model, projected: bool, j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
     var accumulated: u64 = 0;
     var candidate: ?usize = null;
     var pos = rows.len;
@@ -197,12 +212,16 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
         try cancel.check();
         const item = rows[pos].item orelse continue;
         if (item.message.role != .toolResult) candidate = pos;
-        accumulated +|= try estimate(item.message);
+        accumulated +|= try estimate(a, model, item.message, projected);
         if (accumulated >= keep and candidate != null) break;
     }
     var cut = candidate orelse return error.NothingToCompact;
     const reason = rows[cut].item.?.message.stopReason;
-    if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
+    if (protect) |source| {
+        // An automatic continuation still needs its original trigger (including images).
+        while (cut > 0 and rows[cut].source > source) cut -= 1;
+        if (rows[cut].source > source) return error.MissingSource;
+    } else if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
     // Rewinding over labels must not turn a full history cut into a second paid request.
     const starts_turn = rows[cut].starts();
     // Retain intervening metadata, but never back up into hidden tool results.
@@ -221,7 +240,7 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
 }
 
 /// All slices borrow the caller's arena and the pinned history through summary generation.
-pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system_tokens: u64, keep: u64, cancel: *const os.Cancel) !Plan {
+pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system: System, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Plan {
     try cancel.check();
     try j.check();
     const index = &j.index;
@@ -270,7 +289,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
-    const point = try boundary(j, rows, keep, cancel);
+    const point = try boundary(a, model, system.key != null, j, rows, keep, protect, cancel);
     const cut = point.physical;
     if (cut == 0 or cut >= rows.len) return error.NothingToCompact;
     var split = cut;
@@ -288,7 +307,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     }
     if (history.items.len == 0 and prefix.items.len == 0) return error.NothingToCompact;
     try j.check();
-    return .{ .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(items, model, system_tokens, change), .details = try files.finish(a) };
+    return .{ .model = model, .system = system, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system, change), .details = try files.finish(a) };
 }
 
 // Both paths are strictly decreasing in physical index. Merge back to the
@@ -341,10 +360,14 @@ test "usage is anchored to original rows after edits; UTF-16, tools and images a
     history.entries.items[0].source = 9;
     _ = try history.append(t.allocator, .{ .role = .user, .content = &.{.{ .image = .{ .data = "unused", .mimeType = "image/png" } }} });
     const items = history.entries.items;
-    try t.expectEqual(10200, try tokens(items, model, 19, 8));
-    try t.expectEqual(1221, try tokens(items, model, 19, 10));
-    try t.expectEqual(1221, try tokens(items, .{ .id = "different" }, 19, null));
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
+    const a = pool.allocator();
+    const system: System = .{ .tokens = 19 };
+    try t.expectEqual(10200, try tokens(a, items, model, system, 8));
+    try t.expectEqual(1221, try tokens(a, items, model, .{ .tokens = 19, .key = 1 }, 8));
+    try t.expectEqual(1221, try tokens(a, items, model, system, 10));
+    try t.expectEqual(1221, try tokens(a, items, .{ .id = "different" }, system, null));
+    try t.expectEqual(28, try tokens(a, items, .{ .id = "different", .images = .blocked }, system, null));
     try t.expect(try systemTokens(pool.allocator(), "hi", &.{.{ .name = "read", .description = "read", .parameters = .{ .bytes = "{}" } }}) > 1);
 }

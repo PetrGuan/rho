@@ -49,6 +49,7 @@ pub const Declaration = struct {
 };
 const Removed = struct { name: Bytes };
 
+pub const ImageProjection = enum { enabled, text_only, blocked };
 pub const Usage = struct {
     input: u64 = 0,
     output: u64 = 0,
@@ -57,6 +58,15 @@ pub const Usage = struct {
     totalTokens: u64 = 0,
     reasoning: ?u64 = null,
     overflowed: ?bool = null,
+    contextIncomplete: ?bool = null,
+    imageProjection: ?ImageProjection = null,
+    contextKey: ?u64 = null,
+
+    pub fn ambiguousTotal(self: Usage) bool {
+        const prompt = self.input +| self.cacheRead +| self.cacheWrite;
+        if (self.totalTokens == 0) return (prompt == 0) != (self.output == 0);
+        return (prompt == 0 and self.output == self.totalTokens) or (self.output == 0 and prompt == self.totalTokens);
+    }
 
     // Tokens on disk must round-trip through JSON's signed integer representation.
     fn sum(x: u64, y: u64, overflow: *?bool) u64 {
@@ -72,6 +82,11 @@ pub const Usage = struct {
         const x = left orelse Usage{};
         const y = right orelse Usage{};
         var total: Usage = .{ .overflowed = if ((x.overflowed orelse false) or (y.overflowed orelse false)) true else null };
+        if (x.contextIncomplete != null or y.contextIncomplete != null) total.contextIncomplete = (x.contextIncomplete orelse false) or (y.contextIncomplete orelse false);
+        if (left == null or right == null) {
+            total.imageProjection = x.imageProjection orelse y.imageProjection;
+            total.contextKey = x.contextKey orelse y.contextKey;
+        }
         inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
         if (x.reasoning != null or y.reasoning != null) total.reasoning = sum(x.reasoning orelse 0, y.reasoning orelse 0, &total.overflowed);
         return total;
@@ -115,6 +130,10 @@ pub const Message = struct {
     tokensBefore: ?u64 = null,
     fromId: ?Bytes = null,
 
+    pub fn hasImages(m: Message) bool {
+        for (m.content) |part| if (part == .image) return true;
+        return false;
+    }
     pub fn text(a: Allocator, role: Role, bytes: Bytes) !Message {
         return .{ .role = role, .content = try a.dupe(Block, &.{.{ .text = bytes }}) };
     }

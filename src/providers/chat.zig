@@ -33,6 +33,10 @@ pub const Decoder = struct {
     clean_eof: bool = false,
     usage: msg.Usage = .{},
     has_usage: bool = false,
+    input_known: bool = false,
+    output_known: bool = false,
+    reported_total: bool = false,
+    check_overflow: bool = false,
     raw: ?Bytes = null,
     response_id: ?Bytes = null,
     response_model: ?Bytes = null,
@@ -171,9 +175,18 @@ pub const Decoder = struct {
                 const prompt = input orelse self.usage.input +| self.usage.cacheRead +| self.usage.cacheWrite;
                 self.usage.cacheRead = reads orelse self.usage.cacheRead;
                 self.usage.cacheWrite = writes orelse self.usage.cacheWrite;
+                self.input_known = (self.input_known or input != null) and prompt >= self.usage.cacheRead +| self.usage.cacheWrite;
+                self.output_known = self.output_known or output != null;
                 self.usage.input = prompt -| self.usage.cacheRead -| self.usage.cacheWrite;
                 self.usage.output = output orelse self.usage.output;
-                self.usage.totalTokens = total orelse if (input != null or output != null) prompt +| self.usage.output else self.usage.totalTokens;
+                if (total) |reported| {
+                    self.usage.totalTokens = reported;
+                    self.reported_total = reported != 0;
+                } else if (self.input_known and self.output_known and (input != null or output != null)) {
+                    self.usage.totalTokens = prompt +| self.usage.output;
+                    self.reported_total = false;
+                }
+                self.usage.contextIncomplete = if (!self.reported_total and !(self.input_known and self.output_known)) true else if (self.usage.ambiguousTotal()) false else null;
                 self.usage.reasoning = reasoning orelse self.usage.reasoning orelse 0;
                 self.has_usage = true;
             }

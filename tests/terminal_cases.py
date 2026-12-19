@@ -328,6 +328,18 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_automatic_compaction_registers_only_the_committed_leaf(self):
+        from recovery_cases import completion
+        from compaction_cases import summary
+        token='synthetic-terminal-key';self.env['OSC7577_TOKEN']=token
+        self.auto_settings();src=self.recovery_log()
+        with terminal(self,'--session','context','--model','m','--base-url','http://127.0.0.1:8001/v1',
+                      script=dict(responses=[completion('finished',10001),summary('notes')])) as t:
+            t.until(READY);t.send(b'new\r');t.until(b'finished');t.until(b'[Compacting context');t.until(b'[Context compacted]');t.until(READY);t.send(b'\x04')
+        cp=json.loads(src.read_bytes().splitlines()[-1]);self.assertEqual(cp['type'],'compaction')
+        *_,saved,clear=commands(t,token);self.assertIn(cp['id'],saved[1]);self.assertIsNone(clear)
+        self.assertEqual(sum(x['type']=='request' for x in t.trace),2)
+
     def test_pty_retry_aborts_wait_not_the_next_prompt(self):
         from transport_cases import endpoint
         from retry_cases import reject
