@@ -66,6 +66,10 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 
 上例假设已设置本机服务。`--session ID或路径` 打开当前目录的已有 Rho 日志；`--session-id ID` **只新建**，冲突即失败。`--import-session 文件` 只读打开来源，另建兼容副本，不自动打开 Pi 目录。恢复会把当前分支的上下文发给所选模型；请只使用可信来源。`--session 完整ID --context-edit 条目ID` 从管道读取 JSON `null` 或 `{"content":"替代文本"}`，只追加对当前分支的修改，**不会删除原文**。[格式、导入与故障恢复](docs/m2-sessions.md)。
 
+### 诊断和问题报告
+
+交互中键入 `/bug` 查看当前可见消息的脱敏统计。已有 JSONL 时，`rho --bug-report < events.jsonl` 生成一行本地 JSON，重定向即可导出。默认不提交，不访问账户、设置或会话目录。**不要把原始日志当作报告上传**；文件、对话和凭据可能仍在原始日志里。见[报告字段、取消和仅限回环的确认提交](docs/m3-reports.md)。
+
 ### 检索文件
 
 `--tools +ls,+find,+grep` 在现有选择中增加只读搜索；`--tools read,ls,find,grep` 只选这四项。`ls` 是内置实现。`find` 需要 `fd`，`grep` 需要 `rg`，都不需要开启 Shell。只选用 PATH 中工作树以外的已安装程序；不可用时明确报错，不联网下载。
