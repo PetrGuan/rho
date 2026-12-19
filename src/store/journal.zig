@@ -31,19 +31,22 @@ const File = struct {
     info: c.Stat,
     poisoned: bool = false,
     fold_case: bool = false,
+    read_only: bool = false,
 
-    fn open(location: dirs.Location, name: [:0]const u8, create: bool) !File {
+    fn open(location: dirs.Location, name: [:0]const u8, mode: enum { create, existing, shared }) !File {
+        const create = mode == .create;
+        const shared = mode == .shared;
         const dir = try location.open(create) orelse return error.SessionNotFound;
         errdefer dir.close();
         if (!create) try dir.validate(try tree.lookup(dir.root.fd, name.ptr) orelse return error.SessionNotFound);
-        const fd = std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .EXLOCK = true, .NONBLOCK = true, .NOFOLLOW = true, .APPEND = true, .CREAT = create, .EXCL = create }, 0o600) catch |err| switch (err) {
+        const fd = std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (shared) .RDONLY else .RDWR, .CLOEXEC = true, .EXLOCK = !shared, .SHLOCK = shared, .NONBLOCK = true, .NOFOLLOW = true, .APPEND = !shared, .CREAT = create, .EXCL = create }, 0o600) catch |err| switch (err) {
             error.WouldBlock => return error.SessionBusy,
             error.PathAlreadyExists => return error.SessionAlreadyExists,
             else => return err,
         };
         errdefer _ = c.close(fd);
         const sys = @import("system");
-        const file: File = .{ .dir = dir, .name = name, .fd = fd, .info = try tree.stat(fd), .fold_case = sys.fpathconf(dir.root.fd, sys._PC_CASE_SENSITIVE) == 0 };
+        const file: File = .{ .dir = dir, .name = name, .fd = fd, .read_only = shared, .info = try tree.stat(fd), .fold_case = sys.fpathconf(dir.root.fd, sys._PC_CASE_SENSITIVE) == 0 };
         try file.check();
         return file;
     }
@@ -58,10 +61,11 @@ const File = struct {
         try os.requireNoAcl(self.fd);
         const info = try tree.lookup(self.dir.root.fd, self.name.ptr) orelse return error.SessionChanged;
         try self.dir.validate(info);
-        try tree.checkReplaceable(info);
+        if (!self.read_only) try tree.checkReplaceable(info);
         if (info.size < 0 or !tree.sameFile(self.info, info) or self.info.size != info.size or !std.meta.eql(self.info.mtime(), info.mtime()) or !std.meta.eql(self.info.ctime(), info.ctime())) return error.SessionChanged;
     }
     fn append(self: *File, prefix: Bytes, bytes: Bytes, cancel: ?*const os.Cancel) !void {
+        if (self.read_only) return error.ReadOnlySession;
         if (self.poisoned) return error.SessionWriteOutcomeUnknown;
         try self.check();
         const total = try std.math.add(usize, prefix.len, bytes.len);
@@ -288,9 +292,9 @@ pub const Journal = struct {
         return .{};
     }
 
-    fn openIndex(self: *Journal) !File {
+    fn openIndex(self: *Journal, shared: bool) !File {
         const owned = self.pool.allocator();
-        const file = try File.open(self.location, self.name, false);
+        const file = try File.open(self.location, self.name, if (shared) .shared else .existing);
         errdefer file.close() catch {
             self.can_fallback = false;
         };
@@ -316,7 +320,7 @@ pub const Journal = struct {
     }
 
     fn load(self: *Journal, history: *msg.History) !transcript.Saved {
-        const file = try self.openIndex();
+        const file = try self.openIndex(false);
         errdefer file.close() catch {
             self.can_fallback = false;
         };
@@ -390,7 +394,7 @@ pub const Journal = struct {
         self.releaseStaged();
     }
     fn lockCopy(self: *Journal, bytes: Bytes) !void {
-        const file = try File.open(self.location, self.name, false);
+        const file = try File.open(self.location, self.name, .existing);
         errdefer file.close() catch {};
         if (file.info.size != bytes.len) return error.SessionChanged;
         var buf: [32768]u8 = undefined;
@@ -414,7 +418,7 @@ pub const Journal = struct {
     }
 
     // Raw JSON objects lose surrounding whitespace and physical newlines in a JSONL frame.
-    fn originals(a: Allocator, message: ?msg.Message) !?[]const ?Bytes {
+    pub fn originals(a: Allocator, message: ?msg.Message) !?[]const ?Bytes {
         const m = message orelse return null;
         if (m.role != .assistant) return null;
         var items: ?[]?Bytes = null;
@@ -645,17 +649,21 @@ pub const Journal = struct {
         return edits;
     }
 
-    /// Offline management: open and lock an exact log, materialize only the new projection.
-    /// The returned ID borrows this journal. No model, tool or session hooks run.
-    pub fn editFile(self: *Journal, choice: Bytes, target: Bytes, input: Bytes, cancel: *const os.Cancel) !Bytes {
-        try cancel.check();
+    /// Offline management never falls back to a prefix or a different session.
+    pub fn openExact(self: *Journal, choice: Bytes, shared: bool) !void {
         if (self.closed or self.file != null or self.index.nodes.items.len != 0) return error.SessionBusy;
         const a = self.pool.allocator();
         const id = try self.checkChoice(a, choice) orelse choice;
         if (!records.idValid(id)) return error.ExactSessionRequired;
         self.id = try a.dupe(u8, id);
         self.name = try fileName(a, id);
-        self.file = self.openIndex() catch |err| return if (err == error.SessionNotFound) error.ExactSessionRequired else err;
+        self.file = self.openIndex(shared) catch |err| return if (err == error.SessionNotFound) error.ExactSessionRequired else err;
+    }
+
+    /// The returned ID borrows this journal. No model, tool or session hooks run.
+    pub fn editFile(self: *Journal, choice: Bytes, target: Bytes, input: Bytes, cancel: *const os.Cancel) !Bytes {
+        try cancel.check();
+        try self.openExact(choice, false);
         try self.warnDamaged();
         var history: msg.History = .{};
         defer history.deinit(self.gpa);
@@ -759,7 +767,7 @@ pub const Journal = struct {
             try limits.check(self.index.nodes.items.len, results, limits.max.tokens);
             try limits.check(self.index.id_bytes, results * 32, limits.max.frame);
         }
-        if (initial) self.file = try File.open(self.location, self.name, true);
+        if (initial) self.file = try File.open(self.location, self.name, .create);
         try self.flush(batch);
         self.releaseStaged();
         self.saved = next;

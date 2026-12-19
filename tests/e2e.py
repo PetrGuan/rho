@@ -28,6 +28,7 @@ from report_cases import ReportCases
 from usage_cases import UsageCases
 from warming_cases import WarmingCases
 from identity_cases import IdentityCases
+from export_cases import ExportCases
 from session_cases import SessionCases
 from context_cases import ContextCases
 from fork_cases import ForkCases
@@ -108,7 +109,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, ExportCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE
@@ -154,6 +155,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
         self.assertNotIn(b'RHO_TEST_SCRIPT', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_STATS_FD', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_EXPORT_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_WARM_CHECK_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_WARM_SYNC_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_FAIL_WARM_SYNC', APP.read_bytes())

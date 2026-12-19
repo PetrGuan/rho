@@ -337,6 +337,23 @@ class TerminalCases:
             self.assertNotIn(marker,t.data+t.errors)
         self.assertFalse(self.logs())
 
+    def test_pty_export_local_files_and_share_never_issue_another_prompt(self):
+        from pathlib import Path
+        from session_cases import file_rows
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'/share\r');t.until(b'Sharing unavailable');t.until(READY)
+            self.manage('--set-settings',pack(dict(defaultModel='different')))
+            t.send(b'/reload\r');t.until(b'Reload failed: RestartRequired');t.until(READY)
+            t.send(b'/export ../leak.html\r');t.until(b'InvalidExportName');t.until(READY)
+            for name in [b'copy.jsonl',b'page.html']:
+                t.send(b'\x15/export '+name+b'\r');t.until(b'Exported locally');t.until(b'exports/'+name);t.until(READY)
+            t.send(b'\x04')
+        root=Path(self.env['HOME'])/'.rho/agent/exports'
+        self.assertEqual(file_rows(root/'copy.jsonl')[-1]['message']['content'][0]['text'],'done:月')
+        self.assertIn('done:月',(root/'page.html').read_text());self.assertFalse(self.logs())
+        self.assertEqual(len([r for r in t.trace if r['type']=='request']),1)
+
     def test_pty_session_cache_estimate_is_separate_from_billed_total(self):
         from usage_cases import relay
         turns=[relay(dict(prompt_tokens=4000,completion_tokens=1,cached_tokens=hits,cost=.25,is_byok=False)) for hits in (3000,1000)]

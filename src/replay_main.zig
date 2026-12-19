@@ -4,6 +4,9 @@ const std = @import("std");
 pub fn warmCheck() void {
     barrier("RHO_TEST_WARM_CHECK_FD");
 }
+pub fn exportPrepared() void {
+    barrier("RHO_TEST_EXPORT_FD");
+}
 pub fn statsStarted() void {
     barrier("RHO_TEST_STATS_FD");
 }

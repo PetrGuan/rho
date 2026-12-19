@@ -39,7 +39,7 @@ pub const Options = struct {
     defaults: Defaults,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, get_session_stats, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, get_session_stats, export_html, rho_export_jsonl, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -238,7 +238,7 @@ const Controller = struct {
         self.out.stream.?.started(action == .stats);
         switch (action) {
             .warm => unreachable, // Scheduled by the owner, never a client command.
-            .stats => {},
+            .stats, .export_file => {},
             .compact => try self.out.line(.{ .type = .compaction_start, .reason = .manual }),
             .tree => |tree| if (tree.summary != null) try self.out.line(.{ .type = .branch_summary_start, .targetId = tree.id }),
         }
@@ -267,6 +267,7 @@ const Controller = struct {
             return;
         };
         defer result.deinit(self.s.gpa);
+        if (action == .export_file) return reply.success(.{ .path = result.data.? });
         if (result.stats) |snapshot| {
             reply.checkData(snapshot.data) catch |err| return reply.fail(@errorName(err));
             return reply.success(snapshot.data);
@@ -557,7 +558,7 @@ const Controller = struct {
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
         if (!self.out.ready()) switch (kind) {
-            .get_state, .get_messages, .get_entries, .get_last_assistant_text, .abort, .clear_queue, .rho_reload => {},
+            .get_state, .get_messages, .get_entries, .get_last_assistant_text, .export_html, .rho_export_jsonl, .abort, .clear_queue, .rho_reload => {},
             else => return error.ResourceReloadRequired,
         };
         if (self.handoff != null) switch (kind) {
@@ -575,7 +576,7 @@ const Controller = struct {
         // Full tree reads and branch changes must not delay a question, drop
         // accepted input or take effect from a command overtaken by cancellation.
         switch (kind) {
-            .compact, .get_tree, .get_session_stats, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            .compact, .get_tree, .get_session_stats, .export_html, .rho_export_jsonl, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
             else => {},
         }
         switch (kind) {
@@ -629,6 +630,7 @@ const Controller = struct {
                 if (self.change != null) switch (self.job.change.?.action) {
                     .warm => unreachable,
                     .stats => state.isReadingStats = true,
+                    .export_file => state.isExporting = true,
                     .compact => state.isCompacting = true,
                     .tree => |tree| {
                         state.isNavigating = true;
@@ -636,6 +638,14 @@ const Controller = struct {
                     },
                 };
                 try r.success(state);
+            },
+            .export_html, .rho_export_jsonl => {
+                const name = if (wire.field(v, "outputPath") != null) try required(v, "outputPath") else null;
+                const meta = wire.field(v, "presentation") orelse Value{ .bool = false };
+                if (meta != .bool) return error.InvalidExportFormat;
+                const dest = try @import("store/export.zig").Destination.choose(a, self.out.sources.?.agent_path, name, if (kind == .export_html) .html else .jsonl, meta.bool);
+                try r.checkData(.{ .path = dest.path });
+                try self.startChange(r, .{ .export_file = dest });
             },
             .get_session_stats => try self.startChange(r, .stats),
             .get_tree => try r.success(try @import("rpc_tree.zig").build(a, self.out)),

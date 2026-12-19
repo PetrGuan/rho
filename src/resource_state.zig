@@ -75,6 +75,7 @@ pub const State = struct {
     cwd: Bytes,
     preamble: Bytes,
     default_model: Bytes,
+    agent_path: ?Bytes,
     // Both snapshots borrow process-lifetime launch arguments, never the active journal.
     flags: *const cli.Options,
     initial: *const cli.Options,
@@ -82,7 +83,7 @@ pub const State = struct {
     ready: bool = true,
 
     pub fn init(gpa: Allocator, cwd: Bytes, preamble: Bytes, default_model: Bytes, flags: *const cli.Options, initial: *const cli.Options, startup: *const config.Startup, model: Bytes) !State {
-        var state = State{ .gpa = gpa, .cwd = cwd, .preamble = preamble, .default_model = default_model, .flags = flags, .initial = initial, .current = .{ .pool = std.heap.ArenaAllocator.init(gpa) } };
+        var state = State{ .gpa = gpa, .cwd = cwd, .preamble = preamble, .default_model = default_model, .agent_path = if (startup.user) |u| u.name else null, .flags = flags, .initial = initial, .current = .{ .pool = std.heap.ArenaAllocator.init(gpa) } };
         errdefer state.deinit();
         // Repeated RPC reloads have a reply channel. Only initial launch writes diagnostics here.
         errdefer if (state.current.catalog.warnings.len != 0) os.write(2, state.current.catalog.warnings) catch {};

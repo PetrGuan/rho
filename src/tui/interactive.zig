@@ -16,7 +16,13 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+
+fn commandTail(command: Bytes, verb: Bytes) !?Bytes {
+    const tail = std.mem.cutPrefix(u8, command, verb) orelse return null;
+    const arg = try cli.trimPipe(tail);
+    return if (tail.len == 0 or arg.len < tail.len) arg else null;
+}
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -173,7 +179,7 @@ const Ui = struct {
         const action = self.run.change.?.action;
         const compact = action == .compact;
         self.redraw = true;
-        self.restoring = action != .stats;
+        self.restoring = action == .tree or compact;
         const result = self.run.finishChange() catch |err| {
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
@@ -193,11 +199,17 @@ const Ui = struct {
             }
             try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
             if (err == error.Aborted) return self.term.write("[Cancelled]\r\n");
-            try self.term.write(if (compact) "[Compaction: " else if (action == .stats) "[Session stats: " else "[Tree: ");
+            try self.term.write(if (compact) "[Compaction: " else if (action == .stats) "[Session stats: " else if (action == .export_file) "[Export: " else "[Tree: ");
             try self.term.write(@errorName(err));
             return self.term.write("]\r\n");
         };
         defer result.deinit(self.out.session.gpa);
+        if (action == .export_file) {
+            try self.reporter.set(.idle);
+            try self.term.write("[Exported locally: ");
+            try self.term.display(result.data.?, false);
+            return self.term.write("]\r\n");
+        }
         if (result.stats) |snapshot| {
             try self.reporter.set(.idle);
             var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
@@ -235,18 +247,20 @@ const Ui = struct {
             self.stopping = true;
             return;
         }
-        if (std.mem.cutPrefix(u8, command, "/bug")) |tail| {
-            if (tail.len == 0 or (try cli.trimPipe(tail)).len != tail.len) {
-                try self.newline();
-                if (tail.len != 0) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
-                self.editor.reset();
-                const s = self.out.session;
-                const report = try @import("../bug_report.zig").Report.preview(s.gpa, &s.history);
-                defer s.gpa.free(report);
-                try self.term.write("[Local report · visible messages only · nothing sent]\r\n");
-                try self.term.write(report);
-                return self.term.write("\r\n");
-            }
+        if (try commandTail(command, "/bug")) |tail| {
+            try self.newline();
+            if (tail.len != 0) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
+            self.editor.reset();
+            const s = self.out.session;
+            const report = try @import("../bug_report.zig").Report.preview(s.gpa, &s.history);
+            defer s.gpa.free(report);
+            try self.term.write("[Local report · visible messages only · nothing sent]\r\n");
+            try self.term.write(report);
+            return self.term.write("\r\n");
+        }
+        if (try commandTail(command, "/share") != null) {
+            self.editor.reset();
+            return self.term.write("\r\n[Sharing unavailable · use /export for a local copy · nothing sent]\r\n");
         }
         if (std.mem.eql(u8, command, "/reload")) {
             self.editor.reset();
@@ -267,6 +281,20 @@ const Ui = struct {
             try self.reporter.sync(true);
             try self.term.display(catalog.warnings, true);
             return self.term.write("[Resources reloaded]\r\n");
+        }
+        if (try commandTail(command, "/export")) |tail| {
+            try self.newline();
+            const s = self.out.session;
+            var pool = std.heap.ArenaAllocator.init(s.gpa);
+            defer pool.deinit();
+            const dest = @import("../store/export.zig").Destination.choose(pool.allocator(), self.out.sources.?.agent_path, if (tail.len == 0) null else tail, null, false) catch |err| {
+                if (err == error.OutOfMemory or err == error.Aborted) return err;
+                return self.term.write(try pool.allocator().print("[Export: {s} · draft kept]\r\n", .{@errorName(err)}));
+            };
+            try self.run.startChange(.{ .export_file = dest });
+            self.editor.reset();
+            try self.reporter.set(.working);
+            return self.term.write("[Exporting raw branch locally, including hidden entries · Ctrl+C to cancel]\r\n");
         }
         if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (std.mem.eql(u8, command, "/session")) {
@@ -398,7 +426,7 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        if ((self.run.change != null and self.run.change.?.action != .stats) or self.restoring) switch (k) {
+        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };

@@ -46,6 +46,9 @@ pub const help =
     \\  -c, --continue         Resume this project's most recently modified session
     \\      --session ID|PATH  Open a saved Rho session in this project
     \\      --context-edit ID  With exact --session: append stdin JSON null or {"content":...}
+    \\      --export NAME.html|NAME.jsonl   With exact --session: save the raw active branch
+    \\                         privately in the agent exports directory, including hidden data
+    \\      --export-presentation   Add a display-only record to the JSONL copy
     \\      --expect-model ID --expect-leaf ID  Resume only an unchanged route and leaf
     \\      --session-id ID    Create a new session with this ID (never overwrite)
     \\  -n, --name NAME        Session title; saved with the next prompt
@@ -112,6 +115,8 @@ pub const Options = struct {
     session: ?SessionChoice = null,
     session_name: ?Bytes = null,
     context_edit: ?Bytes = null,
+    export_name: ?Bytes = null,
+    presentation: bool = false,
     import_here: bool = false,
     steering: QueueMode = .@"one-at-a-time",
     follow_up: QueueMode = .@"one-at-a-time",
@@ -280,6 +285,11 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else if (eql(arg, "--append-system-prompt")) {
             try o.append.append(arena, try take(argv, &i));
             remember = true;
+        } else if (eql(arg, "--export")) {
+            if (o.export_name != null) return error.ConflictingManagementCommands;
+            o.export_name = try take(argv, &i);
+        } else if (eql(arg, "--export-presentation")) {
+            o.presentation = true;
         } else if (eql(arg, "--context-edit")) {
             if (o.context_edit != null) return error.ConflictingManagementCommands;
             const target = try take(argv, &i);
@@ -375,8 +385,9 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     if (o.warming != null and (o.provider != .local or o.model == null or o.base_url == null)) return error.InvalidCacheRoute;
     try o.selectTools(defaults);
     if (o.management != null and o.session != null) return error.InvalidManagementOptions;
-    if (o.context_edit != null and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
-    const admin = o.management != null or o.context_edit != null or (o.session != null and (o.session.? == .list or o.session.? == .import));
+    if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
+    if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
+    const admin = o.management != null or o.context_edit != null or o.export_name != null or (o.session != null and (o.session.? == .list or o.session.? == .import));
     if (o.import_here and (o.session == null or o.session.? != .import)) return error.InvalidManagementOptions;
     if (admin and (o.session_name != null or o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;
     if (o.selected == .rpc and (o.files.items.len != 0 or o.messages.items.len != 0)) return error.RpcTakesStdin;

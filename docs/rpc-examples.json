@@ -712,15 +712,17 @@
       "stdin": {
         "type": "export_html",
         "id": "sample-export_html",
-        "outputPath": "never"
+        "outputPath": "sample.html"
       },
       "stdout": [
         {
           "type": "response",
           "id": "sample-export_html",
           "command": "export_html",
-          "success": false,
-          "error": "Unsupported RPC command"
+          "success": true,
+          "data": {
+            "path": "$EXPORT_FILE"
+          }
         }
       ]
     },

@@ -30,6 +30,8 @@ def canonical(value,work,log=None):
                     assert type(v)==int and v>=0
                     result[key]=0
             elif key=='id' and value.get('type')=='session': result[key]='$SESSION_ID'
+            elif key=='path' and log is not None and v==str(log.parents[2]/'exports/sample.html'):
+                result[key]='$EXPORT_FILE'
             elif key=='sessionFile' and log is not None:
                 assert v==str(log)
                 result[key]='$SOURCE_LOG'
@@ -92,9 +94,10 @@ def capture(app):
                 command('abort')
                 command('set_auto_retry',enabled=False);command('abort_retry')
                 unsupported={'set_model':dict(provider='local',modelId='other'),
-                             'bash':dict(command='touch never',excludeFromContext=True),
-                             'export_html':dict(outputPath='never')}
+                             'bash':dict(command='touch never',excludeFromContext=True)}
                 before=log.read_bytes()
+                exported=Path(command('export_html',outputPath='sample.html')['path'])
+                assert exported==home/'.rho/agent/exports/sample.html' and 'prior answer' in exported.read_text()
                 for name,status in statuses.items():
                     if status=='否':command(name,**unsupported.get(name,{}))
                 assert log.read_bytes()==before and not (work/'never').exists() and not peer.requests

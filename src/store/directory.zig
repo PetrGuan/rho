@@ -35,6 +35,15 @@ pub const Location = struct {
         return .{ .name = name, .project = true, .pi = try protectPi(a, cwd, name) };
     }
 
+    pub fn exports(self: Location, a: Allocator, cwd: Bytes, leaf: Bytes) !Location {
+        if (@hasDecl(@import("root"), "exportPrepared")) @import("root").exportPrepared();
+        if (self.project) return error.InvalidAgentDir;
+        const name = try std.fs.path.join(a, &.{ self.name, "exports" });
+        const file = try std.fs.path.join(a, &.{ name, leaf });
+        if (file.len >= std.posix.PATH_MAX) return error.NameTooLong;
+        return .{ .name = name, .pi = try protectPi(a, cwd, file) };
+    }
+
     pub fn sessions(self: Location, a: Allocator, cwd: Bytes) !Location {
         if (self.project) return error.InvalidAgentDir;
         // Unlike a printable encoding this is bounded for deep paths. Always verify header.cwd too.

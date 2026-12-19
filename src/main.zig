@@ -37,6 +37,9 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.InvalidUserSettings => "cannot read, validate or update user settings.json; check JSON and private permissions",
             error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
             error.InvalidContextFile => "cannot safely load AGENTS.md or CLAUDE.md; check instruction files or pass --no-context-files",
+            error.InvalidExportName => "use a plain export filename such as session.html or session.jsonl, not a path",
+            error.IncompleteSessionExport => "session contains damaged records; no export created",
+            error.ExportSavedButUnreported => "export saved; could not print path, check the private exports directory",
             error.InvalidTemplateFile => "cannot safely load a prompt template; check its permissions, remove the explicit path or use --no-prompt-templates for defaults",
             error.InvalidSkillFile => "cannot safely load a skill; check its permissions, remove the explicit path or use --no-skills for defaults",
             error.InvalidTrustStore => "cannot read, validate or update user trust.json",
@@ -110,6 +113,10 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    if (options.export_name) |name| {
+        try @import("store/export.zig").offline(a, gpa, cwd, options.agent_dir, options.session.?.open, name, options.presentation);
+        return 0;
+    }
     const edit_input = if (options.context_edit != null) try piped(a, tty) else "";
     if (options.context_edit != null and edit_input.len == 0) return error.ExpectedContextEditJson;
     const explicit_model = options.model != null;
@@ -300,6 +307,7 @@ test {
     _ = store;
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
+    _ = @import("export_html.zig");
     _ = @import("compaction.zig");
     _ = @import("retry.zig");
     _ = @import("cache_warming.zig");
