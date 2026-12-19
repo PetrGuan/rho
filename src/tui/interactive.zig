@@ -303,6 +303,7 @@ const Ui = struct {
                 try t.display(delta.delta.?, true);
                 self.streamed = true;
             },
+            .entry_appended => try self.reporter.sync(false),
             .message_end => {
                 try self.reporter.sync(false);
                 const m = e.message.?;

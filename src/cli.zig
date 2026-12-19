@@ -36,7 +36,7 @@ pub const help =
     \\      --no-session       In-memory only; otherwise save private per-project JSONL
     \\  -c, --continue         Resume this project's most recently modified session
     \\      --session ID|PATH  Open a saved Rho session in this project
-    \\      --expect-model ID  With --provider and --session: require the saved route to match
+    \\      --expect-model ID --expect-leaf ID  Resume only an unchanged route and leaf
     \\      --session-id ID    Create a new session with this ID (never overwrite)
     \\  -n, --name NAME        Session title; saved with the next prompt
     \\      --list-sessions    List saved IDs in this project and exit
@@ -74,6 +74,7 @@ pub const Options = struct {
     provider: ?@import("protocol/message.zig").ProviderId = null,
     openai_shorthand: bool = false,
     expected_model: ?Bytes = null,
+    expected_leaf: ?Bytes = null,
     timeouts: @import("providers/http.zig").Timeouts = .{},
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
@@ -215,6 +216,10 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (ms == 0 or ms > 3600000) return error.InvalidTimeout;
             if (eql(arg, "--request-timeout-ms")) o.timeouts.total = ms else if (eql(arg, "--header-timeout-ms")) o.timeouts.headers = ms else o.timeouts.idle = ms;
             remember = true;
+        } else if (eql(arg, "--expect-leaf")) {
+            const id = try take(argv, &i);
+            if (id.len == 0 or id.len > 1024) return error.InvalidEntryId;
+            o.expected_leaf = id;
         } else if (eql(arg, "--expect-model")) {
             o.expected_model = try take(argv, &i);
             if (!@import("protocol/message.zig").validModel(o.expected_model.?)) return error.InvalidModel;
@@ -291,6 +296,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else try o.positional(arena, arg);
         if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
     }
+    if ((o.expected_model == null) != (o.expected_leaf == null)) return error.InvalidModelExpectation;
     if (o.expected_model != null and (o.provider == null or o.model != null or o.session == null or o.session.? != .open)) return error.InvalidModelExpectation;
     // Interpret provider shorthand only on direct argv. A project model string is never a route.
     if (o.model) |name| {

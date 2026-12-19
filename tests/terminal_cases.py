@@ -188,7 +188,9 @@ class TerminalCases:
             t.until(READY);self.assertNotIn(b'7577;',t.data)
             t.send(b'private prompt\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertNotIn(token.encode(),t.data)
-        report,clear=commands(t,token)
+        records=commands(t,token)
+        self.assertEqual(len(records),3)
+        report,clear=records[-2:]
         self.assertIsNone(clear)
         cwd,argv=report
         self.assertEqual(cwd,str(self.wd))
@@ -212,7 +214,7 @@ class TerminalCases:
         limits=['--request-timeout-ms','5000','--header-timeout-ms','3500','--idle-timeout-ms','2000']
         with terminal(self,'--approve',*limits,'@one.png','check',controlling=True,script=dict(responses=[CASES['read'][1]])) as t:
             t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
-        (_,argv),_=commands(t,token)
+        _,argv=commands(t,token)[-2]
         self.assertNotIn('--approve',argv)
         self.assertIn('--block-images',argv)
         self.assertEqual(argv[-len(limits):],limits)
@@ -223,12 +225,30 @@ class TerminalCases:
         self.assertNotIn(png,pack(req))
         self.assertIn('Image reading is disabled.',pack(req))
 
+    def test_pty_new_leaf_invalidates_older_same_model_route_and_flags_do_not_grow(self):
+        token='synthetic-key'
+        self.env['OSC7577_TOKEN']=token
+        with terminal(self,'--model','m','--base-url','http://127.0.0.1:8001/v1','--block-images',
+                      '--exclude-tools','read','--session-id','local-id',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'check\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        records=commands(t,token)
+        self.assertNotEqual(records[0],records[1])
+        _,argv=records[-2]
+        self.assertEqual(argv[argv.index('--expect-leaf')+1],json.loads(self.logs()[0].read_bytes().splitlines()[-1])['id'])
+        for _ in range(3):
+            with terminal(self,*argv[1:],script={}) as again:
+                again.until(READY);again.send(b'\x04')
+            _,next_args=commands(again,token)[0]
+            self.assertEqual(next_args,argv)
+        self.saved('--session','local-id','--model','m','--base-url','http://127.0.0.1:8002/v1',prompt='private')
+        self.assertIn('session advanced',self.manage(*argv[1:],'--mode','rpc',fail=True))
+
     def test_pty_stale_route_is_not_an_explicit_model_override(self):
         token='synthetic-resume-key'
         self.env['OSC7577_TOKEN']=token
         with terminal(self,'--model','openai/old','--session-id','shared',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'cloud\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
-        (_,argv),_=commands(t,token)
+        _,argv=commands(t,token)[-2]
         self.assertIn('--expect-model',argv)
         self.assertNotIn('--model',argv)
         self.assertEqual(self.saved(*argv[1:])[0].returncode,0)

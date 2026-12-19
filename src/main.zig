@@ -41,6 +41,7 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.InvalidOpenAIKey => "invalid OpenAI bearer key format",
             error.AmbiguousProvider => "cannot rule out a local endpoint; use --provider local --model openai/ID or --provider openai --model ID",
             error.ProviderEndpointConflict => "--base-url is only for local models; OpenAI uses its fixed HTTPS endpoint",
+            error.ResumeLeafChanged => "session advanced since this terminal report; explicitly choose the session, model and endpoint again",
             error.ExplicitModelRequired => "saved session and launch provider/model differ; explicitly choose --model to send this history",
             error.RipgrepUnavailable => "grep requires a trusted rg executable outside the project on PATH",
             error.FdUnavailable => "find requires a trusted fd executable outside the project on PATH",
@@ -140,6 +141,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
                 if (options.session_name == null) options.session_name = prior.title;
                 if (options.expected_model) |expected| {
                     if (prior.provider != options.provider or prior.model == null or !std.mem.eql(u8, prior.model.?, expected)) return error.ExplicitModelRequired;
+                    const leaf = book.index.leaf() orelse return error.ResumeLeafChanged;
+                    if (!std.mem.eql(u8, book.index.nodes.items[leaf].id, options.expected_leaf.?)) return error.ResumeLeafChanged;
                     options.model = expected;
                 } else if (!explicit_model and book.file != null) {
                     const name = try prior.resumeModel(@tagName(options.provider.?), defaults.model);

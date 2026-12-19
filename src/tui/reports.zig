@@ -93,6 +93,7 @@ pub const Reports = struct {
     options: *const cli.Options,
     token: ?[]u8 = null,
     reported: ?u64 = null,
+    last_leaf: ?usize = null,
     registered: bool = false,
     state: State = .idle,
     last: ?State = null,
@@ -149,18 +150,24 @@ pub const Reports = struct {
         // A deleted ID could otherwise become a prefix match for an unrelated session.
         const target = try j.filePath(a);
         try args.appendSlice(a, &.{ exe, "--agent-dir", agent, "--session", target, "--provider", self.s.model.provider });
-        try args.appendSlice(a, &.{ "--expect-model", self.s.model.id });
+        const leaf = j.index.leaf() orelse return error.Unreportable;
+        try args.appendSlice(a, &.{ "--expect-model", self.s.model.id, "--expect-leaf", j.index.nodes.items[leaf].id });
         if (opts.base_url) |base| try args.appendSlice(a, &.{ "--base-url", base });
         // A one-time trust decision is not restored, but losing that layer or
         // changing settings must not re-enable a tool or image transmission.
         var excluded: std.ArrayList(Bytes) = .empty;
         for (std.enums.values(cli.Tool)) |tool| {
+            if (opts.excluded.contains(tool)) continue;
             for (self.s.registry) |entry| {
                 if (std.mem.eql(u8, entry.declaration.name, @tagName(tool))) break;
             } else try excluded.append(a, @tagName(tool));
         }
         if (excluded.items.len > 0) try args.appendSlice(a, &.{ "--exclude-tools", try std.mem.join(a, ",", excluded.items) });
-        if (opts.block_images) try args.append(a, "--block-images");
+        if (opts.block_images) {
+            for (opts.resume_flags.items) |arg| {
+                if (std.mem.eql(u8, arg, "--block-images")) break;
+            } else try args.append(a, "--block-images");
+        }
         try args.appendSlice(a, opts.resume_flags.items);
         return encode(buf, self.token.?, args.items, self.s.cwd);
     }
@@ -176,7 +183,7 @@ pub const Reports = struct {
         if (self.token == null) return;
         const j = self.s.journal orelse return self.clear();
         if (j.file == null or j.saved.provider == null or j.saved.model == null or !std.mem.eql(u8, @tagName(j.saved.provider.?), self.s.model.provider) or !std.mem.eql(u8, j.saved.model.?, self.s.model.id)) return self.clear();
-        if (!force and self.reported == self.s.generation) return;
+        if (!force and self.reported == self.s.generation and self.last_leaf == j.index.leaf()) return;
         var buf: [limit]u8 = undefined;
         var valid = true;
         const sequence = self.command(&buf) catch |err| blk: {
@@ -184,7 +191,8 @@ pub const Reports = struct {
             valid = false;
             break :blk try encode(&buf, self.token.?, &.{}, "");
         };
-        try self.term.write(sequence);
+        if (valid or self.registered or force or self.reported == null) try self.term.write(sequence);
+        self.last_leaf = j.index.leaf();
         self.registered = valid;
         self.reported = self.s.generation;
     }
