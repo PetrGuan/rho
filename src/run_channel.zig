@@ -204,12 +204,12 @@ pub const Run = struct {
             _ = c.close(fd);
         };
         r.signal();
-        try t.expectEqual(.input, try r.wait(-1, true));
-        try t.expectEqual(.event, try r.wait(-1, true));
+        try t.expectEqual(.input, try r.wait(-1, true, null));
+        try t.expectEqual(.event, try r.wait(-1, true, null));
     }
 
-    pub const Ready = enum { input, event, stop };
-    pub fn wait(self: *Run, fd: c_int, buffered: bool) !Ready {
+    pub const Ready = enum { input, event, timer, stop };
+    pub fn wait(self: *Run, fd: c_int, buffered: bool, timer: ?u32) !Ready {
         var fds = [_]c.pollfd{ .{ .fd = fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.active()) self.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
         while (os.signalStatus() == 0) {
             // A signal can be delivered to a different thread; do not sleep past shutdown.
@@ -217,11 +217,12 @@ pub const Run = struct {
                 self.event_first = true;
                 return .input;
             }
-            const n = c.poll(&fds, fds.len, if (buffered) 0 else 200);
+            const n = c.poll(&fds, fds.len, if (buffered) 0 else @intCast(@min(timer orelse 200, 200)));
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
                 return error.InputFailed;
             }
+            if (n == 0 and !buffered and timer != null) return .timer;
             if (fds[1].revents != 0 and (self.event_first or fds[0].revents == 0)) {
                 self.event_first = false;
                 return .event;

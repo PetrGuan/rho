@@ -206,6 +206,7 @@ const Controller = struct {
         self.change = pending;
         self.out.stream.?.started(action == .stats);
         switch (action) {
+            .warm => unreachable, // Scheduled by the owner, never a client command.
             .stats => {},
             .compact => try self.out.line(.{ .type = .compaction_start, .reason = .manual }),
             .tree => |tree| if (tree.summary != null) try self.out.line(.{ .type = .branch_summary_start, .targetId = tree.id }),
@@ -270,7 +271,41 @@ const Controller = struct {
         };
         try reply.success(@as(?bool, null));
     }
+    fn refreshing(self: *const Controller) bool {
+        return self.job.change != null and self.job.change.?.action == .warm;
+    }
+    fn warmIn(self: *Controller) ?u32 {
+        const w = self.s.warming orelse return null;
+        if (self.job.active() or self.question != null or self.closing or !self.out.ready() or self.s.pendingCount() != 0) return null;
+        return w.waitMs(self.s);
+    }
+    fn startWarm(self: *Controller) !void {
+        if (self.warmIn() != 0) return;
+        // Do not issue a billable request if the host has already lost its event pipe.
+        try self.out.line(.{ .type = .cache_warm_start });
+        self.job.startChange(.warm) catch |err| {
+            self.s.warming.?.plan = null;
+            return self.out.line(.{ .type = .cache_warm_end, .success = false, .errorMessage = @errorName(err) });
+        };
+        self.out.stream.?.started(false);
+    }
+    fn finishWarm(self: *Controller) !void {
+        const result = self.job.finishChange() catch |err| {
+            if (self.job.active()) return err;
+            self.s.warming.?.plan = null;
+            const fatal = err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed;
+            self.out.line(.{ .type = .cache_warm_end, .success = false, .aborted = err == error.Aborted, .errorMessage = @errorName(err), .requestOutcomeUnknown = if (self.s.request_uncertain) @as(?bool, true) else null }) catch |delivery| return if (fatal) err else delivery;
+            self.s.request_uncertain = false;
+            if (fatal) return err;
+            return;
+        };
+        defer result.deinit(self.s.gpa);
+        self.s.warming.?.plan = null;
+        try self.out.line(.{ .type = .entry_appended, .entry = wire.Raw{ .bytes = result.data.? } });
+        try self.out.line(.{ .type = .cache_warm_end, .success = true });
+    }
     fn pump(self: *Controller) !void {
+        if (self.refreshing()) return self.finishWarm();
         if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
         while (self.take() catch |err| return self.finishAbort(err)) |e| {
@@ -294,6 +329,7 @@ const Controller = struct {
         self.s.abort();
         try self.cancelQuestion();
         try self.drain();
+        if (self.s.warming) |w| w.plan = null;
     }
     fn start(self: *Controller, r: *Reply, m: msg.Message) !void {
         if (self.s.journal) |j| try j.check();
@@ -435,6 +471,14 @@ const Controller = struct {
             .get_state, .get_messages, .get_entries, .get_last_assistant_text, .abort, .clear_queue, .rho_reload => {},
             else => return error.ResourceReloadRequired,
         };
+        // A foreground command takes precedence. Only the joined owner can publish a warm receipt.
+        if (self.s.warming) |w| switch (kind) {
+            .abort, .abort_retry, .get_state, .get_messages, .get_entries, .get_commands, .get_last_assistant_text, .get_available_thinking_levels, .get_tree, .get_fork_messages, .get_session_stats => {},
+            else => {
+                if (self.refreshing()) try self.abort();
+                if (!self.job.active()) w.plan = null;
+            },
+        };
         if (self.change != null) switch (kind) {
             .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
             else => return error.Busy,
@@ -485,9 +529,14 @@ const Controller = struct {
                 try r.success(removed);
             },
             .get_state => {
-                var state = try views.state(a, self.out, self.job.active() and self.change == null, self.preflight != null);
+                var state = try views.state(a, self.out, self.job.active() and self.change == null and !self.refreshing(), self.preflight != null);
+                if (self.s.warming != null) {
+                    const delay = self.warmIn();
+                    state.cacheWarming = .{ .state = if (self.refreshing()) .refreshing else if (delay != null) .scheduled else .inactive, .nextInMs = delay };
+                }
                 state.isCompacting = self.auto_compacting;
                 if (self.change != null) switch (self.job.change.?.action) {
+                    .warm => unreachable,
                     .stats => state.isReadingStats = true,
                     .compact => state.isCompacting = true,
                     .tree => |tree| {
@@ -629,7 +678,8 @@ fn drive(self: *Controller) !void {
             io.overloaded = false;
             try os.write(2, "rho: RPC input backlog full during output backpressure; cancelled active run\n");
         }
-        switch (try self.job.wait(0, io.buffered())) {
+        switch (try self.job.wait(0, io.buffered(), self.warmIn())) {
+            .timer => try self.startWarm(),
             .event => try self.pump(),
             .stop => break,
             .input => {

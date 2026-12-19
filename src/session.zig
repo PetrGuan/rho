@@ -15,15 +15,10 @@ const recovery = @import("recovery.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-pub const Request = struct { body: Bytes, credential: ?Bytes, cancel: *const os.Cancel };
-pub const Provider = struct {
-    ctx: *anyopaque,
-    /// Borrow request data for the duration of this call. Null means finish the SSE stream.
-    send: *const fn (*anyopaque, Request, *chat.Decoder) anyerror!?msg.Message,
-    /// Verify availability without issuing a request; resolve request credentials later.
-    check: ?*const fn (*anyopaque, chat.Model, *const os.Cancel) anyerror!void = null,
-    credential: ?*const fn (*anyopaque, Allocator, chat.Model) anyerror!?Bytes = null,
-};
+const cache = @import("cache_warming.zig");
+const request = @import("providers/request.zig");
+pub const Request = request.Request;
+pub const Provider = request.Provider;
 pub const Decision = enum { normal, end, again };
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
@@ -108,6 +103,7 @@ pub const Session = struct {
     compaction: recovery.Policy = .{},
     compacted_answer: ?std.heap.ArenaAllocator = null,
     retry_policy: retry.Policy = .{},
+    warming: ?*cache.Warmer = null,
     retrying: bool = false,
     memory_id: [32]u8 = @splat('0'),
     steering: Queue = .{},
@@ -213,7 +209,7 @@ pub const Session = struct {
     }
 
     pub const Tree = struct { id: Bytes, label: ?Bytes = null, summary: ?Bytes = null, replace: bool = false, reply_budget: ?u64 = null };
-    pub const Action = union(enum) { tree: Tree, compact: Bytes, stats };
+    pub const Action = union(enum) { tree: Tree, compact: Bytes, stats, warm };
     pub const ChangeResult = struct {
         draft: ?[]u8 = null,
         data: ?[]u8 = null,
@@ -238,6 +234,7 @@ pub const Session = struct {
         publication: ?Journal.Publication = null,
         reservation: recovery.Reservation = .{},
         usage: ?msg.Usage = null,
+        warmed: ?cache.Receipt = null,
         reply: ChangeResult = .{},
         previous: ?usize,
         generation: u64,
@@ -259,7 +256,7 @@ pub const Session = struct {
                     break :blk .{ .tree = .{ .id = try a.dupe(u8, t.id), .label = if (t.label) |value| try a.dupe(u8, value) else null, .summary = if (t.summary) |focus| try a.dupe(u8, focus) else null, .replace = t.replace, .reply_budget = t.reply_budget } };
                 },
                 .compact => |focus| .{ .compact = try a.dupe(u8, focus) },
-                .stats => .stats,
+                .stats, .warm => action,
             };
             s.cancel = .{};
             s.changing = true;
@@ -286,6 +283,10 @@ pub const Session = struct {
             const s = self.s;
             const a = self.pool.allocator();
             const cp = switch (self.action) {
+                .warm => {
+                    self.warmed = try cache.refresh(s, a);
+                    return;
+                },
                 .stats => {
                     self.reply.stats = try @import("session_stats.zig").Snapshot.init(s);
                     return;
@@ -342,9 +343,10 @@ pub const Session = struct {
         }
         pub fn apply(self: *Change) !ChangeResult {
             const s = self.s;
-            if (self.action == .stats) {
+            if (self.action == .stats or self.action == .warm) {
                 try self.checkCurrent();
                 if (s.journal) |j| try j.check();
+                if (self.warmed) |receipt| self.reply.data = try cache.commit(s, receipt);
             } else if (self.publication == null) {
                 s.gate.lock();
                 defer s.gate.unlock();
@@ -647,33 +649,18 @@ pub const Session = struct {
     }
 
     fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
+        if (self.warming) |w| w.plan = null;
         try self.cancel.check();
         const history = try self.history.visible(arena);
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
         var model = self.model;
         if (self.compaction.enabled and self.compaction.maxTokens != null) model.output_limit = self.compaction.limit(try recovery.estimate(self, arena, transformed));
         const body = try @import("providers/chat_context.zig").project(arena, model, transformed, if (self.compaction.enabled) &decoder.usage else null);
-        const answer = try self.sendRequest(arena, decoder, body);
+        const start = if (self.warming != null) self.clock.now() else 0;
+        const answer = try request.send(self, arena, decoder, body, null);
         try self.cancel.check();
+        if (self.warming) |w| if (decoder.input_known) w.remember(self, start, model, history, body, answer);
         return answer;
-    }
-
-    /// Credentials are resolved per actual call, including standalone summaries.
-    pub fn sendRequest(self: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes) !msg.Message {
-        try self.cancel.check();
-        const credential = if (self.provider.credential) |get| try get(self.provider.ctx, arena, self.model) else null;
-        // A backoff or slow projection can outlive the original session file identity.
-        if (self.journal) |j| try j.check();
-        try self.cancel.check();
-        // A successful transport return must flush the final SSE frame even if
-        // cancellation races it. Callers check cancellation before using content.
-        const direct = try self.provider.send(self.provider.ctx, .{ .body = body, .credential = credential, .cancel = &self.cancel }, decoder);
-        if (direct) |answer| {
-            if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
-            for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
-            return answer;
-        }
-        return decoder.finish();
     }
 
     fn respond(self: *Session, arena: Allocator, observed: *recovery.Observed) !msg.Message {

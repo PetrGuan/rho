@@ -68,7 +68,8 @@ pub fn contextEstimate(s: *Session, a: Allocator, items: []const msg.Entry) !pla
                 else => change = node.parent,
             }
         } else {
-            if (s.history.entries.items[i].memory != .none) break;
+            const kind = s.history.entries.items[i].memory;
+            if (kind == .omit or kind == .keep) break;
             change = if (i == 0) null else i - 1;
         }
     }

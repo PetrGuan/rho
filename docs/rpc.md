@@ -45,6 +45,10 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 `zig build client-probe -Doptimize=ReleaseSmall -p zig-out/ClientOnly` 构建独立测试驱动；指定 `--client-probe zig-out/ClientOnly/test/rho-client-test` 可用 `tests/e2e.py` 的 `-k test_client_` 单独验证。`c3837dc` 上 `otool -L` 只列 libSystem，驱动含测试代码共 260,208 B，不是库的增量体积。[同期 CLI 样本](measurements/m3-client-macos-arm64.json) ReleaseSmall 684,096 B，启动至首次 RPC 状态响应 P50/P95 3.5300/4.2921 ms。该测量来自 Python 宿主，非 Zig 客户端吞吐测量。
 
+## 可选的缓存预热事件
+
+只有直接启用[一次空闲预热](m3-usage.md#一次空闲预热)的进程才会出现 `get_state.cacheWarming`。`state` 为 `inactive`、`scheduled`（附 `nextInMs`）或 `refreshing`。计时和刷新均不算正在生成助手消息。`cache_warm_start` 表示尝试开始，不等于已发送；成功后 `entry_appended.entry` 是 `type:"usage", kind:"cache_warm"`，然后 `cache_warm_end.success:true`。失败或取消只发结束事件（`success:false`，含错误和可用的未知结果标志），不附模型响应或工具事件。用 `abort` 取消计时或正在进行的刷新；`abort_retry` 只控制正常请求的退避。接收者要在 `agent_settled` 后继续读事件，不能把独立的刷新当成之前命令的第二次应答。
+
 ## 命令矩阵
 
 [33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 27 项支持或部分支持、6 项明确拒绝；不含 Rho 扩展和反向 UI 回执。

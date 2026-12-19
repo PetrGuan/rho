@@ -26,6 +26,7 @@ from resource_cases import ResourceCases
 from reload_cases import ReloadCases
 from report_cases import ReportCases
 from usage_cases import UsageCases
+from warming_cases import WarmingCases
 from session_cases import SessionCases
 from context_cases import ContextCases
 from fork_cases import ForkCases
@@ -106,7 +107,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE

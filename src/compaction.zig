@@ -150,7 +150,7 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
     // Usage frames are cumulative per request, including a filtered or invalid answer.
     var direct: ?msg.Usage = null;
     defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
-    const answer = s.sendRequest(a, &decoder, payload) catch |err| {
+    const answer = @import("providers/request.zig").send(s, a, &decoder, payload, null) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
         if (s.request_uncertain) decoder.usage.cost = null;
         // A complete rejection such as content_filter can still be a paid response.

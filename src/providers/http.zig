@@ -6,7 +6,7 @@ const os = @import("../platform.zig");
 const chat = @import("chat.zig");
 const msg = @import("../protocol/message.zig");
 const wire = @import("../protocol/wire.zig");
-const Request = @import("../session.zig").Request;
+const Request = @import("request.zig").Request;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const fixture = @hasDecl(@import("root"), "rho_tls_fixture");
@@ -99,6 +99,12 @@ pub const Http = struct {
         }
         var state = State{ .decoder = decoder, .cancel = request.cancel, .handle = handle, .clock = .{ .start = os.nowMs(.MONOTONIC), .limits = self.timeouts } };
         try post(handle, url, headers, request.body, self.timeouts);
+        if (request.dispatch) |window| {
+            if (self.provider != .local) return error.InvalidCacheRoute;
+            state.dispatch = window;
+            try set(handle, c.CURLOPT_PREREQFUNCTION, @as(c.curl_prereq_callback, beforeSend));
+            try set(handle, c.CURLOPT_PREREQDATA, &state);
+        }
         try set(handle, c.CURLOPT_SSL_VERIFYPEER, @as(c_long, 1));
         try set(handle, c.CURLOPT_SSL_VERIFYHOST, @as(c_long, 2));
         try set(handle, c.CURLOPT_SSLVERSION, @as(c_long, c.CURL_SSLVERSION_TLSv1_2));
@@ -205,6 +211,7 @@ const State = struct {
     cancel: *const os.Cancel,
     handle: *c.CURL,
     clock: Clock,
+    dispatch: ?@import("request.zig").Dispatch = null,
     failure: ?anyerror = null,
     retry_after_ms: ?u32 = 0,
     refusal: ?std.ArrayList(u8) = null,
@@ -344,6 +351,19 @@ fn receive(ptr: [*c]u8, size: usize, count: usize, p: ?*anyopaque) callconv(.c) 
     if (len != 0) s.clock.last = os.nowMs(.MONOTONIC);
     return len;
 }
+// Check again after connecting (including a possibly slow TLS handshake), before POST.
+fn beforeSend(p: ?*anyopaque, _: [*c]u8, _: [*c]u8, _: c_int, _: c_int) callconv(.c) c_int {
+    const s: *State = @ptrCast(@alignCast(p.?));
+    s.cancel.check() catch |err| {
+        _ = s.stop(err);
+        return c.CURL_PREREQFUNC_ABORT;
+    };
+    s.dispatch.?.check() catch |err| {
+        _ = s.stop(err);
+        return c.CURL_PREREQFUNC_ABORT;
+    };
+    return c.CURL_PREREQFUNC_OK;
+}
 fn progress(p: ?*anyopaque, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t) callconv(.c) c_int {
     const s: *State = @ptrCast(@alignCast(p.?));
     _ = s.check() catch |err| {
@@ -351,6 +371,18 @@ fn progress(p: ?*anyopaque, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t, _
         return 1;
     };
     return 0;
+}
+
+test "a connection that finished too late must not dispatch the cache refresh" {
+    const t = std.testing;
+    const Time = struct {
+        fn late(_: ?*anyopaque) i64 {
+            return 285001;
+        }
+    };
+    var state = State{ .decoder = undefined, .handle = undefined, .clock = undefined, .cancel = &.{}, .dispatch = .{ .clock = .{ .get = Time.late }, .due = 270000, .latest = 285000 } };
+    try t.expectEqual(c.CURL_PREREQFUNC_ABORT, beforeSend(&state, null, null, 0, 0));
+    try t.expect(state.failure.? == error.CacheDeadlineMissed);
 }
 
 test "local transport never accepts a public authority or a credential" {

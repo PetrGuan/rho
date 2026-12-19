@@ -439,11 +439,11 @@ pub const Journal = struct {
         start: usize,
         line: usize,
 
-        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
+        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null, warm_model: ?Bytes = null, usage: ?msg.Usage = null }) !void {
             const parent = self.index.leaf();
             const id = try freshId(self.owned);
             var buf: [32]u8 = undefined;
-            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement });
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement, .kind = if (fields.warm_model != null) @as(?Bytes, "cache_warm") else null, .model = fields.warm_model, .usage = fields.usage });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
             try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .role = if (fields.message) |m| m.role else null, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
@@ -459,6 +459,23 @@ pub const Journal = struct {
         };
         self.index.lines = batch.line;
         self.index.needs_lf = false;
+    }
+
+    pub fn appendWarm(self: *Journal, model: Bytes, usage: msg.Usage, cancel: *const os.Cancel) ![]u8 {
+        const file = self.file orelse return error.UnsavedSession;
+        var pool = std.heap.ArenaAllocator.init(self.gpa);
+        defer pool.deinit();
+        const count = self.index.nodes.items.len;
+        errdefer self.index.rollback(count);
+        var batch: Batch = .{ .a = pool.allocator(), .owned = self.pool.allocator(), .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(batch.a, '\n');
+        const start = batch.bytes.items.len;
+        try batch.add(.usage, .{ .provider = "local", .warm_model = model, .usage = usage });
+        const raw = try self.gpa.dupe(u8, batch.bytes.items[start .. batch.bytes.items.len - 1]);
+        errdefer self.gpa.free(raw);
+        try cancel.check();
+        try self.flush(batch);
+        return raw;
     }
 
     fn metadata(self: *Journal, target: ?Bytes, text: Bytes) !void {

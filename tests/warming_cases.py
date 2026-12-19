@@ -1,0 +1,119 @@
+"""A one-shot RPC cache refresh is not a prompt or a license to run a returned tool."""
+import json
+import threading
+import time
+from contract import CASES,Server,batch,pack
+from fork_cases import ask
+from session_cases import file_rows
+from transport_cases import endpoint
+from usage_cases import byok,relay
+
+
+def policy(delay=250,**fields):
+    values=dict(ttlMs=10000+delay,input=100000,output=2,cacheRead=1,cacheWrite=0)
+    values.update(fields);return pack(values)
+
+
+def flags(peer,delay=250,**fields):
+    return ['--model','m','--base-url',peer.url,'--cache-warming',policy(delay,**fields)]
+
+
+def warm_reply():
+    return relay(dict(prompt_tokens=10,completion_tokens=1,total_tokens=11,prompt_tokens_details=dict(cached_tokens=10),cost=.25,is_byok=False)).replace('"finish_reason":"stop"','"finish_reason":"length"')
+
+
+class WarmingCases:
+    def test_warm_requires_explicit_rpc_model_endpoint_and_prices_not_configuration(self):
+        self.manage('--set-settings',pack(dict(cacheWarming='idle',defaultModel='m')))
+        self.manage('--approve','--set-project-settings',pack(dict(cacheWarming=json.loads(policy(50)))))
+        with Server([relay(byok())]) as peer:
+            opts=['--cache-warming',policy()]
+            for args in (['--mode','rpc','--base-url',peer.url],['--mode','rpc','--model','m'],['--mode','rpc','--model','openai/m'],
+                         ['--base-url',peer.url,'--model','m','-p','never'],['--mode','json','--base-url',peer.url,'--model','m','never']):
+                p=self.transport(*args,*opts);self.assertEqual(p.returncode,1);self.assertIn(b'InvalidCacheRoute',p.stderr)
+            for raw in ('{}',policy(ttlMs=10000),policy(ttlMs=2000000),policy(extra=0),policy(output=-1),policy(cacheRead=None),policy(cacheWrite='5'),policy(input=1e100)):
+                p=self.transport('--mode','rpc','--model','m','--base-url',peer.url,'--cache-warming',raw)
+                self.assertEqual(p.returncode,1);self.assertIn(b'InvalidCacheWarming',p.stderr)
+            with self.rpc('--model','m','--base-url',peer.url,'--approve','--no-session') as c:
+                ask(c,'one');self.assertNotIn('cacheWarming',c.call('get_state'));time.sleep(.15)
+            self.assertEqual(len(peer.requests),1)
+        self.assertFalse(self.logs())
+
+    def test_warm_receipt_is_raw_only_and_preserves_the_exact_prompt_and_actual_route(self):
+        self.user_home()
+        for mode in (['--no-session'],['--session-id','paid']):
+            with Server([relay(byok()),warm_reply(),CASES['read'][1]]) as peer,self.rpc(*mode,*flags(peer),'--thinking','low') as c:
+                state=c.call('get_state');self.assertEqual(state['cacheWarming'],dict(state='inactive'))
+                ask(c,'question max_tokens=42');after=c.call('get_state');visible=c.call('get_messages');before=c.call('get_entries')
+                self.assertEqual(after['cacheWarming']['state'],'scheduled');self.assertLessEqual(after['cacheWarming']['nextInMs'],250)
+                at=len(c.seen);self.assertTrue(c.until('cache_warm_end')['success'])
+                self.assertEqual([r['type'] for r in c.seen[at:]],['cache_warm_start','entry_appended','cache_warm_end'])
+                record=c.seen[-2]['entry'];self.assertEqual(record,c.call('get_entries',since=before['leafId'])['entries'][0])
+                self.assertEqual((record['type'],record['kind'],record['provider'],record['model']),('usage','cache_warm','local','physical'))
+                self.assertEqual(record['usage']['totalTokens'],11);self.assertEqual(record['parentId'],before['leafId'])
+                self.assertEqual(c.call('get_messages'),visible);self.assertEqual(c.call('get_state')['model']['id'],'m')
+                self.assertEqual(c.call('get_state')['messageCount'],after['messageCount']);self.assertEqual(c.call('get_state')['cacheWarming']['state'],'inactive')
+                stats=c.call('get_session_stats');self.assertEqual(stats['tokens']['total'],25);self.assertEqual(stats['cacheWarm']['cost'],.25)
+                self.assertEqual(stats['nonWarm']['cost'],6);self.assertEqual(stats['cost'],6.25);self.assertEqual(stats['contextUsage']['tokens'],14)
+                self.assertEqual([b['key'] for b in stats['costBreakdown']],['local/physical']);self.assertEqual(stats['assistantMessages'],1)
+                self.assertEqual(len(peer.requests),2);self.assertEqual(peer.requests[1],dict(peer.requests[0],max_tokens=1))
+                self.assertEqual(peer.requests[1]['reasoning_effort'],'low')
+                self.assertNotIn('answer',pack(peer.requests[1]));self.assertNotIn('cache_warm',pack(visible))
+                c.call('clone');self.assertEqual(c.call('get_session_stats')['cost'],6.25)
+                self.assertNotIn('cache_warm',pack(c.call('get_messages')));ask(c,'next');c.call('abort')
+                self.assertNotIn('cache_warm',pack(peer.requests[-1]));self.assertEqual(len(peer.requests),3)
+            if mode[0]=='--no-session':self.assertFalse(self.logs())
+        log=next(f for f in self.logs() if f.stem=='paid');self.assertEqual(file_rows(log)[-1],record);before=log.read_bytes()
+        with Server([]) as peer,self.rpc('--session','paid',*flags(peer,50)) as c:
+            self.assertEqual(c.call('get_state')['cacheWarming']['state'],'inactive');self.assertEqual(c.call('get_session_stats'),stats)
+            self.assertEqual(c.call('get_state')['model']['id'],'m');time.sleep(.1)
+        self.assertEqual(log.read_bytes(),before);self.assertFalse(peer.requests)
+
+    def test_warm_abort_and_rebind_cancel_scheduled_work_not_ordinary_requests(self):
+        for command in ('abort','new_session','rho_reload','set_thinking_level'):
+            with Server([relay(byok())]) as peer,self.rpc('--no-session',*flags(peer,125)) as c:
+                ask(c,'first');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'scheduled')
+                c.call(command,**({'level':'high'} if command=='set_thinking_level' else {}));time.sleep(.18)
+                self.assertEqual(c.call('get_state')['cacheWarming']['state'],'inactive');self.assertEqual(len(peer.requests),1)
+                self.assertFalse([v for v in c.seen if v['type']=='cache_warm_start'])
+        with Server([relay(byok())]) as peer,self.rpc('--no-session',*flags(peer,50,input=1)) as c:
+            ask(c,'one');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'inactive');time.sleep(.11)
+            self.assertEqual(len(peer.requests),1)
+
+    def test_warm_new_prompt_or_abort_wins_against_a_late_response(self):
+        for command in ('prompt','abort','new_session'):
+            entered=threading.Event()
+            def reply(peer,i):
+                if i==1:
+                    entered.set();peer.server.release.wait(4);peer.reply(warm_reply());return
+                peer.reply(relay(byok()) if i==0 else relay(dict(prompt_tokens=1,completion_tokens=1)))
+            with endpoint(reply) as peer,self.rpc('--no-session',*flags(peer,90)) as c:
+                ask(c,'first');c.until('cache_warm_start');self.assertTrue(entered.wait(4));state=c.call('get_state')
+                self.assertFalse(state['isStreaming'] or state['isCompacting']);self.assertEqual(state['cacheWarming']['state'],'refreshing')
+                c.call('abort_retry');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'refreshing')
+                key=c.send(command,**({'message':'replacement'} if command=='prompt' else {}));result=c.until('response',key)
+                self.assertTrue(result['success']);end,=[r for r in c.seen if r['type']=='cache_warm_end']
+                self.assertFalse(end['success']);self.assertTrue(end['aborted']);self.assertTrue(end['requestOutcomeUnknown'])
+                peer.release.set()
+                if command=='prompt':self.assertFalse(c.until('agent_settled')['aborted']);c.call('abort')
+                self.assertEqual(len(peer.requests),3 if command=='prompt' else 2)
+                self.assertNotIn('cacheWarm',c.call('get_session_stats'));self.assertNotIn('cache_warm',pack(c.call('get_entries')))
+                self.assertFalse(any(r['type']=='entry_appended' for r in c.seen))
+
+    def test_warm_invalid_tool_error_or_empty_meter_cannot_retry_or_execute(self):
+        for body,code in [(batch(('write',dict(path='forbidden',content='bad'))),200),(relay(),200),('rate limited',429),('bad',503)]:
+            with endpoint(lambda p,i:p.reply(relay(byok())) if not i else p.reply(body,code)) as peer,self.rpc('--no-session',*flags(peer,80),'--allow-effects','write') as c:
+                c.call('set_auto_retry',enabled=True);ask(c,'first');self.assertFalse(c.until('cache_warm_end')['success'])
+                self.assertFalse(any(r['type'] in ('entry_appended','auto_retry_start','tool_execution_start') for r in c.seen))
+                self.assertEqual(c.call('get_session_stats')['cost'],6);self.assertEqual(len(peer.requests),2)
+                self.assertFalse((self.wd/'forbidden').exists());self.assertEqual(peer.auth,[[],[]])
+
+    def test_warm_cap_replaces_the_real_limit_and_stale_log_prevents_refresh(self):
+        self.auto_settings(enabled=True,contextWindow=12000,reserveTokens=1000,keepRecentTokens=100,maxTokens=42)
+        with Server([relay(byok()),warm_reply()]) as peer,self.rpc('--no-session',*flags(peer,100)) as c:
+            ask(c,'first');self.assertTrue(c.until('cache_warm_end')['success']);self.assertEqual(peer.requests[0]['max_tokens'],42)
+            self.assertEqual(peer.requests[1],dict(peer.requests[0],max_tokens=1))
+        with Server([relay(byok())]) as peer,self.rpc('--session-id','moved',*flags(peer,250)) as c:
+            ask(c,'first');log,=self.logs();dest=log.with_suffix('.old');log.rename(dest);before=dest.read_bytes()
+            self.assertEqual(c.until('cache_warm_end')['errorMessage'],'SessionChanged');self.assertEqual(len(peer.requests),1)
+            self.assertEqual(before,dest.read_bytes());self.assertFalse(log.exists())

@@ -29,6 +29,8 @@ pub const help =
     \\      --provider NAME    local or openai; provider is fixed for this process
     \\      --model ID         Plain IDs are local. Use openai/ID to send data to OpenAI
     \\      --base-url URL     Local only: loopback HTTP(S) API base, never gets a key
+    \\      --cache-warming JSON  RPC only, explicit local --model and --base-url. May bill one
+    \\                         idle refresh per prompt; set ttlMs,input,output,cacheRead,cacheWrite.
     \\      --request-timeout-ms N   Overall deadline, default 300000
     \\      --header-timeout-ms N    Deadline for final headers, default 60000
     \\      --idle-timeout-ms N      SSE idle deadline, default 60000
@@ -98,6 +100,7 @@ pub const Options = struct {
     timeouts: @import("providers/http.zig").Timeouts = .{},
     compaction: @import("recovery.zig").Policy = .{},
     retry: @import("retry.zig").Policy = .{},
+    warming: ?@import("cache_warming.zig").Policy = null,
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
     block_images: bool = false,
@@ -238,6 +241,10 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             } else o.management = if (eql(arg, "--set-settings")) .{ .user = value } else .{ .project = value };
         } else if (eql(arg, "--provider")) {
             o.provider = std.meta.stringToEnum(@import("protocol/message.zig").ProviderId, try take(argv, &i)) orelse return error.UnsupportedProvider;
+        } else if (eql(arg, "--cache-warming")) {
+            if (o.warming != null) return error.InvalidCacheWarming;
+            const raw = try take(argv, &i);
+            o.warming = @import("cache_warming.zig").Policy.parse(arena, raw) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCacheWarming;
         } else if (member(arg, &.{ "--request-timeout-ms", "--header-timeout-ms", "--idle-timeout-ms" })) {
             const raw = try take(argv, &i);
             for (raw) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidTimeout;
@@ -365,6 +372,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         if (o.provider == .openai) return error.ProviderEndpointConflict;
         o.provider = .local;
     }
+    if (o.warming != null and (o.provider != .local or o.model == null or o.base_url == null)) return error.InvalidCacheRoute;
     try o.selectTools(defaults);
     if (o.management != null and o.session != null) return error.InvalidManagementOptions;
     if (o.context_edit != null and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
