@@ -31,6 +31,14 @@ rho --mode rpc --model MODEL --base-url http://127.0.0.1:8080/v1 \
 
 ## 实测
 
+### 空闲预热
+
+`df1a705`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-warm-macos-arm64.json) ReleaseSmall 922,848 B（对 `6c0218e` +18,624 B，+2.06%），ReleaseFast 1,444,320 B；[headless](measurements/m3-warm-headless-macos-arm64.json) 866,560 B。默认关闭时[交错各 150 次](measurements/m3-warm-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.3832/3.7825 → 3.3948/3.7652 ms，PTY 首帧 4.5242/5.0312 → 4.5173/5.0381 ms。
+
+[本机回环](measurements/m3-warm-loop-macos-arm64.json)：单进程 `--no-session`，每次新会话。预跑 5 次后测 50 次，目标延迟 120 ms，服务端收到普通与预热请求的间隔 P50/P95 122.4784/123.2749 ms；收到预热请求至客户端解析结束事件 0.4908/0.6602 ms。另将测试进程 `SIGSTOP` 约 6.01 秒，超过 5.5 秒截止时间，`SIGCONT` 后只见原始 1 次请求，0 次刷新。未测实际休眠、远程缓存命中或真实价格。
+
+### 会话统计
+
 `a3477ce`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-usage-macos-arm64.json) ReleaseSmall 904,224 B（对 `fc8974d` +38,704 B，+4.47%），ReleaseFast 1,411,488 B；[headless](measurements/m3-usage-headless-macos-arm64.json) 848,864 B。与主线[交错各 150 次](measurements/m3-usage-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4421/3.7849 → 3.4855/3.8247 ms，PTY 首帧 4.5710/5.0662 → 4.5929/5.0613 ms。
 
 [已恢复会话的查询](measurements/m3-usage-loop-macos-arm64.json)：用户和助手交替，8 个实际响应模型。RPC 预热 5 次再测 50 次，从发送 `get_session_stats` 到客户端解析完整应答。1,000 条 P50/P95 2.6668/2.7883 ms，10,000 条 26.3693/26.9829 ms。代价是保留更多计量字段：10,000 条恢复后、首次查询前，交错各 3 次 `vmmap` physical footprint 中位数约 16.2 → 16.9 MiB，预热后及测完 50 次仍约 16.9 MiB。不含网络与冷盘，不推断更长会话的内存上限。
