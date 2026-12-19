@@ -220,16 +220,16 @@ class TerminalCases:
     def test_pty_tree_fresh_escape_after_osc_expires_before_new_text(self):
         from context_cases import message
         self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
-        for fresh in ('double','expired','control'):
+        for fresh in ('double','expired','control','backslash'):
             with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
                 time.sleep(.06)
                 if fresh=='double': t.send(b'\x1b\x1b[Cx\r')
                 elif fresh=='control': t.send(b'\x1b\x01x\r')
-                else: t.send(b'\x1b');time.sleep(.1);t.send(b'x\r')
+                else: t.send(b'\x1b');time.sleep(.1);t.send(b'\\alpha\r' if fresh=='backslash' else b'x\r')
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             req,=[e['body'] for e in t.trace if e['type']=='request']
-            self.assertEqual(req['messages'][-1]['content'][0]['text'],'x')
+            self.assertEqual(req['messages'][-1]['content'][0]['text'],r'\alpha' if fresh=='backslash' else 'x')
 
     def test_pty_tree_edit_controls_do_not_expose_an_old_osc_body(self):
         from context_cases import message

@@ -90,7 +90,13 @@ pub const Parser = struct {
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
-        if (!self.stale and self.state == .esc and now - self.last >= 35) {
+        if (now - self.last < 35) return;
+        // Only an ESC received after handoff can still be in control_esc here.
+        if (self.stale and self.state == .control_esc) {
+            self.stale = false;
+            self.begin(.esc);
+        }
+        if (!self.stale and self.state == .esc) {
             self.interrupt();
             try sink.key(.escape);
         }
@@ -122,12 +128,13 @@ pub const Parser = struct {
             };
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
+            if (self.state == .control_esc) {
+                try self.expire(now, sink);
+                if (!self.stale) break;
+            }
             if (self.state == .control_esc and byte != '\\') {
-                // This ESC arrived after handoff. Only now do we know it was
-                // not ST; expire it against its original arrival time.
                 self.reset();
                 self.begin(.esc);
-                try self.expire(now, sink);
                 // Two fresh control keys are distinct; ESC+Enter alone is Alt+Enter.
                 if (self.state == .esc and control(byte) != null and byte != '\r' and byte != '\n') {
                     self.reset();
@@ -413,17 +420,19 @@ test "only editing controls cross an incomplete OSC, not payload, CR or LF" {
     try std.testing.expectEqual(q.wanted.len, q.index);
 }
 
-test "a fresh ESC after a stale OSC expires unless it completes ST" {
-    for ([_]bool{ false, true }) |st| {
-        var p: Parser = .{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var q: Probe = .{ .wanted = if (st) &.{.{ .text = "x" }} else &.{ .escape, .{ .text = "x" } } };
-        try p.feed("\x1b]7501;?", 0, &q);
-        p.discardPartial();
-        try p.feed("\x1b", 100, &q);
-        try p.expire(200, &q);
-        try p.feed(if (st) "\\x" else "x", 201, &q);
-        try std.testing.expectEqual(q.wanted.len, q.index);
+test "a fresh ESC after a stale OSC admits ST only inside the key deadline" {
+    for ([_]i64{ 34, 35, 36 }) |delay| {
+        for ([_]bool{ false, true }) |poll| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = if (delay < 35) &.{.{ .text = "x" }} else &.{ .escape, .{ .text = "\\" }, .{ .text = "x" } } };
+            try p.feed("\x1b]7501;?", 0, &q);
+            p.discardPartial();
+            try p.feed("\x1b", 100, &q);
+            if (poll) try p.expire(100 + delay, &q);
+            try p.feed("\\x", 100 + delay, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
     }
 }
 
