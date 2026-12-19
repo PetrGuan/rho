@@ -691,6 +691,22 @@ pub const Session = struct {
         };
         for (edits) |row| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .edit = row } });
     }
+    fn requireRetryRoom(self: *Session) !void {
+        if (self.journal) |j| try j.requireRows(1);
+        // Even an empty answer promotes the model identity and stop metadata.
+        const minimum = try msg.Entry.init(self.gpa, .{ .role = .assistant, .provider = self.model.provider, .api = @import("providers/chat_context.zig").api, .model = self.model.id, .thinkingLevel = self.model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
+        defer minimum.pool.deinit();
+        limits.check(self.history.bytes, @sizeOf(msg.Entry) + minimum.pool.queryCapacity(), limits.max.history) catch return error.HistoryLimitExceeded;
+    }
+    test "retry admission includes mandatory deep-owned answer metadata" {
+        const t = std.testing;
+        var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "test" }, .provider = undefined };
+        defer s.deinit();
+        s.history.bytes = limits.max.history - @sizeOf(msg.Entry);
+        try t.expectError(error.HistoryLimitExceeded, s.requireRetryRoom());
+        s.history.bytes = 0;
+        try s.requireRetryRoom();
+    }
     fn finishRetry(self: *Session, attempt: *u8, reason: ?Bytes) !void {
         const n = attempt.*;
         if (n == 0) return;
@@ -747,8 +763,7 @@ pub const Session = struct {
                 attempt.* += 1;
                 try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
                 try self.omitAttempt(a, first_result - 1);
-                if (self.journal) |j| try j.requireRows(1);
-                if (self.history.bytes > limits.max.history - @sizeOf(msg.Entry)) return error.HistoryLimitExceeded;
+                try self.requireRetryRoom();
                 // All borrowed events have been acknowledged. Drop request bytes before sleeping.
                 _ = pool.reset(.free_all);
                 retry.wait(self.clock, ms, &self.cancel) catch |err| {

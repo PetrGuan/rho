@@ -190,8 +190,8 @@ class RetryCases:
 
     def test_retry_disk_id_budget_exhaustion_is_recoverable_before_and_after_omission(self):
         self.retry_settings(baseDelayMs=0)
-        for extra in (0,1):
-            key=f'budget-{extra}'
+        for extra,mode in ((0,'rpc'),(1,'rpc'),(1,'json')):
+            key=f'budget-{extra}-{mode}'
             self.saved('--session-id',key,'--model','m')
             log=next(p for p in self.logs() if p.stem==key)
             header,*old=file_rows(log)
@@ -204,6 +204,15 @@ class RetryCases:
                     size=min(remaining,1024);entry=f'pad-{i}'.ljust(size,'x');self.assertEqual(len(entry),size)
                     f.write(pack(dict(type='custom',id=entry,parentId=None))+'\n');remaining-=size;i+=1
                 for row in old:f.write(pack(row)+'\n')
+            if mode=='json':
+                with endpoint(lambda peer,i:reject(peer)) as srv:
+                    p=sp.run([self.app,'--model','m','--base-url',srv.url,'--session',key,'--mode','json','-p','budget'],
+                             cwd=self.wd,env=self.env,stdin=sp.DEVNULL,capture_output=True,timeout=8)
+                self.assertEqual((p.returncode,len(srv.requests)),(1,1))
+                events=list(map(json.loads,p.stdout.splitlines()))
+                self.assertEqual([e['type'] for e in events[-2:]],['auto_retry_end','agent_settled'])
+                self.assertEqual([e for e in events if e['type']=='agent_settled'],[dict(type='agent_settled',aborted=True,error='HistoryLimitExceeded')])
+                continue
             with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv,self.rpc(
                     '--session',key,'--model','m','--base-url',srv.url) as c:
                 c.call('prompt',message='budget')
@@ -212,6 +221,7 @@ class RetryCases:
                 self.assertEqual([r['type'] for r in delta],['message']*3+['context_edit']*extra)
                 self.assertEqual(delta[2]['message']['errorMessage'],'RateLimited')
                 self.assertEqual(c.call('new_session'),dict(cancelled=False))
+                self.assertEqual(sum(e['type']=='agent_settled' for e in c.seen),1)
             self.assertEqual(len(srv.requests),1)
 
     def test_retry_tool_turn_recovery_resets_count_and_keeps_old_results(self):
