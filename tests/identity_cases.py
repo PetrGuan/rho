@@ -31,12 +31,7 @@ def unrelated_services(case):
 
 
 class IdentityCases:
-    def test_identity_version_and_default_distribution_exclude_upstream_service_markers(self):
-        binary=self.app.read_bytes()
-        for marker in (b'radius.pi.dev',b'PI_RADIUS_GATEWAY',b'RADIUS_API_KEY',b'pi.dev/api/latest-version',
-                       b'pi.dev/session/',b'clankolas.png',b'pi has joined Earendil',b'pi-coding-agent',
-                       b'/arminsayshi',b'/dementedelves',b'Sign in with Radius',b'pi-messages'):
-            self.assertFalse(marker in binary,marker)
+    def test_identity_version_and_startup_ignore_upstream_service_settings(self):
         with unrelated_services(self):
             self.assertTrue(self.manage('--version').startswith('rho '));self.assertIn('native coding agent',self.manage('--help'))
             self.assertIn('UnsupportedProvider',self.manage('--provider','radius','--model','auto','-p','never',fail=True))
@@ -65,6 +60,8 @@ class IdentityCases:
             self.assertEqual((run.returncode,run.stdout,run.stderr),(0,'done:月\n'.encode(),b''))
             with self.rpc(*args,'--session','local') as c:
                 self.assertEqual(c.call('get_state')['model']['provider'],'local');c.call('rho_reload');ask(c,'two')
-            self.assertEqual(len(peer.requests),2);self.assertIn('one',pack(peer.requests[-1]))
+            self.assertEqual(len(peer.requests),2)
+            users=[m['content'] for m in peer.requests[-1]['messages'] if m['role']=='user']
+            self.assertEqual(users,[[dict(type='text',text='one')],[dict(type='text',text='two')]])
             self.assertEqual(agents,[[version],[version]]);self.assertEqual(peer.auth,[[],[]])
             self.assertEqual(len(self.logs()),1)

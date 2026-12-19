@@ -28,6 +28,8 @@ Rho 是独立项目。保留上游代码归属、MIT 许可、行为对照及明
 zig build install replay -Doptimize=ReleaseSmall -p zig-out/ReleaseSmall
 python3 -B tests/e2e.py zig-out/ReleaseSmall/bin/rho zig-out/ReleaseSmall/test/rho \
   -k test_identity_ -k test_pty_identity_
+zig build install -Dheadless=true -Doptimize=ReleaseSmall -p zig-out/Headless
+python3 -B tests/compare_modes.py zig-out/ReleaseSmall/bin/rho zig-out/Headless/bin/rho
 ```
 
-测试分别覆盖无服务配置时不建文件、给出指向本机监听器的上游环境选项时没有连接、用户和项目及模拟 Pi 目录的 `mcp.json` 字节和身份不变、普通模型会话保存与重开、没有品牌图片的终端启动。TLS 探针和报告回环也检查请求头。二进制标记检查只是针对已知入口的回归保护，不是对所有网络行为的证明。显式授权的 Shell 和用户自己的服务不在此承诺之内。
+测试分别覆盖无服务配置时不建文件、给出指向本机监听器的上游环境选项时没有连接、用户和项目及模拟 Pi 目录的 `mcp.json` 字节和身份不变、普通模型会话保存与重开、没有品牌图片的终端启动。TLS 探针和报告回环也检查请求头。`compare_modes.py` 只在剥离调试信息的两个 ReleaseSmall 产物上检查标记，避免构建目录名误报。它只是针对已知入口的回归保护，不是对所有网络行为的证明。显式授权的 Shell 和用户自己的服务不在此承诺之内。
