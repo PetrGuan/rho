@@ -114,9 +114,24 @@ def profile(tmp,texts,headless):
     sp.run([sys.executable,*args],check=True,timeout=15)
     assert second.read_bytes()==archive.read_bytes()
     inode=second.stat().st_ino
-    exists=sp.run([sys.executable,*args],capture_output=True,timeout=15)
-    assert exists.returncode and b'FileExistsError' in exists.stderr
-    assert second.stat().st_ino==inode and second.read_bytes()==archive.read_bytes() and set(tmp.iterdir())==old|{second}
+    sp.run([sys.executable,*args],check=True,timeout=15)
+    assert second.stat().st_ino==inode and second.read_bytes()==archive.read_bytes()
+    for collision in ('different','partial','alias','hardlink','pipe'):
+        second.unlink()
+        if collision=='alias':second.symlink_to(archive)
+        elif collision=='hardlink':os.link(archive,second)
+        elif collision=='pipe':os.mkfifo(second)
+        else:
+            data=archive.read_bytes();original=data[:64] if collision=='partial' else data[:-1]+bytes([data[-1]^1])
+            second.write_bytes(original)
+        before=second.lstat()
+        exists=sp.run([sys.executable,*args],capture_output=True,timeout=15)
+        assert exists.returncode and b'FileExistsError' in exists.stderr,collision
+        after=second.lstat()
+        assert os.path.samestat(before,after) and before.st_ctime_ns==after.st_ctime_ns and set(tmp.iterdir())==old|{second}
+        if collision=='alias':assert second.is_symlink() and second.read_bytes()==archive.read_bytes()
+        if collision=='hardlink':assert second.samefile(archive)
+        if collision in ('different','partial'):assert second.read_bytes()==original
     sp.run(['/usr/bin/tar','-xzf',archive],cwd=tmp,env=env,check=True,timeout=10)
     root=tmp/name;exe=root/'bin/rho';assert os.access(exe,os.X_OK)
     assert not any(p.is_symlink() for p in root.rglob('*'))

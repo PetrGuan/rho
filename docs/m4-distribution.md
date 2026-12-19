@@ -14,7 +14,7 @@ zig build dist -Doptimize=ReleaseSmall -Dheadless=true
 
 - `install`（也是默认步骤）只装 `bin/rho`、`share/doc/rho/LICENSE`、`share/doc/rho/THIRD_PARTY_NOTICES`。把前缀的 `bin` 加入 PATH 即可，运行时不用读文档目录。再分发时必须保留两份声明。
 - `dist` 输出 `zig-out/dist/rho-版本-macos-arm64.tar.gz`，无交互版加 `-headless`。归档在同名顶层目录下放同样三项。用 `/usr/bin/tar -tzf 文件名` 预览，在新的空目录内解压。先核实来源和校验和，再执行 `bin/rho --version`。不要将含测试程序的整个 `zig-out/` 打包。
-- [打包脚本](../scripts/package.py) 只在构建端使用 Python 3 标准库，输入来自 Zig 构建图，固定文件名、权限、属主字段和时间，不遍历工作区。相同输入、同机独立重打包核对字节；不承诺跨 SDK、压缩库版本或不同 CPU 生成相同机器码和压缩字节。
+- [打包脚本](../scripts/package.py) 只在构建端使用 Python 3 标准库，输入来自 Zig 构建图，固定文件名、权限、属主字段和时间，不遍历工作区。相同输入、同机独立重打包核对字节。Zig 可能在已有生成文件的目录中重跑脚本；仅复用身份稳定、内容逐字节相同的普通文件，遇到链接、截断或不同内容则失败。可指定新的 `--cache-dir` 排查缓存问题，无需删除已有文件。不承诺跨 SDK、压缩库版本或不同 CPU 生成相同机器码和压缩字节。
 - **开发包不是公证发行版**。链接器 ad hoc 签名用于本机执行，不证明发布者身份；没有 Developer ID、公证、托管更新、远程版本检查或系统安装器。更新时从已确认的 [PetrGuan/rho](https://github.com/PetrGuan/rho) 源码重新构建到另一个前缀、验证后切换 PATH。不要向 Pi 的发布渠道查询 Rho，不执行上游的全局包管理命令。
 
 | 目标 | 当前证据与边界 |

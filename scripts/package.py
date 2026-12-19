@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tarfile
 import tempfile
@@ -32,7 +33,19 @@ def package(root, binary, license_path, notices, destination):
         data = output.getbuffer()
         if staged.write_bytes(data) != len(data):
             raise OSError('short archive write')
-        os.link(staged, destination)
+        try:
+            os.link(staged, destination)
+        except FileExistsError:
+            # Zig can rerun this step in an already populated output directory.
+            info = os.lstat(destination)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(data):
+                raise
+            with os.fdopen(os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as current:
+                if not os.path.samestat(info, os.fstat(current.fileno())) or current.read(len(data) + 1) != data:
+                    raise
+                after = os.lstat(destination)
+                if not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns:
+                    raise
 
 
 if __name__ == '__main__':
