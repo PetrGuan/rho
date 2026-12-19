@@ -22,6 +22,17 @@ zig build dist -Doptimize=ReleaseSmall -Dheadless=true
 | macOS arm64 标准 / headless | `dist` 仅允许原生目标的 ReleaseSmall。开发与功能检查还跑标准 Debug、ReleaseSafe、ReleaseFast；另测 ReleaseSmall headless。当前实测机 macOS 27.3；原生目标随构建主机选择，具体最低版本看各自的 `otool -l` 中 `LC_BUILD_VERSION`。未证明可在更早系统或其他芯片上运行。 |
 | macOS x86_64、Linux arm64/x86_64、Windows | 未验收，不产出这些标签的包。目录与 ACL、原子替换、控制终端和子进程等都有平台假设，不能以能交叉编译代替实测。Windows 进程树及 PowerShell 仍见 [#18](https://github.com/PetrGuan/rho/issues/18)。 |
 
+## 开发包实测
+
+`ecdfe22`，Apple M5、macOS 27.3、SDK 27.2、Zig 0.17.1。两版均为单架构 arm64，`minos` 是 27.3，`codesign --verify --strict` 通过。[原始归档核对与 SHA-256](measurements/m4-distribution-archives-macos-arm64.json)。安装字节按三份文件的长度之和，不含文件系统块、系统库和开发工具。
+
+| ReleaseSmall | 可执行文件 | 含许可的安装 | `.tar.gz` |
+|---|---:|---:|---:|
+| 标准版 | 923,728 B | 927,880 B | 464,797 B |
+| headless | 882,816 B | 886,968 B | 435,856 B |
+
+[构建对比](measurements/m4-distribution-macos-arm64.json)中的标准 ReleaseFast 可执行文件 1,460,736 B，恢复 1,000 条 P50/P95 为 7.7101/8.1387 ms，ReleaseSmall 为 9.5828/10.2957 ms；这里优先较小的分发体积。[标准与 headless 就绪时间](measurements/m4-distribution-headless-macos-arm64.json)另列。相对 `133ed85`，**可执行文件哈希未变**；[交错启动样本](measurements/m4-distribution-ab-macos-arm64.json)只用于观察同一二进制的波动，不作速度改进声明。没有上传或签发正式版本。
+
 ## 入口和资产取舍
 
 | Pi `fae621042` | Rho |

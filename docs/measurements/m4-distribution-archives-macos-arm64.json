@@ -1,0 +1,60 @@
+{
+  "commit": "ecdfe22d2fdbb6ae9b6fb7ca95d6940d7dd6ea21",
+  "pi": "fae62104252ec8ff765fcac8ee16b9692033d66e",
+  "zig": "0.17.1",
+  "os": "27.3",
+  "mode": "ReleaseSmall",
+  "notices": {
+    "LICENSE": {
+      "bytes": 1069,
+      "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+    },
+    "THIRD_PARTY_NOTICES": {
+      "bytes": 3083,
+      "sha256": "68efc047bd140a1f170c478216999a7dbcbd81f2e7e69382b6c0d1567212b5c2"
+    }
+  },
+  "profiles": {
+    "standard": {
+      "sha256": "2f82e8b6551f6153f4cf7c1b074ec77121dc2e549cc74537631b0c2f18251031",
+      "signed_bytes": 923728,
+      "terminal_imports": [
+        "_cfmakeraw",
+        "_tcflush",
+        "_tcgetattr",
+        "_tcgetpgrp",
+        "_tcsetattr",
+        "_ttyname_r"
+      ],
+      "dylibs": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libcurl.4.dylib"
+      ],
+      "archive": "rho-0.1.0-dev-macos-arm64.tar.gz",
+      "archive_bytes": 464797,
+      "archive_sha256": "39ba09334f2be1689efb4f21d54f6fa06ae1d5540715ea8fa18c09b539b1378b",
+      "install_bytes": 927880,
+      "minos": "27.3",
+      "sdk": "27.2",
+      "arch": "arm64",
+      "signature": "adhoc"
+    },
+    "headless": {
+      "sha256": "a44bbe8e0a173cf3f01399369446ac83349e60286caaa9ee43bcdb940f907953",
+      "signed_bytes": 882816,
+      "terminal_imports": [],
+      "dylibs": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libcurl.4.dylib"
+      ],
+      "archive": "rho-0.1.0-dev-macos-arm64-headless.tar.gz",
+      "archive_bytes": 435856,
+      "archive_sha256": "f343c11e795c25a06ed5eecf0f953b56255981a36ff09c8c0efd381fbff0c74f",
+      "install_bytes": 886968,
+      "minos": "27.3",
+      "sdk": "27.2",
+      "arch": "arm64",
+      "signature": "adhoc"
+    }
+  }
+}
