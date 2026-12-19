@@ -118,7 +118,7 @@ const Scan = struct {
     a: Allocator,
     scratch: Allocator,
     cwd: Bytes,
-    reserved: Reserved,
+    reserved: *const Reserved,
     commands: std.ArrayList(Command) = .empty,
     warnings: std.ArrayList(u8) = .empty,
     muted: bool = false,
@@ -387,7 +387,8 @@ const Scan = struct {
 };
 
 /// Explicit files win over default files; user commands cannot be replaced by project data.
-pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?tree.Root, project: ?tree.Root, bound: ?Bytes, paths: rules.Settings, reserved: Reserved) !void {
+pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, startup: *const @import("config.zig").Startup, bound: ?Bytes, reserved: *const Reserved) !void {
+    const paths = startup.resources;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const tmp = pool.allocator();
@@ -397,13 +398,14 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
     for (options.skill_paths.items) |path| try scan.explicit(.skill, path);
     if (!options.no_templates or !options.no_skills) {
         if (@hasDecl(@import("root"), "resourceScanStarted")) @import("root").resourceScanStarted();
-        if (user) |dir| try scan.defaults(dir, .user, options, paths.user);
+        if (startup.global.root()) |dir| try scan.defaults(dir, .user, options, paths.user);
         if (@hasDecl(@import("root"), "userResourcesLoaded")) @import("root").userResourcesLoaded();
         if (bound) |root| {
             defer if (@hasDecl(@import("root"), "projectResourcesLoaded")) @import("root").projectResourcesLoaded();
-            try reserved.checkAncestor();
+            if (reserved.hasOverrides()) try reserved.verify(tmp, cwd, startup.user);
+            if (@hasDecl(@import("root"), "projectScanStarted")) @import("root").projectScanStarted();
             if (!options.no_skills) try scan.ancestors(root, paths.project);
-            if (project) |dir| try scan.defaults(dir, .project, options, paths.project);
+            if (startup.local.root()) |dir| try scan.defaults(dir, .project, options, paths.project);
         }
     }
     std.mem.sort(Command, scan.commands.items, {}, struct {

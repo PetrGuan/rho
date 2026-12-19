@@ -16,6 +16,9 @@ pub fn resourceScanStarted() void {
 pub fn userResourcesLoaded() void {
     barrier("RHO_TEST_RESOURCES_FD");
 }
+pub fn projectScanStarted() void {
+    barrier("RHO_TEST_ANCESTORS_FD");
+}
 pub fn projectResourcesLoaded() void {
     barrier("RHO_TEST_PROJECT_FD");
 }

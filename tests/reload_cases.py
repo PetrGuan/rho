@@ -278,7 +278,7 @@ class ReloadCases:
                 put(agent/'settings.json','{}');target.symlink_to(self.wd/'missing',target_is_directory=True)
             spelling='/sYsTeM/VoLuMeS/dAtA'+str(agent) if mode=='mixed' else str(agent)
             if mode=='mixed' and not os.path.isdir(spelling):continue
-            source=self.wd/str(i);source.mkdir(mode=0o700);skill(source,'not public',name='transient')
+            source=self.wd/str(i);source.mkdir(mode=0o700);skill(source,'x'*(1<<20),name='transient')
             parent,child=socket.socketpair()
             env=dict(self.env,RHO_TEST_SCAN_FD=str(child.fileno()),RHO_TEST_RESOURCES_FD=str(child.fileno()))
             if mode=='backup' or replaced:env['RHO_CODING_AGENT_DIR']='/System/Volumes/Data'+str(target)
@@ -295,6 +295,11 @@ class ReloadCases:
                     if replaced:target.with_name('.saved').rename(target)
                     if mode=='dangling':target.symlink_to(self.wd/'missing',target_is_directory=True)
                     parent.sendall(b'!')
+                    # The oversized marker would cause ResourceTooLarge if the scanner entered the tree.
+                    self.assertEqual(c.until('response',key).get('error'),'ResourceRootsChanged')
+                    self.assertEqual(c.call('get_commands',ok=False),'ResourceReloadRequired')
+                    key=c.send('rho_reload')
+                    for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
                     self.assertEqual(c.until('response',key)['data']['count'],0)
                     self.assertFalse(names(c));ask(c,'test');self.assertNotIn('transient/SKILL.md',pack(c.seen))
                     c.finish();self.assertFalse(proc.stderr.read())
@@ -304,22 +309,47 @@ class ReloadCases:
                     if replaced:target.chmod(0o700);target.rmdir()
 
     def test_reload_transient_private_ancestor_invalidates_project_discovery(self):
+        active=self.resource_home()
+        for mode in ('leaf','parent','link','chain','missing','directory'):
+            with self.subTest(mode=mode):self.change_ancestor(active,mode)
+
+    def change_ancestor(self,active,mode):
         from rpc_cases import Client
-        active=self.resource_home();backup=self.wd/'backup';backup.mkdir();backup.chmod(0o755)
+        root=self.wd/mode;shared=root/'shared';backup=shared/'backup';backup.mkdir(parents=True,mode=0o700)
+        other=root/'other';other.mkdir(mode=0o700);alias=root/'alias';current=root/'current'
+        if mode=='leaf':backup.chmod(0o755)
+        if mode=='parent':shared.chmod(0o775)
+        switching=mode in ('link','chain','missing','directory')
+        if mode=='directory':current.mkdir();current.chmod(0o755)
+        elif mode!='missing':current.symlink_to(other if switching else backup,target_is_directory=True)
+        if mode=='chain':alias.symlink_to('current',target_is_directory=True)
+        else:alias=current
         work=backup/'exports';work.mkdir();put(backup/'.git/HEAD','ref: refs/heads/main')
-        alias=self.wd/'alias';alias.symlink_to(backup,target_is_directory=True)
+        skills=backup/'.agents/skills';skills.mkdir(parents=True)
         self.script.write_text(pack(dict(responses=[answer('ok')])))
         parent,child=socket.socketpair()
-        env=dict(self.env,RHO_CODING_AGENT_DIR=str(alias),RHO_TEST_RESOURCES_FD=str(child.fileno()),RHO_TEST_PROJECT_FD=str(child.fileno()))
+        env=dict(self.env,RHO_CODING_AGENT_DIR=str(alias),RHO_TEST_PROJECT_FD=str(child.fileno()))
+        env['RHO_TEST_RESOURCES_FD' if mode in ('leaf','link') else 'RHO_TEST_ANCESTORS_FD']=str(child.fileno())
         with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--agent-dir',active,'--no-session','-a'],cwd=work,
                 env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
             c=Client(proc);parent.settimeout(4)
             try:
                 for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
                 self.assertFalse(names(c));key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
-                backup.chmod(0o700);skill(backup/'.agents/skills/transient','private')
+                if mode=='leaf':backup.chmod(0o700)
+                if mode=='parent':shared.chmod(0o755)
+                if mode=='directory':current.rename(root/'original')
+                if mode in ('link','chain'):current.unlink()
+                if switching:current.symlink_to(backup,target_is_directory=True)
+                skill(skills/'transient','private')
                 parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!')
-                (backup/'.agents').rename(self.wd/'saved');backup.chmod(0o755);parent.sendall(b'!')
+                (skills/'transient').rename(root/'saved')
+                if mode=='leaf':backup.chmod(0o755)
+                if mode=='parent':shared.chmod(0o775)
+                if switching:current.unlink()
+                if mode in ('link','chain'):current.symlink_to(other,target_is_directory=True)
+                if mode=='directory':(root/'original').rename(current)
+                parent.sendall(b'!')
                 result=c.until('response',key);self.assertEqual(result.get('error'),'ResourceRootsChanged',result)
                 self.assertTrue(c.call('get_state')['resourceReloadRequired'])
                 key=c.send('rho_reload')

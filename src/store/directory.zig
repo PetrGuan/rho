@@ -8,6 +8,10 @@ const unicode = @import("../platform/unicode.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
+fn unsafeParent(info: c.Stat) bool {
+    return (info.uid != 0 and info.uid != c.geteuid()) or (info.mode & 0o022 != 0 and info.mode & 0o1000 == 0);
+}
+
 pub const Location = struct {
     name: Bytes,
     project: bool = false,
@@ -54,7 +58,7 @@ pub const Location = struct {
             if (self.pi) |pi| if (path.sameFile(parent, pi)) return error.PiStateIsReadOnly;
             if (!self.project) {
                 if (purpose != .compare and path.sameFile(parent, launch)) return error.AgentDirInProject;
-                if ((parent.uid != 0 and parent.uid != c.geteuid()) or (parent.mode & 0o022 != 0 and parent.mode & 0o1000 == 0)) return error.UnsafeStateDirectory;
+                if (unsafeParent(parent)) return error.UnsafeStateDirectory;
             }
             const leaf = try std.posix.toPosixPath(part);
             const next = std.posix.openatZ(fd, &leaf, os.search_dir, 0) catch |err| blk: {
@@ -201,8 +205,8 @@ pub const Reserved = struct {
     keys: [5]Bytes = @splat(""),
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
-    alternate_ancestor: ?c.Stat = null,
     pi: ?c.Stat = null,
+    decisions: std.ArrayList(c.Stat) = .empty,
     pub fn close(self: Reserved) void {
         for (self.held) |value| if (value) |dir| dir.close();
     }
@@ -215,12 +219,41 @@ pub const Reserved = struct {
         defer latest.close();
         for (self.keys, latest.keys) |old, new| if (!std.mem.eql(u8, old, new)) return error.ResourceRootsChanged;
         if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
-        if (self.project and !unchanged(self.alternate_ancestor, latest.alternate_ancestor)) return error.ResourceRootsChanged;
+        if (self.decisions.items.len != latest.decisions.items.len) return error.ResourceRootsChanged;
+        for (self.decisions.items, latest.decisions.items) |old, new| if (!unchanged(old, new)) return error.ResourceRootsChanged;
     }
-    pub fn checkAncestor(self: *const Reserved) !void {
-        const observed = self.alternate_ancestor orelse return;
-        const name = if (self.keys[2].len != 0) self.keys[2] else self.keys[1];
-        if (!unchanged(observed, try identity(name, true)) or try self.excluded(name, observed)) return error.ResourceRootsChanged;
+    // realpath loses link retargets, missing names and temporary changes to a parent's
+    // state eligibility. Observe versions only; these paths never authorize file reads.
+    fn observe(self: *Reserved, a: Allocator, configured: Bytes) !void {
+        var name = configured;
+        for (0..32) |_| {
+            if (name.len == 0 or name.len >= std.posix.PATH_MAX) return;
+            var parts = std.mem.tokenizeScalar(u8, name, '/');
+            while (parts.next()) |_| {
+                const prefix = name[0..parts.index];
+                const z = try std.posix.toPosixPath(prefix);
+                var info: c.Stat = undefined;
+                if (c.fstatat(c.AT.FDCWD, &z, &info, c.AT.SYMLINK_NOFOLLOW) != 0) switch (c.errno(-1)) {
+                    .NOENT, .NOTDIR, .ACCES, .PERM, .NAMETOOLONG, .LOOP => return,
+                    else => return error.StatFailed,
+                };
+                if (!c.S.ISLNK(info.mode)) {
+                    if (info.uid == c.geteuid() or unsafeParent(info)) try self.decisions.append(a, info);
+                    continue;
+                }
+                try self.decisions.append(a, info);
+                var buf: [std.posix.PATH_MAX]u8 = undefined;
+                const n = c.readlink(&z, &buf, buf.len);
+                if (n <= 0 or n >= buf.len) return error.ResourceRootsChanged;
+                const target = buf[0..@intCast(n)];
+                const base = if (std.fs.path.isAbsolute(target)) "" else prefix[0 .. prefix.len - std.fs.path.basename(prefix).len];
+                name = try std.mem.concat(a, u8, &.{ base, target, name[parts.index..] });
+                break;
+            } else return;
+        }
+    }
+    pub fn hasOverrides(self: *const Reserved) bool {
+        return self.keys[1].len != 0 or self.keys[3].len != 0;
     }
     pub fn excluded(self: *const Reserved, name: Bytes, info: c.Stat) !bool {
         if (self.contains(info)) return true;
@@ -270,21 +303,18 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
     };
     if (reserved.held[0]) |dir| reserved.agent = try path.stat(dir.root.fd);
     if (reserved.held[1]) |dir| reserved.alternate = try path.stat(dir.root.fd);
+    try reserved.observe(a, reserved.keys[1]);
+    try reserved.observe(a, reserved.keys[3]);
     if (!approved) return reserved;
     path.checkModelWrite(cwd) catch return reserved;
     const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) reserved else err;
     if (user != null and !Reserved.unchanged(pi, reserved.pi)) return error.ResourceRootsChanged;
     reserved.pi = pi;
-    // Descendant scans never step into an ancestor, so remember even a currently shared one.
-    const candidate = if (reserved.alternate == null and reserved.keys[1].len != 0) try identity(reserved.keys[1], true) else null;
+    // Data-volume firmlinks can give the same directory two unrelated absolute paths.
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
-        const info = try path.stat(cur.fd);
-        if (reserved.contains(info)) return reserved;
-        if (candidate) |other| if (info.uid == c.geteuid() and path.sameFile(info, other)) {
-            reserved.alternate_ancestor = info;
-        };
+        if (reserved.contains(try path.stat(cur.fd))) return reserved;
         const parent = std.fs.path.dirname(cur.cwd) orelse break;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();
