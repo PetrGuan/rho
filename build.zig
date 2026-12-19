@@ -30,6 +30,25 @@ pub fn build(b: *std.Build) void {
     app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const exe = b.addExecutable(.{ .name = "rho", .root_module = app });
     b.installArtifact(exe);
+    b.installFile("LICENSE", "share/doc/rho/LICENSE");
+    b.installFile("THIRD_PARTY_NOTICES", "share/doc/rho/THIRD_PARTY_NOTICES");
+
+    const dist = b.step("dist", "Package the native macOS arm64 ReleaseSmall CLI and its notices");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64 or !target.query.isNative() or optimize != .small) {
+        dist.dependOn(&b.addFail("dist requires native macOS arm64 and -Doptimize=ReleaseSmall").step);
+    } else {
+        const name = "rho-" ++ @import("src/identity.zig").release ++ "-macos-arm64";
+        const root = if (headless) name ++ "-headless" else name;
+        const file = b.fmt("{s}.tar.gz", .{root});
+        const pack = b.addSystemCommand(&.{ "python3", "-I", "-S", "-B" });
+        pack.addFileArg(b.path("scripts/package.py"));
+        pack.addArg(root);
+        pack.addFileArg(exe.getEmittedBin());
+        pack.addFileArg(b.path("LICENSE"));
+        pack.addFileArg(b.path("THIRD_PARTY_NOTICES"));
+        const archive = pack.addOutputFileArg2(file, .{});
+        dist.dependOn(&b.addInstallFile(archive, b.fmt("dist/{s}", .{file})).step);
+    }
 
     const fixture = b.addExecutable(.{ .name = "rho", .root_module = b.createModule(.{
         .root_source_file = b.path("src/replay_main.zig"),
