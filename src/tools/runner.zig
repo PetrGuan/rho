@@ -11,8 +11,9 @@ const schema = @import("schema.zig");
 const reader = @import("read.zig");
 const Path = @import("path.zig").Path;
 const mutation = @import("mutation.zig");
+const Command = @import("shell.zig").Command;
 pub const WriteScope = mutation.Scope;
-const WriteError = error{ WriteOutcomeUnknown, AppliedButCleanupFailed, StagingCleanupFailed };
+const EffectError = error{ WriteOutcomeUnknown, AppliedButCleanupFailed, StagingCleanupFailed, ProcessOutcomeUnknown };
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -23,6 +24,7 @@ pub const Binding = struct {
     cwd: Bytes,
     writes: ?*WriteScope,
     allowed: std.EnumSet(mutation.Kind),
+    shell: bool,
     live_cwd: *const Bytes,
     live_writes: *const ?*WriteScope,
 
@@ -31,6 +33,7 @@ pub const Binding = struct {
             .cwd = cwd.*,
             .writes = writes.*,
             .allowed = if (writes.*) |scope| scope.allowed else .empty,
+            .shell = if (writes.*) |scope| scope.shell else false,
             .live_cwd = cwd,
             .live_writes = writes,
         };
@@ -47,6 +50,11 @@ pub const Tool = struct {
 
     pub fn checkAccess(self: Tool, binding: Binding) !void {
         if (!std.mem.eql(u8, binding.cwd, binding.live_cwd.*)) return error.ProjectChanged;
+        if (std.mem.eql(u8, self.declaration.name, "bash")) {
+            if (!std.meta.eql(self, bash)) return error.ToolIdentityChanged;
+            const scope = binding.writes orelse return error.ShellNotAuthorized;
+            if (!binding.shell or binding.live_writes.* != scope or !scope.shell or !std.mem.eql(u8, scope.root.cwd, binding.cwd)) return error.ShellNotAuthorized;
+        } else if (self.execute == runShell) return error.ToolIdentityChanged;
         if (std.meta.stringToEnum(mutation.Kind, self.declaration.name)) |kind| {
             if (!std.meta.eql(self, if (kind == .write) write else edit)) return error.ToolIdentityChanged;
             const scope = binding.writes orelse return error.WriteNotAuthorized;
@@ -66,6 +74,23 @@ pub const read: Tool = .{
     },
     .execute = readFile,
 };
+
+pub const bash: Tool = .{
+    .declaration = .{
+        .name = "bash",
+        .description = "Run a Bash command in the working directory. Combined output is limited to the last 2000 lines or 50 KiB. Optional positive timeout in seconds.",
+        .parameters = .{ .bytes =
+        \\{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout":{"type":"number"}},"additionalProperties":false}
+        },
+    },
+    .sequential = true,
+    .execute = runShell,
+};
+
+fn runShell(ctx: Context, _: Value) !rt.Result {
+    const command = ctx.command orelse return error.ShellNotAuthorized;
+    return command.run(ctx.arena, ctx.mailbox, ctx.key);
+}
 
 pub const edit: Tool = .{
     .declaration = .{
@@ -101,7 +126,7 @@ fn readFile(ctx: Context, args: Value) !rt.Result {
         .offset = (try wire.number(args, "offset")) orelse 1,
         .limit = try wire.number(args, "limit"),
     }, ctx.cancel);
-    return .{ .text = result.text, .structured = result.text };
+    return .{ .text = result.text, .structured = .{ .text = result.text } };
 }
 
 pub const Context = struct {
@@ -112,6 +137,7 @@ pub const Context = struct {
     mailbox: *rt.Mailbox,
     key: rt.Ticket,
     change: ?*mutation.Request = null,
+    command: ?Command = null,
 
     /// Borrowed by execute only. The mailbox takes a copy before this call returns.
     pub fn update(self: Context, partial: Bytes) !void {
@@ -147,7 +173,8 @@ const Job = struct {
     tool: ?Tool = null,
     immediate: ?rt.Result = null,
     change: ?*mutation.Request = null,
-    write_error: ?WriteError = null,
+    command: ?Command = null,
+    write_error: ?EffectError = null,
     thread: ?std.Thread = null,
     executed: bool = false,
     oom: bool = false,
@@ -166,7 +193,7 @@ const Job = struct {
                     job.oom = true;
                     ctx.mailbox.stop();
                 },
-                error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => |e| {
+                error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown => |e| {
                     job.write_error = e;
                     ctx.mailbox.stop();
                 },
@@ -174,6 +201,10 @@ const Job = struct {
             }
             break :blk rt.Result.failure(@errorName(err));
         };
+        if (outcome.process_unknown) {
+            job.write_error = error.ProcessOutcomeUnknown;
+            ctx.mailbox.stop();
+        }
         outcome.duration = start.elapsed(clock, outcome.timestamp, outcome.duration);
         ctx.mailbox.finish(ctx.key, outcome, true);
     }
@@ -188,7 +219,8 @@ pub const Runner = struct {
     gpa: Allocator,
     binding: Binding,
     tools: *const []const Tool,
-    write_error: ?WriteError = null,
+    write_error: ?EffectError = null,
+    retain_structured: bool = true,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
     sink: events.Sink = .{},
@@ -204,7 +236,7 @@ pub const Runner = struct {
         if (self.cancel.stopped()) return .failure("Operation aborted");
         if (job.call.argumentsError) |reason| return .failure(reason);
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name);
-        const tool = self.lookup(job.call.name) orelse return .failure(if (kind != null) "WriteNotAuthorized" else "Tool not found");
+        const tool = self.lookup(job.call.name) orelse return .failure(if (kind != null) "WriteNotAuthorized" else if (std.mem.eql(u8, job.call.name, "bash")) "ShellNotAuthorized" else "Tool not found");
         if (parent != null and !tool.callable) return .failure("Tool not callable");
         try tool.checkAccess(self.binding);
         const a = job.pool.allocator();
@@ -217,6 +249,7 @@ pub const Runner = struct {
         };
         if (self.hooks.before) |before| {
             if (kind) |k| _ = try mutation.Request.init(a, self.binding.writes.?, self.binding.cwd, k, job.args);
+            if (tool.execute == runShell) _ = try Command.parse(self.binding.writes.?.root, job.args);
             const blocked = try before(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = a });
             if (self.cancel.stopped()) return .failure("Operation aborted");
             if (blocked) |r| return .{ .text = r.text, .is_error = true, .terminate = r.terminate };
@@ -236,19 +269,21 @@ pub const Runner = struct {
     }
 
     /// Recheck the live registry, grant and rewritten arguments after *all* before hooks.
-    fn authorize(self: Runner, job: *Job) !void {
+    fn authorize(self: Runner, job: *Job, siblings: bool) !void {
         const tool = job.tool orelse return;
         try self.checkCurrent(job);
         const a = job.pool.allocator();
         if (tool.execute == readFile) {
-            // A lexical scope denial must block sibling writes. Actual I/O stays on the worker.
-            _ = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
+            const path = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
+            if (siblings) if (self.binding.writes) |scope| try path.preflight(a, scope.root, .read, self.cancel);
         }
+        if (tool.execute == runShell) job.command = try Command.parse(self.binding.writes.?.root, job.args);
         if (tool.execute != changeFile) return;
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
         const scope = self.binding.writes orelse return error.WriteNotAuthorized;
         const request = try a.create(mutation.Request);
         request.* = try mutation.Request.init(a, scope, self.binding.cwd, kind, job.args);
+        if (siblings) try request.path.preflight(a, scope.root, if (kind == .edit) .edit else .write, self.cancel);
         job.change = request;
     }
 
@@ -275,7 +310,7 @@ pub const Runner = struct {
             out.structured = null;
             out.details = null;
         }
-        if (patch.structured) |v| out.structured = v;
+        if (patch.structured) |v| out.structured = .{ .text = v };
         out.terminate = patch.terminate orelse result.terminate;
         out.is_error = patch.is_error orelse result.is_error;
         return out;
@@ -314,7 +349,7 @@ pub const Runner = struct {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;
             };
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command };
             if (job.change) |request| request.reserve() catch |err| {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;
@@ -339,7 +374,12 @@ pub const Runner = struct {
                 .terminal => |value| {
                     var result = try self.finalize(job, parent, value);
                     const text = try arena.dupe(u8, result.text);
-                    if (result.structured) |value_copy| result.structured = if (value_copy.ptr == result.text.ptr and value_copy.len == result.text.len) text else try arena.dupe(u8, value_copy);
+                    // Structured output is for listeners and programmatic calls, not model history.
+                    const structured = result.structured;
+                    if (structured) |v| result.structured = if (!self.retain_structured and parent == null) null else switch (v) {
+                        .text => |s| .{ .text = if (s.ptr == result.text.ptr and s.len == result.text.len) text else try arena.dupe(u8, s) },
+                        .json => |j| .{ .json = .{ .bytes = try arena.dupe(u8, j.bytes) } },
+                    };
                     if (result.details) |v| result.details = .{ .bytes = try arena.dupe(u8, v.bytes) };
                     result.text = text;
                     results[packet.index] = result;
@@ -349,7 +389,7 @@ pub const Runner = struct {
                         .toolName = call.name,
                         .isError = result.is_error,
                         .durationMs = result.duration,
-                        .result = .{ .content = &.{.{ .text = text }}, .structuredContent = result.structured, .details = result.details },
+                        .result = .{ .content = &.{.{ .text = text }}, .structuredContent = structured, .details = result.details },
                     });
                 },
             }
@@ -367,7 +407,7 @@ pub const Runner = struct {
             for (calls[0..i]) |prior| if (std.mem.eql(u8, prior.id, c.id)) return error.DuplicateToolId;
             if (self.lookup(c.name)) |tool| {
                 serial = serial or tool.sequential;
-                mutating = mutating or tool.execute == changeFile;
+                mutating = mutating or tool.execute == changeFile or tool.execute == runShell;
             }
         }
         const results = try arena.alloc(rt.Result, calls.len);
@@ -382,14 +422,14 @@ pub const Runner = struct {
             if (mutating) {
                 var rejected = false;
                 for (jobs) |*job| {
-                    self.authorize(job) catch |err| {
+                    self.authorize(job, jobs.len > 1) catch |err| {
                         if (err == error.OutOfMemory) return err;
                         job.immediate = .failure(@errorName(err));
                     };
                     rejected = rejected or job.immediate != null;
                 }
                 if (rejected) for (jobs) |*job| {
-                    if (job.change != null) job.immediate = .failure("Mutation batch rejected before execution");
+                    if (job.change != null or job.command != null) job.immediate = .failure("Mutation batch rejected before execution");
                 };
             }
         }

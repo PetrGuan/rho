@@ -63,7 +63,7 @@ const Trace = struct {
         if (self.mode == .mutate) try t.expectEqual(9, args.object.get("n").?.integer);
         self.ticks += 7;
         if (self.mode == .fail) return error.ExecutionFailed;
-        return .{ .text = "original", .structured = "raw" };
+        return .{ .text = "original", .structured = .{ .text = "raw" } };
     }
     fn after(ptr: ?*anyopaque, _: tools.Invocation, result: rt.Result) !tools.Patch {
         const self = get(ptr);
@@ -110,7 +110,7 @@ test "top-level and nested calls share validation and hooks; no events leak out 
                 try t.expectEqualStrings("pbxa", trace.steps.items);
                 try t.expectEqual(7, out.duration.?);
                 try t.expectEqual(mode == .fail, out.is_error);
-                if (mode == .replace) try t.expectEqualStrings("new", out.structured.?) else try t.expect(out.structured == null);
+                if (mode == .replace) try t.expectEqualStrings("new", out.structured.?.text) else try t.expect(out.structured == null);
             }
         }
         trace.steps.clearRetainingCapacity();
@@ -289,6 +289,41 @@ test "broadening the live scope cannot grant a new tool to the active batch" {
     try t.expectEqualStrings("WriteNotAuthorized", results[1].text);
     try t.expectEqualStrings("old", try tmp.dir.readFileAlloc(t.io, "x", a, .limited(16)));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "y", .{}));
+}
+
+test "nested shell calls cannot inherit a later grant or start after revocation or rewriting" {
+    const Hook = struct {
+        scope: *tools.WriteScope,
+        revoke: bool,
+        fn before(p: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            if (self.revoke) self.scope.shell = false else inv.args.object.getPtr("command").?.* = .{ .string = "bad\x00command" };
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .full };
+    defer scope.queue.gate.deinit();
+    var cancel: os.Cancel = .{};
+    const owner: Owner = .{ .registry = &.{tools.bash}, .cwd = cwd, .writes = &scope };
+    const cmd: msg.Call = .{ .id = "b", .name = "bash", .arguments = .{ .bytes = "{\"command\":\"echo no > marker\"}" } };
+    var ungranted = runner(&cancel, &owner);
+    scope.shell = true;
+    try t.expectEqualStrings("ShellNotAuthorized", (try ungranted.dispatch(a, &.{cmd}, "parent"))[0].text);
+    for ([_]bool{ false, true }) |revoke| {
+        var h: Hook = .{ .scope = &scope, .revoke = revoke };
+        var r = runner(&cancel, &owner);
+        r.hooks = .{ .ctx = &h, .before = Hook.before };
+        const result = (try r.dispatch(a, &.{cmd}, "parent"))[0];
+        try t.expect(result.is_error and result.duration == null);
+        try t.expectEqualStrings(if (revoke) "ShellNotAuthorized" else "InvalidCommand", result.text);
+    }
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "marker", .{}));
 }
 
 test "a later read cannot rebase an absolute path after a project change" {

@@ -1,4 +1,4 @@
-//! File capabilities are held by the launching process, never by a model declaration.
+//! File and shell grants belong to the launching process, never to a model declaration.
 // Pi core/tools/{write,edit}.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const wire = @import("../protocol/wire.zig");
@@ -16,10 +16,11 @@ pub const Kind = enum { edit, write };
 pub const Scope = struct {
     root: replace.Root,
     allowed: std.EnumSet(Kind),
+    shell: bool = false,
     queue: queue.Queue = .{},
 
-    pub fn open(cwd: Bytes, allow_edit: bool, allow_write: bool) !Scope {
-        return .{ .root = try replace.Root.launch(cwd), .allowed = .init(.{ .edit = allow_edit, .write = allow_write }) };
+    pub fn open(cwd: Bytes, allow_edit: bool, allow_write: bool, allow_shell: bool) !Scope {
+        return .{ .root = try replace.Root.launch(cwd), .allowed = .init(.{ .edit = allow_edit, .write = allow_write }), .shell = allow_shell };
     }
     pub fn require(self: *const Scope, cwd: Bytes, kind: Kind) !void {
         if (!self.allowed.contains(kind) or !std.mem.eql(u8, cwd, self.root.cwd)) return error.WriteNotAuthorized;

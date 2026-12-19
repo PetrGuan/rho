@@ -8,6 +8,9 @@ import plistlib
 import queue
 import select
 import signal
+import stat
+import shlex
+import time
 import struct
 import subprocess
 import sys
@@ -300,11 +303,204 @@ class Case(unittest.TestCase):
                 self.assertEqual(req[1]['messages'][-1]['content'], 'WriteNotAuthorized')
                 self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
                 self.assertFalse((self.wd/'out').exists())
-        for arg in ('shell', 'write,shell', 'WRITE', 'all', 'write,'):
+        for arg in ('shell,unknown', 'write,,shell', 'WRITE', 'all', 'write,'):
             p = subprocess.run([APP, '--allow-effects', arg, '--mode', 'rpc'], cwd=self.wd, env=self.env,
                                capture_output=True, input=b'', timeout=3)
             self.assertEqual((p.returncode, p.stdout), (1, b''))
-            self.assertIn(b'only --allow-effects write', p.stderr)
+            self.assertIn(b'use --allow-effects write,shell', p.stderr)
+
+    def test_shell_requires_its_own_explicit_grant_and_preflights_siblings(self):
+        action = ('bash',dict(command='echo changed > marker'))
+        end = CASES['read'][1]
+        self.env['RHO_ALLOW_EFFECTS'] = 'shell'
+        for flags in ([], ['-t','bash'], ALLOW, ['--allow-effects','shell','--no-tools'],
+                      ['--exclude-tools','bash','--allow-effects','write,shell'], ['--allow-effects','shell','-t','read']):
+            p, req, _ = self.replay([batch(action),end], [*flags,*PROMPT], b'--allow-effects shell')
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertNotIn('bash',[t['function']['name'] for t in req[0].get('tools',[])])
+            self.assertEqual(req[1]['messages'][-1]['content'],'ShellNotAuthorized')
+        for invalid in [dict(command='bad\0path'), {}, *[dict(command=':',timeout=v) for v in (0,-1,2147484,'bad')]]:
+            p, req, _ = self.replay([batch(action, ('bash',invalid)),end], ['--allow-effects','shell',*PROMPT])
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+        (self.wd/'link').symlink_to('../not-readable')
+        (self.wd/'redirect').symlink_to('..')
+        for path in ('link', 'redirect/other'):
+            p, req, _ = self.replay([batch(action,('read',dict(path=path))),end], ['--allow-effects','shell',*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+        shared = self.wd/'shared'
+        shared.mkdir()
+        for mode in (0o777,0o500):
+            shared.chmod(mode)
+            for dest in ('shared/new','shared/nested/new'):
+                denied = ('write',dict(path=dest,content='no'))
+                p, req, _ = self.replay([batch(action,denied),end], ['--allow-effects','shell,write',*PROMPT])
+                self.assertEqual(p.returncode,0,p.stderr)
+                self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+                self.assertEqual(list(shared.iterdir()),[])
+        shared.chmod(0o700)
+        os.chflags(shared,stat.UF_IMMUTABLE)
+        try:
+            denied = ('write',dict(path='shared/new',content='no'))
+            p, req, _ = self.replay([batch(action,denied),end], ['--allow-effects','shell,write',*PROMPT])
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+            self.assertFalse((self.wd/'marker').exists())
+        finally:
+            os.chflags(shared,0)
+        p, _, _ = self.replay([batch(action,finish='length')], ['--allow-effects','shell',*PROMPT])
+        self.assertEqual(p.returncode,1)
+        self.assertFalse((self.wd/'marker').exists())
+
+    def test_shell_loopback_combines_streams_returns_status_and_ignores_protocol_input(self):
+        self.env.update(OPENAI_API_KEY='dummy-only', BASH_ENV=str(self.wd/'startup'))
+        (self.wd/'startup').write_text('echo unwanted > marker')
+        command = 'if read value; then echo unexpected; fi; printf "%s" "${OPENAI_API_KEY-unset}"; printf " err" >&2; printf " 月\\n"; exit 3'
+        with Server([batch(('bash',dict(command=command))),stream([dict(content='handled')])]) as server:
+            p = subprocess.run([APP,'--model','mock','--base-url',server.url,'--allow-effects','write,shell','--mode','json',*PROMPT],
+                               input=b'prompt input',cwd=self.wd,env=self.env,capture_output=True,timeout=8)
+        self.assertEqual((p.returncode,p.stderr,len(server.requests)),(0,b'',2))
+        self.assertFalse((self.wd/'marker').exists())
+        self.assertNotIn(b'dummy-only',p.stdout)
+        self.assertEqual([x['function']['name'] for x in server.requests[0]['tools']], ['read','bash','edit','write'])
+        self.assertEqual(server.requests[1]['messages'][-1]['content'], 'unset err 月\n\n\nCommand exited with code 3')
+        events = [e for e in lines(p.stdout) if e['type'].startswith('tool_execution_')]
+        self.assertEqual(events[0]['type'],'tool_execution_start')
+        self.assertIn('tool_execution_update',[e['type'] for e in events])
+        self.assertEqual([e['type'] for e in events].count('tool_execution_end'),1)
+        self.assertTrue(events[-1]['isError'])
+        data = events[-1]['result']['structuredContent']
+        self.assertEqual((data['output'],data['exit_code'],data['reason'],data['truncated']),('unset err 月\n',3,'exited',False))
+
+    def shell(self, command, timeout=None):
+        p, req, events = self.replay([batch(('bash',dict(command=command,timeout=timeout))),CASES['read'][1]],
+                                     ['--allow-effects','shell','--tools','bash',*PROMPT])
+        self.assertEqual((p.returncode,len(req)), (0,2), p.stderr)
+        end, = [e for e in events if e['type']=='tool_execution_end']
+        result = end['result']
+        self.assertEqual(req[-1]['messages'][-1]['content'],result['content'][0]['text'])
+        return result['content'][0]['text'], result['structuredContent'], result.get('details')
+
+    def test_shell_exit_pipe_lifetime_and_timeout_are_independent(self):
+        text, data, _ = self.shell('true')
+        self.assertEqual((text,data['output'],data['exit_code']),('(no output)','',0))
+        text, data, _ = self.shell('printf started; kill -TERM $$')
+        self.assertEqual(data['exit_code'],143)
+        self.assertIn('started',text)
+        text, data, _ = self.shell('printf begun; sleep 6; touch late',.15)
+        self.assertEqual(data['reason'],'timeout')
+        self.assertIn('begun',text)
+        self.assertNotIn('shell exited',text)
+        self.assertFalse((self.wd/'late').exists())
+        text, data, _ = self.shell('(sleep .025; printf late) & exit 0',1)
+        self.assertEqual((text,data['reason']),('late','exited'))
+        text, data, _ = self.shell('sleep 6 & exit 9',2)
+        self.assertEqual((data['exit_code'],data['reason']),(9,'inherited'))
+        self.assertLess(data['wall_time_seconds'],2)
+        ticker = 'import time;\nfor i in range(300):print("tick",flush=True);time.sleep(.015)'
+        text, data, _ = self.shell(f'{shlex.quote(sys.executable)} -c {shlex.quote(ticker)} & sleep .2; echo boom >&2; exit 3',.65)
+        self.assertIn('boom',text)
+        self.assertIn('shell exited with code 3',text)
+        self.assertEqual((data['reason'],data['exit_code']),('timeout',3))
+
+    def test_background_output_without_a_deadline_cannot_wait_forever(self):
+        ticker = 'import time;\nfor i in range(450):print("tick",flush=True);time.sleep(.012)'
+        _, data, _ = self.shell(f'{shlex.quote(sys.executable)} -c {shlex.quote(ticker)} & sleep .2; exit 4')
+        self.assertEqual((data['exit_code'],data['reason']),(4,'inherited'))
+        self.assertLess(data['wall_time_seconds'],4)
+
+    def test_unknown_subtree_stops_later_side_effects(self):
+        # The short-lived child opts out of the original group and keeps the pipe open.
+        worker = 'import os,time;os.setpgid(0,0);print("started",flush=True);time.sleep(1.2)'
+        first = ('bash',dict(command=f'{shlex.quote(sys.executable)} -c {shlex.quote(worker)} & wait',timeout=.4))
+        later = ('bash',dict(command='touch later'))
+        p, req, events = self.replay([batch(first,later)], ['--allow-effects','shell',*PROMPT])
+        self.assertEqual((p.returncode,len(req)),(1,1))
+        self.assertIn(b'command outcome unknown',p.stderr)
+        first = next(e['result'] for e in events if e['type']=='tool_execution_end')
+        state = first['structuredContent']
+        self.assertTrue(state['cleanup_unknown'] and state['truncated'])
+        self.assertFalse(state['output_closed'])
+        self.assertIn('started',state['output'])
+        self.assertEqual(state['exit_code'],137)
+        self.assertNotIn('fullOutputPath', first.get('details',{}))
+        self.assertFalse((self.wd/'later').exists())
+        self.assertEqual(events[-1]['type'],'agent_settled')
+        self.assertTrue(events[-1]['aborted'])
+
+    def test_shell_output_spill_and_multibyte_boundaries(self):
+        text, data, details = self.shell('seq 1 3000')
+        self.assertTrue(text.startswith('1001\n'))
+        self.assertEqual((details['truncation']['totalLines'],details['truncation']['outputLines']),(3000,2000))
+        self.assertEqual(data['output'],''.join(f'{i}\n' for i in range(1,3001)))
+        self.assertFalse(data['truncated'])
+        path = Path(details['fullOutputPath'].replace('$WORK', str(self.wd)))
+        self.assertEqual(path.read_bytes(),data['output'].encode())
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        source = b'HEAD'+'🍏月'.encode()*300000+b'TAIL\xff\n'
+        (self.wd/'bytes').write_bytes(source)
+        text, data, details = self.shell('/bin/cat bytes')
+        self.assertTrue(data['truncated'] and details['truncation']['lastLinePartial'])
+        self.assertTrue(data['output'].startswith('HEAD') and data['output'].endswith('TAIL�\n'))
+        self.assertIn('bytes omitted',data['output'])
+        self.assertLessEqual(len(data['output'].encode()),1024*1024)
+        self.assertLessEqual(details['truncation']['outputBytes'],50*1024)
+        self.assertEqual(data['raw_bytes'],len(source))
+        self.assertEqual(details['truncation']['totalBytes'],len(source)+2)
+        self.assertEqual(Path(data['full_output_path'].replace('$WORK',str(self.wd))).read_bytes(),source)
+        self.env['TMPDIR'] = str(self.wd/'missing')
+        text, data, details = self.shell('seq 1 3000; exit 4')
+        self.assertIn('Could not save the full output',text)
+        self.assertNotIn('fullOutputPath',details)
+        self.assertEqual((data['exit_code'],data['truncated']),(4,False))
+        self.assertTrue(data['output'].endswith('3000\n'))
+
+    def test_repeat_signal_finishes_while_cleanup_owns_a_child_and_stdout_is_stalled(self):
+        script = 'import os,time;os.setpgid(0,0);print("x"*150000,flush=True);open("ready","w").close();time.sleep(1.5)'
+        action = ('bash',dict(command=f'{shlex.quote(sys.executable)} -c {shlex.quote(script)} & wait'))
+        self.script.write_text(pack(dict(responses=[batch(action)])))
+        with subprocess.Popen([REPLAY,'--allow-effects','shell','--mode','json',*PROMPT],cwd=self.wd,env=self.env,
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
+            try:
+                deadline = time.monotonic()+4
+                while time.monotonic()<deadline:
+                    if (self.wd/'ready').exists() and list(self.wd.glob('rho-bash-*.log')): break
+                    time.sleep(.01)
+                else: self.fail('child did not emit enough output to create a spill log')
+                self.assertEqual(len(list(self.wd.glob('rho-bash-*.log'))),1)
+                child.terminate()
+                time.sleep(.03)
+                child.send_signal(signal.SIGHUP)
+                self.assertEqual(child.wait(timeout=2),129)
+                self.assertEqual(list(self.wd.glob('rho-bash-*.log')),[])
+            finally:
+                if child.poll() is None:child.kill()
+
+    def test_shell_sigterm_kills_foreground_and_background_before_return(self):
+        cmd = 'sleep 10 & echo "$!" > joining; mv joining child; printf ready; wait; touch unreachable'
+        self.script.write_text(pack(dict(responses=[batch(('bash',dict(command=cmd)))])))
+        with subprocess.Popen([REPLAY,'--allow-effects','shell','--mode','json',*PROMPT], cwd=self.wd,env=self.env,
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:
+            try:
+                deadline = time.monotonic()+4
+                while not (self.wd/'child').exists() and time.monotonic()<deadline: time.sleep(.01)
+                self.assertTrue((self.wd/'child').exists())
+                child = int((self.wd/'child').read_text())
+                p.terminate()
+                out, _ = p.communicate(timeout=4)
+                self.assertEqual(p.returncode,143)
+                terminal, = [e for e in lines(out) if e['type']=='tool_execution_end']
+                self.assertEqual(terminal['result']['structuredContent']['reason'],'aborted')
+                self.assertEqual(lines(out)[-1]['type'],'agent_settled')
+                self.assertFalse((self.wd/'unreachable').exists())
+                for _ in range(100):
+                    try: os.kill(child,0)
+                    except ProcessLookupError: break
+                    time.sleep(.01)
+                else: self.fail('descendant survived cancellation')
+            finally:
+                if p.poll() is None:p.kill()
 
     def test_malformed_or_truncated_batch_never_starts_a_write(self):
         create = ('write', dict(path='not/created', content='never'))

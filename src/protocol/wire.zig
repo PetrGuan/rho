@@ -58,6 +58,18 @@ pub const Raw = struct {
     }
 };
 
+pub const Structured = union(enum) {
+    text: Bytes,
+    json: Raw,
+
+    pub fn jsonStringify(self: Structured, w: *std.json.Stringify) !void {
+        switch (self) {
+            .text => |s| try w.write(s),
+            .json => |v| try w.write(v),
+        }
+    }
+};
+
 pub const Framer = struct {
     kind: enum { jsonl, sse },
     allocator: Allocator,

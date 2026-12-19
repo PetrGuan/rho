@@ -67,6 +67,27 @@ pub const Path = struct {
         return .{ .input = input, .name = try relative(cwd, input) };
     }
 
+    /// A forbidden existing target invalidates sibling effects. Missing names may be
+    /// created by an earlier call. No path selected here is trusted at execution time.
+    pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, cancel: *const os.Cancel) !void {
+        const names: []const Bytes = if (access == .write) &.{self.name} else try self.candidates(a);
+        for (names) |name| {
+            const parent = Parent.walk(root.fd, name, if (access == .write) .preflight else .existing, cancel) catch |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+            defer parent.close();
+            const z = try std.posix.toPosixPath(parent.leaf);
+            if (access != .read) _ = try os.requireWriteDirectory(parent.dir);
+            const info = try lookup(parent.dir, &z) orelse continue;
+            if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+            if (access != .read) try checkReplaceable(info);
+            const mode: c_uint = if (access == .read) c.R_OK else c.R_OK | c.W_OK;
+            if (c.faccessat(parent.dir, &z, mode, c.AT.SYMLINK_NOFOLLOW) != 0) return error.AccessDenied;
+            return;
+        }
+    }
+
     pub fn display(self: Path, a: Allocator, cwd: Bytes, found: Bytes) !Bytes {
         if (std.mem.eql(u8, self.name, found)) return self.input;
         if (std.mem.cutPrefix(u8, self.input, "file://")) |url| {
@@ -135,6 +156,13 @@ pub fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
     };
 }
 
+pub fn checkReplaceable(info: c.Stat) !void {
+    if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+    if (info.nlink != 1) return error.MultipleHardLinks;
+    if (info.uid != c.geteuid() or info.mode & 0o200 == 0) return error.AccessDenied;
+    if (info.flags != 0 or info.mode & 0o7000 != 0) return error.UnsupportedFileMetadata;
+}
+
 pub fn sameFile(a: c.Stat, b: c.Stat) bool {
     return a.dev == b.dev and a.ino == b.ino;
 }
@@ -170,6 +198,10 @@ pub const Parent = struct {
     leaf: Bytes,
 
     pub fn open(root: c_int, name: Bytes, create: bool, cancel: ?*const os.Cancel) !Parent {
+        return walk(root, name, if (create) .create else .existing, cancel);
+    }
+
+    fn walk(root: c_int, name: Bytes, mode: enum { existing, preflight, create }, cancel: ?*const os.Cancel) !Parent {
         try validate(name);
         var dir = root;
         errdefer if (dir != root) {
@@ -181,9 +213,10 @@ pub const Parent = struct {
             if (it.index == null) return .{ .dir = dir, .owned = dir != root, .leaf = part };
             if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
             const child = std.posix.openat(dir, part, os.search_dir, 0) catch |err| blk: {
-                if (!create or err != error.FileNotFound) return err;
-                const z = try std.posix.toPosixPath(part);
+                if (mode == .existing or err != error.FileNotFound) return err;
                 _ = try os.requireWriteDirectory(dir);
+                if (mode == .preflight) return err;
+                const z = try std.posix.toPosixPath(part);
                 if (cancel) |token| try token.check();
                 if (c.mkdirat(dir, &z, 0o700) != 0 and c.errno(-1) != .EXIST) return error.CreateDirectoryFailed;
                 break :blk try std.posix.openatZ(dir, &z, os.search_dir, 0);

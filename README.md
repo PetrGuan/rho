@@ -2,7 +2,7 @@
 
 **A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server to inspect a project and, with explicit permission, change files. No Node.js or Bun runtime required.
 
-**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、内存会话和显式授权的 `edit` / `write`。当前仅验证 macOS arm64；不含交互式 TUI、Shell、云端登录或完整 RPC。
+**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、内存会话和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；不含交互式 TUI、云端登录或完整 RPC。
 
 ## 构建与使用
 
@@ -35,6 +35,17 @@ zig build test
 
 - 单独传 `--allow-effects write` 会同时开放 `edit` 和 `write`。`write` 可创建目录、创建或覆盖文件，**包括隐藏文件**。不会逐项询问。写入仅限启用所有权检查的本地卷。目标父目录须归当前用户所有、没有组写或其他用户写权限、没有 macOS 扩展 ACL。`--tools` 只选工具，不授权；`--exclude-tools` 和 `--no-tools` 优先。`--no-session` 不阻止工具写盘。
 - `edit` 一次只改一个文件，任一替换匹配失败则该次编辑不落盘。JSON 事件 `tool_execution_end.result.details` 含 diff 和 patch，可能包含文件内容。多次工具调用不是一个事务；中止不意味着撤销。见[写入边界与验证](docs/m2-files.md)。
+
+### 允许执行命令
+
+**`--allow-effects shell` 授予模型以当前用户权限执行任意 Bash 命令的能力，不受工作树限制。** 即使排除了 `write`，Shell 也能修改文件、启动其他程序和访问网络。只对可信的本机服务和输入使用。`--allow-effects write,shell` 同时开放文件修改和 Shell。不开启则不声明 `bash`；不读取项目配置、环境变量或模型文本作为授权。
+
+```sh
+./zig-out/bin/rho --base-url http://127.0.0.1:8080/v1 --model MODEL_ID \
+  --allow-effects shell --tools read,bash -p '运行项目测试并解释失败原因'
+```
+
+`bash` 使用 `/bin/bash --noprofile --norc`，stdin 为 `/dev/null`，输出截断时可能在私有临时目录留下日志。详见[进程与输出边界](docs/m2-shell.md)。
 
 ## 没有模型？离线重放
 
