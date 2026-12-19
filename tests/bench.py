@@ -199,7 +199,7 @@ def main():
                                     message=dict(role='user',content='测'*100,timestamp=i)))+'\n').encode() for i in range(1000))
         sample.write_bytes(header+b'\n'+body)
         report['fixture_hashes']['restore_1000_body']=sha256(body)
-        for task in ['version','get_state','replay','loopback','journal','restore_1000',*operations]:
+        for task in ['version','get_state','replay','loopback','journal','restore_1000','clone_1000',*operations]:
             if task in operations:
                 script=pack(dict(responses=[operations[task],stream([dict(content='ok')])])).encode()
                 (work/'edits').write_bytes(script)
@@ -222,9 +222,22 @@ def main():
                             log=sample.with_name('save.jsonl')
                             assert json.loads(log.read_bytes().splitlines()[-1])['message']['stopReason']=='stop'
                             log.unlink()
-                        elif task=='restore_1000':
+                        elif task in ('restore_1000','clone_1000'):
                             proc,end=spawn_rpc(app,work,'--session','sample',env=env)
-                            close_rpc(proc)
+                            try:
+                                if task=='clone_1000':
+                                    start=time.perf_counter_ns()
+                                    proc.stdin.write(b'{"type":"clone","id":"copy"}\n');proc.stdin.flush()
+                                    assert select.select([proc.stdout],[],[],5)[0]
+                                    line=proc.stdout.readline();end=time.perf_counter_ns()
+                                    assert json.loads(line)==dict(type='response',id='copy',command='clone',success=True,data=dict(cancelled=False))
+                            finally:
+                                close_rpc(proc)
+                            if task=='clone_1000':
+                                child,=(p for p in sample.parent.glob('*.jsonl') if p!=sample)
+                                new_header,copied=child.read_bytes().split(b'\n',1)
+                                assert copied==body and json.loads(new_header)['parentSession']==str(sample)
+                                child.unlink()
                         elif task in operations:
                             start,end = timed_edit(path/'test/rho',work,edit_env,task=='edit_miss')
                         elif task=='replay':

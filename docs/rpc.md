@@ -49,15 +49,29 @@
 | `get_session_stats` | 否 | — | — |
 | `export_html` | 否 | outputPath? | — |
 | `switch_session` | 部分 | sessionPath | cancelled；只打开同项目已有 Rho 日志，不从内存模式切换到磁盘 |
-| `fork` | 否 | entryId | — |
-| `clone` | 否 | — | — |
-| `get_fork_messages` | 否 | — | — |
+| `fork` | 是 | entryId、position? | cancelled、text?；默认 before 仅用户消息，返回待编辑的原文；Rho 扩展 at 保留所选条目 |
+| `clone` | 是 | — | cancelled；以当前叶节点为目标的 at，复制活动父链 |
+| `get_fork_messages` | 是 | — | messages：全部原始 user 的 entryId、text（跳过空文本） |
 | `get_entries` | 是 | since? | entries、leafId；按物理日志顺序，含非活动分支，since 不含自身，未知 ID 报错 |
 | `get_tree` | 否 | — | — |
 | `get_last_assistant_text` | 是 | — | text 或 null；跳过没有文本的失败、取消和工具消息 |
 | `set_session_name` | 否 | name | — |
 | `get_messages` | 是 | — | messages；[活动分支的消息投影](m2-sessions.md#分支上的上下文编辑)，含有效的上下文替换、compactionSummary、branchSummary，不是原始日志 |
 | `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
+
+### 从历史分出新会话
+
+```json
+{"type":"get_fork_messages","id":"pick"}
+{"type":"fork","entryId":"USER_ENTRY_ID","id":"before"}
+```
+
+取 `messages` 中的 `entryId`，不是会话 ID。`fork` 默认 **不包含** 选中的用户消息，返回 `{"cancelled":false,"text":"原始文本"}`，不自动发送。图片不转成文本。`position:"at"` 是 Rho 的扩展，保留指定条目；`clone` 是在活动叶上执行 at。两者成功只返回 `{"cancelled":false}`，新会话信息用 `get_state` 读取。`get_fork_messages` 列出所有分支上的原始用户文本，包括后来被编辑、隐藏或压缩的内容。**选择较早条目不会带上其后的隐藏记录。** 请在继续对话前核对 `get_messages`。
+
+- 仅在空闲时分出会话；活动运行、确认请求或仍有排队输入时返回 `Busy`；请先消费或显式清空队列。切开工具批次会失败，包括已记录结果的 `length` 批次。宿主否决返回 `cancelled:true`，不切换、不建档。拒绝尚未写过对话的磁盘源 `UnsavedSession`；目标前缀尚无对话时，先在内存保留设置等原始条目，第一条新对话才建档。`--no-session` 一直在内存操作，复制的消息保留条目 ID，新尾部获得新会话的 ID 前缀。
+- 持久化分支的 `parentSession` 是来源路径。只复制所选父链；按最后一次全局标签修改重建仍适用的书签，并重接父项与指向原标签的保留边界。复制上限 64 MiB，延迟建档时前缀与新对话批次分别计入上限，同步成功后才确认。空闲时 `get_fork_messages` 只按候选 ID 和文本合计限制 64 MiB，不受无关工具结果大小限制。为免阻塞取消，运行期间若要读超过 256 条或 1 MiB 用户记录（内存模式历史超过 1 MiB），先返回 `Busy`。发布前验证完整投影和模型选择，发布后加锁核对字节再切换。`SessionStageWriteFailed` 表示未发布即写入失败；`ForkPublishedButNotOpened` 表示副本已发布但未确认接管，请先检查会话目录；发布后的绑定失败也不删除副本。系统和工具仍由本次进程重建。
+
+`python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
 
 ### 运行和轮次边界
 
@@ -67,7 +81,7 @@
 
 嵌套调用仅在受信任的同步结果钩子中可用，沿用本次运行的工具集合、权限复查、取消和验证。单层子 ID 不重复，最多嵌套 4 层，每次运行最多 256 项；并行组内不接受需要单独执行的子工具。子结果 usage 只在直接父结果收尾时合入一次，记录随本次调用回收，不跨 run 复用。计数超出可持久化整数范围时显式标记 `overflowed`；不据此估算价格。没有默认启用的第三方扩展宿主。
 
-`get_entries` 可能包含敏感信息，单次读取的日志正文预算 64 MiB；内存模式按会话 ID 与消息序号生成稳定条目 ID。切换先允许宿主取消并验证新会话及目录，再中止并等旧请求结算、解绑、关闭日志、安装和绑定目标。预检失败不影响原会话；拆除后绑定失败给出错误并退出，不假装旧实例仍然有效。模型服务地址、权限和配置来自本次启动。已回滚的内存历史额度失败通过 `agent_settled.error` 报告，可继续查询或新建会话；工具副作用或日志持久化结果不明时停止。见[会话边界](m2-sessions.md)。
+`get_entries` 可能包含敏感信息，单次读取的日志正文预算 64 MiB；内存模式按首次创建该消息的会话 ID 与序号生成稳定条目 ID。切换先允许宿主取消并验证新会话及目录，再中止并等旧请求结算、解绑、关闭日志、安装和绑定目标。预检失败不影响原会话；拆除后绑定失败给出错误并退出，不假装旧实例仍然有效。模型服务地址、权限和配置来自本次启动。已回滚的内存历史额度失败通过 `agent_settled.error` 报告，可继续查询或新建会话；工具副作用或日志持久化结果不明时停止。见[会话边界](m2-sessions.md)。
 
 离线验证：`python3 -B tests/e2e.py zig-out/Debug/bin/rho zig-out/Debug/test/rho -k rpc`；`python3 -B tests/check_rpc.py <固定 Pi 检出>` 核对三处命令表。样本只使用隔离目录、脚本化钩子和回环 SSE。
 

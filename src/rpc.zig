@@ -12,6 +12,7 @@ const limits = @import("limits.zig");
 const views = @import("rpc_views.zig");
 const Run = @import("run_channel.zig").Run;
 const Journal = @import("store/journal.zig").Journal;
+const branch = @import("store/branch.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -26,6 +27,7 @@ pub const Hooks = struct {
     input: ?*const fn (*anyopaque, Bytes) Input = null,
     answer: ?*const fn (*anyopaque, ?bool) void = null,
     beforeSwitch: ?*const fn (*anyopaque) bool = null,
+    beforeFork: ?*const fn (*anyopaque, branch.Selection) bool = null,
     shutdown: ?*const fn (*anyopaque) void = null,
     detach: ?*const fn (*anyopaque) void = null,
     /// Results borrow the shared host through shutdown, not an individual session.
@@ -39,7 +41,7 @@ pub const Options = struct {
     prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -259,10 +261,14 @@ const Controller = struct {
         try self.queueEvent(true);
     }
 
-    fn replace(self: *Controller, r: *Reply, path: ?Bytes) !void {
+    fn replace(self: *Controller, a: Allocator, r: *Reply, path: ?Bytes, selection: ?branch.Selection) !void {
         if (self.preflight != null) return error.Busy;
         const hooks = self.options.hooks;
-        if (hooks.beforeSwitch) |before| if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
+        if (selection) |target| {
+            if (hooks.beforeFork) |before| if (!before(hooks.ctx.?, target)) return r.success(.{ .cancelled = true });
+        } else if (hooks.beforeSwitch) |before| {
+            if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
+        }
         const root = try @import("platform/path.zig").Root.launch(self.s.cwd);
         defer root.close();
         var next = if (self.s.journal) |old| try Journal.init(self.s.gpa, old.location, old.cwd, null) else null;
@@ -273,10 +279,23 @@ const Controller = struct {
         var model = defaults.model;
         var thinking = defaults.thinking;
         var system = self.options.base_system;
-        if (path) |target| {
+        var forked: branch.Result = .{};
+        if (selection) |target| {
+            if (next) |*j| {
+                forked = try branch.prepare(a, self.s.journal.?, j, target, &history);
+            } else {
+                forked = try views.memoryFork(a, self.out, target, &history);
+                model = self.s.model.id;
+                thinking = self.s.model.thinking;
+                system = self.s.system;
+            }
+        } else if (path) |target| {
+            _ = try next.?.restore(target, &history);
+            try next.?.warnDamaged();
+        }
+        if (path != null or (selection != null and next != null)) {
             const j = &next.?;
-            const saved = try j.restore(target, &history);
-            try j.warnDamaged();
+            const saved = j.saved;
             if (!defaults.explicit_model) model = try saved.resumeModel(self.s.model.provider, defaults.model);
             if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
                 thinking = @tagName(level);
@@ -288,6 +307,10 @@ const Controller = struct {
         try root.verify();
         if (next) |*j| try j.check();
         if (os.signalStatus() != 0) return error.Aborted;
+        if (forked.conversation) {
+            try self.s.journal.?.check();
+            try next.?.publishFork(&.{});
+        }
         // From here on the old runtime cannot be used to recover a failed binding.
         self.fatal = true;
         if (hooks.shutdown) |f| f(hooks.ctx.?);
@@ -300,7 +323,7 @@ const Controller = struct {
         try self.queueEvent(false);
         try self.bind();
         self.fatal = false;
-        try r.success(.{ .cancelled = false });
+        try r.success(.{ .cancelled = false, .text = forked.text });
     }
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
@@ -320,7 +343,17 @@ const Controller = struct {
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
             .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
-            .new_session, .switch_session => try self.replace(r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s)),
+            .new_session, .switch_session => try self.replace(a, r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s), null),
+            .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out, self.job.active()) }),
+            .fork, .clone => {
+                // Never cut an in-flight batch or run replacement from inside its turn_end.
+                if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy;
+                const target: branch.Selection = if (kind == .clone) .{ .entryId = try views.currentId(a, self.out), .position = .at } else .{
+                    .entryId = try required(v, "entryId"),
+                    .position = if (wire.field(v, "position") != null) std.meta.stringToEnum(branch.Position, try required(v, "position")) orelse return error.InvalidForkPosition else .before,
+                };
+                try self.replace(a, r, null, target);
+            },
             .set_steering_mode, .set_follow_up_mode => {
                 const mode = std.meta.stringToEnum(cli.QueueMode, try required(v, "mode")) orelse return error.InvalidQueueMode;
                 self.s.setQueueMode(if (kind == .set_steering_mode) .steer else .follow_up, mode == .all);

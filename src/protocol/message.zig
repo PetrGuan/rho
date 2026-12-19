@@ -170,6 +170,8 @@ pub const Entry = struct {
     message: Message,
     // Index of the original log row, never that of a later context edit.
     source: ?usize = null,
+    // A memory fork keeps the IDs of its inherited prefix, not IDs of discarded siblings.
+    memory_origin: ?[32]u8 = null,
     detached_result: bool = false,
     pub fn init(gpa: Allocator, m: Message) !Entry {
         try limits.check(0, m.content.len, limits.max.blocks);

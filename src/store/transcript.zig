@@ -11,15 +11,7 @@ const Value = std.json.Value;
 const string = records.string;
 
 // Only read spans from a full row that already passed duplicate, shape and depth checks.
-const Span = struct {
-    bytes: Bytes,
-    pub fn jsonParse(_: Allocator, s: *std.json.Scanner, _: std.json.ParseOptions) !Span {
-        _ = try s.peekNextTokenType();
-        const start = s.cursor;
-        try s.skipValue();
-        return .{ .bytes = s.input[start..s.cursor] };
-    }
-};
+const Span = wire.Span;
 const Part = struct { arguments: ?Span = null };
 const Body = struct { content: []const Part };
 const CallRow = struct { message: Body };
@@ -145,14 +137,14 @@ pub const Saved = struct {
     }
 };
 
-fn latestTitle(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, problem: *usize) !?Bytes {
+fn latestTitle(gpa: Allocator, owned: Allocator, index: *const records.Index, source: records.Source, problem: *usize) !?Bytes {
     var nodes = std.mem.reverseIterator(index.nodes.items);
     while (nodes.next()) |node| {
         if (node.kind != .session_info) continue;
         problem.* = node.line;
         var row = std.heap.ArenaAllocator.init(gpa);
         defer row.deinit();
-        const name = try wire.str(try node.read(row.allocator(), fd), "name") orelse return null;
+        const name = try wire.str(try node.read(row.allocator(), source), "name") orelse return null;
         if (name.len > 4096) return error.InvalidSessionName;
         return if (name.len == 0) null else try owned.dupe(u8, name);
     }
@@ -227,8 +219,49 @@ fn applyEdit(a: Allocator, m: *msg.Message, raw: Bytes) !bool {
     return true;
 }
 
+const Cut = struct {
+    index: *const records.Index,
+    source: records.Source,
+    leaf: usize,
+
+    fn metadata(node: records.Node) bool {
+        return node.kind != .custom_message and (node.kind != .message or node.role == .system);
+    }
+
+    // A truncated batch may have no results, but a fork must not split off
+    // actual matches. Labels and system rows on either side do not end a batch.
+    fn check(self: Cut, gpa: Allocator, turns: *const Turns) !void {
+        var leaf = self.leaf;
+        while (metadata(self.index.nodes.items[leaf])) leaf = self.index.nodes.items[leaf].parent orelse return;
+        const nodes = self.index.nodes.items[leaf..];
+        if (nodes.len == 1) return;
+        const connected = try gpa.alloc(bool, nodes.len);
+        defer gpa.free(connected);
+        connected[0] = true;
+        for (nodes[1..], 1..) |node, i| {
+            connected[i] = false;
+            const parent = node.parent orelse continue;
+            if (parent < leaf or !connected[parent - leaf]) continue;
+            connected[i] = metadata(node);
+            if (node.role != .toolResult) continue;
+            var row = std.heap.ArenaAllocator.init(gpa);
+            defer row.deinit();
+            const value = try node.read(row.allocator(), self.source);
+            const m = wire.field(value, "message") orelse continue;
+            const id = string(m, "toolCallId") catch continue;
+            const name = string(m, "toolName") catch continue;
+            for (turns.pending[0..turns.count]) |call| {
+                if (std.mem.eql(u8, id, call.id) and std.mem.eql(u8, name, call.name)) return error.IncompleteSessionTurn;
+            }
+        }
+    }
+};
+
+pub const Options = struct { draft: ?Bytes = null, cut: ?Cut = null };
+
 /// A torn assistant/tool pair is not a request to finish previously issued side effects.
-pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, version: u64, history: *msg.History, problem: *usize, draft: ?Bytes) !Saved {
+pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, source: records.Source, version: u64, history: *msg.History, problem: *usize, options: Options) !Saved {
+    const draft = options.draft;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     var selected: Saved = .{};
@@ -237,8 +270,8 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
     defer turns.pool.deinit();
     var rejected: ?anyerror = null;
     var bad_line: usize = 0;
-    const chain = try index.branch(pool.allocator());
-    const plan = try context.Plan.init(gpa, pool.allocator(), index, fd, version, chain, history, problem, draft);
+    const chain = try index.branch(pool.allocator(), index.leaf());
+    const plan = try context.Plan.init(gpa, pool.allocator(), index, source, version, chain, history, problem, draft);
     var detached = false;
     for (chain) |i| {
         const node = index.nodes.items[i];
@@ -248,7 +281,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         var row = std.heap.ArenaAllocator.init(gpa);
         defer row.deinit();
         const a = row.allocator();
-        const raw = try node.raw(a, fd);
+        const raw = try node.raw(a, source);
         const value = try wire.parseLimited(a, raw, limits.max.record);
         records.compatible(node.kind, value, version) catch |err| return switch (err) {
             error.UnsupportedSessionRole => error.UnsupportedSessionRole,
@@ -286,7 +319,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         var visible = true;
         if (plan.edits.get(i)) |edit| {
             problem.* = index.nodes.items[edit].line;
-            visible = try applyEdit(a, &m, try plan.raw(a, index, fd, edit));
+            visible = try applyEdit(a, &m, try plan.raw(a, index, source, edit));
         }
         if (m.role == .assistant) detached = !visible;
         if (!visible) continue;
@@ -304,7 +337,8 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         problem.* = bad_line;
         return err;
     }
-    selected.title = try latestTitle(gpa, owned, index, fd, problem);
+    if (turns.count != 0) if (options.cut) |cut| try cut.check(gpa, &turns);
+    selected.title = try latestTitle(gpa, owned, index, source, problem);
     if (selected.model) |id| selected.model = try owned.dupe(u8, id);
     problem.* = 0;
     return selected;

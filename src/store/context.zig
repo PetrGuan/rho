@@ -61,12 +61,12 @@ pub const Plan = struct {
     // The final index row can still be staged: validate projection before publishing it.
     draft: ?Bytes = null,
 
-    pub fn raw(self: *const Plan, a: Allocator, index: *const records.Index, fd: c_int, i: usize) !Bytes {
+    pub fn raw(self: *const Plan, a: Allocator, index: *const records.Index, source: records.Source, i: usize) !Bytes {
         if (self.draft) |bytes| if (index.leaf() == i) return bytes;
-        return index.nodes.items[i].raw(a, fd);
+        return index.nodes.items[i].raw(a, source);
     }
 
-    pub fn init(gpa: Allocator, arena: Allocator, index: *const records.Index, fd: c_int, version: u64, chain: []const usize, history: *msg.History, problem: *usize, draft: ?Bytes) !Plan {
+    pub fn init(gpa: Allocator, arena: Allocator, index: *const records.Index, source: records.Source, version: u64, chain: []const usize, history: *msg.History, problem: *usize, draft: ?Bytes) !Plan {
         var plan: Plan = .{ .draft = draft };
         var checkpoint = false;
         var editing: ?usize = null;
@@ -81,7 +81,7 @@ pub const Plan = struct {
             var row = std.heap.ArenaAllocator.init(gpa);
             defer row.deinit();
             const a = row.allocator();
-            const value = try wire.parseLimited(a, try plan.raw(a, index, fd, i), limits.max.record);
+            const value = try wire.parseLimited(a, try plan.raw(a, index, source, i), limits.max.record);
             if (node.kind == .compaction) {
                 const first = try firstKept(index, value, version);
                 if (std.sort.binarySearch(usize, chain[0 .. pos + 1], first, order) == null) return error.InvalidCompaction;
@@ -113,7 +113,7 @@ pub const Plan = struct {
 pub fn replacement(a: Allocator, target: records.Node, fd: c_int, bytes: Bytes) !wire.Raw {
     const role = switch (target.kind) {
         .custom_message => msg.Role.custom,
-        .message => try records.roleOf(wire.field(try target.read(a, fd), "message") orelse return error.InvalidContextTarget, 3),
+        .message => try records.roleOf(wire.field(try target.read(a, .{ .file = fd }), "message") orelse return error.InvalidContextTarget, 3),
         else => return error.InvalidContextTarget,
     };
     if (role == .system) return error.InvalidContextTarget;

@@ -53,6 +53,17 @@ pub fn encode(a: Allocator, v: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(a, v, .{ .emit_null_optional_fields = false });
 }
 
+/// A value borrowed from a validated, complete row; preserve spelling, escapes and number precision.
+pub const Span = struct {
+    bytes: Bytes,
+    pub fn jsonParse(_: Allocator, s: *std.json.Scanner, _: std.json.ParseOptions) !Span {
+        _ = try s.peekNextTokenType();
+        const start = s.cursor;
+        try s.skipValue();
+        return .{ .bytes = s.input[start..s.cursor] };
+    }
+};
+
 /// Only for constants or complete JSON values accepted by parse, never streamed previews.
 pub const Raw = struct {
     bytes: Bytes,
