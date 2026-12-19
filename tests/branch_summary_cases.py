@@ -110,6 +110,15 @@ class BranchSummaryCases:
                 self.assertEqual(c.call('rho_navigate_tree',entryId='user',summarize=True,ok=False,**extra),'BranchSummaryTooLarge')
             self.assertFalse(any(r['type']=='request' for r in c.trace));self.assertEqual(src.read_bytes(),before)
 
+    def test_branch_summary_empty_after_filter_does_not_budget_unused_instructions(self):
+        log=self.context_log([answer('target',None,'keep'),answer('thinking','target',[dict(type='thinking',thinking='private')])])
+        prior=log.read_bytes()
+        with self.rpc('--session','context',script={}) as c:
+            result=c.call('rho_navigate_tree',entryId='target',summarize=True,customInstructions='x'*450000)
+            self.assertEqual(result,dict(cancelled=False))
+            self.assertEqual(c.call('get_entries',since='thinking')['leafId'],'target')
+        self.assertEqual(log.read_bytes(),prior);self.assertFalse(any(r['type']=='request' for r in c.trace))
+
     def test_branch_summary_one_oversized_old_message_does_not_hide_a_short_newer_reply(self):
         rows=[answer('target',None,'target'),message('old','target','user','X'*(8*1048576)),answer('recent','old','recent reply')]
         self.context_log(rows)

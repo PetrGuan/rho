@@ -221,12 +221,8 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     // Budget what is actually sent. A discarded thinking block costs nothing;
     // the system prompt, instructions, separators and old summaries all count.
     const chars = std.unicode.calcUtf16LeLen;
-    const fixed = try promptText(a, "", null, focus, base);
     const budget = 128000 - 16384;
     var remaining: usize = (budget - (try chars(summary_system) + 3) / 4) * 4;
-    const overhead = try chars(fixed);
-    if (overhead >= remaining) return error.BranchSummaryTooLarge;
-    remaining -= overhead;
     var parts: std.ArrayList(Bytes) = .empty;
     var start = items.len;
     var i = items.len;
@@ -243,6 +239,10 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
             break;
         };
         if (part.bytes.items.len == 0) continue;
+        if (parts.items.len == 0) {
+            const fixed = try promptText(row.allocator(), "", null, focus, base);
+            remaining -|= try chars(fixed);
+        }
         const cost = try chars(part.bytes.items) + @as(usize, if (parts.items.len == 0) 0 else 2);
         if (cost > remaining) {
             if (parts.items.len == 0) return error.BranchSummaryTooLarge;
