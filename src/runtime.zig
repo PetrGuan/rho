@@ -40,6 +40,12 @@ pub const Ticket = struct {
 pub const Clock = struct {
     ctx: ?*anyopaque = null,
     get: *const fn (?*anyopaque) i64 = monotonic,
+    sleep: *const fn (?*anyopaque, u32) anyerror!void = delay,
+    fn delay(_: ?*anyopaque, ms: u32) !void {
+        var fds: [0]c.pollfd = .{};
+        const n = c.poll(&fds, 0, @intCast(ms));
+        if (n < 0 and c.errno(n) != .INTR) return error.WaitFailed;
+    }
 
     fn monotonic(_: ?*anyopaque) i64 {
         return os.nowMs(.MONOTONIC);

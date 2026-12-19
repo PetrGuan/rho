@@ -8,7 +8,7 @@ const wire = @import("protocol/wire.zig");
 const limits = @import("limits.zig");
 const Bytes = []const u8;
 
-const Frame = struct { payload: []u8, busy_generation: ?u64 = null };
+const Frame = struct { payload: []u8, busy_generation: ?u64 = null, retry_cancelled: bool = false };
 const backlog = limits.max.queued_bytes + 8192;
 
 /// Shared non-I/O preflight. An invalid replacement is never a barrier to cancellation.
@@ -104,10 +104,13 @@ pub const Stream = struct {
         self.fence = null;
         self.future_prompt = false;
     }
-    fn preempt(self: *Stream) void {
+    fn markOvertaken(self: *Stream) void {
         // Only commands overtaken by this cancellation belong to the old busy run.
         for (0..(self.fence orelse self.checked)) |i| self.frames[(self.first + i) % self.frames.len].busy_generation = self.session.generation;
         self.draining = true;
+    }
+    fn preempt(self: *Stream) void {
+        self.markOvertaken();
         self.session.abort();
     }
     pub fn beforeContinuation(self: *Stream) !bool {
@@ -153,6 +156,11 @@ pub const Stream = struct {
                     self.future_prompt = true;
                     return;
                 }
+                if (std.mem.eql(u8, k, "abort_retry") and self.fence == null and !frame.retry_cancelled and self.session.abortRetry()) {
+                    self.markOvertaken();
+                    frame.retry_cancelled = true;
+                    return;
+                }
                 if (std.mem.eql(u8, k, "abort")) {
                     self.preempt();
                     return;
@@ -184,6 +192,30 @@ pub const Stream = struct {
             }
             if (fds[0].revents != 0) return;
         }
+    }
+    test "an early retry cancellation keeps the busy identity and is consumed only once" {
+        const t = std.testing;
+        var s = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "m" }, .provider = undefined, .retrying = true };
+        defer s.deinit();
+        var io = Stream.init(&s);
+        defer io.deinit();
+        try io.onFrame("", "{\"type\":\"get_state\"}");
+        try io.onFrame("", "{\"type\":\"prompt\",\"message\":\"not a new run\"}");
+        try io.onFrame("", "{\"type\":\"abort_retry\"}");
+        try io.controls();
+        try t.expect(s.cancel.stopped() and io.draining);
+        for (0..2) |_| {
+            const row = io.pop().?;
+            defer t.allocator.free(row.payload);
+            try t.expectEqual(s.generation, row.busy_generation.?);
+        }
+        s.cancel = .{};
+        s.generation += 1;
+        io.started();
+        try io.controls();
+        const ack = io.pop().?;
+        defer t.allocator.free(ack.payload);
+        try t.expect(!s.cancel.stopped() and ack.retry_cancelled);
     }
     pub fn write(self: *Stream, data: Bytes) !void {
         var rest = data;

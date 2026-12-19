@@ -328,6 +328,16 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_retry_aborts_wait_not_the_next_prompt(self):
+        from transport_cases import endpoint
+        from retry_cases import reject
+        self.retry_settings(baseDelayMs=30000)
+        with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv,terminal(self,'--model','m','--base-url',srv.url) as t:
+            t.until(READY);t.send(b'first\r');t.until(b'retry 1/2 in 30000 ms');t.send(b'\x03');t.until(b'[Cancelled]');t.until(READY)
+            t.send(b'second\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(len(srv.requests),2)
+        self.assertEqual(srv.requests[-1]['messages'][-1]['content'][0]['text'],'second')
+
     def test_pty_status_capability_blocking_and_safe_labels(self):
         title='a\x1b\n'+'月'*1000
         op=batch(('write',dict(path='never',content='not-for-status')))

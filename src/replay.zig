@@ -23,6 +23,7 @@ const Script = struct {
     fail_on_bind: ?usize = null,
     exit_on_bind: bool = false,
     history_room: ?usize = null,
+    full_on_retry: bool = false,
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
     reject_input: ?Bytes = null,
@@ -171,6 +172,15 @@ pub const Replay = struct {
             };
         }
         try self.trace(.{ .type = .event, .event = event });
+        if (std.c.getenv("RHO_TEST_RETRY_SYNC")) |when| if (std.mem.eql(u8, std.mem.span(when), @tagName(event.type))) {
+            _ = std.c.close(1);
+        };
+        if (self.script.full_on_retry and event.type == .auto_retry_start) {
+            const s = self.bound.?;
+            s.commits.lock();
+            defer s.commits.unlock();
+            s.history.bytes = limits.max.history;
+        }
         if (event.type == .turn_end and self.script.turn_note.len > 0) {
             const blocks = try self.bound.?.gpa.alloc(msg.Block, self.script.turn_note.len);
             defer self.bound.?.gpa.free(blocks);
@@ -189,6 +199,10 @@ pub const Replay = struct {
         const stream = try self.claim();
         try self.trace(.{ .type = .request, .body = wire.Raw{ .bytes = req.body } });
         if (self.script.cancel_on_request == self.issued) return error.Aborted;
+        if ((self.script.full_on_retry or std.c.getenv("RHO_TEST_RETRY_SYNC") != null) and self.issued == 1) {
+            decoder.retry_after_ms = 0;
+            return error.RateLimited;
+        }
         var i: usize = 0;
         while (i < stream.len) {
             try req.cancel.check();

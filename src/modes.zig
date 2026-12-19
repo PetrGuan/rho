@@ -61,7 +61,11 @@ pub const Output = struct {
     id: [32]u8 = undefined,
 
     stream: ?*Stream = null,
+    json_run_open: bool = false,
+    broken: bool = false,
     pub fn line(self: *Output, value: anytype) !void {
+        if (self.broken) return error.WriteFailed;
+        errdefer self.broken = true;
         var buffer: [8192]u8 = undefined;
         var dest: Line = .{ .stream = self.stream, .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = drain } } };
         try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &dest.writer);
@@ -71,6 +75,11 @@ pub const Output = struct {
     pub fn notify(ctx: *anyopaque, event: events.Event) !void {
         const self: *Output = @ptrCast(@alignCast(ctx));
         if (self.mode == .json or self.mode == .rpc) try self.line(event);
+        if (self.mode == .json) switch (event.type) {
+            .agent_start => self.json_run_open = true,
+            .agent_settled => self.json_run_open = false,
+            else => {},
+        };
     }
     pub fn sessionId(self: *const Output) Bytes {
         return if (self.session.journal) |j| j.id else &self.id;
@@ -79,6 +88,7 @@ pub const Output = struct {
         var random: [16]u8 = undefined;
         std.c.arc4random_buf(&random, random.len);
         self.id = std.fmt.bytesToHex(random, .lower);
+        if (self.session.journal == null) self.session.memory_id = self.id;
         if (self.mode == .json) {
             var buf: [32]u8 = undefined;
             try self.line(.{ .type = .session, .version = 3, .id = self.sessionId(), .timestamp = if (self.session.journal) |j| j.timestamp else try os.timestamp(&buf), .cwd = self.session.cwd });
@@ -97,7 +107,15 @@ pub const Output = struct {
             if (i == 0 and initial.len == 0) continue;
             const text = if (i == 0) initial else rest[i - 1];
             blocks[0] = .{ .text = text };
-            last = try self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] });
+            last = self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] }) catch |err| {
+                // RPC has its own worker-failure path. JSON must close the accepted
+                // run once, but must never append to a broken protocol frame.
+                if (self.json_run_open and !self.broken) {
+                    self.json_run_open = false;
+                    self.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (self.session.request_uncertain) @as(?bool, true) else null }) catch {};
+                }
+                return err;
+            };
             if (last.?.stopReason != .stop) break;
         }
         // Pi's JSON consumer takes the model outcome from the terminal event, not exit status.

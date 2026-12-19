@@ -236,6 +236,26 @@ test "error before/after start, explicit result and abort have one assistant and
     }
 }
 
+test "continuation uses the visible tail even if an omitted failure is still owned" {
+    const Stub = struct {
+        fn send(_: *anyopaque, request: Request, d: *chat.Decoder) !?msg.Message {
+            try t.expect(std.mem.find(u8, request.body, "hidden") == null);
+            try d.feed(text_response);
+            return null;
+        }
+    };
+    var ctx: u8 = 0;
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "s", .model = .{ .id = "m" }, .provider = .{ .ctx = &ctx, .send = Stub.send } };
+    defer s.deinit();
+    _ = try s.history.append(t.allocator, prompt);
+    _ = try s.history.append(t.allocator, .{ .role = .assistant, .stopReason = .@"error", .errorMessage = "hidden" });
+    try t.expectError(error.NoInput, s.continueRun());
+    s.history.hide(1);
+    const reply = try s.continueRun();
+    try t.expectEqualStrings("ok", reply.content[0].text);
+    try t.expectError(error.NoInput, s.continueRun());
+}
+
 test "session stays busy until all agent_end listeners return" {
     const Task = struct {
         fn run(s: *Session, h: *Harness) void {

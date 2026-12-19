@@ -41,7 +41,7 @@ pub const Options = struct {
     prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -164,7 +164,7 @@ const Controller = struct {
     }
     fn deliver(self: *Controller, event: events.Event) !void {
         errdefer self.fatal = true;
-        if (event.type == .agent_end or event.type == .agent_settled) self.out.stream.?.draining = true;
+        if ((event.type == .agent_end and event.willRetry != true) or event.type == .agent_settled) self.out.stream.?.draining = true;
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
@@ -243,7 +243,9 @@ const Controller = struct {
         }
         // Do not admit another prompt between the last continuation decision and settlement.
         while (try self.take()) |e| {
+            const omission = e.type == .entry_appended and e.entry.? == .edit;
             try self.deliver(e);
+            if (omission) return; // A cancellable backoff can follow the last edit.
             switch (e.type) {
                 .turn_end, .entry_appended, .agent_end, .agent_settled => continue,
                 else => return,
@@ -413,6 +415,17 @@ const Controller = struct {
                 try self.abort();
                 try r.success(@as(?bool, null));
             },
+            .set_auto_retry => {
+                if (self.job.active() or r.busy_generation != null) return error.Busy;
+                const enabled = wire.field(v, "enabled") orelse return error.MissingField;
+                if (enabled != .bool) return error.InvalidRetrySetting;
+                self.s.retry_policy.enabled = enabled.bool;
+                try r.success(@as(?bool, null));
+            },
+            .abort_retry => {
+                _ = self.s.abortRetry();
+                try r.success(@as(?bool, null));
+            },
             .clear_queue => {
                 const removed = try self.s.queueSnapshot(a, true);
                 try self.queueEvent(false);
@@ -466,7 +479,7 @@ const Controller = struct {
             },
             .get_available_thinking_levels => try r.success(.{ .levels = std.enums.values(cli.Thinking) }),
             .set_thinking_level, .cycle_thinking_level => {
-                if (self.job.active()) return error.Busy;
+                if (self.job.active() or r.busy_generation != null) return error.Busy;
                 if (kind == .set_thinking_level) {
                     const level = std.meta.stringToEnum(cli.Thinking, try required(v, "level")) orelse return error.InvalidThinkingLevel;
                     self.s.model.thinking = @tagName(level);
@@ -484,9 +497,9 @@ const Controller = struct {
     fn dispatchBuffered(self: *Controller) anyerror!void {
         const frame = self.out.stream.?.pop() orelse return error.MissingCommand;
         defer self.s.gpa.free(frame.payload);
-        try self.command(frame.busy_generation, frame.payload);
+        try self.command(frame.busy_generation, frame.payload, frame.retry_cancelled);
     }
-    fn command(self: *Controller, busy_generation: ?u64, payload: Bytes) !void {
+    fn command(self: *Controller, busy_generation: ?u64, payload: Bytes, retry_cancelled: bool) !void {
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
         defer pool.deinit();
         const a = pool.allocator();
@@ -497,6 +510,7 @@ const Controller = struct {
         };
         reply.id = wire.str(v, "id") catch return reply.fail("Invalid id");
         reply.command = required(v, "type") catch return reply.fail("Missing command type");
+        if (retry_cancelled) return reply.success(@as(?bool, null));
         if (eq(reply.command, "extension_ui_response")) return self.ui(reply.id, v);
         const kind = std.meta.stringToEnum(Kind, reply.command) orelse return reply.fail("Unsupported RPC command");
         self.execute(a, &reply, kind, v) catch |err| {

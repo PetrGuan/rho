@@ -11,7 +11,8 @@ context edits, compaction cuts, summary preparation, nested file tracking and
 compaction/branch summary projection and branch summarization, settings
 migration, project trust decisions, Bash process
 handling, output accumulation and truncation, event and
-message streams, agent loop, session event boundaries, nested tool usage,
+message streams, agent loop, session event boundaries, retry delays and recovery
+omissions, nested tool usage,
 tool and validation pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command, client and session replacement contracts, fork paths, tree navigation,

@@ -78,6 +78,7 @@ pub const Options = struct {
     expected_leaf: ?Bytes = null,
     timeouts: @import("providers/http.zig").Timeouts = .{},
     keep_recent_tokens: u32 = 20000,
+    retry: @import("retry.zig").Policy = .{},
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
     block_images: bool = false,

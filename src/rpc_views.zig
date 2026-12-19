@@ -16,7 +16,7 @@ const Bytes = []const u8;
 pub fn messages(a: Allocator, s: *Session) ![]const msg.Entry {
     s.commits.lock();
     defer s.commits.unlock();
-    return a.dupe(msg.Entry, s.history.entries.items);
+    return s.history.snapshot(a);
 }
 
 pub fn last(a: Allocator, s: *Session) !?Bytes {
@@ -36,8 +36,7 @@ pub fn last(a: Allocator, s: *Session) !?Bytes {
 }
 
 fn memoryId(a: Allocator, out: *const Output, item: msg.Entry, number: usize) !Bytes {
-    const origin = item.memory_origin orelse out.id;
-    return a.print("{s}-{d}", .{ &origin, number });
+    return item.memoryId(a, out.id, number);
 }
 
 fn ordinal(out: *const Output, id: Bytes) !usize {
@@ -88,7 +87,14 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
         };
         if (m.role == .toolResult) pending -|= 1;
         _ = try history.append(s.gpa, m);
-        history.entries.items[history.entries.items.len - 1].memory_origin = item.memory_origin orelse out.id;
+        const at = history.entries.items.len - 1;
+        history.entries.items[at].memory_origin = item.memory_origin orelse out.id;
+        if (item.edit_of) |target| {
+            if (target >= at) return error.MissingSource;
+            history.entries.items[at].edit_of = target;
+            history.hide(target);
+            history.hide(at);
+        }
     }
     if (pending != 0) return error.IncompleteSessionTurn;
     return result;
@@ -163,7 +169,11 @@ pub fn entries(a: Allocator, out: *Output, since: ?Bytes) !Journal.Snapshot {
     for (rows, raw, start + 1..) |item, *dest, i| {
         const id = try memoryId(a, out, item, i);
         var buf: [32]u8 = undefined;
-        const data = try wire.encode(a, .{ .type = .message, .id = id, .parentId = leaf, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message });
+        const data = if (item.edit_of != null) blk: {
+            s.commits.lock();
+            defer s.commits.unlock();
+            break :blk (try @import("retry.zig").memoryEdit(a, s.history.entries.items, out.id, i - 1)).bytes;
+        } else try wire.encode(a, .{ .type = .message, .id = id, .parentId = leaf, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message });
         try limits.check(total, data.len, limits.max.history);
         total += data.len;
         dest.* = .{ .bytes = data };
@@ -198,6 +208,8 @@ pub const State = struct {
     isStreaming: bool,
     isPreflighting: ?bool = null,
     isNavigating: ?bool = null,
+    isRetrying: ?bool = null,
+    autoRetryEnabled: ?bool = null,
     isCompacting: bool = false,
     autoCompactionEnabled: bool = false,
     messageCount: usize,
@@ -210,6 +222,7 @@ pub const State = struct {
 pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
     const s = out.session;
     const pending = s.pendingCount();
+    const waiting = s.isRetrying();
     s.commits.lock();
     defer s.commits.unlock();
     return .{
@@ -219,7 +232,9 @@ pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
         .model = if (s.model.id.len > 0) .{ .id = s.model.id, .provider = s.model.provider } else null,
         .isStreaming = active and !preflight,
         .isPreflighting = if (preflight) true else null,
-        .messageCount = s.history.entries.items.len,
+        .isRetrying = if (waiting) true else null,
+        .autoRetryEnabled = if (s.retry_policy.enabled) true else null,
+        .messageCount = s.history.count(),
         .pendingMessageCount = pending,
         .thinkingLevel = s.model.thinking,
         .steeringMode = if (s.steering.mode == .all) .all else .@"one-at-a-time",

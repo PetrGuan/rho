@@ -47,7 +47,7 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 命令矩阵
 
-[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 23 项支持或部分支持、10 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 25 项支持或部分支持、8 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
 
 ```sh
 python3 -B tests/check_rpc.py /path/to/pinned-pi
@@ -77,8 +77,8 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `set_follow_up_mode` | 是 | mode | all / one-at-a-time，当前进程 |
 | `compact` | 部分 | customInstructions? | 有日志且空闲时手动生成摘要；返回 summary、firstKeptEntryId、tokensBefore、estimatedTokensAfter、usage、details |
 | `set_auto_compaction` | 否 | enabled | — |
-| `set_auto_retry` | 否 | enabled | — |
-| `abort_retry` | 否 | — | — |
+| `set_auto_retry` | 部分 | enabled | 空闲时启用或关闭本进程的安全重试，不修改用户设置 |
+| `abort_retry` | 是 | — | 仅中止正在等待的重试，不取消已经启动的请求 |
 | `bash` | 否 | command, excludeFromContext? | — |
 | `abort_bash` | 否 | — | — |
 | `get_session_stats` | 否 | — | — |
@@ -133,6 +133,8 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 `python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组原始树、父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
 
 ### 运行和轮次边界
+
+[安全重试策略](m2-http.md#会话级重试)默认关闭。`set_auto_retry` 修改本进程的策略，不保存。重试时 `agent_end.willRetry:true` 后有 `auto_retry_start`（attempt、maxAttempts、delayMs、errorMessage）和失败隐藏记录的 `entry_appended`。等待期可用 `get_state` 的 `isRetrying:true` 或 `abort_retry`。下一次尝试重新发 `agent_start`，没有新的 prompt 应答；`auto_retry_end` 报告最终 success、attempt 和可选 finalError。恢复轮可以继续工具调用，必须仍以 `agent_settled` 为准。
 
 运行位在输入及提供方预检前占用；此时拒绝导航和无策略的第二次提问。预检期间 `get_state` 报 `isPreflighting:true`，可查询和 `abort`；预检异常只产生失败应答，不发 `started`，之后的显式命令仍可用。排队输入在交付时逐条预检，拒绝时保留未提交项，可 `clear_queue`。忙时接受的插话不混进当前提示；预览不出队，提交成功才移除。取消不会撤销已执行命令。
 

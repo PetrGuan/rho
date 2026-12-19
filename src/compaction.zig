@@ -181,7 +181,7 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History,
     const tools = try a.alloc(msg.Declaration, s.registry.len);
     for (s.registry, tools) |tool, *dest| dest.* = tool.declaration;
     const system = try planning.systemTokens(a, s.system, tools);
-    const plan = try planning.prepare(a, j, s.history.entries.items, s.model, system, s.keep_recent_tokens, &s.cancel);
+    const plan = try planning.prepare(a, j, try s.history.visible(a), s.model, system, s.keep_recent_tokens, &s.cancel);
     try limits.check(j.index.nodes.items.len, 1, limits.max.tokens);
     try limits.check(j.index.id_bytes, 32, limits.max.frame);
     var previous = plan.previous;
@@ -214,7 +214,7 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     const index = &j.index;
     const previous = index.leaf() orelse return null;
     if (move.leaf == previous) return null;
-    const items = try planning.leaving(a, j, s.history.entries.items, move.leaf, &s.cancel);
+    const items = try planning.leaving(a, j, try s.history.visible(a), move.leaf, &s.cancel);
     if (items.len == 0) return null;
     const focus = if (options.replace) "" else options.summary.?;
     const base = if (options.replace) options.summary.? else branch_focus;

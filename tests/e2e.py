@@ -28,6 +28,7 @@ from tree_cases import TreeCases
 from client_cases import ClientCases
 from compaction_cases import CompactionCases
 from branch_summary_cases import BranchSummaryCases
+from retry_cases import RetryCases
 from rpc_cases import RpcCases
 from transport_cases import TransportCases
 from terminal_cases import TerminalCases,HeadlessCases
@@ -99,7 +100,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE
@@ -144,6 +145,7 @@ class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, Tree
         self.assertFalse(list(self.wd.iterdir()))
         self.assertNotIn(b'RHO_TEST_SCRIPT', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_RETRY_SYNC', APP.read_bytes())
         self.assertNotIn(b'ScriptExhausted', APP.read_bytes())
         for args in (['--mode', 'bad'], ['-x'], ['--mode', 'rpc', '@a'], ['--unknown=x'], ['-p', 'inspect']):
             p = subprocess.run([APP, *args], cwd=self.wd, env=self.env, capture_output=True, timeout=4)

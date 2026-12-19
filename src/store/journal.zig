@@ -69,7 +69,8 @@ const File = struct {
         if (cancel) |token| try token.check();
         self.poisoned = true;
         if (prefix.len != 0) os.write(self.fd, prefix) catch return error.SessionWriteOutcomeUnknown;
-        try emit(self.fd, bytes, os.write, c.fsync);
+        const root = @import("root");
+        try emit(self.fd, bytes, os.write, if (@hasDecl(root, "sessionSync")) root.sessionSync else c.fsync);
         const after = tree.stat(self.fd) catch return error.SessionWriteOutcomeUnknown;
         if (after.size != expected or !tree.sameFile(self.info, after)) return error.SessionWriteOutcomeUnknown;
         self.info = after;
@@ -606,6 +607,35 @@ pub const Journal = struct {
         self.index.needs_lf = false;
         self.index.lines = if (p.label) |label| label.line else p.node.line;
         std.mem.swap(msg.History, history, projected);
+    }
+
+    pub fn requireRows(self: *const Journal, n: usize) !void {
+        if (n > limits.max.tokens - self.index.nodes.items.len or n > (limits.max.frame - self.index.id_bytes) / 32) return error.HistoryLimitExceeded;
+    }
+
+    /// An omitted attempt and all its matching results form one append batch.
+    /// Return exactly the persisted rows, borrowed from the turn arena.
+    pub fn omit(self: *Journal, a: Allocator, items: []const msg.Entry, targets: []const usize) ![]const wire.Raw {
+        try self.check();
+        const file = self.file orelse return error.UnsavedSession;
+        try self.requireRows(targets.len);
+        const count = self.index.nodes.items.len;
+        for (targets) |target| {
+            if (target >= items.len or items[target].hidden) return error.MissingSource;
+            const i = items[target].source orelse return error.MissingSource;
+            if (i >= count or self.index.nodes.items[i].kind != .message or self.index.nodes.items[i].role != items[target].message.role) return error.MissingSource;
+        }
+        errdefer self.index.rollback(count);
+        var batch: Batch = .{ .a = a, .owned = self.pool.allocator(), .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        for (targets) |target| {
+            const id = self.index.nodes.items[items[target].source.?].id;
+            try batch.add(.context_edit, .{ .targetId = id, .replacement = .{ .bytes = "null" } });
+        }
+        const edits = try a.alloc(wire.Raw, targets.len);
+        for (self.index.nodes.items[count..], edits) |node, *raw| raw.* = .{ .bytes = batch.bytes.items[node.offset - batch.start ..][0..node.len] };
+        try self.flush(batch);
+        return edits;
     }
 
     /// Offline management: open and lock an exact log, materialize only the new projection.

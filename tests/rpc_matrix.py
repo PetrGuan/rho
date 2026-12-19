@@ -87,8 +87,9 @@ def capture(app):
                 command('follow_up','queue_update',message='next')
                 assert command('clear_queue')==dict(steering=['interrupt'],followUp=['next'])
                 command('abort')
+                command('set_auto_retry',enabled=False);command('abort_retry')
                 unsupported={'set_model':dict(provider='local',modelId='other'),'set_auto_compaction':dict(enabled=True),
-                             'set_auto_retry':dict(enabled=True),'bash':dict(command='touch never',excludeFromContext=True),
+                             'bash':dict(command='touch never',excludeFromContext=True),
                              'export_html':dict(outputPath='never')}
                 before=log.read_bytes()
                 for name,status in statuses.items():
