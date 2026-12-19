@@ -24,7 +24,7 @@ zig build -Doptimize=ReleaseSmall
 
 仅在交互模式使用。支持 OSC 7501 的终端回应查询后，Rho 报告 `idle`、`working`、`blocked`、`done` 或 `error`；可用 `RHO_PROGRAM_STATUS=1` 强制、`=0` 禁用。仅确认对话框会带 `kind=permission`。可选消息是会话标题或固定提示，替换控制字符并在 2048 字节内按 Unicode 标量截断，绝不使用对话或命令正文。
 
-终端提供 `OSC7577_TOKEN` 时，按 OSC 7577 约定发送带校验的恢复命令。令牌从环境取出并删除，不进入命令。仅在有可恢复日志时登记，不启动新进程。包括当前可执行程序、用户目录、完整日志路径（防止已删除的短 ID 变成其他会话的前缀）、cwd、提供方和型号、适用的本地端点与原始工具限制拼写。不会传递写入/Shell 授权和单次项目信任；保留 `--no-approve`、`--block-images`、显式超时和合法的 `--thinking`。附加本次有效工具集合以外的排除项。每次提交后更新 `--expect-model` 和 `--expect-leaf`。核对提供方、型号及当前叶节点，不能像显式 `--model` 那样覆盖后来追加的不同路由；即便两台本地服务使用同名模型，旧记录也不能把新追加的内容送回原端点。断线前若末次更新未送达，旧命令会拒绝恢复，需手动核对后选择。本地模型没有可用端点、命令超过 64 项或报文超过 2048 字节、参数含控制字符或有内联系统提示时，只发清除记录而非省略限制。主动退出或 `/new` 清除；终端 SIGHUP/SIGTERM 不主动撤销，挂起后恢复时重新报告。命令和状态仅编码、并非加密；只在信任的宿主中使用。
+终端提供 `OSC7577_TOKEN` 时，按 OSC 7577 约定发送带校验的恢复命令。令牌从环境取出并删除，不进入命令。仅在有可恢复日志时登记，不启动新进程。包括当前可执行程序、用户目录、完整日志路径（防止已删除的短 ID 变成其他会话的前缀）、cwd、提供方和型号、适用的本地端点与原始工具限制拼写。不会传递写入/Shell 授权和单次项目信任；保留 `--no-approve`、`--block-images`、显式超时和合法的 `--thinking`。与 Pi 一样，恢复命令不保存自由文本 `--name`，标题从日志恢复；在下一次提问提交前断线，尚未写入的新标题不会带回。附加本次有效工具集合以外的排除项。每次提交后更新 `--expect-model` 和 `--expect-leaf`。核对提供方、型号及当前叶节点，不能像显式 `--model` 那样覆盖后来追加的不同路由；即便两台本地服务使用同名模型，旧记录也不能把新追加的内容送回原端点。断线前若末次更新未送达，旧命令会拒绝恢复，需手动核对后选择。本地模型没有可用端点、命令超过 64 项或报文超过 2048 字节、参数含控制字符或有内联系统提示时，只发清除记录而非省略限制。主动退出或 `/new` 清除；终端 SIGHUP/SIGTERM 不主动撤销，挂起后恢复时重新报告。命令和状态仅编码、并非加密；只在信任的宿主中使用。
 
 ## 构建和验收
 
@@ -35,3 +35,5 @@ zig build -Doptimize=ReleaseSmall
 [终端及裁剪对照](measurements/m2-terminal-headless-macos-arm64.json) · [全套基础指标](measurements/m2-terminal-macos-arm64.json)，`d0d43be`，Apple M5，macOS arm64，Zig 0.17.1。ReleaseSmall 预热 5 次、测量 50 次，标准版 626,112 B，headless 589,264 B。包含创建伪终端、启动进程和收到可输入首帧的 P50/P95 为 **4.3629 / 5.0307 ms**。首次 `get_state` 标准版 3.3012 / 3.7251 ms，headless 3.3150 / 3.6786 ms。终端模拟器绘制、真机输入法、冷启动和真实模型耗时未计入。
 
 逐次确认加入后 `f3d419d` 的[两档对照](measurements/m2-approval-headless-macos-arm64.json)和[标准版样本](measurements/m2-approval-macos-arm64.json)：ReleaseSmall 标准版 626,272 B，headless 606,400 B，标准版首帧 P50/P95 4.3823/4.8107 ms。授权策略和工具检查两档共用，headless 不带终端问答界面。首帧样本为未成为控制终端的独立 PTY，逐次授权另在设置了控制终端和前台进程组的 PTY 中测试。
+
+终端报告 `53be6a3`：[标准版](measurements/m2-reports-macos-arm64.json) 643,664 B（+17,392 B），[headless](measurements/m2-reports-headless-macos-arm64.json) 606,080 B。单独测量首帧 P50/P95 6.3367/7.0049 ms，`--version` P50 5.4587 ms 未达 5 ms 挑战目标。为区分主机波动与代码影响，同一台机器用上版 `7785e03` 和本版的 ReleaseSmall 各交错测三批（每批预热 5 次、采样 50 次，每次交换先后，[原始 A/B](measurements/m2-reports-ab-macos-arm64.json)）：首帧 6.2957/7.7297 → 6.2506/7.4619 ms，`--version` P50 5.1768 → 5.1843 ms。两版在本次同场测试都超出启动目标，无明确证据表明增量由终端报告引起。

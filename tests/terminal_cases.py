@@ -301,13 +301,14 @@ class TerminalCases:
         self.manage('--agent-dir',str(custom),'--set-settings',pack(dict(localBaseUrl='http://127.0.0.1:8001/v1')))
         self.saved('--agent-dir',str(custom),'--session-id','other')
         log,=custom.glob('sessions/*/*.jsonl')
-        reopen=['--agent-dir',str(custom),'--session',str(log),'--thinking','high']
+        reopen=['--agent-dir',str(custom),'--session',str(log),'--thinking','high','-n','private draft title']
         before=log.read_bytes()
         for sig in [signal.SIGTERM,signal.SIGHUP]:
             with terminal(self,*reopen,status=128+sig) as t:
                 t.until(READY);t.proc.send_signal(sig)
             report,=commands(t,token)
             cwd,argv=report
+            self.assertNotIn('private draft title',argv)
             self.assertEqual(argv[argv.index('--agent-dir')+1],str(custom))
             self.assertEqual(argv[argv.index('--session')+1],str(log))
             check=sp.run([*argv,'--mode','rpc'],cwd=cwd,env=self.env,capture_output=True,input=b'{"type":"get_state"}\n',timeout=5)
