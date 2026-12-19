@@ -136,6 +136,7 @@ pub const Client = struct {
     }
     fn connected(self: *const Client) !void {
         if (self.closed or self.ended != null or self.write_failed_at != null or self.eof_at != null or self.child.status != null) return error.Disconnected;
+        if (self.partialDeadline()) |deadline| if (try process.now() >= deadline) return error.Disconnected;
     }
     /// Listener contexts must live through the current dispatch, even if unsubscribed in it.
     pub fn subscribe(self: *Client, listener: Listener) !u64 {
@@ -215,7 +216,7 @@ pub const Client = struct {
         errdefer self.gpa.free(bytes);
         try self.enqueue(null, bytes, .ui);
     }
-    fn find(self: *Client, id: u64) ?usize {
+    fn find(self: *const Client, id: u64) ?usize {
         for (self.pending.items, 0..) |p, i| if (p.id == id) return i;
         return null;
     }
@@ -241,7 +242,18 @@ pub const Client = struct {
             p.complete(.{ .failed = if (now >= p.deadline) .timeout else .write_failed });
         }
     }
+    // Only the FIFO head may have a partially written command. Its deadline
+    // determines whether any callback may still enqueue a reply, regardless of waiter order.
+    fn partialDeadline(self: *const Client) ?i64 {
+        if (self.frames.items.len == 0 or self.frames.items[0].pos == 0) return null;
+        const id = self.frames.items[0].id orelse return null;
+        return self.pending.items[self.find(id).?].deadline;
+    }
     fn expire(self: *Client, now: i64) void {
+        if (self.partialDeadline()) |deadline| if (now >= deadline) {
+            self.partial_eof = true;
+            self.stopWriting(now);
+        };
         var i: usize = 0;
         while (i < self.pending.items.len) {
             if (self.pending.items[i].deadline > now) {
@@ -249,19 +261,12 @@ pub const Client = struct {
                 continue;
             }
             const p = self.pending.swapRemove(i);
-            var partial = false;
             if (!p.sent) for (self.frames.items, 0..) |frame, k| {
                 if (frame.id != p.id) continue;
-                partial = frame.pos != 0;
+                std.debug.assert(frame.pos == 0);
                 self.drop(k);
                 break;
             };
-            // Publish the terminal write state before any callback can enqueue a UI reply.
-            if (partial) {
-                self.partial_eof = true;
-                self.stopWriting(now);
-                i = 0; // stopWriting can swap another overdue, fully sent waiter into any slot.
-            }
             p.complete(.{ .failed = .timeout });
         }
     }
@@ -275,6 +280,7 @@ pub const Client = struct {
             else => error.InvalidRpcRecord,
         };
         const meta = try decode(Envelope, a, raw);
+        self.expire(try process.now());
         const kind = meta.type.text;
         if (eq(kind, "response")) {
             // Rho consumes a final, unterminated JSONL row on EOF. The single
@@ -526,6 +532,34 @@ test "partial timeout also expires a sent waiter swapped behind it" {
     try t.expectEqual(0, client.pendingCount());
     try t.expectEqual(2, count);
     try t.expect(client.partial_eof and client.ended == null);
+}
+
+test "a sent waiter earlier in the table sees a simultaneous partial failure before its callback" {
+    const t = std.testing;
+    const Check = struct {
+        client: *Client,
+        disconnected: usize = 0,
+        fn complete(ctx: *anyopaque, _: u64, result: Outcome) void {
+            const check: *@This() = @ptrCast(@alignCast(ctx));
+            if (result != .failed or result.failed != .timeout) unreachable;
+            check.client.answer("confirm", null) catch |err| {
+                if (err == error.Disconnected and check.client.partial_eof and check.client.write_failed_at != null) check.disconnected += 1;
+            };
+        }
+    };
+    var client: Client = .{ .gpa = t.allocator, .child = .{ .pid = -1, .input = -1, .output = -1 }, .reader = .{ .allocator = t.allocator, .kind = .jsonl } };
+    var check: Check = .{ .client = &client };
+    defer {
+        client.child.status = .{ .code = 0 };
+        _ = client.close() catch unreachable;
+    }
+    for (0..2) |_| _ = try client.send(.{ .type = .get_state }, .{ .ctx = &check, .complete = Check.complete }, 100);
+    client.pending.items[0].sent = true;
+    client.drop(0);
+    client.frames.items[0].pos = 1;
+    client.expire(std.math.maxInt(i64));
+    try t.expectEqual(2, check.disconnected);
+    try t.expectEqual(0, client.pendingCount());
 }
 
 test "registration and frame allocation succeed or leave no pending callback" {

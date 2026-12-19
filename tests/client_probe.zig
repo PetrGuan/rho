@@ -89,18 +89,36 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
         const one = if (eq(kind, "partial")) blk: {
             const large = try a.alloc(u8, 1024 * 1024);
             @memset(large, 'x');
-            break :blk try client.send(.{ .type = .prompt, .message = large }, handler, 200);
-        } else if (eq(kind, "tail_run")) try client.send(.{ .type = .prompt, .message = "one" }, handler, 3000) else try client.send(.{ .type = .get_state }, handler, if (eq(kind, "late")) 150 else 3000);
+            break :blk try client.send(.{ .type = .prompt, .message = large }, handler, rpc.command_timeout_ms);
+        } else if (eq(kind, "tail_run")) try client.send(.{ .type = .prompt, .message = "one" }, handler, 3000) else try client.send(.{ .type = .get_state }, handler, rpc.command_timeout_ms);
         if (eq(kind, "half") or tail) while (!state.ready) {
             if (!try client.step(100)) return error.MissingReady;
         };
         const two = if (tail) blk: {
             const large = try a.alloc(u8, 1024 * 1024);
             @memset(large, 'x');
-            break :blk try client.send(.{ .type = .get_state, .padding = large }, handler, 200);
+            break :blk try client.send(.{ .type = .get_state, .padding = large }, handler, rpc.command_timeout_ms);
         } else try client.send(.{ .type = .clear_queue }, handler, 3000);
         row(.{ .one = one, .two = two });
         if (eq(kind, "close")) return;
+        // Drive a real pipe to the exact boundary before expiring the test waiter.
+        if (tail or eq(kind, "partial") or eq(kind, "late")) {
+            const id = if (tail) two else one;
+            while (true) {
+                if (!try client.step(100)) return error.MissingWrite;
+                const pending = for (client.pending.items) |*p| {
+                    if (p.id == id) break p;
+                } else return error.MissingWaiter;
+                if (eq(kind, "late")) {
+                    if (!pending.sent) continue;
+                } else {
+                    if (pending.sent) return error.UnexpectedWrite;
+                    if (client.frames.items[0].pos == 0) continue;
+                }
+                pending.deadline = 0;
+                break;
+            }
+        }
     }
     while (client.pendingCount() != 0 or tail) {
         const active = client.step(100) catch |err| {
