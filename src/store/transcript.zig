@@ -86,13 +86,6 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
         inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel" }) |key| @field(m, key) = try wire.str(v, key);
         m.stopReason = std.meta.stringToEnum(msg.Stop, try string(v, "stopReason")) orelse return error.InvalidFinishReason;
         if (m.stopReason == .pending) return error.IncompleteSessionTurn;
-        if (wire.field(v, "usage")) |usage| {
-            if (usage != .object) return error.InvalidUsage;
-            var totals: msg.Usage = .{};
-            inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(totals, key) = try wire.number(usage, key) orelse 0;
-            totals.reasoning = try wire.number(usage, "reasoning");
-            m.usage = totals;
-        }
     } else if (role == .toolResult) {
         m.toolCallId = try string(v, "toolCallId");
         m.toolName = try string(v, "toolName");
@@ -102,6 +95,17 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
         }
         if (wire.field(v, "details")) |details| m.details = .{ .bytes = try wire.encode(a, details) };
     }
+    if (role == .assistant or role == .toolResult) if (wire.field(v, "usage")) |usage| {
+        if (usage != .object) return error.InvalidUsage;
+        var totals: msg.Usage = .{};
+        inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(totals, key) = try wire.number(usage, key) orelse 0;
+        totals.reasoning = try wire.number(usage, "reasoning");
+        if (wire.field(usage, "overflowed")) |flag| {
+            if (flag != .bool) return error.InvalidUsage;
+            totals.overflowed = flag.bool;
+        }
+        m.usage = totals;
+    };
     return m;
 }
 

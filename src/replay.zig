@@ -22,6 +22,9 @@ const Script = struct {
     shutdown_on_bind: bool = false,
     fail_on_bind: ?usize = null,
     history_room: ?usize = null,
+    fail_first_preflight: bool = false,
+    replacement_text: ?Bytes = null,
+    turn_note: ?Bytes = null,
     veto_switch: bool = false,
     diagnostics: []const rpc.Diagnostic = &.{},
     replacement_diagnostics: ?[]const rpc.Diagnostic = null,
@@ -31,6 +34,7 @@ pub const Replay = struct {
     script: Script,
     issued: usize = 0,
     binds: usize = 0,
+    bound: ?*session.Session = null,
     trace_gate: @import("runtime.zig").Gate = .{},
     trace_fd: ?c_int = null,
     hold_fd: ?c_int = null,
@@ -78,6 +82,7 @@ pub const Replay = struct {
     }
     pub fn bind(p: ?*anyopaque, s: *session.Session) !void {
         const self: *Replay = @ptrCast(@alignCast(p.?));
+        self.bound = s;
         self.binds += 1;
         try self.trace(.{ .type = .bound });
         if (self.script.fail_on_bind == self.binds) return error.ScriptedBindFailure;
@@ -86,6 +91,19 @@ pub const Replay = struct {
             try limits.check(s.history.bytes, room, limits.max.history);
             s.history.bytes = limits.max.history - room;
         };
+    }
+    pub fn preflight(p: ?*anyopaque, _: msg.Message, _: *const os.Cancel) !void {
+        const self: *Replay = @ptrCast(@alignCast(p.?));
+        if (self.script.fail_first_preflight) {
+            self.script.fail_first_preflight = false;
+            return error.ScriptedPreflightFailure;
+        }
+    }
+    pub fn finalText(p: ?*anyopaque, _: Allocator, text: Bytes) !?Bytes {
+        const self: *Replay = @ptrCast(@alignCast(p.?));
+        const replacement = self.script.replacement_text orelse return null;
+        try self.trace(.{ .type = .finalize, .original = text, .replacement = replacement });
+        return replacement;
     }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
         if (!self.script.rpc_hooks) return .{};
@@ -120,7 +138,19 @@ pub const Replay = struct {
     }
     pub fn onEvent(p: *anyopaque, event: events.Event) !void {
         const self: *Replay = @ptrCast(@alignCast(p));
+        if (event.type == .message_end and event.message.?.role == .assistant and self.script.replacement_text != null) {
+            const s = self.bound.?;
+            if (s.journal) |j| if (j.file) |file| {
+                var pool = std.heap.ArenaAllocator.init(s.gpa);
+                defer pool.deinit();
+                const raw = try j.index.nodes.items[j.index.leaf().?].raw(pool.allocator(), file.fd);
+                try self.trace(.{ .type = .persisted, .row = wire.Raw{ .bytes = raw } });
+            };
+        }
         try self.trace(.{ .type = .event, .event = event });
+        if (event.type == .turn_end) if (self.script.turn_note) |note| {
+            try self.bound.?.deferCustom(&.{.{ .text = note }});
+        };
     }
     fn claim(self: *Replay) !Bytes {
         const i = self.issued;

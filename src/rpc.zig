@@ -34,7 +34,6 @@ pub const Hooks = struct {
 };
 pub const Defaults = struct { model: Bytes, thinking: Bytes, explicit_model: bool, explicit_thinking: bool };
 pub const Options = struct {
-    can_send: bool,
     defaults: Defaults,
     base_system: Bytes,
     prefix: Bytes,
@@ -135,7 +134,7 @@ const Controller = struct {
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
-        if (event.type == .turn_end) {
+        if (event.type == .turn_end or event.type == .entry_appended) {
             const io = self.out.stream.?;
             // Include commands prefetched while answering queries at the boundary,
             // but do not let a continuously writing client hold the worker forever.
@@ -152,7 +151,7 @@ const Controller = struct {
         while (try self.take()) |e| {
             try self.deliver(e);
             switch (e.type) {
-                .turn_end, .agent_end, .agent_settled => continue,
+                .turn_end, .entry_appended, .agent_end, .agent_settled => continue,
                 else => return,
             }
         }
@@ -167,10 +166,13 @@ const Controller = struct {
         try self.drain();
     }
     fn start(self: *Controller, r: *Reply, m: msg.Message) !void {
-        if (!self.options.can_send or self.s.model.id.len == 0) return error.ExpectedModelAndLoopbackBaseUrl;
         if (self.s.journal) |j| try j.check();
         try self.job.start(m);
-        const first = try self.take() orelse return error.MissingStart;
+        // A preflight failure has no accepted run to settle. Join, reject once and stay available.
+        const first = self.job.take() catch |err| {
+            self.fatal = self.job.active();
+            return err;
+        } orelse return error.MissingStart;
         if (first.type != .agent_start) {
             self.fatal = true;
             return error.MissingStart;

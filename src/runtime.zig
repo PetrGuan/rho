@@ -73,6 +73,7 @@ pub const Result = struct {
     process_unknown: bool = false,
     duration: ?i64 = null,
     timestamp: ?i64 = null,
+    usage: ?@import("protocol/message.zig").Usage = null,
 
     pub fn failure(reason: Bytes) Result {
         return .{ .text = reason, .is_error = true };

@@ -200,7 +200,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .title = options.session_name,
         .system = try modes.instructions(a, system.items, model, cwd),
         .model = .{ .id = model, .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
-        .provider = .{ .ctx = &provider, .send = Transport.send },
+        .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check },
         .registry = registry[0..count],
         .writes = if (scope) |*s| s else null,
         .steering = .{ .mode = if (options.steering == .all) .all else .one },
@@ -213,12 +213,12 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     listeners[0] = .{ .ctx = &out, .notify = Output.notify };
     if (replay) {
         listeners[1] = .{ .ctx = &provider, .notify = Transport.onEvent };
-        agent.hooks = .{ .ctx = &provider, .bind = Transport.bind };
+        agent.hooks = .{ .ctx = &provider, .bind = Transport.bind, .preflight = Transport.preflight, .finalText = Transport.finalText };
     }
     out.listeners = listeners[0..if (replay) 2 else 1];
     if (mode == .rpc) {
         const base_system = if (std.mem.eql(u8, model, defaults.model)) agent.system else try modes.instructions(a, system.items, defaults.model, cwd);
-        try rpc.serve(&out, .{ .can_send = replay or options.base_url != null, .defaults = defaults, .base_system = base_system, .prefix = system.items, .hooks = if (replay) provider.rpcHooks() else .{} });
+        try rpc.serve(&out, .{ .defaults = defaults, .base_system = base_system, .prefix = system.items, .hooks = if (replay) provider.rpcHooks() else .{} });
         return 0;
     }
     const stdin = try piped(a, tty);
@@ -247,6 +247,7 @@ test {
     _ = @import("tools/schema.zig");
     _ = @import("tools/runner_test.zig");
     _ = @import("session_test.zig");
+    _ = @import("boundary_test.zig");
     _ = @import("failure_test.zig");
     _ = @import("scale_test.zig");
 }

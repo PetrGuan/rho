@@ -161,6 +161,33 @@ pub const Invocation = struct {
     call: msg.Call,
     args: *Value,
     cancel: *os.Cancel,
+    children: ?*Children = null,
+
+    /// Only a synchronous owner-side after hook can request a child. An unvalidated
+    /// before hook must not be able to launch another operation through this route.
+    pub fn child(self: Invocation, call: msg.Call) anyerror!rt.Result {
+        const scope = self.children orelse return error.ChildrenNotAvailable;
+        const runner = scope.runner;
+        try self.cancel.check();
+        if (runner.depth >= limits.max.tasks or runner.child_count >= limits.max.blocks) return error.NestedCallLimit;
+        if (call.id.len == 0 or call.id.len > 1024 or std.mem.eql(u8, call.id, self.call.id) or scope.ids.contains(call.id)) return error.InvalidChildId;
+        if (runner.parallel) if (runner.lookup(call.name)) |tool| {
+            if (tool.sequential) return error.SequentialChildNeedsExclusiveParent;
+        };
+        try scope.ids.putNoClobber(self.arena, try self.arena.dupe(u8, call.id), {});
+        runner.child_count += 1;
+        runner.depth += 1;
+        defer runner.depth -= 1;
+        const result = (try runner.dispatch(self.arena, &.{call}, self.call.id))[0];
+        scope.usage = msg.Usage.combine(scope.usage, result.usage);
+        return result;
+    }
+};
+
+const Children = struct {
+    runner: *Runner,
+    usage: ?msg.Usage = null,
+    ids: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 pub const Patch = struct {
@@ -231,6 +258,9 @@ pub const Runner = struct {
     tools: *const []const Tool,
     write_error: ?EffectError = null,
     retain_structured: bool = true,
+    depth: usize = 0,
+    child_count: usize = 0,
+    parallel: bool = false,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
     sink: events.Sink = .{},
@@ -313,13 +343,16 @@ pub const Runner = struct {
         if (job.oom) return error.OutOfMemory;
         if (!job.executed or job.write_error != null) return result;
         const after = self.hooks.after orelse return result;
-        const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator() }, result) catch |err| {
+        var children: Children = .{ .runner = self };
+        const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator(), .children = &children }, result) catch |err| {
             if (err == error.OutOfMemory) return err;
             var failed = rt.Result.failure(@errorName(err));
             failed.duration = result.duration;
+            failed.usage = msg.Usage.combine(result.usage, children.usage);
             return failed;
         };
         var out = result;
+        out.usage = msg.Usage.combine(result.usage, children.usage);
         if (patch.text) |text| {
             out.text = text;
             out.structured = null;
@@ -340,6 +373,9 @@ pub const Runner = struct {
     }
 
     fn group(self: *Runner, arena: Allocator, jobs: []Job, results: []rt.Result, parent: ?Bytes) !void {
+        const was_parallel = self.parallel;
+        self.parallel = was_parallel or jobs.len > 1;
+        defer self.parallel = was_parallel;
         const first = self.ticket;
         self.ticket.operation = try std.math.add(u64, first.operation, jobs.len);
         var box = try rt.Mailbox.init(self.gpa, self.cancel, first, jobs.len);
@@ -387,6 +423,11 @@ pub const Runner = struct {
                     .partialResult = .{ .content = &.{.{ .text = text }} },
                 }),
                 .terminal => |value| {
+                    // A nested invocation can reuse the slot (and target) only after actual release.
+                    if (job.thread) |thread| {
+                        thread.join();
+                        job.thread = null;
+                    }
                     var result = try self.finalize(job, parent, value);
                     const text = try arena.dupe(u8, result.text);
                     // Structured output is for listeners and programmatic calls, not model history.
@@ -404,6 +445,7 @@ pub const Runner = struct {
                         .toolName = call.name,
                         .isError = result.is_error,
                         .durationMs = result.duration,
+                        .usage = result.usage,
                         .result = .{ .content = &.{.{ .text = text }}, .structuredContent = structured, .details = result.details },
                     });
                 },

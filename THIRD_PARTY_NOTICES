@@ -9,7 +9,8 @@ path candidates, write queues, edit matching, diff formatting, directory listing
 and file search), session JSONL framing, migration and restoration, settings
 migration, project trust decisions, Bash process
 handling, output accumulation and truncation, event and
-message streams, agent loop, tool and validation pipelines, Chat Completions
+message streams, agent loop, session event boundaries, nested tool usage,
+tool and validation pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command and session replacement contracts and output modes. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
