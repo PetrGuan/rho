@@ -21,7 +21,7 @@ zig build test
   --no-session -p '阅读 README.md，说明如何构建这个项目'
 ```
 
-- `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 支持异步提问、排队、取消、查询、切换会话、`fork` 和 `clone`。[命令表与示例](docs/rpc.md) · [原生 Zig 客户端](docs/rpc.md#zig-客户端)。
+- `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 支持异步提问、排队、取消、查询、切换会话、`fork` 和 `clone`。[命令表](docs/rpc.md) · [33 条命令的真实回环样本](docs/rpc-examples.json) · [原生 Zig 客户端](docs/rpc.md#zig-客户端)。
 - **提示、上下文和工具结果会交给所选服务**。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。`--block-images` 将请求中的内联图片块替换为文字，不会从历史或事件中删除图片。
 
 ### 交互终端

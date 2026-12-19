@@ -1,0 +1,1012 @@
+{
+  "pi": "fae62104252ec8ff765fcac8ee16b9692033d66e",
+  "commands": {
+    "prompt": {
+      "stdin": {
+        "type": "prompt",
+        "id": "sample-prompt",
+        "message": "inspect"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-prompt",
+          "command": "prompt",
+          "success": true,
+          "data": {
+            "disposition": "started"
+          }
+        },
+        {
+          "type": "agent_start"
+        },
+        {
+          "type": "turn_start"
+        },
+        {
+          "type": "message_start",
+          "message": {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "You are a coding assistant. No tools are available.\n\n<model>\nYou are powered by the model mock (provider: local).\n</model>\n\n<cwd>\n$WORK\n</cwd>"
+              }
+            ],
+            "timestamp": 0
+          }
+        },
+        {
+          "type": "message_end",
+          "message": {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "You are a coding assistant. No tools are available.\n\n<model>\nYou are powered by the model mock (provider: local).\n</model>\n\n<cwd>\n$WORK\n</cwd>"
+              }
+            ],
+            "timestamp": 0
+          }
+        },
+        {
+          "type": "message_start",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "inspect"
+              }
+            ],
+            "timestamp": 0
+          }
+        },
+        {
+          "type": "message_end",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "inspect"
+              }
+            ],
+            "timestamp": 0
+          }
+        },
+        {
+          "type": "message_start",
+          "message": {
+            "role": "assistant",
+            "content": [],
+            "timestamp": 0,
+            "usage": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 0
+            },
+            "stopReason": "pending",
+            "model": "mock",
+            "provider": "local",
+            "api": "openai-completions"
+          }
+        },
+        {
+          "type": "message_update",
+          "assistantMessageEvent": {
+            "type": "text_start",
+            "contentIndex": 0
+          },
+          "usage": {
+            "input": 8,
+            "output": 4,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 12,
+            "reasoning": 0
+          }
+        },
+        {
+          "type": "message_update",
+          "assistantMessageEvent": {
+            "type": "text_delta",
+            "contentIndex": 0,
+            "delta": "ok"
+          },
+          "usage": {
+            "input": 8,
+            "output": 4,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 12,
+            "reasoning": 0
+          }
+        },
+        {
+          "type": "message_update",
+          "assistantMessageEvent": {
+            "type": "text_end",
+            "contentIndex": 0,
+            "content": "ok"
+          },
+          "usage": {
+            "input": 8,
+            "output": 4,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 12,
+            "reasoning": 0
+          }
+        },
+        {
+          "type": "message_end",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "ok"
+              }
+            ],
+            "timestamp": 0,
+            "durationMs": 0,
+            "usage": {
+              "input": 8,
+              "output": 4,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 12,
+              "reasoning": 0
+            },
+            "stopReason": "stop",
+            "rawStopReason": "stop",
+            "model": "mock",
+            "provider": "local",
+            "api": "openai-completions",
+            "responseId": "chatcmpl-1",
+            "thinkingLevel": "off"
+          }
+        },
+        {
+          "type": "turn_end",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "ok"
+              }
+            ],
+            "timestamp": 0,
+            "durationMs": 0,
+            "usage": {
+              "input": 8,
+              "output": 4,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 12,
+              "reasoning": 0
+            },
+            "stopReason": "stop",
+            "rawStopReason": "stop",
+            "model": "mock",
+            "provider": "local",
+            "api": "openai-completions",
+            "responseId": "chatcmpl-1",
+            "thinkingLevel": "off"
+          },
+          "toolResults": []
+        },
+        {
+          "type": "agent_end",
+          "messages": [
+            {
+              "role": "system",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "You are a coding assistant. No tools are available.\n\n<model>\nYou are powered by the model mock (provider: local).\n</model>\n\n<cwd>\n$WORK\n</cwd>"
+                }
+              ],
+              "timestamp": 0
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "inspect"
+                }
+              ],
+              "timestamp": 0
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "timestamp": 0,
+              "durationMs": 0,
+              "usage": {
+                "input": 8,
+                "output": 4,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 12,
+                "reasoning": 0
+              },
+              "stopReason": "stop",
+              "rawStopReason": "stop",
+              "model": "mock",
+              "provider": "local",
+              "api": "openai-completions",
+              "responseId": "chatcmpl-1",
+              "thinkingLevel": "off"
+            }
+          ],
+          "willRetry": false
+        },
+        {
+          "type": "agent_settled",
+          "aborted": false
+        }
+      ]
+    },
+    "steer": {
+      "stdin": {
+        "type": "steer",
+        "id": "sample-steer",
+        "message": "interrupt"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-steer",
+          "command": "steer",
+          "success": true,
+          "data": {
+            "disposition": "queued"
+          }
+        },
+        {
+          "type": "queue_update",
+          "steering": [
+            "interrupt"
+          ],
+          "followUp": []
+        }
+      ]
+    },
+    "follow_up": {
+      "stdin": {
+        "type": "follow_up",
+        "id": "sample-follow_up",
+        "message": "next"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-follow_up",
+          "command": "follow_up",
+          "success": true,
+          "data": {
+            "disposition": "queued"
+          }
+        },
+        {
+          "type": "queue_update",
+          "steering": [
+            "interrupt"
+          ],
+          "followUp": [
+            "next"
+          ]
+        }
+      ]
+    },
+    "abort": {
+      "stdin": {
+        "type": "abort",
+        "id": "sample-abort"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-abort",
+          "command": "abort",
+          "success": true
+        }
+      ]
+    },
+    "clear_queue": {
+      "stdin": {
+        "type": "clear_queue",
+        "id": "sample-clear_queue"
+      },
+      "stdout": [
+        {
+          "type": "queue_update",
+          "steering": [],
+          "followUp": []
+        },
+        {
+          "type": "response",
+          "id": "sample-clear_queue",
+          "command": "clear_queue",
+          "success": true,
+          "data": {
+            "steering": [
+              "interrupt"
+            ],
+            "followUp": [
+              "next"
+            ]
+          }
+        }
+      ]
+    },
+    "new_session": {
+      "stdin": {
+        "type": "new_session",
+        "id": "sample-new_session"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-new_session",
+          "command": "new_session",
+          "success": true,
+          "data": {
+            "cancelled": false
+          }
+        }
+      ]
+    },
+    "get_state": {
+      "stdin": {
+        "type": "get_state",
+        "id": "sample-get_state"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_state",
+          "command": "get_state",
+          "success": true,
+          "data": {
+            "sessionId": "source",
+            "sessionFile": "$SOURCE_LOG",
+            "model": {
+              "id": "mock",
+              "provider": "local",
+              "api": "openai-completions"
+            },
+            "isStreaming": false,
+            "isCompacting": false,
+            "autoCompactionEnabled": false,
+            "messageCount": 3,
+            "pendingMessageCount": 0,
+            "thinkingLevel": "off",
+            "steeringMode": "one-at-a-time",
+            "followUpMode": "one-at-a-time"
+          }
+        }
+      ]
+    },
+    "set_model": {
+      "stdin": {
+        "type": "set_model",
+        "id": "sample-set_model",
+        "provider": "local",
+        "modelId": "other"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_model",
+          "command": "set_model",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "cycle_model": {
+      "stdin": {
+        "type": "cycle_model",
+        "id": "sample-cycle_model"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-cycle_model",
+          "command": "cycle_model",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "get_available_models": {
+      "stdin": {
+        "type": "get_available_models",
+        "id": "sample-get_available_models"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_available_models",
+          "command": "get_available_models",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "set_thinking_level": {
+      "stdin": {
+        "type": "set_thinking_level",
+        "id": "sample-set_thinking_level",
+        "level": "low"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_thinking_level",
+          "command": "set_thinking_level",
+          "success": true
+        }
+      ]
+    },
+    "cycle_thinking_level": {
+      "stdin": {
+        "type": "cycle_thinking_level",
+        "id": "sample-cycle_thinking_level"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-cycle_thinking_level",
+          "command": "cycle_thinking_level",
+          "success": true,
+          "data": {
+            "level": "medium"
+          }
+        }
+      ]
+    },
+    "get_available_thinking_levels": {
+      "stdin": {
+        "type": "get_available_thinking_levels",
+        "id": "sample-get_available_thinking_levels"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_available_thinking_levels",
+          "command": "get_available_thinking_levels",
+          "success": true,
+          "data": {
+            "levels": [
+              "off",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        }
+      ]
+    },
+    "set_steering_mode": {
+      "stdin": {
+        "type": "set_steering_mode",
+        "id": "sample-set_steering_mode",
+        "mode": "all"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_steering_mode",
+          "command": "set_steering_mode",
+          "success": true
+        }
+      ]
+    },
+    "set_follow_up_mode": {
+      "stdin": {
+        "type": "set_follow_up_mode",
+        "id": "sample-set_follow_up_mode",
+        "mode": "one-at-a-time"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_follow_up_mode",
+          "command": "set_follow_up_mode",
+          "success": true
+        }
+      ]
+    },
+    "compact": {
+      "stdin": {
+        "type": "compact",
+        "id": "sample-compact",
+        "customInstructions": "summary"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-compact",
+          "command": "compact",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "set_auto_compaction": {
+      "stdin": {
+        "type": "set_auto_compaction",
+        "id": "sample-set_auto_compaction",
+        "enabled": true
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_auto_compaction",
+          "command": "set_auto_compaction",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "set_auto_retry": {
+      "stdin": {
+        "type": "set_auto_retry",
+        "id": "sample-set_auto_retry",
+        "enabled": true
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_auto_retry",
+          "command": "set_auto_retry",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "abort_retry": {
+      "stdin": {
+        "type": "abort_retry",
+        "id": "sample-abort_retry"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-abort_retry",
+          "command": "abort_retry",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "bash": {
+      "stdin": {
+        "type": "bash",
+        "id": "sample-bash",
+        "command": "touch never",
+        "excludeFromContext": true
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-bash",
+          "command": "bash",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "abort_bash": {
+      "stdin": {
+        "type": "abort_bash",
+        "id": "sample-abort_bash"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-abort_bash",
+          "command": "abort_bash",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "get_session_stats": {
+      "stdin": {
+        "type": "get_session_stats",
+        "id": "sample-get_session_stats"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_session_stats",
+          "command": "get_session_stats",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "export_html": {
+      "stdin": {
+        "type": "export_html",
+        "id": "sample-export_html",
+        "outputPath": "never"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-export_html",
+          "command": "export_html",
+          "success": false,
+          "error": "Unsupported RPC command"
+        }
+      ]
+    },
+    "switch_session": {
+      "stdin": {
+        "type": "switch_session",
+        "id": "sample-switch_session",
+        "sessionPath": "source"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-switch_session",
+          "command": "switch_session",
+          "success": true,
+          "data": {
+            "cancelled": false
+          }
+        }
+      ]
+    },
+    "fork": {
+      "stdin": {
+        "type": "fork",
+        "id": "sample-fork",
+        "entryId": "keep"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-fork",
+          "command": "fork",
+          "success": true,
+          "data": {
+            "cancelled": false,
+            "text": "original"
+          }
+        }
+      ]
+    },
+    "clone": {
+      "stdin": {
+        "type": "clone",
+        "id": "sample-clone"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-clone",
+          "command": "clone",
+          "success": true,
+          "data": {
+            "cancelled": false
+          }
+        }
+      ]
+    },
+    "get_fork_messages": {
+      "stdin": {
+        "type": "get_fork_messages",
+        "id": "sample-get_fork_messages"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_fork_messages",
+          "command": "get_fork_messages",
+          "success": true,
+          "data": {
+            "messages": [
+              {
+                "entryId": "first",
+                "text": "summarized"
+              },
+              {
+                "entryId": "keep",
+                "text": "original"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "get_entries": {
+      "stdin": {
+        "type": "get_entries",
+        "id": "sample-get_entries",
+        "since": "first"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_entries",
+          "command": "get_entries",
+          "success": true,
+          "data": {
+            "entries": [
+              {
+                "type": "message",
+                "id": "keep",
+                "parentId": "first",
+                "message": {
+                  "role": "user",
+                  "content": "original",
+                  "timestamp": 0
+                }
+              },
+              {
+                "type": "compaction",
+                "id": "cp",
+                "parentId": "keep",
+                "firstKeptEntryId": "keep",
+                "summary": "handoff",
+                "timestamp": "1970-01-01T00:00:00.000Z",
+                "tokensBefore": 21,
+                "systemMessage": null
+              },
+              {
+                "type": "context_edit",
+                "id": "fix",
+                "parentId": "cp",
+                "targetId": "keep",
+                "replacement": {
+                  "content": "replacement"
+                }
+              },
+              {
+                "type": "message",
+                "id": "last",
+                "parentId": "fix",
+                "message": {
+                  "role": "assistant",
+                  "content": "prior answer",
+                  "timestamp": 0,
+                  "provider": "local",
+                  "model": "mock",
+                  "stopReason": "stop"
+                }
+              }
+            ],
+            "leafId": "last"
+          }
+        }
+      ]
+    },
+    "get_tree": {
+      "stdin": {
+        "type": "get_tree",
+        "id": "sample-get_tree"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_tree",
+          "command": "get_tree",
+          "success": true,
+          "data": {
+            "tree": [
+              {
+                "entry": {
+                  "type": "message",
+                  "id": "first",
+                  "parentId": null,
+                  "message": {
+                    "role": "user",
+                    "content": "summarized",
+                    "timestamp": 0
+                  }
+                },
+                "children": [
+                  {
+                    "entry": {
+                      "type": "message",
+                      "id": "keep",
+                      "parentId": "first",
+                      "message": {
+                        "role": "user",
+                        "content": "original",
+                        "timestamp": 0
+                      }
+                    },
+                    "children": [
+                      {
+                        "entry": {
+                          "type": "compaction",
+                          "id": "cp",
+                          "parentId": "keep",
+                          "firstKeptEntryId": "keep",
+                          "summary": "handoff",
+                          "timestamp": "1970-01-01T00:00:00.000Z",
+                          "tokensBefore": 21,
+                          "systemMessage": null
+                        },
+                        "children": [
+                          {
+                            "entry": {
+                              "type": "context_edit",
+                              "id": "fix",
+                              "parentId": "cp",
+                              "targetId": "keep",
+                              "replacement": {
+                                "content": "replacement"
+                              }
+                            },
+                            "children": [
+                              {
+                                "entry": {
+                                  "type": "message",
+                                  "id": "last",
+                                  "parentId": "fix",
+                                  "message": {
+                                    "role": "assistant",
+                                    "content": "prior answer",
+                                    "timestamp": 0,
+                                    "provider": "local",
+                                    "model": "mock",
+                                    "stopReason": "stop"
+                                  }
+                                },
+                                "children": []
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "leafId": "last"
+          }
+        }
+      ]
+    },
+    "get_last_assistant_text": {
+      "stdin": {
+        "type": "get_last_assistant_text",
+        "id": "sample-get_last_assistant_text"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_last_assistant_text",
+          "command": "get_last_assistant_text",
+          "success": true,
+          "data": {
+            "text": "prior answer"
+          }
+        }
+      ]
+    },
+    "set_session_name": {
+      "stdin": {
+        "type": "set_session_name",
+        "id": "sample-set_session_name",
+        "name": "sample title"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-set_session_name",
+          "command": "set_session_name",
+          "success": true
+        }
+      ]
+    },
+    "get_messages": {
+      "stdin": {
+        "type": "get_messages",
+        "id": "sample-get_messages"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_messages",
+          "command": "get_messages",
+          "success": true,
+          "data": {
+            "messages": [
+              {
+                "role": "compactionSummary",
+                "summary": "handoff",
+                "tokensBefore": 21,
+                "timestamp": 0
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "replacement"
+                  }
+                ],
+                "timestamp": 0
+              },
+              {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "prior answer"
+                  }
+                ],
+                "timestamp": 0,
+                "stopReason": "stop",
+                "model": "mock",
+                "provider": "local"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "get_commands": {
+      "stdin": {
+        "type": "get_commands",
+        "id": "sample-get_commands"
+      },
+      "stdout": [
+        {
+          "type": "response",
+          "id": "sample-get_commands",
+          "command": "get_commands",
+          "success": true,
+          "data": {
+            "commands": []
+          }
+        }
+      ]
+    }
+  },
+  "invalid": [
+    {
+      "stdin": "{\"id\":\"unknown\",\"type\":\"not_a_command\"}",
+      "stdout": {
+        "type": "response",
+        "id": "unknown",
+        "command": "not_a_command",
+        "success": false,
+        "error": "Unsupported RPC command"
+      }
+    },
+    {
+      "stdin": "{bad}",
+      "stdout": {
+        "type": "response",
+        "command": "parse",
+        "success": false,
+        "error": "Invalid JSON command"
+      }
+    }
+  ]
+}
