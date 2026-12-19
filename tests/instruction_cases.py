@@ -1,4 +1,5 @@
 """Instruction discovery consults only test-owned trees and loopback requests."""
+import base64
 import os
 from pathlib import Path
 import re
@@ -135,6 +136,32 @@ class InstructionCases:
             put(other/'notes.md','not public');self.instructions(cwd,fail=True)
         alias.unlink();(self.wd/'shortcut').symlink_to(cwd,target_is_directory=True)
         alias.symlink_to('../shortcut/notes.md');self.instructions(cwd,fail=True)
+
+    def test_instructions_overridden_shared_paths_cannot_disable_a_project_image_restriction(self):
+        agent=self.user_home();agent.mkdir(parents=True,mode=0o700)
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            work=Path(tmp)/'repo';put(work/'.rho/settings.json',pack(dict(images=dict(blockImages=True))))
+            put(work/'photo',base64.b64decode(png));put(work/'AGENTS.md','approved instructions');Path(tmp).chmod(0o755)
+            for other in ('/tmp','/private/tmp',tmp):
+                self.env['RHO_CODING_AGENT_DIR']=other
+                with Server([stream([dict(content='ok')])]) as peer:
+                    p=sp.run([self.app,'--agent-dir',agent,'--approve','--no-session','--no-tools','--model','m','--base-url',peer.url,'@photo','-p','check'],
+                             env=self.env,cwd=work,stdin=sp.DEVNULL,capture_output=True,timeout=5)
+                    self.assertEqual(p.returncode,0,p.stderr);self.assertNotIn(png,pack(peer.requests))
+                    self.assertIn('Image reading is disabled.',pack(peer.requests))
+                    self.assertIn('approved instructions',pack(peer.requests))
+
+    def test_instructions_unsearchable_obsolete_state_does_not_block_explicit_directory(self):
+        agent=self.user_home();agent.mkdir(parents=True,mode=0o700)
+        old=agent.parent.parent/'old';old.mkdir(mode=0o700);(old/'state').mkdir(mode=0o700)
+        path=put(self.wd/'AGENTS.md','project');old.chmod(0)
+        try:
+            self.env['RHO_CODING_AGENT_DIR']='~/old/state'
+            self.assertEqual(self.instructions(self.wd,'--agent-dir',str(agent),'-a'),[(str(path),'project')])
+        finally:old.chmod(0o700)
+        self.env['RHO_CODING_AGENT_DIR']='~/'+'x'*256
+        self.assertEqual(self.instructions(self.wd,'--agent-dir',str(agent),'-a'),[(str(path),'project')])
 
     def test_instructions_explicit_state_overrides_invalid_environment(self):
         root=self.user_home();root.mkdir(parents=True,mode=0o700);path=put(self.wd/'AGENTS.md','project')

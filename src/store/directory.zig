@@ -42,6 +42,9 @@ pub const Location = struct {
 
     /// Missing data never creates a directory. Only explicit stores pass create=true.
     pub fn open(self: Location, create: bool) !?Directory {
+        return self.openFor(if (create) .create else .load);
+    }
+    fn openFor(self: Location, purpose: enum { create, load, compare }) !?Directory {
         const launch = try path.lookup(c.AT.FDCWD, ".") orelse return error.ProjectChanged;
         var fd = try std.posix.openat(c.AT.FDCWD, if (self.project) "." else "/", os.search_dir, 0);
         defer _ = c.close(fd);
@@ -56,7 +59,7 @@ pub const Location = struct {
             const leaf = try std.posix.toPosixPath(part);
             const next = std.posix.openatZ(fd, &leaf, os.search_dir, 0) catch |err| blk: {
                 if (err != error.FileNotFound) return err;
-                if (!create) return null;
+                if (purpose != .create) return null;
                 if (self.project) {
                     _ = try os.requireWriteDirectory(fd);
                 } else try os.requireOwnedVolume(fd);
@@ -73,7 +76,7 @@ pub const Location = struct {
         if (self.pi) |pi| if (path.sameFile(try path.stat(final), pi)) return error.PiStateIsReadOnly;
         if (!self.project) {
             const info = try os.requireWriteDirectory(final);
-            if (path.sameFile(info, launch)) return error.AgentDirInProject;
+            if (purpose != .compare and path.sameFile(info, launch)) return error.AgentDirInProject;
             if (info.mode & 0o077 != 0) return error.UnsafeStateDirectory;
         }
         return .{ .root = root, .private = !self.project };
@@ -163,13 +166,13 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
         else => return err,
     };
     if (user) |active| if (std.mem.eql(u8, active.name, name)) return null;
-    const z = try std.posix.toPosixPath(name);
-    var info: c.Stat = undefined;
-    if (c.fstatat(c.AT.FDCWD, &z, &info, 0) != 0) return switch (c.errno(-1)) {
-        .NOENT, .NOTDIR, .LOOP => null,
-        else => error.StatFailed,
-    };
-    return if (c.S.ISDIR(info.mode)) info else null;
+    const location = Location{ .name = name };
+    const dir = (location.openFor(.compare) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
+        else => return err,
+    }) orelse return null;
+    defer dir.close();
+    return try path.stat(dir.root.fd);
 }
 
 /// Private state and its descendants never act as a project resource layer.
