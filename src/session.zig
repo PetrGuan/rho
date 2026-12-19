@@ -507,7 +507,9 @@ pub const Session = struct {
         try self.cancel.check();
         const history = self.history.entries.items;
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
-        return self.sendRequest(arena, decoder, try chat.request(arena, self.model, transformed));
+        const answer = try self.sendRequest(arena, decoder, try chat.request(arena, self.model, transformed));
+        try self.cancel.check();
+        return answer;
     }
 
     /// Credentials are resolved per actual call, including standalone summaries.
@@ -515,8 +517,9 @@ pub const Session = struct {
         try self.cancel.check();
         const credential = if (self.provider.credential) |get| try get(self.provider.ctx, arena, self.model) else null;
         try self.cancel.check();
+        // A successful transport return must flush the final SSE frame even if
+        // cancellation races it. Callers check cancellation before using content.
         const direct = try self.provider.send(self.provider.ctx, .{ .body = body, .credential = credential, .cancel = &self.cancel }, decoder);
-        try self.cancel.check();
         if (direct) |answer| {
             if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
             for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;

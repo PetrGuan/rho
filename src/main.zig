@@ -280,6 +280,7 @@ test {
     _ = @import("store/trust.zig");
     _ = store;
     _ = @import("store/compaction.zig");
+    _ = @import("compaction.zig");
     _ = rpc;
     _ = @import("rpc_client.zig");
     _ = http;

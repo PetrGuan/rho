@@ -2,6 +2,7 @@
 // Pi core/compaction/{compaction,utils}.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const Session = @import("session.zig").Session;
+const os = @import("platform.zig");
 const chat = @import("providers/chat.zig");
 const msg = @import("protocol/message.zig");
 const wire = @import("protocol/wire.zig");
@@ -96,7 +97,8 @@ const Text = struct {
     }
 };
 
-fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, previous: ?Bytes, instructions: Bytes, prefix: bool) !Bytes {
+fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, previous: ?Bytes, instructions: Bytes, prefix: bool) !?Bytes {
+    if (items.len == 0) return null;
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     const tmp = scratch.allocator();
@@ -105,7 +107,7 @@ fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, pr
         try s.cancel.check();
         try contents.message(item.message);
     }
-    if (contents.bytes.items.len == 0) return error.NothingToCompact;
+    if (contents.bytes.items.len == 0) return null;
     var prompt: Text = .{ .a = tmp };
     try prompt.add("<conversation>\n");
     try prompt.add(contents.bytes.items);
@@ -121,7 +123,7 @@ fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, pr
     defer input.deinit(s.gpa);
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .system, summary_system));
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .user, prompt.bytes.items));
-    return a.dupe(u8, try chat.request(tmp, s.model, input.entries.items));
+    return try a.dupe(u8, try chat.request(tmp, s.model, input.entries.items));
 }
 
 fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !void {
@@ -136,9 +138,11 @@ fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !voi
     defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
     const answer = s.sendRequest(a, &decoder, request) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
+        if (err != error.OutOfMemory and s.cancel.stopped()) return error.Aborted;
         return err;
     };
     if (!decoder.started) direct = answer.usage;
+    try s.cancel.check();
     switch (answer.stopReason orelse return error.InvalidSummary) {
         .length => return error.IncompleteSummary,
         .toolUse => return error.SummaryToolCall,
@@ -167,15 +171,16 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History,
     const plan = try planning.prepare(a, j, s.history.entries.items, s.model, system, s.keep_recent_tokens, &s.cancel);
     try limits.check(j.index.nodes.items.len, 1, limits.max.tokens);
     try limits.check(j.index.id_bytes, 32, limits.max.frame);
-    if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
     var previous = plan.previous;
     if (previous) |value| {
         var suffix: Text = .{ .a = a };
         try suffix.files(plan.previous_details);
         if (suffix.bytes.items.len != 0) previous = std.mem.cutSuffix(u8, value, suffix.bytes.items) orelse value;
     }
-    const history = if (plan.history.len == 0) null else try summaryRequest(s, a, plan.history, previous, focus, false);
-    const prefix = if (plan.prefix.len == 0) null else try summaryRequest(s, a, plan.prefix, null, focus, true);
+    const history = try summaryRequest(s, a, plan.history, previous, focus, false);
+    const prefix = try summaryRequest(s, a, plan.prefix, null, focus, true);
+    if (history == null and prefix == null) return error.NothingToCompact;
+    if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
     try j.check();
     var result: Text = .{ .a = a };
     if (history) |input| try generate(s, input, &result, usage) else try result.add(previous orelse "No prior history.");
@@ -187,4 +192,33 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History,
     try result.files(plan.details);
     try s.cancel.check();
     return j.previewCheckpoint(a, plan, result.bytes.items, usage.*, system, projected, &s.cancel);
+}
+
+test "late abort still observes final filtered usage only on clean transport EOF" {
+    const t = std.testing;
+    const Peer = struct {
+        cancel: *os.Cancel = undefined,
+        clean: bool,
+        fn send(ctx: *anyopaque, _: @import("session.zig").Request, d: *chat.Decoder) !?msg.Message {
+            const peer: *@This() = @ptrCast(@alignCast(ctx));
+            d.request_sent = true;
+            try d.feed("data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":30}}");
+            peer.cancel.stop();
+            if (!peer.clean) return error.HttpTransport;
+            return null;
+        }
+    };
+    for ([_]bool{ false, true }) |clean| {
+        var peer = Peer{ .clean = clean };
+        var s = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "test" }, .provider = .{ .ctx = &peer, .send = Peer.send } };
+        defer s.deinit();
+        peer.cancel = &s.cancel;
+        var usage: ?msg.Usage = .{ .totalTokens = 12 };
+        var out = Text{ .a = t.allocator };
+        defer out.bytes.deinit(t.allocator);
+        try t.expectError(error.Aborted, generate(&s, "{}", &out, &usage));
+        try t.expectEqual(if (clean) @as(u64, 42) else 12, usage.?.totalTokens);
+        try t.expectEqual(!clean, s.request_uncertain);
+        try t.expectEqual(0, out.bytes.items.len);
+    }
 }

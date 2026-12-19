@@ -124,6 +124,19 @@ class CompactionCases:
         req,=[r['body'] for r in c.trace if r['type']=='request']
         self.assertIn('[User]: ask',pack(req));self.assertNotIn('do not disclose',pack(req))
 
+    def test_compact_filtered_empty_history_does_not_block_a_valid_prefix(self):
+        call=dict(type='toolCall',name='read',id='q',arguments=dict(path='hidden path'))
+        rows=[message('t',None,'assistant',[call],stopReason='toolUse'),
+              message('r','t','toolResult','hidden output',toolCallId='q',toolName='read'),
+              compact('cp','r','t','prior'),edit('e','cp','t',[dict(call,argumentsError='hidden error')]),
+              message('u','e','user','the question'),answer('last','u','tail')]
+        self.prepare_summary(rows)
+        with self.rpc('--session','context',script=dict(responses=[summary('prefix')])) as c:
+            data=c.call('compact');self.assertEqual(data['usage']['totalTokens'],12)
+            self.assertEqual(data['summary'],'prior\n\n---\n\n**Turn Context (split turn):**\n\nprefix')
+        req,=[pack(r['body']) for r in c.trace if r['type']=='request']
+        self.assertNotIn('hidden',req);self.assertIn('the question',req)
+
     def test_compact_prefix_only_reuses_checkpoint_files_once(self):
         cp=dict(compact('cp',None,'cp','prior\n\n<read-files>\nx\n</read-files>'),details=dict(readFiles=['x'],modifiedFiles=[]))
         self.prepare_summary([cp,message('u','cp','user','part'),answer('last','u','tail')])
