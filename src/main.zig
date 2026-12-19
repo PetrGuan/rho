@@ -117,6 +117,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
                 else => {},
             };
             journal = try store.Journal.init(gpa, location, cwd, if (choice != null and choice.? == .create) choice.?.create else null);
+            if (choice != null and choice.? == .create) try journal.?.expectNew();
             if (choice != null and (choice.? == .recent or choice.? == .open)) {
                 const book = &journal.?;
                 const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);

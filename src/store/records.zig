@@ -12,7 +12,11 @@ const scan_limit = 1024 * 1024;
 pub const format = "rho-v1";
 
 pub fn idValid(id: Bytes) bool {
-    if (id.len == 0 or id.len > 128 or !std.ascii.isAlphanumeric(id[0]) or !std.ascii.isAlphanumeric(id[id.len - 1])) return false;
+    return prefixValid(id) and std.ascii.isAlphanumeric(id[id.len - 1]);
+}
+
+pub fn prefixValid(id: Bytes) bool {
+    if (id.len == 0 or id.len > 128 or !std.ascii.isAlphanumeric(id[0])) return false;
     for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
     return true;
 }
@@ -134,10 +138,13 @@ pub const Node = struct {
     len: usize,
     line: usize,
 
-    pub fn read(self: Node, a: Allocator, fd: c_int) !Value {
+    pub fn raw(self: Node, a: Allocator, fd: c_int) !Bytes {
         const data = try a.alloc(u8, self.len);
         try readRange(fd, data, self.offset);
-        return wire.parseLimited(a, data, limits.max.record);
+        return data;
+    }
+    pub fn read(self: Node, a: Allocator, fd: c_int) !Value {
+        return wire.parseLimited(a, try self.raw(a, fd), limits.max.record);
     }
 };
 

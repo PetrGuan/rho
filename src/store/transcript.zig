@@ -9,30 +9,41 @@ const Bytes = []const u8;
 const Value = std.json.Value;
 const string = records.string;
 
-fn block(a: Allocator, v: Value, role: msg.Role) !msg.Block {
+// Only read spans from a full row that already passed duplicate, shape and depth checks.
+const Span = struct {
+    bytes: Bytes,
+    pub fn jsonParse(_: Allocator, s: *std.json.Scanner, _: std.json.ParseOptions) !Span {
+        _ = try s.peekNextTokenType();
+        const start = s.cursor;
+        try s.skipValue();
+        return .{ .bytes = s.input[start..s.cursor] };
+    }
+};
+const Part = struct { arguments: ?Span = null };
+const CallRow = struct { message: struct { content: []const Part } };
+
+fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, index: usize, parts: *?[]const Part) !msg.Block {
     const kind = try string(v, "type");
     if (std.mem.eql(u8, kind, "text")) return .{ .text = try wire.str(v, "text") orelse return error.InvalidContent };
     if (std.mem.eql(u8, kind, "thinking") and role == .assistant) return .{ .thinking = try wire.str(v, "thinking") orelse return error.InvalidContent };
     if (std.mem.eql(u8, kind, "image") and role == .user) {
         const data = try string(v, "data");
         const mime = try string(v, "mimeType");
-        if (!std.mem.eql(u8, mime, "image/png") and !std.mem.eql(u8, mime, "image/jpeg") and !std.mem.eql(u8, mime, "image/gif") and !std.mem.eql(u8, mime, "image/webp")) return error.InvalidContent;
-        try limits.check(0, data.len, limits.max.frame);
-        const decoder = std.base64.standard.Decoder;
-        try decoder.decode(try a.alloc(u8, try decoder.calcSizeForSlice(data)), data);
-        return .{ .image = .{ .data = data, .mimeType = mime } };
+        return .{ .image = try @import("../attachments.zig").fromEncoded(a, data, mime) };
     }
     if (std.mem.eql(u8, kind, "toolCall") and role == .assistant) {
         const args = wire.field(v, "arguments") orelse return error.InvalidArguments;
         if (args != .object) return error.InvalidArguments;
-        const bytes = try wire.encode(a, args);
+        if (parts.* == null) parts.* = (try std.json.parseFromSliceLeaky(CallRow, a, raw, .{ .ignore_unknown_fields = true })).message.content;
+        if (index >= parts.*.?.len) return error.InvalidArguments;
+        const bytes = (parts.*.?[index].arguments orelse return error.InvalidArguments).bytes;
         try limits.check(0, bytes.len, limits.max.frame);
         return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError") } };
     }
     return error.UnsupportedSessionBlock;
 }
 
-pub fn message(a: Allocator, v: Value, version: u64) !?msg.Message {
+fn message(a: Allocator, v: Value, version: u64, raw: Bytes) !?msg.Message {
     const tag = try string(v, "role");
     const role = if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) msg.Role.custom else std.meta.stringToEnum(msg.Role, tag) orelse return error.UnsupportedSessionRole;
     // Rebuild system instructions and the callable set from today's launch, never from disk.
@@ -44,7 +55,8 @@ pub fn message(a: Allocator, v: Value, version: u64) !?msg.Message {
         .array => |items| {
             try limits.check(0, items.items.len, limits.max.blocks);
             const parts = try a.alloc(msg.Block, items.items.len);
-            for (parts, items.items) |*part, item| part.* = try block(a, item, role);
+            var spans: ?[]const Part = null;
+            for (parts, items.items, 0..) |*part, item, i| part.* = try block(a, item, role, raw, i, &spans);
             m.content = parts;
         },
         else => return error.InvalidContent,
@@ -108,14 +120,15 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         var row = std.heap.ArenaAllocator.init(gpa);
         defer row.deinit();
         const a = row.allocator();
-        const value = try node.read(a, fd);
+        const raw = try node.raw(a, fd);
+        const value = try wire.parseLimited(a, raw, limits.max.record);
         const m = switch (node.kind) {
-            .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version) orelse continue,
+            .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw) orelse continue,
             .custom_message => blk: {
                 var v = value;
                 try v.object.put(a, "role", .{ .string = "custom" });
                 _ = v.object.orderedRemove("timestamp");
-                break :blk (try message(a, v, version)).?;
+                break :blk (try message(a, v, version, raw)).?;
             },
             .model_change => {
                 selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) std.fmt.bufPrint(&model_buf, "{s}", .{try string(value, "modelId")}) catch return error.InvalidSavedModel else null;

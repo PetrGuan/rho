@@ -1,10 +1,13 @@
 """Exercise on-disk state using only private, disposable HOME and project directories."""
+import base64
 import json
 import os
 from pathlib import Path
 import resource
 import signal
+import struct
 import subprocess
+import zlib
 
 from contract import CASES, Server, batch, pack, sha256, stream
 
@@ -51,9 +54,10 @@ class SessionCases:
         after=log.read_bytes()
         self.assertTrue(after.startswith(before))
         self.assertEqual(file_rows(log)[-1]['message']['stopReason'],'aborted')
-        p, req, _ = self.saved('--session-id','first')
-        self.assertEqual((p.returncode,req),(1,[]))
-        self.assertIn(b'SessionAlreadyExists',p.stderr)
+        self.assertIn('SessionAlreadyExists',self.manage('--session-id','first','--mode','rpc',fail=True))
+        with Server([]) as peer:
+            self.assertIn('SessionAlreadyExists',self.manage('--session-id','first','--model','m','--base-url',peer.url,'-p','hello',fail=True))
+            self.assertEqual(peer.requests,[])
         self.assertEqual(log.read_bytes(),after)
 
     def test_jsonl_resume_id_prefix_path_and_recent_do_not_replay_tool_calls(self):
@@ -63,7 +67,7 @@ class SessionCases:
         self.assertEqual(json.loads(p.stdout.splitlines()[0])['id'],'test-1')
         log, = self.logs()
         self.assertEqual(log.name,'test-1.jsonl')
-        for flags in [('--session','test'),('--session',str(log)),('-c',)]:
+        for flags in [('--session','test-'),('--session',str(log)),('-c',)]:
             before=log.read_bytes()
             p, req, events=self.saved(*flags,prompt='again')
             self.assertEqual((p.returncode,len(req)),(0,1),p.stderr)
@@ -129,6 +133,63 @@ class SessionCases:
             self.assertIn('line ',err)
             self.assertEqual(log.read_bytes(),original)
             self.assertFalse((self.wd/'never').exists())
+
+    def test_jsonl_continue_skips_verified_bad_graph_only(self):
+        self.saved('--session-id','previous',prompt='previous')
+        self.saved('--session-id','later',prompt='later')
+        log=next(p for p in self.logs() if p.name=='later.jsonl')
+        broken=file_rows(log)
+        broken[-1]['parentId']='missing'
+        data='\n'.join(map(pack,broken)).encode()
+        log.write_bytes(data)
+        self.assertIn('MissingOrForwardParent',self.manage('--session','later','--mode','rpc',fail=True))
+        p,req,_=self.saved('-c')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertIn(b'skipping invalid session later',p.stderr)
+        self.assertEqual(req[0]['messages'][1]['content'][0]['text'],'previous')
+        self.assertEqual(data,log.read_bytes())
+        previous=next(p for p in self.logs() if p.name=='previous.jsonl')
+        with subprocess.Popen([self.app,'--mode','rpc','--session','previous'],cwd=self.wd,env=self.env,
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
+            proc.stdin.write(b'{"type":"get_state"}\n')
+            proc.stdin.flush()
+            self.assertTrue(json.loads(proc.stdout.readline())['success'])
+            self.assertIn('another process',self.manage('-c','--mode','rpc',fail=True))
+            proc.communicate(timeout=4)
+        self.assertEqual(previous.stat().st_mode & 0o777,0o600)
+
+    def test_jsonl_inline_images_use_the_attachment_limits_on_import_and_restore(self):
+        def png(w,h):
+            def chunk(tag,data):
+                return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
+            header=struct.pack('>IIBBBBB',w,h,8,0,0,0,0)
+            raw=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(bytes((w+1)*h)))+chunk(b'IEND',b'')
+            return base64.b64encode(raw).decode()
+        source=self.wd/'in.jsonl'
+        head=dict(type='session',id='photo',version=3,cwd=str(self.wd))
+        image=dict(type='image',mimeType='image/png',data=png(8192,4097))
+        row=dict(type='message',id='a',parentId=None,message=dict(role='user',content=[image]))
+        source.write_text(pack(head)+'\n'+pack(row))
+        self.assertIn('InvalidImage',self.manage('--import-session',str(source),fail=True))
+        self.assertEqual(self.logs(),[])
+        image['data']=png(1,1)
+        source.write_text(pack(head)+'\n'+pack(row))
+        self.assertEqual(self.manage('--import-session',str(source)),'photo\n')
+        log, = self.logs()
+        self.assertEqual(self.manage('--session','photo','--mode','rpc'),'')
+        log.write_bytes(log.read_bytes().replace(b'image/png',b'image/gif'))
+        self.assertIn('InvalidImage',self.manage('--session','photo','--mode','rpc',fail=True))
+
+    def test_jsonl_preserves_argument_lexemes_across_resume(self):
+        raw=r'{ "extra": [1.00000000000000001, -0.0, 23e-1, "\u0061"], "path": "does-not-exist" }'
+        call=dict(index=0,id='raw-id',function=dict(name='read',arguments=raw))
+        p,req,_=self.replay([stream([dict(content='first',tool_calls=[call])],'tool_calls'),CASES['read'][1]],['--session-id','raw','-p','inspect'])
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(req[1]['messages'][-2]['tool_calls'][0]['function']['arguments'],raw)
+        p,req,_=self.saved('--session','raw')
+        self.assertEqual(p.returncode,0,p.stderr)
+        old=next(m for m in req[0]['messages'] if 'tool_calls' in m)
+        self.assertEqual(old['tool_calls'][0]['function']['arguments'],raw)
 
     def test_jsonl_explicit_readonly_import_collision_migration_and_active_branch(self):
         source=self.wd/'source.jsonl'

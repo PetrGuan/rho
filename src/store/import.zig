@@ -84,15 +84,16 @@ pub fn copy(a: Allocator, gpa: Allocator, location: Location, cwd: Bytes, input:
             var scratch = std.heap.ArenaAllocator.init(gpa);
             defer scratch.deinit();
             const row = scratch.allocator();
-            var value = try node.read(row, fd);
+            const raw = try node.raw(row, fd);
+            try wire.validate(row, raw, limits.max.record);
+            var value = try std.json.parseFromSliceLeaky(std.json.Value, row, raw, .{ .parse_numbers = false });
             if (header.version == 1) {
                 try value.object.put(row, "id", .{ .string = node.id });
                 try value.object.put(row, "parentId", index.parentValue(node.parent));
             }
             if (node.kind == .message) {
                 const v = value.object.getPtr("message") orelse return error.InvalidSessionRecord;
-                _ = try transcript.message(row, v.*, header.version);
-                if (header.version < 3 and std.mem.eql(u8, try records.string(v.*, "role"), "hookMessage")) try v.object.put(row, "role", .{ .string = "custom" });
+                if (std.mem.eql(u8, try records.string(v.*, "role"), "hookMessage")) try v.object.put(row, "role", .{ .string = "custom" });
             }
             const line = try wire.encode(row, value);
             try wire.validate(row, line, limits.max.record);

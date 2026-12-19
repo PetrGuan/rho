@@ -127,8 +127,8 @@ pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) !
         const name = entry.name[0..entry.namlen :0];
         if (!std.mem.endsWith(u8, name, ".jsonl")) continue;
         const row = inspect(dir, name, cwd, a, gpa) catch |err| switch (err) {
-            error.OutOfMemory, error.Aborted => return err,
-            else => continue,
+            error.NotSession, error.InvalidSessionCwd, error.InvalidSessionRecord, error.InvalidSessionVersion, error.UnsupportedSessionVersion, error.InvalidTimestamp, error.ExpectedString, error.ExpectedUnsigned, error.DuplicateField, error.LimitExceeded, error.InvalidStateFile, error.UnsafeStateFile, error.DirectoryAclUnsupported, error.FileNotFound => continue,
+            else => return err,
         };
         if (row) |info| {
             try limits.check(found.items.len, 1, limits.max.tokens);
@@ -184,53 +184,83 @@ pub const Journal = struct {
     pub fn filePath(self: *const Journal, a: Allocator) !Bytes {
         return std.fs.path.join(a, &.{ self.location.name, self.name });
     }
-    fn select(self: *Journal, a: Allocator, choice: ?Bytes) !?Bytes {
-        if (choice) |s| {
+    pub fn expectNew(self: *const Journal) !void {
+        const dir = try self.location.open(false) orelse return;
+        defer dir.close();
+        if (try tree.lookup(dir.root.fd, self.name.ptr) != null) return error.SessionAlreadyExists;
+    }
+
+    fn select(self: *Journal, a: Allocator, s: Bytes) !Bytes {
+        {
             if (std.mem.findScalar(u8, s, '/') != null) {
                 const full = try std.fs.path.resolveAlloc(a, &.{ self.cwd, s });
                 if (!std.mem.eql(u8, std.fs.path.dirname(full) orelse return error.SessionNotFound, self.location.name)) return error.UseImportSession;
                 return std.mem.cutSuffix(u8, std.fs.path.basename(full), ".jsonl") orelse return error.NotSession;
             }
             // Do not fall through to a different prefix match when the exact file is unreadable.
-            const name = try fileName(a, s);
-            const dir = try self.location.open(false) orelse return error.SessionNotFound;
-            defer dir.close();
-            if (try tree.lookup(dir.root.fd, name.ptr) != null) return s;
-        }
-        const found = try list(a, self.gpa, self.location, self.cwd);
-        if (choice) |prefix| {
-            var hit: ?Bytes = null;
-            var ambiguous = false;
-            for (found) |row| {
-                if (std.mem.eql(u8, row.id, prefix)) return row.id;
-                if (std.mem.startsWith(u8, row.id, prefix)) {
-                    if (hit != null) ambiguous = true;
-                    hit = row.id;
-                }
+            if (!records.prefixValid(s)) return error.InvalidSessionId;
+            if (records.idValid(s)) {
+                const name = try fileName(a, s);
+                const dir = try self.location.open(false) orelse return error.SessionNotFound;
+                defer dir.close();
+                if (try tree.lookup(dir.root.fd, name.ptr) != null) return s;
             }
-            if (ambiguous) return error.AmbiguousSessionId;
-            return hit orelse return error.SessionNotFound;
         }
-        return if (found.len == 0) null else found[0].id;
+        var hit: ?Bytes = null;
+        for (try list(a, self.gpa, self.location, self.cwd)) |row| {
+            if (!std.mem.startsWith(u8, row.id, s)) continue;
+            if (hit != null) return error.AmbiguousSessionId;
+            hit = row.id;
+        }
+        return hit orelse return error.SessionNotFound;
     }
 
     pub fn restore(self: *Journal, choice: ?Bytes, history: *msg.History) !transcript.Saved {
-        const owned = self.pool.allocator();
-        {
-            var search = std.heap.ArenaAllocator.init(self.gpa);
-            defer search.deinit();
-            const id = try self.select(search.allocator(), choice) orelse return .{};
-            self.id = try owned.dupe(u8, id);
+        var search = std.heap.ArenaAllocator.init(self.gpa);
+        defer search.deinit();
+        const a = search.allocator();
+        if (choice) |s| {
+            const id = try self.select(a, s);
+            self.id = try self.pool.allocator().dupe(u8, id);
+            self.name = try fileName(self.pool.allocator(), self.id);
+            return self.load(history);
         }
-        self.name = try fileName(owned, self.id);
+        const found = try list(a, self.gpa, self.location, self.cwd);
+        for (found, 0..) |row, i| {
+            var candidate = try init(self.gpa, self.location, self.cwd, row.id);
+            const saved = candidate.load(history) catch |err| {
+                defer candidate.deinit();
+                self.problem = candidate.problem;
+                // A busy, unreadable or incomplete run must never redirect a prompt to another file.
+                switch (err) {
+                    error.InvalidSessionRecord, error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult => {},
+                    else => return err,
+                }
+                if (i + 1 == found.len) return err;
+                var buf: [320]u8 = undefined;
+                try os.write(2, try std.fmt.bufPrint(&buf, "rho: skipping invalid session {s}, line {d}: {s}\n", .{ row.id, self.problem, @errorName(err) }));
+                continue;
+            };
+            self.deinit();
+            self.* = candidate;
+            return saved;
+        }
+        return .{};
+    }
+
+    fn load(self: *Journal, history: *msg.History) !transcript.Saved {
+        const owned = self.pool.allocator();
         const file = try File.open(self.location, self.name, false);
         errdefer file.close() catch {};
         const header = try self.index.scan(owned, self.gpa, file.fd, @intCast(file.info.size), &self.problem);
         if (!header.native) return error.UseImportSession;
         if (!std.mem.eql(u8, header.cwd, self.cwd)) return error.SessionProjectMismatch;
         if (!std.mem.eql(u8, header.id, self.id)) return error.SessionIdentityMismatch;
-        const saved = try transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, history, &self.problem);
+        var projected: msg.History = .{};
+        errdefer projected.deinit(self.gpa);
+        const saved = try transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, &projected, &self.problem);
         try file.check();
+        history.* = projected;
         self.file = file;
         if (header.timestamp) |stamp| self.timestamp = stamp;
         self.saved = saved;
@@ -304,6 +334,15 @@ pub const Journal = struct {
         }
         const pending = if (initial) entries else entries[entries.len - 1 ..];
         for (pending) |entry| try batch.add(.message, .{ .message = entry.message });
+        if (last.role == .assistant and (last.stopReason == .toolUse or last.stopReason == .length)) {
+            // Every accepted call commits one result with a new 32-byte entry ID.
+            var results: usize = 0;
+            for (last.content) |part| if (part == .call) {
+                results += 1;
+            };
+            try limits.check(self.index.nodes.items.len, results, limits.max.tokens);
+            try limits.check(self.index.id_bytes, results * 32, limits.max.frame);
+        }
         if (initial) self.file = try File.open(self.location, self.name, true);
         self.file.?.append(batch.bytes.items) catch |err| {
             self.file.?.poisoned = true;
@@ -385,6 +424,13 @@ test "failed append rolls back metadata, IDs and leaf; only a verified reopen ca
     defer pool.deinit();
     const first = try reopened.index.nodes.items[1].read(pool.allocator(), file);
     try t.expectEqualStrings("first", try records.string(first, "parentId"));
+    const before_call = reopened.index.nodes.items.len;
+    const size = (try tree.stat(file)).size;
+    reopened.index.id_bytes = limits.max.frame - 32;
+    _ = try history.append(a, .{ .role = .assistant, .stopReason = .toolUse, .content = &.{.{ .call = .{ .id = "a", .name = "write", .arguments = .{ .bytes = "{}" } } }} });
+    try t.expectError(error.LimitExceeded, reopened.record(history.entries.items, .{ .id = "test" }, "new"));
+    try t.expectEqual(before_call, reopened.index.nodes.items.len);
+    try t.expectEqual(size, (try tree.stat(file)).size);
 }
 
 test "import cancellation precedes opening the source or creating a copy" {
