@@ -156,6 +156,29 @@ test "known result budget exhaustion stops before assistant commit and dispatch"
     try t.expectEqual(.user, s.history.entries.items[s.history.entries.items.len - 1].message.role);
 }
 
+test "cancelling at text_end abandons the answer, not the observed POST outcome" {
+    const Stub = struct {
+        fn send(_: *anyopaque, _: Request, decoder: *chat.Decoder) !?msg.Message {
+            decoder.request_sent = true;
+            try decoder.feed(text_response);
+            return null;
+        }
+        fn notify(ctx: *anyopaque, e: events.Event) !void {
+            if (e.assistantMessageEvent) |update| if (update.type == .text_end) {
+                const session: *Session = @ptrCast(@alignCast(ctx));
+                session.abort();
+            };
+        }
+    };
+    var unused: u8 = 0;
+    var s = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "m" }, .provider = .{ .ctx = &unused, .send = Stub.send } };
+    defer s.deinit();
+    try s.bind(.{ .listeners = &.{.{ .ctx = &s, .notify = Stub.notify }} });
+    const result = try s.prompt(prompt);
+    try t.expectEqual(.aborted, result.stopReason.?);
+    try t.expect(!s.request_uncertain and result.requestOutcomeUnknown == null);
+}
+
 test "failed history admission does not erase an uncertain transport outcome" {
     const Dropped = struct {
         fn send(_: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {

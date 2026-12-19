@@ -535,11 +535,11 @@ pub const Session = struct {
         var m = self.invoke(arena, &decoder) catch |err| blk: {
             // Keep this independent of history and listener success. A completed
             // response followed by an interrupted tool is not an uncertain POST.
-            self.request_uncertain = decoder.request_sent;
+            self.request_uncertain = decoder.request_sent and !decoder.terminated();
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
-            if (decoder.request_sent) failed.requestOutcomeUnknown = true;
+            if (self.request_uncertain) failed.requestOutcomeUnknown = true;
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
                 error.IncompleteStream => "Stream ended without finish_reason",
                 else => @errorName(err),
