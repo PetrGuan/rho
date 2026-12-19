@@ -11,6 +11,19 @@ const Bytes = []const u8;
 const Frame = struct { payload: []u8, busy_generation: ?u64 = null };
 const backlog = limits.max.queued_bytes + 8192;
 
+/// Shared non-I/O preflight. An invalid replacement is never a barrier to cancellation.
+pub fn target(v: std.json.Value, new: bool, memory: bool) !?Bytes {
+    if (new) {
+        if (wire.field(v, "parentSession") != null) return error.ParentSessionUnsupported;
+        return null;
+    }
+    const path = try wire.str(v, "sessionPath") orelse return error.MissingField;
+    if (memory) return error.InMemorySession;
+    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.InvalidSessionId;
+    if (std.mem.findScalar(u8, path, '/') == null and !@import("store/records.zig").prefixValid(path)) return error.InvalidSessionId;
+    return path;
+}
+
 pub const Stream = struct {
     session: *Session,
     framer: wire.Framer,
@@ -87,6 +100,12 @@ pub const Stream = struct {
         self.draining = true;
         self.session.abort();
     }
+    /// Fixed snapshot so a client continually writing queries cannot starve the worker.
+    pub fn beforeContinuation(self: *Stream) !usize {
+        if (self.draining) return 0;
+        try self.controls();
+        return self.checked;
+    }
     fn controls(self: *Stream) !void {
         if (self.draining) return;
         defer if (!self.draining and (!self.room() or os.signalStatus() != 0)) {
@@ -104,17 +123,22 @@ pub const Stream = struct {
                 self.checked += 1;
                 continue;
             };
+            _ = wire.str(v, "id") catch {
+                self.checked += 1;
+                continue;
+            };
             const kind = wire.str(v, "type") catch null;
             if (kind) |k| {
-                if (std.mem.eql(u8, k, "switch_session") or std.mem.eql(u8, k, "new_session")) {
+                const new = std.mem.eql(u8, k, "new_session");
+                if (new or std.mem.eql(u8, k, "switch_session")) {
+                    _ = target(v, new, self.session.journal == null) catch {
+                        self.checked += 1;
+                        continue;
+                    };
                     self.fence = true;
                     return;
                 }
                 if (std.mem.eql(u8, k, "abort")) {
-                    _ = wire.str(v, "id") catch {
-                        self.checked += 1;
-                        continue;
-                    };
                     self.preempt();
                     return;
                 }

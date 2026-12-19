@@ -135,6 +135,10 @@ const Controller = struct {
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
+        if (event.type == .turn_end) {
+            const io = self.out.stream.?;
+            for (0..try io.beforeContinuation()) |_| try self.dispatchBuffered();
+        }
         if (event.type == .agent_settled) self.settled = true;
         self.job.release();
     }
@@ -236,7 +240,6 @@ const Controller = struct {
     fn replace(self: *Controller, r: *Reply, path: ?Bytes) !void {
         const hooks = self.options.hooks;
         if (hooks.beforeSwitch) |before| if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
-        if (self.s.journal == null and path != null) return error.InMemorySession;
         const root = try @import("platform/path.zig").Root.launch(self.s.cwd);
         defer root.close();
         var next = if (self.s.journal) |old| try Journal.init(self.s.gpa, old.location, old.cwd, null) else null;
@@ -248,7 +251,6 @@ const Controller = struct {
         var thinking = defaults.thinking;
         var system = self.options.base_system;
         if (path) |target| {
-            if (target.len == 0 or std.mem.findScalar(u8, target, 0) != null) return error.InvalidSessionId;
             const j = &next.?;
             const saved = try j.restore(target, &history);
             try j.warnDamaged();
@@ -295,11 +297,7 @@ const Controller = struct {
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
             .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
-            .new_session => {
-                if (wire.field(v, "parentSession") != null) return error.ParentSessionUnsupported;
-                try self.replace(r, null);
-            },
-            .switch_session => try self.replace(r, try required(v, "sessionPath")),
+            .new_session, .switch_session => try self.replace(r, try @import("rpc_io.zig").target(v, kind == .new_session, self.s.journal == null)),
             .set_steering_mode, .set_follow_up_mode => {
                 const mode = std.meta.stringToEnum(cli.QueueMode, try required(v, "mode")) orelse return error.InvalidQueueMode;
                 self.s.setQueueMode(if (kind == .set_steering_mode) .steer else .follow_up, mode == .all);
@@ -320,6 +318,12 @@ const Controller = struct {
                 }
             },
         }
+    }
+    // beforeContinuation excludes commands that would wait for the current event's owner.
+    fn dispatchBuffered(self: *Controller) anyerror!void {
+        const frame = self.out.stream.?.pop() orelse return error.MissingCommand;
+        defer self.s.gpa.free(frame.payload);
+        try self.command(frame.busy_generation, frame.payload);
     }
     fn command(self: *Controller, busy_generation: ?u64, payload: Bytes) !void {
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
@@ -384,10 +388,7 @@ fn drive(self: *Controller) !void {
                     if (err == error.Aborted) break;
                     return err;
                 };
-                if (io.pop()) |frame| {
-                    defer self.s.gpa.free(frame.payload);
-                    try self.command(frame.busy_generation, frame.payload);
-                } else if (io.eof) break;
+                if (io.count != 0) try self.dispatchBuffered() else if (io.eof) break;
             },
         }
     }
