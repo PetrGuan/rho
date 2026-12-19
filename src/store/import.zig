@@ -46,7 +46,7 @@ pub fn copy(a: Allocator, gpa: Allocator, location: Location, cwd: Bytes, input:
     {
         var projected: msg.History = .{};
         defer projected.deinit(gpa);
-        _ = try transcript.restore(gpa, a, &index, fd, header.version, &projected, problem, null);
+        _ = try transcript.restore(gpa, a, &index, .{ .file = fd }, header.version, &projected, problem, null);
     }
     try cancel.check();
     const dir = try location.open(true) orelse return error.MissingStateDirectory;
@@ -84,7 +84,7 @@ pub fn copy(a: Allocator, gpa: Allocator, location: Location, cwd: Bytes, input:
             var scratch = std.heap.ArenaAllocator.init(gpa);
             defer scratch.deinit();
             const row = scratch.allocator();
-            const raw = try node.raw(row, fd);
+            const raw = try node.raw(row, .{ .file = fd });
             try wire.validate(row, raw, limits.max.record);
             var value = try std.json.parseFromSliceLeaky(std.json.Value, row, raw, .{ .parse_numbers = false });
             if (header.version == 1) {

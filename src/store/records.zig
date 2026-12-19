@@ -189,6 +189,7 @@ pub fn readRange(fd: c_int, buf: []u8, offset: usize) !void {
 }
 
 pub const Kind = enum { message, model_change, thinking_level_change, session_info, label, usage, custom, custom_message, context_edit, compaction, branch_summary };
+pub const Source = union(enum) { file: c_int, staged: Bytes };
 pub const Node = struct {
     id: Bytes,
     parent: ?usize,
@@ -197,13 +198,21 @@ pub const Node = struct {
     len: usize,
     line: usize,
 
-    pub fn raw(self: Node, a: Allocator, fd: c_int) !Bytes {
+    /// Owned by a even if the pending data is flushed while an RPC reply is in flight.
+    pub fn raw(self: Node, a: Allocator, source: Source) !Bytes {
         const data = try a.alloc(u8, self.len);
-        try readRange(fd, data, self.offset);
+        errdefer a.free(data);
+        switch (source) {
+            .file => |fd| try readRange(fd, data, self.offset),
+            .staged => |bytes| {
+                try limits.check(self.offset, self.len, bytes.len);
+                @memcpy(data, bytes[self.offset..][0..self.len]);
+            },
+        }
         return data;
     }
-    pub fn read(self: Node, a: Allocator, fd: c_int) !Value {
-        return wire.parseLimited(a, try self.raw(a, fd), limits.max.record);
+    pub fn read(self: Node, a: Allocator, source: Source) !Value {
+        return wire.parseLimited(a, try self.raw(a, source), limits.max.record);
     }
 };
 
@@ -240,9 +249,9 @@ pub const Index = struct {
     pub fn parentValue(self: *const Index, parent: ?usize) Value {
         return if (parent) |idx| .{ .string = self.nodes.items[idx].id } else .null;
     }
-    pub fn branch(self: *const Index, a: Allocator) ![]usize {
+    pub fn branch(self: *const Index, a: Allocator, selected: ?usize) ![]usize {
         var chain: std.ArrayList(usize) = .empty;
-        var cursor = self.leaf();
+        var cursor = selected;
         while (cursor) |i| {
             try chain.append(a, i);
             cursor = self.nodes.items[i].parent;

@@ -13,7 +13,7 @@ const transcript = @import("transcript.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-fn freshId(a: Allocator) !Bytes {
+pub fn freshId(a: Allocator) !Bytes {
     var bytes: [16]u8 = undefined;
     c.arc4random_buf(&bytes, bytes.len);
     return a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower));
@@ -167,6 +167,8 @@ pub const Journal = struct {
     id: Bytes,
     name: [:0]const u8,
     timestamp: Bytes,
+    parent_session: ?Bytes = null,
+    staged: ?[]u8 = null,
     saved: transcript.Saved = .{},
     file: ?File = null,
     index: records.Index = .{},
@@ -193,6 +195,7 @@ pub const Journal = struct {
     }
     pub fn deinit(self: *Journal) void {
         self.finish() catch {};
+        self.releaseStaged();
         self.pool.deinit();
     }
     pub fn warnDamaged(self: *const Journal) !void {
@@ -302,6 +305,7 @@ pub const Journal = struct {
         if (!std.mem.eql(u8, header.cwd, self.cwd)) return error.SessionProjectMismatch;
         if (!std.mem.eql(u8, header.id, self.id)) return error.SessionIdentityMismatch;
         if (header.timestamp) |stamp| self.timestamp = stamp;
+        self.parent_session = header.parent_session;
         try file.check();
         return file;
     }
@@ -313,7 +317,7 @@ pub const Journal = struct {
         };
         var projected: msg.History = .{};
         errdefer projected.deinit(self.gpa);
-        const saved = transcript.restore(self.gpa, self.pool.allocator(), &self.index, file.fd, 3, &projected, &self.problem, null) catch |err| {
+        const saved = transcript.restore(self.gpa, self.pool.allocator(), &self.index, .{ .file = file.fd }, 3, &projected, &self.problem, null) catch |err| {
             try file.check();
             self.can_fallback = transcript.malformed(err);
             // Projection planning can reject an edit before all of its raw tool pairs were read.
@@ -346,14 +350,54 @@ pub const Journal = struct {
         for (nodes, raw) |node, *item| {
             try limits.check(total, node.len, limits.max.history);
             total += node.len;
-            item.* = .{ .bytes = try node.raw(a, self.file.?.fd) };
+            item.* = .{ .bytes = try node.raw(a, self.source()) };
         }
         try self.check();
         return .{ .entries = raw, .leafId = self.index.parentValue(self.index.leaf()) };
     }
 
     pub fn encodeHeader(self: *const Journal, a: Allocator) !Bytes {
-        return wire.encode(a, .{ .type = .session, .version = 3, .format = records.format, .id = self.id, .cwd = self.cwd, .timestamp = self.timestamp });
+        const result = try wire.encode(a, .{ .type = .session, .version = 3, .format = records.format, .id = self.id, .cwd = self.cwd, .timestamp = self.timestamp, .parentSession = self.parent_session });
+        try limits.check(0, result.len, 1024 * 1024);
+        return result;
+    }
+
+    pub fn source(self: *const Journal) records.Source {
+        if (self.file) |file| return .{ .file = file.fd };
+        return .{ .staged = self.staged orelse "" };
+    }
+    fn releaseStaged(self: *Journal) void {
+        if (self.staged) |bytes| self.gpa.free(bytes);
+        self.staged = null;
+    }
+
+    /// The private copy must be complete before discovery. Verify the locked file
+    /// against the preview before trusting its offsets across the publish/open gap.
+    pub fn publishFork(self: *Journal, cancel: *const os.Cancel) !void {
+        const bytes = self.staged orelse return error.NoFork;
+        const dir = try self.location.open(true) orelse return error.MissingStateDirectory;
+        defer dir.close();
+        try dir.lock();
+        const target = try @import("../platform/replace.zig").Target.open(dir.root, self.name, true, cancel);
+        defer target.close();
+        try target.createCopy(bytes, cancel);
+        self.lockCopy(bytes) catch return error.ForkPublishedButNotOpened;
+        self.releaseStaged();
+    }
+    fn lockCopy(self: *Journal, bytes: Bytes) !void {
+        const file = try File.open(self.location, self.name, false);
+        errdefer file.close() catch {};
+        if (file.info.size != bytes.len) return error.SessionChanged;
+        var buf: [32768]u8 = undefined;
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            const slice = buf[0..@min(buf.len, bytes.len - pos)];
+            try records.readRange(file.fd, slice, pos);
+            if (!std.mem.eql(u8, slice, bytes[pos..][0..slice.len])) return error.SessionChanged;
+            pos += slice.len;
+        }
+        try file.check();
+        self.file = file;
     }
 
     pub fn check(self: *const Journal) !void {
@@ -451,7 +495,7 @@ pub const Journal = struct {
         const draft = batch.bytes.items[node.offset - batch.start ..][0..node.len];
         var projected: msg.History = .{};
         defer projected.deinit(self.gpa);
-        const saved = try transcript.restore(self.gpa, owned, &self.index, file.fd, 3, &projected, &self.problem, draft);
+        const saved = try transcript.restore(self.gpa, owned, &self.index, .{ .file = file.fd }, 3, &projected, &self.problem, draft);
         try cancel.check();
         try self.flush(batch);
         self.saved = saved;
@@ -471,7 +515,9 @@ pub const Journal = struct {
         errdefer self.index.rollback(count);
         const initial = self.file == null;
         var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines, .start = if (self.file) |f| @intCast(f.info.size) else 0 };
-        if (initial) {
+        if (self.staged) |prefix| {
+            try batch.bytes.appendSlice(a, prefix);
+        } else if (initial) {
             try batch.bytes.appendSlice(a, try self.encodeHeader(a));
             try batch.bytes.append(a, '\n');
             batch.line += 1;
@@ -495,7 +541,11 @@ pub const Journal = struct {
                 try batch.add(.session_info, .{ .name = next.title });
             }
         }
-        const pending = if (initial) entries else entries[entries.len - 1 ..];
+        var pending = if (initial) entries else entries[entries.len - 1 ..];
+        // A fork before the first user can already contain projected custom messages.
+        if (self.staged != null) while (pending.len != 0 and pending[0].source != null) {
+            pending = pending[1..];
+        };
         for (pending) |entry| try batch.add(.message, .{ .message = entry.message });
         if (last.role == .assistant and (last.stopReason == .toolUse or last.stopReason == .length)) {
             // Every accepted call commits one result with a new 32-byte entry ID.
@@ -508,6 +558,7 @@ pub const Journal = struct {
         }
         if (initial) self.file = try File.open(self.location, self.name, true);
         try self.flush(batch);
+        self.releaseStaged();
         self.saved = next;
         for (pending, self.index.nodes.items.len - pending.len..) |*entry, i| entry.source = i;
     }
@@ -581,7 +632,7 @@ test "failed append rolls back metadata, IDs and leaf; only a verified reopen ca
     try t.expectEqualStrings("new", reopened.saved.title.?);
     var pool = std.heap.ArenaAllocator.init(a);
     defer pool.deinit();
-    const first = try reopened.index.nodes.items[1].read(pool.allocator(), file);
+    const first = try reopened.index.nodes.items[1].read(pool.allocator(), .{ .file = file });
     try t.expectEqualStrings("first", try records.string(first, "parentId"));
     const source = history.entries.items[0].source.?;
     const id = reopened.index.nodes.items[source].id;

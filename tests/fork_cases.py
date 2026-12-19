@@ -1,0 +1,184 @@
+"""Fork a raw parent path and check the new runtime, not just the command response."""
+from pathlib import Path
+
+from contract import CASES, Server, batch, pack
+from context_cases import compact, edit, message
+from session_cases import file_rows
+
+
+def label(key,parent,target,name=None):
+    row=dict(type='label',id=key,parentId=parent,targetId=target,timestamp='2025-04-01T00:00:00.000Z')
+    if name is not None: row['label']=name
+    return row
+
+
+def ask(c,text):
+    assert c.call('prompt',message=text)==dict(disposition='started')
+    assert not c.until('agent_settled')['aborted']
+
+
+class ForkCases:
+    def test_rpc_fork_before_first_prompt_is_lazy_and_keeps_parent(self):
+        log=self.context_log([message('first',None,'user',[dict(type='text',text='A'),dict(type='text',text='月')]),
+                              message('answer','first','assistant','B',stopReason='stop'),edit('edit','answer','first','other')])
+        before=log.read_bytes()
+        with self.rpc('--session','context',script=dict(rpc_hooks=True,responses=[CASES['read'][1]])) as c:
+            self.assertEqual(c.call('get_fork_messages'),dict(messages=[dict(entryId='first',text='A月')]))
+            state=c.call('get_state')
+            for target,code in [('answer','ExpectedUserMessage'),('edit','ExpectedUserMessage'),('missing','EntryNotFound')]:
+                self.assertEqual(c.call('fork',entryId=target,ok=False),code)
+                self.assertEqual(c.call('get_state'),state)
+            self.assertEqual(c.call('fork',entryId='first',position='after',ok=False),'InvalidForkPosition')
+            self.assertEqual(c.call('fork',entryId='first'),dict(cancelled=False,text='A月'))
+            new=c.call('get_state')
+            self.assertNotEqual(new['sessionId'],state['sessionId']);self.assertNotIn('sessionFile',new)
+            self.assertEqual(c.call('get_entries'),dict(entries=[],leafId=None))
+            self.assertEqual(c.call('get_messages'),dict(messages=[]))
+            self.assertEqual(c.call('clone',ok=False),'UnsavedSession')
+            self.assertEqual(self.logs(),[log])
+            ask(c,'new input')
+            child=Path(c.call('get_state')['sessionFile'])
+        self.assertEqual(log.read_bytes(),before)
+        header,*rows=file_rows(child)
+        self.assertEqual((header['parentSession'],header['id']),(str(log),new['sessionId']))
+        self.assertEqual([r['message']['role'] for r in rows if r['type']=='message'],['system','user','assistant'])
+        self.assertNotIn('A月',pack(rows))
+        self.assertEqual([e['type'] for e in c.trace if e['type'] in ('shutdown','detach','bound')],['bound','shutdown','detach','bound'])
+
+    def test_rpc_fork_before_first_user_preserves_unflushed_metadata_once(self):
+        rows=[dict(type='model_change',id='m',parentId=None,provider='local',modelId='previous'),
+              dict(type='thinking_level_change',id='level',parentId='m',thinkingLevel='medium'),
+              dict(type='custom_message',id='prefix',parentId='level',content='custom'),
+              message('sys','prefix','system','old prompt'),message('first','sys','user','old')]
+        src=self.context_log(rows)
+        with self.rpc('--session','context',script=dict(responses=[CASES['read'][1]])) as c:
+            self.assertEqual(c.call('fork',entryId='first'),dict(text='old',cancelled=False))
+            self.assertEqual(c.call('get_entries'),dict(entries=rows[:-1],leafId='sys'))
+            state=c.call('get_state')
+            self.assertEqual((state['model']['id'],state['thinkingLevel']),('previous','medium'))
+            self.assertNotIn('sessionFile',state);self.assertEqual(self.logs(),[src])
+            self.assertEqual(c.call('fork',entryId='prefix',position='at',ok=False),'UnsavedSession')
+            ask(c,'replacement')
+            child=Path(c.call('get_state')['sessionFile'])
+            raw=c.call('get_entries')['entries']
+            self.assertEqual(raw[:4],rows[:-1])
+            self.assertEqual(raw[4]['parentId'],'sys')
+            self.assertEqual([r['type'] for r in raw[4:]],['message']*3)
+            self.assertEqual(raw,file_rows(child)[1:])
+        request,=[e['body'] for e in c.trace if e['type']=='request']
+        self.assertEqual(request['model'],'previous')
+        self.assertNotIn('old prompt',pack(request))
+        self.assertEqual([m['content'][0]['text'] for m in request['messages'] if m['role']=='user'],['custom','replacement'])
+        with self.rpc('--session',str(child)) as c:
+            self.assertEqual([m['role'] for m in c.call('get_messages')['messages']],['custom','user','assistant'])
+
+    def test_rpc_fork_clone_memory_stable_cursors_and_independent_tail(self):
+        with self.rpc('--no-session',script=dict(responses=[CASES['read'][1]]*3)) as c:
+            self.assertEqual(c.call('clone',ok=False),'NoCurrentEntry')
+            ask(c,'first');ask(c,'second')
+            original=c.call('get_state');entries=c.call('get_entries');messages=c.call('get_messages')
+            first,second=c.call('get_fork_messages')['messages']
+            self.assertEqual(c.call('clone'),dict(cancelled=False))
+            self.assertNotEqual(c.call('get_state')['sessionId'],original['sessionId'])
+            self.assertEqual(c.call('get_entries'),entries);self.assertEqual(c.call('get_messages'),messages)
+            self.assertEqual(c.call('fork',entryId=second['entryId']),dict(cancelled=False,text='second'))
+            self.assertEqual(c.call('get_entries')['entries'],entries['entries'][:3])
+            ask(c,'other')
+            self.assertEqual(c.call('get_entries',since=second['entryId'],ok=False),'EntryNotFound')
+            self.assertEqual(c.call('get_entries',since=entries['leafId'],ok=False),'EntryNotFound')
+            tail=c.call('get_entries',since=entries['entries'][2]['id'])
+            self.assertEqual(len(tail['entries']),2)
+            self.assertEqual(c.call('fork',entryId=first['entryId'],position='at'),dict(cancelled=False))
+            self.assertEqual(c.call('get_entries')['entries'],entries['entries'][:2])
+            self.assertEqual(c.call('fork',entryId=first['entryId'])['text'],'first')
+            self.assertEqual(c.call('get_fork_messages'),dict(messages=[]))
+            self.assertNotIn('sessionFile',c.call('get_state'))
+        self.assertFalse(self.logs())
+        self.assertFalse((Path(self.env['HOME'])/'.rho').exists())
+
+    def test_rpc_fork_drops_siblings_relinks_labels_and_last_checkpoint(self):
+        rows=[message('u',None,'user','root'),label('mark','u','u','old'),label('label2','mark','u','old2'),
+              message('keep','label2','user','kept'),compact('cp','keep','mark','summary'),
+              message('side','cp','user','other branch'),label('new','side','u','latest'),label('excluded','new','side','sibling only'),
+              label('l','cp','keep','remove'),label('clear','l','keep'),edit('e','clear','keep','edited'),
+              message('tail','e','user','tail')]
+        src=self.context_log(rows); before=src.read_bytes()
+        with self.rpc('--session','context') as c:
+            self.assertEqual([x['text'] for x in c.call('get_fork_messages')['messages']],['root','kept','other branch','tail'])
+            shown=c.call('get_messages')
+            self.assertEqual(c.call('clone'),dict(cancelled=False))
+            dest=Path(c.call('get_state')['sessionFile'])
+            self.assertEqual(c.call('get_messages'),shown)
+            clone=c.call('get_entries')
+            self.assertEqual(c.call('get_entries',since='side',ok=False),'EntryNotFound')
+            self.assertEqual(c.call('switch_session',sessionPath=str(src)),dict(cancelled=False))
+            self.assertEqual(c.call('fork',entryId='side',position='at'),dict(cancelled=False))
+            self.assertEqual([x['text'] for x in c.call('get_fork_messages')['messages']],['root','kept','other branch'])
+            self.assertEqual(c.call('get_messages')['messages'][-1]['content'][0]['text'],'other branch')
+        self.assertEqual(before,src.read_bytes());self.assertEqual(len(self.logs()),3)
+        head,*saved=file_rows(dest)
+        self.assertEqual(head['parentSession'],str(src))
+        self.assertEqual(saved,clone['entries'])
+        self.assertEqual([r['id'] for r in saved[:-1]],['u','keep','cp','e','tail'])
+        self.assertEqual([r['parentId'] for r in saved],[None,'u','keep','cp','e','tail'])
+        self.assertEqual(saved[2]['firstKeptEntryId'],'keep')
+        self.assertEqual(saved[-1],label(clone['leafId'],'tail','u','latest'))
+        self.assertEqual(dest.stat().st_mode&0o777,0o600)
+        self.assertNotIn(clone['leafId'],[r['id'] for r in rows])
+
+    def test_rpc_fork_rewrites_only_parent_preserving_argument_bytes_and_retain_none(self):
+        call=dict(type='toolCall',id='q',name='read',arguments={'n':1})
+        rows=[message('user',None,'user','input'),label('label','user','user','bookmark'),
+              message('ask','label','assistant',[call],stopReason='toolUse'),
+              message('result','ask','toolResult','result',toolName='read',toolCallId='q'),
+              label('barrier','result','user'),compact('empty','barrier','barrier','none'),compact('again','empty','again','again')]
+        src=self.context_log(rows)
+        exact=b'{ "n" : 900719925474099312345, "s": "\\u6708" }'
+        src.write_bytes(src.read_bytes().replace(b'{"n":1}',exact))
+        with self.rpc('--session','context') as c:
+            self.assertEqual(c.call('fork',entryId='ask',position='at',ok=False),'IncompleteSessionTurn')
+            self.assertEqual(len(self.logs()),1)
+            self.assertEqual(c.call('clone'),dict(cancelled=False))
+            raw=c.call('get_entries')['entries']
+            self.assertEqual([r['firstKeptEntryId'] for r in raw if r['type']=='compaction'],['empty','again'])
+            self.assertIn(exact,Path(c.call('get_state')['sessionFile']).read_bytes())
+            only,=c.call('get_messages')['messages']
+            self.assertEqual(only['summary'],'again')
+
+    def test_rpc_fork_veto_invalid_path_preflight_and_busy_keep_original(self):
+        self.saved('--session-id','source')
+        src,=self.logs();before=src.read_bytes()
+        with self.rpc('--session','source',script=dict(rpc_hooks=True,veto_fork=True)) as c:
+            original=c.call('get_state')
+            self.assertEqual(c.call('fork',entryId='missing'),dict(cancelled=True))
+            self.assertEqual(c.call('clone'),dict(cancelled=True))
+            self.assertEqual(c.call('get_state'),original)
+        self.assertEqual([e['type'] for e in c.trace],['bound','before_fork','before_fork','dispose'])
+        self.assertEqual([e['position'] for e in c.trace if e['type']=='before_fork'],['before','at'])
+        self.assertEqual(src.read_bytes(),before);self.assertEqual(self.logs(),[src])
+        with self.rpc('--session-id','unsaved',script=dict(append_on_bind=True)) as c:
+            self.assertEqual(c.call('clone',ok=False),'UnsavedSession')
+        self.assertEqual(self.logs(),[src])
+        with Server(['']) as srv,self.rpc('--session','source','--base-url',srv.url) as c:
+            user=c.call('get_fork_messages')['messages'][0]
+            c.call('prompt',message='busy');self.assertTrue(srv.entered.wait(3))
+            self.assertEqual(c.call('fork',entryId=user['entryId'],ok=False),'Busy')
+            self.assertEqual(c.call('clone',ok=False),'Busy')
+            self.assertEqual(c.call('get_state')['sessionId'],'source');c.call('abort')
+        self.assertEqual(self.logs(),[src])
+        self.assertEqual(len(srv.requests),1)
+
+    def test_rpc_fork_at_incomplete_and_different_provider_branch_publishes_nothing(self):
+        rows=[message('root',None,'user','ask'),
+              message('call','root','assistant',[dict(type='toolCall',id='q',name='bash',arguments={'command':'touch never'})],stopReason='toolUse'),
+              message('cloud','root','assistant','other',provider='openai',model='cloud',stopReason='stop'),
+              message('current','root','assistant','current',provider='local',model='m',stopReason='stop')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with self.rpc('--session','context') as c:
+            state=c.call('get_state')
+            for key,reason in [('cloud','ExplicitModelRequired'),('call','IncompleteSessionTurn')]:
+                self.assertEqual(c.call('fork',entryId=key,position='at',ok=False),reason)
+                self.assertEqual(state,c.call('get_state'))
+                self.assertEqual(c.call('get_entries')['leafId'],'current')
+        self.assertFalse((self.wd/'never').exists());self.assertEqual(src.read_bytes(),before)
+        self.assertEqual(self.logs(),[src])

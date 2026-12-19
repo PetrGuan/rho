@@ -30,6 +30,7 @@ const Script = struct {
     replacement_text: ?Bytes = null,
     turn_note: []const Bytes = &.{},
     veto_switch: bool = false,
+    veto_fork: bool = false,
     diagnostics: []const rpc.Diagnostic = &.{},
     replacement_diagnostics: ?[]const rpc.Diagnostic = null,
 };
@@ -124,7 +125,7 @@ pub const Replay = struct {
     }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
         if (!self.script.rpc_hooks) return .{};
-        return .{ .ctx = self, .input = intercept, .answer = answered, .beforeSwitch = beforeSwitch, .shutdown = shutdown, .detach = detach, .shutdown_on_bind = self.script.shutdown_on_bind, .diagnostics = diagnostics };
+        return .{ .ctx = self, .input = intercept, .answer = answered, .beforeSwitch = beforeSwitch, .beforeFork = beforeFork, .shutdown = shutdown, .detach = detach, .shutdown_on_bind = self.script.shutdown_on_bind, .diagnostics = diagnostics };
     }
     fn diagnostics(p: *anyopaque) []const rpc.Diagnostic {
         const self: *Replay = @ptrCast(@alignCast(p));
@@ -145,6 +146,11 @@ pub const Replay = struct {
         const self: *Replay = @ptrCast(@alignCast(p));
         return !self.script.veto_switch;
     }
+    fn beforeFork(p: *anyopaque, target: @import("store/branch.zig").Selection) bool {
+        const self: *Replay = @ptrCast(@alignCast(p));
+        self.trace(.{ .type = .before_fork, .entryId = target.entryId, .position = target.position }) catch return false;
+        return !self.script.veto_fork;
+    }
     fn shutdown(p: *anyopaque) void {
         const self: *Replay = @ptrCast(@alignCast(p));
         self.trace(.{ .type = .shutdown }) catch {};
@@ -160,7 +166,7 @@ pub const Replay = struct {
             if (s.journal) |j| if (j.file) |file| {
                 var pool = std.heap.ArenaAllocator.init(s.gpa);
                 defer pool.deinit();
-                const raw = try j.index.nodes.items[j.index.leaf().?].raw(pool.allocator(), file.fd);
+                const raw = try j.index.nodes.items[j.index.leaf().?].raw(pool.allocator(), .{ .file = file.fd });
                 try self.trace(.{ .type = .persisted, .row = wire.Raw{ .bytes = raw } });
             };
         }
