@@ -122,7 +122,11 @@ pub const Parser = struct {
                 self.reset();
                 self.begin(.esc);
                 try self.expire(now, sink);
-                if (self.state == .esc and control(byte) != null and byte != '\r' and byte != '\n') self.reset();
+                // Two fresh control keys are distinct; ESC+Enter alone is Alt+Enter.
+                if (self.state == .esc and control(byte) != null and byte != '\r' and byte != '\n') {
+                    self.reset();
+                    try sink.key(.escape);
+                }
                 break;
             }
             if (self.state != .pasting and self.state != .control and byte != '\r' and byte != '\n' and (control(byte) != null or (self.used != 0 and byte & 0xc0 != 0x80))) {
