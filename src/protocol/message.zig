@@ -50,6 +50,7 @@ pub const Declaration = struct {
 const Removed = struct { name: Bytes };
 
 pub const ImageProjection = enum { enabled, text_only, blocked };
+pub const Cost = @import("cost.zig").Cost;
 pub const Usage = struct {
     input: u64 = 0,
     output: u64 = 0,
@@ -57,15 +58,48 @@ pub const Usage = struct {
     cacheWrite: u64 = 0,
     totalTokens: u64 = 0,
     reasoning: ?u64 = null,
+    imageOutput: ?u64 = null,
+    cacheWrite1h: ?u64 = null,
+    cost: ?Cost = null,
     overflowed: ?bool = null,
     contextIncomplete: ?bool = null,
     imageProjection: ?ImageProjection = null,
     contextKey: ?u64 = null,
 
+    const categories = .{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" };
+    const splits = .{ "reasoning", "imageOutput", "cacheWrite1h" };
+
+    pub fn parse(v: std.json.Value) !Usage {
+        if (v != .object) return error.InvalidUsage;
+        var totals: Usage = .{};
+        inline for (categories) |key| @field(totals, key) = try wire.number(v, key) orelse 0;
+        totals.reasoning = try wire.number(v, "reasoning");
+        // Newly interpreted metadata cannot redirect --continue to a different log.
+        inline for (.{ "imageOutput", "cacheWrite1h" }) |key| @field(totals, key) = wire.number(v, key) catch return error.InvalidUsageSplit;
+        if (wire.field(v, "cost")) |cost| totals.cost = Cost.parse(cost);
+        totals.contextKey = try wire.number(v, "contextKey");
+        inline for (.{ "overflowed", "contextIncomplete" }) |key| {
+            if (wire.field(v, key)) |flag| {
+                if (flag != .bool) return error.InvalidUsage;
+                @field(totals, key) = flag.bool;
+            }
+        }
+        if (try wire.str(v, "imageProjection")) |mode| totals.imageProjection = std.meta.stringToEnum(ImageProjection, mode);
+        // Older logs sometimes promoted one-sided reports to an apparent total.
+        if (totals.totalTokens == 0 and (try wire.number(v, "input") == null or try wire.number(v, "output") == null)) totals.contextIncomplete = true;
+        if (totals.contextIncomplete == null and totals.ambiguousTotal()) totals.contextIncomplete = true;
+        return totals;
+    }
+
     pub fn ambiguousTotal(self: Usage) bool {
         const prompt = self.input +| self.cacheRead +| self.cacheWrite;
         if (self.totalTokens == 0) return (prompt == 0) != (self.output == 0);
         return (prompt == 0 and self.output == self.totalTokens) or (self.output == 0 and prompt == self.totalTokens);
+    }
+
+    // A summary may combine total-only reports with category-only reports.
+    pub fn meteredTokens(self: Usage) u64 {
+        return @max(self.totalTokens, self.input +| self.output +| self.cacheRead +| self.cacheWrite);
     }
 
     // Tokens on disk must round-trip through JSON's signed integer representation.
@@ -86,12 +120,38 @@ pub const Usage = struct {
         if (left == null or right == null) {
             total.imageProjection = x.imageProjection orelse y.imageProjection;
             total.contextKey = x.contextKey orelse y.contextKey;
+            if (x.cost orelse y.cost) |cost| total.cost = cost.checked();
+        } else if (x.cost != null and y.cost != null) {
+            total.cost = x.cost.?.combine(y.cost.?);
         }
-        inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
-        if (x.reasoning != null or y.reasoning != null) total.reasoning = sum(x.reasoning orelse 0, y.reasoning orelse 0, &total.overflowed);
+        inline for (categories) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
+        if (left != null and right != null) total.totalTokens = sum(x.meteredTokens(), y.meteredTokens(), &total.overflowed);
+        inline for (splits) |key| {
+            const l = @field(x, key);
+            const r = @field(y, key);
+            if (l != null or r != null) @field(total, key) = sum(l orelse 0, r orelse 0, &total.overflowed);
+        }
         return total;
     }
 };
+test "usage splits stay optional and an unknown price never becomes a known zero" {
+    const t = std.testing;
+    const left = Usage{ .input = 4, .output = 3, .totalTokens = 7, .reasoning = 0, .cost = .{ .total = 6, .totalFromProvider = true } };
+    const right = Usage{ .cacheWrite = 2, .totalTokens = 2, .cacheWrite1h = 2, .cost = .{ .total = 1 } };
+    const both = Usage.combine(left, right).?;
+    try t.expectEqual(9, both.totalTokens);
+    try t.expectEqual(0, both.reasoning.?);
+    try t.expectEqual(2, both.cacheWrite1h.?);
+    try t.expect(both.imageOutput == null);
+    try t.expectEqual(7, both.cost.?.total);
+    try t.expect(both.cost.?.totalFromProvider == false);
+    try t.expect(Usage.combine(left, .{ .input = 1 }).?.cost == null);
+    try t.expect(Usage.combine(null, left).?.cost.?.totalFromProvider == true);
+    const mixed = Usage.combine(.{ .totalTokens = 100 }, .{ .input = 10, .output = 4 }).?;
+    try t.expectEqual(114, mixed.totalTokens);
+    try t.expectEqual(114, mixed.meteredTokens());
+}
+
 pub const ProviderId = enum { local, openai };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
 

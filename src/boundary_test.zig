@@ -122,7 +122,7 @@ const Meter = struct {
     }
     fn execute(_: tools.Context, v: std.json.Value) !rt.Result {
         const n: u64 = @intCast(v.object.get("n").?.integer);
-        return .{ .text = "result-of-meter", .usage = .{ .input = n, .totalTokens = n, .reasoning = if (n == 3) 1 else null } };
+        return .{ .text = "result-of-meter", .usage = .{ .input = n, .totalTokens = n, .reasoning = if (n == 3) 1 else null, .cost = .{ .total = @floatFromInt(n), .totalFromProvider = n != 2 } } };
     }
     fn after(p: ?*anyopaque, inv: tools.Invocation, _: rt.Result) !tools.Patch {
         const self: *Meter = @ptrCast(@alignCast(p.?));
@@ -145,6 +145,8 @@ const Meter = struct {
             const usage = results[0].message.usage.?;
             try t.expectEqual(@as(u64, if (self.turns == 1) 6 else 1), usage.input);
             try t.expectEqual(usage.input, usage.totalTokens);
+            try t.expectEqual(@as(f64, @floatFromInt(usage.input)), usage.cost.?.total);
+            try t.expectEqual(self.turns != 1, usage.cost.?.totalFromProvider.?);
             if (self.turns == 1) {
                 try t.expectEqual(1, usage.reasoning.?);
                 try self.s.deferCustom(&.{.{ .text = "hook-note" }});
@@ -191,6 +193,13 @@ test "nested tokens are charged once, notes follow all results and explicit end 
     try t.expectEqual(4, m.requests);
     try t.expectEqual(2, m.usage_seen);
     try t.expectEqual(0, s.pendingCount());
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const stats = try @import("session_stats.zig").collect(pool.allocator(), &s);
+    try t.expectEqual(1, stats.costBreakdown.len);
+    try t.expectEqual(7, stats.costBreakdown[0].cost.float);
+    try t.expectEqual(7, stats.costBreakdown[0].tokens);
+    try t.expect(!stats.costBreakdown[0].totalFromProvider);
     const capped = msg.Usage.combine(.{ .input = std.math.maxInt(i64) }, .{ .input = 1 }).?;
     try t.expect(capped.overflowed.?);
     try t.expectEqual(std.math.maxInt(i64), capped.input);

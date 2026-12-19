@@ -1,6 +1,9 @@
 const std = @import("std");
 
 /// Test-only handoff barrier: no wall-clock guess about when the worker finished syncing.
+pub fn statsStarted() void {
+    barrier("RHO_TEST_STATS_FD");
+}
 pub fn checkpointSynced() void {
     barrier("RHO_TEST_CHECKPOINT_FD");
 }

@@ -328,6 +328,22 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_session_reader_holds_typeahead_as_a_draft(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/session\rnext draft\r');t.until(b'[Session: 0 messages');t.until(READY+b'next draft')
+            t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        req,=[r['body'] for r in t.trace if r['type']=='request']
+        self.assertEqual(req['messages'][-1]['content'][0]['text'],'next draft!')
+
+    def test_pty_session_counts_cached_tokens_and_marks_unpriced_turns(self):
+        from usage_cases import relay,byok
+        with terminal(self,'--no-session',script=dict(responses=[relay(byok()),CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'hello\r');t.until(b'answer');t.until(READY)
+            t.send(b'/session\r');t.until(b'14 tokens (in 7, out 4, read 2, write 1)');t.until(b'cost 6 (reported)');t.until(READY)
+            t.send(b'more\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'/session\r');t.until(b'26 tokens');t.until(b'cost unknown');t.until(READY);t.send(b'\x04')
+        self.assertEqual(len([r for r in t.trace if r['type']=='request']),2);self.assertFalse(self.logs())
+
     def test_pty_bug_preview_is_local_and_never_submits_a_description(self):
         with terminal(self,'--no-session',script=dict(responses=CASES['length'])) as t:
             t.until(READY);t.send(b'private prompt\r');t.until(b'partial');t.until(READY)

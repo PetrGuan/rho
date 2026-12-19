@@ -47,7 +47,7 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 命令矩阵
 
-[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 26 项支持或部分支持、7 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 27 项支持或部分支持、6 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
 
 ```sh
 python3 -B tests/check_rpc.py /path/to/pinned-pi
@@ -81,7 +81,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `abort_retry` | 是 | — | 仅中止正在等待的重试，不取消已经启动的请求 |
 | `bash` | 否 | command, excludeFromContext? | — |
 | `abort_bash` | 否 | — | — |
-| `get_session_stats` | 否 | — | — |
+| `get_session_stats` | 部分 | — | 空闲时按整份原始记录计量；费用未知为 null，包含按模型分组与预热小计，见[用量与费用](m3-usage.md) |
 | `export_html` | 否 | outputPath? | — |
 | `switch_session` | 部分 | sessionPath | cancelled；只打开同项目已有 Rho 日志，不从内存模式切换到磁盘 |
 | `fork` | 是 | entryId、position? | cancelled、text?；默认 before 仅用户消息，返回待编辑的原文；Rho 扩展 at 保留所选条目 |

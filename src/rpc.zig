@@ -39,7 +39,7 @@ pub const Options = struct {
     defaults: Defaults,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, get_session_stats, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -204,8 +204,9 @@ const Controller = struct {
             return err;
         };
         self.change = pending;
-        self.out.stream.?.started();
+        self.out.stream.?.started(action == .stats);
         switch (action) {
+            .stats => {},
             .compact => try self.out.line(.{ .type = .compaction_start, .reason = .manual }),
             .tree => |tree| if (tree.summary != null) try self.out.line(.{ .type = .branch_summary_start, .targetId = tree.id }),
         }
@@ -213,15 +214,16 @@ const Controller = struct {
     fn finishChange(self: *Controller) !void {
         var reply = self.change.?;
         self.change = null;
-        const compact = eq(reply.command, "compact");
-        const summarizing = !compact and self.job.change.?.action.tree.summary != null;
+        const action = self.job.change.?.action;
+        const compact = action == .compact;
+        const summarizing = action == .tree and action.tree.summary != null;
         const previous = self.job.change.?.previous;
         defer reply.release();
         const result = self.job.finishChange() catch |err| {
             if (compact) {
                 try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = err == error.Aborted, .willRetry = false, .errorMessage = @errorName(err), .usage = self.job.change_usage, .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
                 if (!self.job.active()) self.s.request_uncertain = false;
-            } else {
+            } else if (action == .tree) {
                 if (summarizing) {
                     try self.out.line(.{ .type = .branch_summary_end, .aborted = err == error.Aborted, .errorMessage = @errorName(err), .usage = self.job.change_usage, .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
                     if (!self.job.active()) self.s.request_uncertain = false;
@@ -233,6 +235,10 @@ const Controller = struct {
             return;
         };
         defer result.deinit(self.s.gpa);
+        if (result.stats) |snapshot| {
+            reply.checkData(snapshot.data) catch |err| return reply.fail(@errorName(err));
+            return reply.success(snapshot.data);
+        }
         if (compact) {
             const raw: wire.Raw = .{ .bytes = result.data.? };
             try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = false, .willRetry = false, .result = raw });
@@ -295,7 +301,7 @@ const Controller = struct {
         errdefer pending.release();
         try self.job.start(m);
         self.preflight = pending;
-        self.out.stream.?.started();
+        self.out.stream.?.started(false);
     }
     fn ask(self: *Controller, r: *Reply, request: Input) !void {
         if (self.question != null) return error.UiRequestPending;
@@ -436,7 +442,7 @@ const Controller = struct {
         // Full tree reads and branch changes must not delay a question, drop
         // accepted input or take effect from a command overtaken by cancellation.
         switch (kind) {
-            .compact, .get_tree, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            .compact, .get_tree, .get_session_stats, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
             else => {},
         }
         switch (kind) {
@@ -481,14 +487,17 @@ const Controller = struct {
             .get_state => {
                 var state = try views.state(a, self.out, self.job.active() and self.change == null, self.preflight != null);
                 state.isCompacting = self.auto_compacting;
-                if (self.change) |pending| {
-                    if (eq(pending.command, "compact")) state.isCompacting = true else {
+                if (self.change != null) switch (self.job.change.?.action) {
+                    .stats => state.isReadingStats = true,
+                    .compact => state.isCompacting = true,
+                    .tree => |tree| {
                         state.isNavigating = true;
-                        state.isCompacting = self.job.change.?.action.tree.summary != null;
-                    }
-                }
+                        state.isCompacting = tree.summary != null;
+                    },
+                };
                 try r.success(state);
             },
+            .get_session_stats => try self.startChange(r, .stats),
             .get_tree => try r.success(try @import("rpc_tree.zig").build(a, self.out)),
             .set_session_name => {
                 try self.s.rename(try cli.trimPipe(try required(v, "name")));
@@ -632,6 +641,8 @@ fn drive(self: *Controller) !void {
             },
         }
     }
+    // Closing the input of a one-shot read still expects its response.
+    if (io.eof and io.finish_on_eof and self.change != null) return self.drain();
     try self.abort();
 }
 

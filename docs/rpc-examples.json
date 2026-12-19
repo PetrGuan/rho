@@ -680,8 +680,31 @@
           "type": "response",
           "id": "sample-get_session_stats",
           "command": "get_session_stats",
-          "success": false,
-          "error": "Unsupported RPC command"
+          "success": true,
+          "data": {
+            "sessionFile": "$SOURCE_LOG",
+            "sessionId": "source",
+            "userMessages": 2,
+            "assistantMessages": 1,
+            "toolCalls": 0,
+            "toolResults": 0,
+            "totalMessages": 3,
+            "tokens": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0
+            },
+            "cost": null,
+            "totalFromProvider": false,
+            "costBreakdown": [],
+            "contextUsage": {
+              "contextWindow": 128000,
+              "tokens": null,
+              "percent": null
+            }
+          }
         }
       ]
     },

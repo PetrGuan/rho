@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /bug  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -170,9 +170,10 @@ const Ui = struct {
         try t.write(if (summarize) "[Summarizing branch · Ctrl+C to cancel]\r\n" else "[Selecting branch · Ctrl+C to cancel]\r\n");
     }
     fn finishChange(self: *Ui) !void {
-        const compact = self.run.change.?.action == .compact;
+        const action = self.run.change.?.action;
+        const compact = action == .compact;
         self.redraw = true;
-        self.restoring = true;
+        self.restoring = action != .stats;
         const result = self.run.finishChange() catch |err| {
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
@@ -192,11 +193,21 @@ const Ui = struct {
             }
             try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
             if (err == error.Aborted) return self.term.write("[Cancelled]\r\n");
-            try self.term.write(if (compact) "[Compaction: " else "[Tree: ");
+            try self.term.write(if (compact) "[Compaction: " else if (action == .stats) "[Session stats: " else "[Tree: ");
             try self.term.write(@errorName(err));
             return self.term.write("]\r\n");
         };
         defer result.deinit(self.out.session.gpa);
+        if (result.stats) |snapshot| {
+            try self.reporter.set(.idle);
+            var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
+            defer pool.deinit();
+            const a = pool.allocator();
+            const stats = snapshot.data;
+            const tok = stats.tokens;
+            const cost = if (stats.cost == .null) "unknown" else try a.print("{d} ({s})", .{ stats.cost.float, if (stats.totalFromProvider) @as(Bytes, "reported") else "not fully reported" });
+            return self.term.write(try a.print("[Session: {d} messages, {d} tool calls · {d} tokens{s} (in {d}, out {d}, read {d}, write {d}) · cost {s}]\r\n", .{ stats.totalMessages, stats.toolCalls, tok.total, if (tok.overflowed == true) @as(Bytes, " (capped)") else "", tok.input, tok.output, tok.cacheRead, tok.cacheWrite, cost }));
+        }
         try self.reporter.sync(false);
         if (compact) {
             try self.reporter.set(.done);
@@ -253,6 +264,13 @@ const Ui = struct {
             return self.term.write("[Resources reloaded]\r\n");
         }
         if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
+        if (std.mem.eql(u8, command, "/session")) {
+            try self.newline();
+            try self.run.startChange(.stats);
+            self.editor.reset();
+            try self.reporter.set(.working);
+            return self.term.write("[Reading session stats · Ctrl+C to cancel]\r\n");
+        }
         if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
             try self.newline();
             self.warned = false;
@@ -375,7 +393,7 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        if (self.run.change != null or self.restoring) switch (k) {
+        if ((self.run.change != null and self.run.change.?.action != .stats) or self.restoring) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
