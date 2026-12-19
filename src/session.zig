@@ -56,12 +56,16 @@ pub const Queue = struct {
         self.items.deinit(gpa);
         self.* = .{ .mode = self.mode };
     }
+    fn checkBytes(self: *const Queue, item: *const msg.Entry) !usize {
+        const bytes = item.pool.queryCapacity() + @sizeOf(msg.Entry);
+        try limits.check(self.bytes, bytes, limits.max.queued_bytes);
+        return bytes;
+    }
     fn add(self: *Queue, gpa: Allocator, m: msg.Message, cost: wire.Cost) !void {
         try limits.check(self.items.items.len, 1, limits.max.events);
         const item = try msg.Entry.init(gpa, m);
         errdefer item.pool.deinit();
-        const bytes = item.pool.queryCapacity() + @sizeOf(msg.Entry);
-        try limits.check(self.bytes, bytes, limits.max.queued_bytes);
+        const bytes = try self.checkBytes(&item);
         try self.items.append(gpa, .{ .pool = item.pool, .message = item.message, .cost = cost });
         self.bytes += bytes;
         self.cost.bytes += cost.bytes;
@@ -411,6 +415,18 @@ pub const Session = struct {
     fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message) !void {
         if (self.changing) return error.Busy;
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
+        try target.add(self.gpa, input, try self.queueCost(target, input));
+    }
+    /// Reject impossible handoffs before cancelling a paid refresh. Recheck on admission.
+    pub fn checkQueued(self: *Session, delivery: Delivery, entry: *const msg.Entry) !void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const target = if (delivery == .steer) &self.steering else &self.follow_up;
+        try limits.check(target.items.items.len, 1, limits.max.events);
+        _ = try target.checkBytes(entry);
+        _ = try self.queueCost(target, entry.message);
+    }
+    fn queueCost(self: *Session, target: *Queue, input: msg.Message) !wire.Cost {
         // Count every entry, including claims that may return. Never re-encode old text under the lock.
         const empty = Queued{ .steering = &.{}, .followUp = &.{} };
         // clear_queue wraps the same arrays in a larger envelope than queue_update.
@@ -425,7 +441,7 @@ pub const Session = struct {
         const cost = try wire.frameCost(self.gpa, Queue.text(input));
         try limits.check(total.bytes, cost.bytes, limits.max.frame);
         try limits.check(total.tokens, cost.tokens, limits.max.tokens);
-        try target.add(self.gpa, input, cost);
+        return cost;
     }
     pub fn pendingCount(self: *Session) usize {
         self.gate.lock();

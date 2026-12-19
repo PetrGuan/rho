@@ -462,14 +462,18 @@ const Controller = struct {
         if (self.refreshing()) {
             const entry = try msg.Entry.init(self.s.gpa, m);
             errdefer entry.pool.deinit();
+            if (delivery) |mode| try self.s.checkQueued(mode, &entry);
             return self.interruptWarm(r, .{ .input = .{ .entry = entry, .delivery = delivery } });
         }
-        self.disarm();
         try self.deliverInput(r, m, delivery);
     }
     fn deliverInput(self: *Controller, r: *Reply, m: msg.Message, delivery: ?Session.Delivery) !void {
-        const mode = delivery orelse return self.start(r, m);
+        const mode = delivery orelse {
+            self.disarm();
+            return self.start(r, m);
+        };
         try self.s.queue(mode, m);
+        self.disarm();
         try r.disposition(.queued);
         try self.queueEvent(true);
     }

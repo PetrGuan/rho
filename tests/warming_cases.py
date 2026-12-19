@@ -103,6 +103,26 @@ class WarmingCases:
                 self.assertNotIn('cacheWarm',c.call('get_session_stats'));self.assertNotIn('cache_warm',pack(c.call('get_entries')))
                 self.assertFalse(any(r['type']=='entry_appended' for r in c.seen))
 
+    def test_warm_oversize_queue_request_cannot_cancel_an_accepted_refresh(self):
+        large='x'*((8<<20)-256)
+        for active in (False,True):
+            entered=threading.Event()
+            def reply(peer,i):
+                if i==1:
+                    entered.set();peer.server.release.wait(6);peer.reply(warm_reply());return
+                peer.reply(relay(byok()))
+            with self.subTest(active=active),endpoint(reply) as peer,self.rpc('--no-session',*flags(peer,100 if active else 50000)) as c:
+                ask(c,'test')
+                if active:c.until('cache_warm_start');self.assertTrue(entered.wait(4))
+                self.assertEqual(c.call('steer',message=large,ok=False),'LimitExceeded')
+                state=c.call('get_state');self.assertEqual(state['pendingMessageCount'],0)
+                self.assertEqual(state['cacheWarming']['state'],'refreshing' if active else 'scheduled')
+                if active:
+                    peer.release.set();self.assertTrue(c.until('cache_warm_end')['success'])
+                    self.assertEqual(c.call('get_session_stats')['cacheWarm']['cost'],.25)
+                else:c.call('abort')
+                self.assertEqual(len(peer.requests),2 if active else 1)
+
     def test_warm_failed_switch_preflight_keeps_pending_and_inflight_work(self):
         self.user_home();entered=threading.Event()
         def reply(peer,i):
