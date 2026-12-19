@@ -132,7 +132,7 @@ pub fn roleOf(v: Value, version: u64) !msg.Role {
 }
 
 // Establish compatibility before classifying any error in the same record as recoverable.
-fn compatible(kind: Kind, value: Value, version: u64) !void {
+pub fn compatible(kind: Kind, value: Value, version: u64) !void {
     const m = switch (kind) {
         .message => wire.field(value, "message") orelse return error.InvalidSessionRecord,
         .custom_message => value,
@@ -275,7 +275,6 @@ pub const Index = struct {
                 continue;
             }
             const kind = std.meta.stringToEnum(Kind, try string(data, "type")) orelse return error.UnsupportedSessionEntry;
-            try compatible(kind, data, header.?.version);
             const legacy = header.?.version == 1;
             if (legacy and (wire.field(data, "id") != null or wire.field(data, "parentId") != null)) return error.InvalidSessionVersion;
             const id = if (legacy) try owned.print("{x:0>8}", .{self.nodes.items.len + 1}) else try owned.dupe(u8, try string(data, "id"));

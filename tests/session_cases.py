@@ -210,12 +210,14 @@ class SessionCases:
         call=dict(type='toolCall',id='call',name='bash',arguments={'command':'touch never'})
         rows[-1]['message'].update(stopReason='toolUse',content=[call])
         pending='\n'.join(map(pack,rows))
+        malformed=dict(type='toolCall',id='bad',arguments={})
+        incomplete=rows[:-1]+[dict(rows[-1],message=dict(rows[-1]['message'],content=[malformed,call]))]
         self.assertIn('"text":"hello"',pending)
         graph=rows[:-2]+[dict(rows[-2],parentId='missing'),rows[-1]]
         future=rows[:-1]+[dict(rows[-1],message=dict(role='assistant',stopReason='bad',content=[])),
                           dict(type='message',id='next',parentId=rows[-1]['id'],message=dict(role='future',content=[]))]
         compound=rows[:-1]+[dict(rows[-1],message=dict(role='assistant',stopReason='bad',content=[dict(type='future')]))]
-        for text,reason in [('\n'.join(map(pack,compound)),'UnsupportedSessionBlock'),(pending.replace('"text":"hello"','"text":"one","text":"two"'),'DuplicateField'),
+        for text,reason in [('\n'.join(map(pack,incomplete)),'unfinished tool calls'),('\n'.join(map(pack,compound)),'UnsupportedSessionBlock'),(pending.replace('"text":"hello"','"text":"one","text":"two"'),'DuplicateField'),
                            ('\n'.join(map(pack,graph)),'MissingOrForwardParent'),
                            ('\n'.join(map(pack,future)),'UnsupportedSessionRole')]:
             newer.write_text(text)
@@ -232,6 +234,24 @@ class SessionCases:
             self.assertEqual(peer.requests,[])
         self.assertEqual(older.read_bytes(),original)
         self.assertEqual(newer.read_text(),pending)
+
+    def test_jsonl_recent_ignores_older_headers_and_inactive_content(self):
+        self.saved('--session-id','older')
+        old,=self.logs()
+        rows=file_rows(old)
+        rows[0]['timestamp']=1
+        old.write_text('\n'.join(map(pack,rows)))
+        self.saved('--session-id','latest',prompt='new')
+        log=old.with_name('latest.jsonl')
+        rows=file_rows(log)
+        inactive=dict(type='message',id='inactive',parentId=rows[-2]['id'],message=dict(role='assistant',stopReason='stop',content=[dict(type='future')]))
+        rows.insert(-1,inactive)
+        log.write_text('\n'.join(map(pack,rows)))
+        self.assertEqual(self.manage('--session','latest','--mode','rpc'),'')
+        p,req,_=self.saved('-c')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(req[0]['messages'][1]['content'][0]['text'],'new')
+        self.assertIn(inactive,file_rows(log))
 
     def test_jsonl_inline_images_use_the_attachment_limits_on_import_and_restore(self):
         def png(w,h):

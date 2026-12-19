@@ -165,8 +165,8 @@ const Turns = struct {
             if (!self.truncated and reason != .toolUse) return error.InvalidToolResult;
             if (self.count == 0) _ = self.pool.reset(.free_all);
             try limits.check(self.count, 1, self.pending.len);
-            const id = try string(part, "id");
-            const name = try string(part, "name");
+            const id = string(part, "id") catch return error.IncompleteSessionTurn;
+            const name = string(part, "name") catch return error.IncompleteSessionTurn;
             for (self.pending[0..self.count]) |prior| if (std.mem.eql(u8, prior.id, id)) return error.DuplicateToolId;
             self.pending[self.count] = .{ .id = try self.pool.allocator().dupe(u8, id), .name = try self.pool.allocator().dupe(u8, name) };
             self.count += 1;
@@ -195,6 +195,10 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         const a = row.allocator();
         const raw = try node.raw(a, fd);
         const value = try wire.parseLimited(a, raw, limits.max.record);
+        records.compatible(node.kind, value, version) catch |err| return switch (err) {
+            error.UnsupportedSessionRole => error.UnsupportedSessionRole,
+            else => error.UnsupportedSessionBlock,
+        };
         const keep = turns.observe(node, value, version) catch |err| {
             if (!malformed(err)) return err;
             if (turns.count != 0 and !turns.truncated) return error.IncompleteSessionTurn;

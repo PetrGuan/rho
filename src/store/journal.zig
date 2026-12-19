@@ -81,6 +81,7 @@ fn emit(fd: c_int, bytes: Bytes, comptime write: anytype, comptime sync: anytype
 pub const Listing = struct {
     id: Bytes,
     modified: c.timespec,
+    name: [:0]const u8,
     fn newer(_: void, left: Listing, right: Listing) bool {
         if (left.modified.sec != right.modified.sec) return left.modified.sec > right.modified.sec;
         if (left.modified.nsec != right.modified.nsec) return left.modified.nsec > right.modified.nsec;
@@ -88,30 +89,44 @@ pub const Listing = struct {
     }
 };
 
-fn inspect(dir: dirs.Directory, name: [:0]const u8, cwd: Bytes, a: Allocator, gpa: Allocator) !?Listing {
-    const item = try tree.lookup(dir.root.fd, name.ptr) orelse return null;
+fn inspect(dir: dirs.Directory, row: Listing, cwd: Bytes, gpa: Allocator) !bool {
+    const item = try tree.lookup(dir.root.fd, row.name.ptr) orelse return error.SessionChanged;
     try dir.validate(item);
-    if (item.size <= 0) return null;
-    const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true }, 0);
+    if (!std.meta.eql(item.mtime(), row.modified)) return error.SessionChanged;
+    if (item.size <= 0) return false;
+    const fd = try std.posix.openatZ(dir.root.fd, row.name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true }, 0);
     defer _ = c.close(fd);
     const now = try tree.stat(fd);
-    if (!tree.sameFile(item, now)) return null;
+    if (!tree.sameFile(item, now) or item.size != now.size) return error.SessionChanged;
     try dir.validate(now);
     try os.requireNoAcl(fd);
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
-    const header = try records.discover(pool.allocator(), gpa, fd, @intCast(item.size)) orelse return null;
-    if (!std.mem.eql(u8, cwd, header.cwd) or !std.mem.eql(u8, header.id, std.mem.cutSuffix(u8, name, ".jsonl") orelse return null)) return null;
-    return .{ .id = try a.dupe(u8, header.id), .modified = item.mtime() };
+    const header = try records.discover(pool.allocator(), gpa, fd, @intCast(item.size)) orelse return false;
+    if (!std.mem.eql(u8, cwd, header.cwd)) return error.SessionProjectMismatch;
+    if (!std.mem.eql(u8, header.id, row.id)) return error.SessionIdentityMismatch;
+    return true;
 }
 
 pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) ![]const Listing {
-    return discover(a, gpa, location, cwd, null);
-}
-
-fn discover(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes, selecting: ?Bytes) ![]const Listing {
     const dir = try location.open(false) orelse return &.{};
     defer dir.close();
+    const rows = try candidates(a, dir, "");
+    var used: usize = 0;
+    for (rows) |row| {
+        const ok = inspect(dir, row, cwd, gpa) catch |err| switch (err) {
+            error.OutOfMemory, error.Aborted, error.SessionReadFailed => return err,
+            else => continue,
+        };
+        if (!ok) continue;
+        rows[used] = row;
+        used += 1;
+    }
+    return rows[0..used];
+}
+
+// Order by metadata first; -c need not read any header older than the selected one.
+fn candidates(a: Allocator, dir: dirs.Directory, prefix: Bytes) ![]Listing {
     const fd = c.dup(dir.root.fd);
     if (fd < 0) return error.SessionDiscoveryFailed;
     const handle = c.fdopendir(fd) orelse {
@@ -131,15 +146,11 @@ fn discover(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes, s
         const name = entry.name[0..entry.namlen :0];
         const id = std.mem.cutSuffix(u8, name, ".jsonl") orelse continue;
         if (!records.idValid(id)) continue;
-        if (selecting) |prefix| if (!std.mem.startsWith(u8, id, prefix)) continue;
-        const row = inspect(dir, name, cwd, a, gpa) catch |err| if (selecting != null) return err else switch (err) {
-            error.NotSession, error.InvalidSessionCwd, error.InvalidSessionRecord, error.InvalidSessionVersion, error.UnsupportedSessionVersion, error.InvalidTimestamp, error.ExpectedString, error.ExpectedUnsigned, error.DuplicateField, error.LimitExceeded, error.InvalidStateFile, error.UnsafeStateFile, error.DirectoryAclUnsupported, error.FileNotFound => continue,
-            else => return err,
-        };
-        if (row) |info| {
-            try limits.check(found.items.len, 1, limits.max.tokens);
-            try found.append(a, info);
-        }
+        if (!std.mem.startsWith(u8, id, prefix)) continue;
+        const info = try tree.lookup(dir.root.fd, name.ptr) orelse continue;
+        try limits.check(found.items.len, 1, limits.max.tokens);
+        const copy = try a.dupeSentinel(u8, name, 0);
+        try found.append(a, .{ .name = copy, .id = copy[0..id.len], .modified = info.mtime() });
     }
     std.mem.sortUnstable(Listing, found.items, {}, Listing.newer);
     return found.items;
@@ -213,9 +224,11 @@ pub const Journal = struct {
                 if (try tree.lookup(dir.root.fd, name.ptr) != null) return s;
             }
         }
+        const root = try self.location.open(false) orelse return error.SessionNotFound;
+        defer root.close();
         var hit: ?Bytes = null;
-        for (try discover(a, self.gpa, self.location, self.cwd, s)) |row| {
-            if (!std.mem.startsWith(u8, row.id, s)) continue;
+        for (try candidates(a, root, s)) |row| {
+            if (!try inspect(root, row, self.cwd, self.gpa)) continue;
             if (hit != null) return error.AmbiguousSessionId;
             hit = row.id;
         }
@@ -232,14 +245,18 @@ pub const Journal = struct {
             self.name = try fileName(self.pool.allocator(), self.id);
             return self.load(history);
         }
-        const found = try discover(a, self.gpa, self.location, self.cwd, "");
-        for (found, 0..) |row, i| {
+        const dir = try self.location.open(false) orelse return .{};
+        defer dir.close();
+        var rejected: ?anyerror = null;
+        for (try candidates(a, dir, "")) |row| {
+            if (!try inspect(dir, row, self.cwd, self.gpa)) continue;
             var candidate = try init(self.gpa, self.location, self.cwd, row.id);
             const saved = candidate.load(history) catch |err| {
                 defer candidate.deinit();
                 self.problem = candidate.problem;
                 // A busy, unreadable or incomplete run must never redirect a prompt to another file.
-                if (!candidate.can_fallback or i + 1 == found.len) return err;
+                if (!candidate.can_fallback) return err;
+                rejected = err;
                 var buf: [320]u8 = undefined;
                 try os.write(2, try std.fmt.bufPrint(&buf, "rho: skipping invalid session {s}, line {d}: {s}\n", .{ row.id, self.problem, @errorName(err) }));
                 continue;
@@ -248,6 +265,7 @@ pub const Journal = struct {
             self.* = candidate;
             return saved;
         }
+        if (rejected) |err| return err;
         return .{};
     }
 
