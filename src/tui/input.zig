@@ -98,6 +98,12 @@ pub const Parser = struct {
     // The next read can finish an old key (ESC + CR, CSI-u, even a paste).
     // Resetting here could turn its suffix into a fresh submit.
     pub fn discardPartial(self: *Parser) void {
+        // In an unfinished OSC, an ESC already seen belongs to the old stream.
+        // Its ST or key suffix must be discarded. An ESC read later starts a new key.
+        if (self.state == .control_esc) self.begin(.esc);
+        self.trackStale();
+    }
+    fn trackStale(self: *Parser) void {
         self.stale = self.state != .normal or self.used != 0 or self.prefix != 0;
         if (self.state == .pasting) self.dropped = true;
     }
@@ -120,7 +126,7 @@ pub const Parser = struct {
                 break;
             }
             try self.parse(input[start..][0..1], now, Ignore{});
-            self.discardPartial();
+            self.trackStale();
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
@@ -366,6 +372,20 @@ test "draft handoff drops only the incomplete key across every byte boundary" {
             try p.feed("x\r", 202, &q);
             try std.testing.expectEqual(q.wanted.len, q.index);
         }
+    }
+}
+
+test "an ESC before the handoff still owns its suffix after an unterminated OSC" {
+    for ([_]Bytes{ "[13u", "[27;1;13~", "\r", "\\" }) |suffix| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{.{ .text = "x" }} };
+        try p.feed("\x1b]7501;?\x1b", 0, &q);
+        p.discardPartial();
+        try p.expire(40, &q);
+        for (suffix) |byte| try p.feed(&.{byte}, 50, &q);
+        try p.feed("x", 70, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
     }
 }
 

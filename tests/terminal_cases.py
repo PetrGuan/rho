@@ -205,6 +205,18 @@ class TerminalCases:
         req,=[e['body'] for e in t.trace if e['type']=='request']
         self.assertEqual(req['messages'][-1]['content'][0]['text'],'draft!')
 
+    def test_pty_tree_escape_after_an_unfinished_osc_stays_on_its_own_side_of_handoff(self):
+        from context_cases import message
+        log=self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
+        before=log.read_bytes()
+        for prefix,tail in [(b'\x1b]7501;?\x1b',b'[13u'),(b'\x1b]7501;?',b'\x1b[117;5u\r')]:
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree u\r'+prefix);t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(tail)
+                while t.read(.05): pass
+                self.assertEqual(log.read_bytes(),before);t.send(b'\x03\x04')
+            self.assertFalse([e for e in t.trace if e['type']=='request'])
+
     def test_pty_tree_stale_sequence_cannot_swallow_a_new_clear(self):
         from context_cases import message
         rows=[message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')]
