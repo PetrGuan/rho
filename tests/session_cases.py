@@ -141,7 +141,7 @@ class SessionCases:
         log=next(p for p in self.logs() if p.name=='later.jsonl')
         broken=file_rows(log)
         broken[-1]['parentId']='missing'
-        data='\n'.join(map(pack,broken)).encode()
+        data='\n \t\r\n'.join(map(pack,broken)).encode()
         log.write_bytes(data)
         self.assertIn('MissingOrForwardParent',self.manage('--session','later','--mode','rpc',fail=True))
         p,req,_=self.saved('-c')
@@ -214,7 +214,8 @@ class SessionCases:
         graph=rows[:-2]+[dict(rows[-2],parentId='missing'),rows[-1]]
         future=rows[:-1]+[dict(rows[-1],message=dict(role='assistant',stopReason='bad',content=[])),
                           dict(type='message',id='next',parentId=rows[-1]['id'],message=dict(role='future',content=[]))]
-        for text,reason in [(pending.replace('"text":"hello"','"text":"one","text":"two"'),'DuplicateField'),
+        compound=rows[:-1]+[dict(rows[-1],message=dict(role='assistant',stopReason='bad',content=[dict(type='future')]))]
+        for text,reason in [('\n'.join(map(pack,compound)),'UnsupportedSessionBlock'),(pending.replace('"text":"hello"','"text":"one","text":"two"'),'DuplicateField'),
                            ('\n'.join(map(pack,graph)),'MissingOrForwardParent'),
                            ('\n'.join(map(pack,future)),'UnsupportedSessionRole')]:
             newer.write_text(text)
@@ -223,6 +224,14 @@ class SessionCases:
                 self.assertEqual(peer.requests,[])
             self.assertEqual(older.read_bytes(),original)
             self.assertEqual(newer.read_text(),text)
+        newer.write_text(pending)
+        newer.chmod(0o644)
+        self.assertEqual(self.manage('--list-sessions'),'older\n')
+        with Server([]) as peer:
+            self.assertIn('UnsafeStateFile',self.manage('-c','--model','m','--base-url',peer.url,'-p','next',fail=True))
+            self.assertEqual(peer.requests,[])
+        self.assertEqual(older.read_bytes(),original)
+        self.assertEqual(newer.read_text(),pending)
 
     def test_jsonl_inline_images_use_the_attachment_limits_on_import_and_restore(self):
         def png(w,h):

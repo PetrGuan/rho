@@ -4,6 +4,7 @@ const std = @import("std");
 const c = std.c;
 const os = @import("../platform.zig");
 const limits = @import("../limits.zig");
+const msg = @import("../protocol/message.zig");
 const wire = @import("../protocol/wire.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -124,6 +125,32 @@ pub fn discover(a: Allocator, gpa: Allocator, fd: c_int, size: usize) !?Header {
     return null;
 }
 
+pub fn roleOf(v: Value, version: u64) !msg.Role {
+    const tag = try string(v, "role");
+    if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) return .custom;
+    return std.meta.stringToEnum(msg.Role, tag) orelse error.UnsupportedSessionRole;
+}
+
+// Establish compatibility before classifying any error in the same record as recoverable.
+fn compatible(kind: Kind, value: Value, version: u64) !void {
+    const m = switch (kind) {
+        .message => wire.field(value, "message") orelse return error.InvalidSessionRecord,
+        .custom_message => value,
+        else => return,
+    };
+    const role = if (kind == .custom_message) msg.Role.custom else try roleOf(m, version);
+    if (role == .system) return;
+    const body = wire.field(m, "content") orelse return;
+    if (body != .array) return;
+    for (body.array.items) |part| {
+        const tag = try string(part, "type");
+        if (std.mem.eql(u8, tag, "text")) continue;
+        if (role == .user and std.mem.eql(u8, tag, "image")) continue;
+        if (role == .assistant and (std.mem.eql(u8, tag, "thinking") or std.mem.eql(u8, tag, "toolCall"))) continue;
+        return error.UnsupportedSessionBlock;
+    }
+}
+
 // A broken parent graph has no verifiable active path. Only skip it if a full
 // independent scan rules out a pending operation; ambiguous data fails closed.
 pub fn inert(gpa: Allocator, fd: c_int, size: usize) !bool {
@@ -133,6 +160,7 @@ pub fn inert(gpa: Allocator, fd: c_int, size: usize) !bool {
     while (try reader.next()) |row| {
         var pool = std.heap.ArenaAllocator.init(gpa);
         defer pool.deinit();
+        if (std.mem.trim(u8, row.bytes, " \t\r").len == 0) continue;
         const value = try parse(pool.allocator(), row) orelse return false;
         if (first) {
             first = false;
@@ -140,6 +168,7 @@ pub fn inert(gpa: Allocator, fd: c_int, size: usize) !bool {
             continue;
         }
         const kind = std.meta.stringToEnum(Kind, try string(value, "type")) orelse return false;
+        try compatible(kind, value, 3);
         if (kind != .message) continue;
         const body = wire.field(value, "message") orelse return false;
         const role = try string(body, "role");
@@ -246,6 +275,7 @@ pub const Index = struct {
                 continue;
             }
             const kind = std.meta.stringToEnum(Kind, try string(data, "type")) orelse return error.UnsupportedSessionEntry;
+            try compatible(kind, data, header.?.version);
             const legacy = header.?.version == 1;
             if (legacy and (wire.field(data, "id") != null or wire.field(data, "parentId") != null)) return error.InvalidSessionVersion;
             const id = if (legacy) try owned.print("{x:0>8}", .{self.nodes.items.len + 1}) else try owned.dupe(u8, try string(data, "id"));

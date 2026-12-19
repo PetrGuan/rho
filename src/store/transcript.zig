@@ -55,11 +55,7 @@ fn restoreArguments(a: Allocator, parts: []msg.Block, originals: Value) !void {
     }
 }
 
-fn roleOf(v: Value, version: u64) !msg.Role {
-    const tag = try string(v, "role");
-    if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) return .custom;
-    return std.meta.stringToEnum(msg.Role, tag) orelse error.UnsupportedSessionRole;
-}
+const roleOf = records.roleOf;
 
 fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) !?msg.Message {
     const role = try roleOf(v, version);

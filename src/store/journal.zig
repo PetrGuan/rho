@@ -106,6 +106,10 @@ fn inspect(dir: dirs.Directory, name: [:0]const u8, cwd: Bytes, a: Allocator, gp
 }
 
 pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) ![]const Listing {
+    return discover(a, gpa, location, cwd, null);
+}
+
+fn discover(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes, selecting: ?Bytes) ![]const Listing {
     const dir = try location.open(false) orelse return &.{};
     defer dir.close();
     const fd = c.dup(dir.root.fd);
@@ -125,8 +129,10 @@ pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) !
         };
         if (entry.namlen >= entry.name.len or entry.name[entry.namlen] != 0) return error.InvalidDirectoryEntry;
         const name = entry.name[0..entry.namlen :0];
-        if (!std.mem.endsWith(u8, name, ".jsonl")) continue;
-        const row = inspect(dir, name, cwd, a, gpa) catch |err| switch (err) {
+        const id = std.mem.cutSuffix(u8, name, ".jsonl") orelse continue;
+        if (!records.idValid(id)) continue;
+        if (selecting) |prefix| if (!std.mem.startsWith(u8, id, prefix)) continue;
+        const row = inspect(dir, name, cwd, a, gpa) catch |err| if (selecting != null) return err else switch (err) {
             error.NotSession, error.InvalidSessionCwd, error.InvalidSessionRecord, error.InvalidSessionVersion, error.UnsupportedSessionVersion, error.InvalidTimestamp, error.ExpectedString, error.ExpectedUnsigned, error.DuplicateField, error.LimitExceeded, error.InvalidStateFile, error.UnsafeStateFile, error.DirectoryAclUnsupported, error.FileNotFound => continue,
             else => return err,
         };
@@ -208,7 +214,7 @@ pub const Journal = struct {
             }
         }
         var hit: ?Bytes = null;
-        for (try list(a, self.gpa, self.location, self.cwd)) |row| {
+        for (try discover(a, self.gpa, self.location, self.cwd, s)) |row| {
             if (!std.mem.startsWith(u8, row.id, s)) continue;
             if (hit != null) return error.AmbiguousSessionId;
             hit = row.id;
@@ -226,7 +232,7 @@ pub const Journal = struct {
             self.name = try fileName(self.pool.allocator(), self.id);
             return self.load(history);
         }
-        const found = try list(a, self.gpa, self.location, self.cwd);
+        const found = try discover(a, self.gpa, self.location, self.cwd, "");
         for (found, 0..) |row, i| {
             var candidate = try init(self.gpa, self.location, self.cwd, row.id);
             const saved = candidate.load(history) catch |err| {
