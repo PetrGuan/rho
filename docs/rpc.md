@@ -110,7 +110,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 
 `get_tree` 空闲时返回 `tree`（根节点数组）和 `leafId`。节点包含原始 `entry`、`children` 及当前有效的 `label`、`labelTimestamp`。根按日志顺序，子节点按 UTC 时间、同一时间按写入顺序排列；无有效时间的子节点排在最后。读取预算同 `get_entries`。深树采用迭代输出；客户端若有 JSON 嵌套上限，请用扁平的 `get_entries` 和 `parentId`。
 
-Rho 的扩展命令不计入 Pi 的 33 条。`export_html` 与 `rho_export_jsonl` 分别接受可选 `outputPath` 文件名，后者可用 `presentation:true` 增加展示记录。成功返回 `data:{path}`（绝对路径）。仅空闲且无队列、无待答问题时启动；`get_state.isExporting:true` 期间可以 `abort`。保持 stdin 开放直至收到应答；EOF 可以取消仍未提交的导出。`$EXPORT_FILE` 表示测试用户私有目录下的 `exports/sample.html`。见[本地导出边界](m4-export.md)。
+Rho 的扩展命令不计入 Pi 的 33 条。`export_html` 与 `rho_export_jsonl` 分别接受可选 `outputPath` 文件名，后者可用 `presentation:true` 增加展示记录。成功返回 `data:{path}`（绝对路径）。仅空闲且无队列、无待答问题时启动；`get_state.isExporting:true` 期间可以 `abort`。保持 stdin 开放直至收到应答；EOF 可以取消仍未提交的导出。资源需要重载时仍可导出当前原始分支，目的目录仍须重新验证。`$EXPORT_FILE` 表示测试用户私有目录下的 `exports/sample.html`。见[本地导出边界](m4-export.md)。
 
 下例在同一份日志内移动：
 

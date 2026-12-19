@@ -558,7 +558,7 @@ const Controller = struct {
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
         if (!self.out.ready()) switch (kind) {
-            .get_state, .get_messages, .get_entries, .get_last_assistant_text, .abort, .clear_queue, .rho_reload => {},
+            .get_state, .get_messages, .get_entries, .get_last_assistant_text, .export_html, .rho_export_jsonl, .abort, .clear_queue, .rho_reload => {},
             else => return error.ResourceReloadRequired,
         };
         if (self.handoff != null) switch (kind) {
@@ -643,7 +643,7 @@ const Controller = struct {
                 const name = if (wire.field(v, "outputPath") != null) try required(v, "outputPath") else null;
                 const meta = wire.field(v, "presentation") orelse Value{ .bool = false };
                 if (meta != .bool) return error.InvalidExportFormat;
-                const dest = try @import("store/export.zig").Destination.choose(a, self.s.cwd, self.out.sources.?.flags.agent_dir, name, if (kind == .export_html) .html else .jsonl, meta.bool);
+                const dest = try @import("store/export.zig").Destination.choose(a, self.out.sources.?.agent_path, name, if (kind == .export_html) .html else .jsonl, meta.bool);
                 try r.checkData(.{ .path = dest.path });
                 try self.startChange(r, .{ .export_file = dest });
             },

@@ -23,15 +23,16 @@ pub const Destination = struct {
     presentation: bool,
 
     // Host-provided names cannot address arbitrary files or put a private transcript into a repository.
-    pub fn choose(a: Allocator, cwd: Bytes, agent_dir: ?Bytes, supplied: ?Bytes, required: ?Format, presentation: bool) !Destination {
+    pub fn choose(a: Allocator, agent_path: ?Bytes, supplied: ?Bytes, required: ?Format, presentation: bool) !Destination {
         const name = supplied orelse try a.print("rho-session-{s}.{s}", .{ try log.freshId(a), @tagName(required orelse .html) });
         const ext = std.fs.path.extension(name);
         if (ext.len == 0 or !records.idValid(name[0 .. name.len - ext.len])) return error.InvalidExportName;
         const format = std.meta.stringToEnum(Format, ext[1..]) orelse return error.InvalidExportName;
         if ((required != null and format != required.?) or (presentation and format != .jsonl)) return error.InvalidExportFormat;
-        const user = try Location.agent(a, cwd, agent_dir) orelse return error.NoUserState;
-        const dir = try user.exports(a, cwd, name);
-        const path = try std.fs.path.join(a, &.{ dir.name, name });
+        // Owner preflights the exact reply without filesystem calls. The worker
+        // validates the location again at publication, even after a failed reload.
+        const path = try std.fs.path.join(a, &.{ agent_path orelse return error.NoUserState, "exports", name });
+        if (path.len >= std.posix.PATH_MAX) return error.NameTooLong;
         var it = (try std.unicode.Utf8View.init(path)).iterator();
         while (it.nextCodepoint()) |ch| if (ch < 32 or (ch >= 127 and ch < 160) or ch == 0x2028 or ch == 0x2029) return error.InvalidExportPath;
         return .{ .path = path, .format = format, .presentation = presentation };
@@ -98,7 +99,8 @@ fn render(gpa: Allocator, a: Allocator, cwd: Bytes, source: *const Source, dest:
         if (source.* == .ram) try limits.check(read, bytes.len, limits.max.history);
         read += bytes.len;
         if (dest.format == .html) {
-            try out.row(tmp, try wire.parseLimited(tmp, bytes, limits.max.record));
+            try wire.validate(tmp, bytes, limits.max.record);
+            try out.row(tmp, try std.json.parseFromSliceLeaky(Value, tmp, bytes, .{ .parse_numbers = false }));
         } else {
             // The verified parent chain already links each ID to its predecessor.
             // Copy the row instead of re-encoding opaque tool arguments or large integers.
@@ -136,13 +138,13 @@ fn write(gpa: Allocator, cwd: Bytes, source: Source, dest: Destination, cancel: 
     var out = Document{ .gpa = gpa };
     defer out.bytes.deinit(gpa);
     try render(gpa, a, cwd, &source, dest, cancel, &out);
-    if (@hasDecl(@import("root"), "exportPrepared")) @import("root").exportPrepared();
     try cancel.check();
     const name = std.fs.path.basename(dest.path);
     const parent = std.fs.path.dirname(dest.path) orelse return error.InvalidExportPath;
     const agent = std.fs.path.dirname(parent) orelse return error.InvalidExportPath;
     const user = try Location.agent(a, cwd, agent) orelse return error.NoUserState;
     const place = try user.exports(a, cwd, name);
+    try cancel.check();
     if (!std.mem.eql(u8, place.name, parent)) return error.InvalidExportPath;
     const path = try gpa.dupe(u8, dest.path);
     errdefer gpa.free(path);
@@ -166,8 +168,8 @@ pub fn live(s: *@import("../session.zig").Session, dest: Destination) ![]u8 {
 }
 
 pub fn offline(a: Allocator, gpa: Allocator, cwd: Bytes, agent_dir: ?Bytes, choice: Bytes, name: Bytes, presentation: bool) !void {
-    const dest = try Destination.choose(a, cwd, agent_dir, name, null, presentation);
     const user = try Location.agent(a, cwd, agent_dir) orelse return error.NoUserState;
+    const dest = try Destination.choose(a, user.name, name, null, presentation);
     var j = try log.Journal.init(gpa, try user.sessions(a, cwd), cwd, null);
     defer j.deinit();
     try j.openExact(choice, true);

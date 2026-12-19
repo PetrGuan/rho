@@ -7,9 +7,10 @@ import resource
 import signal
 import socket
 import subprocess as sp
+import time
 from compaction_cases import answer
 from context_cases import message,edit
-from contract import CASES,Server,pack
+from contract import CASES,Server,pack,stream
 from fork_cases import ask
 from rpc_cases import Client
 from session_cases import file_rows
@@ -57,6 +58,38 @@ class ExportCases:
             self.assertEqual(body,[rows[0],*rows[2:]]);self.assertEqual(log.read_bytes(),before)
         self.assertIn('ExactSessionRequired',self.manage('--session','cont','--export','bad.html',fail=True))
         self.assertFalse((agent/'exports/bad.html').exists())
+
+    def test_export_memory_tool_arguments_round_trip_through_import_and_model_request(self):
+        self.user_home();pretty=' \t{\r\n "path":"absent"\n}\n';compact=' { "path": "file" } '
+        calls=[dict(index=i,id='id'+str(i),function=dict(name='read',arguments=raw)) for i,raw in enumerate([pretty,compact])]
+        with self.rpc('--no-session',script=dict(responses=[stream([dict(tool_calls=calls)],'tool_calls'),CASES['read'][1]])) as c:
+            ask(c,'first');path=Path(c.call('rho_export_jsonl')['path']);raw=c.call('get_entries')
+            self.assertEqual(file_rows(path)[1:],raw['entries'])
+        key=self.manage('--import-session',str(path)).strip();run,requests,_=self.saved('--session',key)
+        self.assertEqual((run.returncode,len(requests)),(0,1))
+        old=next(m for m in requests[0]['messages'] if 'tool_calls' in m)
+        self.assertEqual([x['function']['arguments'] for x in old['tool_calls']],[pretty,compact])
+        self.assertEqual(next(row for row in raw['entries'] if 'argumentText' in row)['argumentText'],[pretty,compact])
+
+    def test_export_html_keeps_large_and_noncanonical_argument_numbers(self):
+        self.user_home();digits='9007199254740993.0';value='{"path":"absent","values":['+digits+',23e-1,-0.0]}'
+        call=dict(index=0,id='id',function=dict(name='read',arguments=value))
+        with self.rpc('--no-session',script=dict(responses=[stream([dict(tool_calls=[call])],'tool_calls'),CASES['read'][1]])) as c:
+            ask(c,'first');path=Path(c.call('export_html')['path']);doc=path.read_text()
+            # The tool error can also quote the original spelling; inspect the call itself.
+            line,=[line for line in doc.splitlines() if '[call] read ' in line]
+            self.assertIn(digits+',23e-1,-0.0',line)
+
+    def test_export_memory_remains_available_after_failed_resource_refresh(self):
+        self.user_home()
+        with self.rpc('--no-session',script=dict(responses=[CASES['read'][1]])) as c:
+            ask(c,'save this');before=c.call('get_entries');self.manage('--set-settings',pack(dict(defaultModel='different')))
+            self.assertEqual(c.call('rho_reload',ok=False),'RestartRequired')
+            self.assertEqual(file_rows(Path(c.call('rho_export_jsonl')['path']))[1:],before['entries'])
+            self.assertIn('save this',Path(c.call('export_html')['path']).read_text())
+            self.assertEqual(c.call('prompt',message='still blocked',ok=False),'ResourceReloadRequired')
+            self.assertTrue(c.call('get_state')['resourceReloadRequired'])
+        self.assertEqual(len([r for r in c.trace if r['type']=='request']),1);self.assertFalse(self.logs())
 
     def test_export_inert_html_text_ids_controls_and_image_placeholder(self):
         opaque='user "x" <node> & 月';special='中文 🌙 </pre> <script>plain</script> &amp; [label](custom:example)'
@@ -162,7 +195,8 @@ class ExportCases:
             parent.settimeout(4);c=Client(proc)
             try:
                 key=c.send('export_html',outputPath='no.html');self.assertEqual(parent.recv(1),b'!')
-                state=c.call('get_state');self.assertTrue(state['isExporting']);self.assertFalse(state['isStreaming'])
+                start=time.monotonic();state=c.call('get_state');self.assertLess(time.monotonic()-start,2)
+                self.assertTrue(state['isExporting']);self.assertFalse(state['isStreaming'])
                 self.assertEqual(c.call('new_session',ok=False),'Busy');stop=c.send('abort')
                 self.assertTrue(c.call('get_state')['isExporting']);parent.sendall(b'!')
                 self.assertEqual(c.until('response',key)['error'],'Aborted');self.assertTrue(c.until('response',stop)['success'])

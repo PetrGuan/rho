@@ -343,6 +343,8 @@ class TerminalCases:
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
             t.send(b'/share\r');t.until(b'Sharing unavailable');t.until(READY)
+            self.manage('--set-settings',pack(dict(defaultModel='different')))
+            t.send(b'/reload\r');t.until(b'Reload failed: RestartRequired');t.until(READY)
             t.send(b'/export ../leak.html\r');t.until(b'InvalidExportName');t.until(READY)
             for name in [b'copy.jsonl',b'page.html']:
                 t.send(b'\x15/export '+name+b'\r');t.until(b'Exported locally');t.until(b'exports/'+name);t.until(READY)

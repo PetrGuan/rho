@@ -418,7 +418,7 @@ pub const Journal = struct {
     }
 
     // Raw JSON objects lose surrounding whitespace and physical newlines in a JSONL frame.
-    fn originals(a: Allocator, message: ?msg.Message) !?[]const ?Bytes {
+    pub fn originals(a: Allocator, message: ?msg.Message) !?[]const ?Bytes {
         const m = message orelse return null;
         if (m.role != .assistant) return null;
         var items: ?[]?Bytes = null;

@@ -282,13 +282,12 @@ const Ui = struct {
             try self.term.display(catalog.warnings, true);
             return self.term.write("[Resources reloaded]\r\n");
         }
-        if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (try commandTail(command, "/export")) |tail| {
             try self.newline();
             const s = self.out.session;
             var pool = std.heap.ArenaAllocator.init(s.gpa);
             defer pool.deinit();
-            const dest = @import("../store/export.zig").Destination.choose(pool.allocator(), s.cwd, self.out.sources.?.flags.agent_dir, if (tail.len == 0) null else tail, null, false) catch |err| {
+            const dest = @import("../store/export.zig").Destination.choose(pool.allocator(), self.out.sources.?.agent_path, if (tail.len == 0) null else tail, null, false) catch |err| {
                 if (err == error.OutOfMemory or err == error.Aborted) return err;
                 return self.term.write(try pool.allocator().print("[Export: {s} · draft kept]\r\n", .{@errorName(err)}));
             };
@@ -297,6 +296,7 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Exporting raw branch locally, including hidden entries · Ctrl+C to cancel]\r\n");
         }
+        if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (std.mem.eql(u8, command, "/session")) {
             try self.newline();
             try self.run.startChange(.stats);

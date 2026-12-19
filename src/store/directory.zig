@@ -36,6 +36,7 @@ pub const Location = struct {
     }
 
     pub fn exports(self: Location, a: Allocator, cwd: Bytes, leaf: Bytes) !Location {
+        if (@hasDecl(@import("root"), "exportPrepared")) @import("root").exportPrepared();
         if (self.project) return error.InvalidAgentDir;
         const name = try std.fs.path.join(a, &.{ self.name, "exports" });
         const file = try std.fs.path.join(a, &.{ name, leaf });
