@@ -9,6 +9,11 @@ const Journal = @import("journal.zig").Journal;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
+pub fn message(a: Allocator, item: msg.Entry, id: Bytes, parent: std.json.Value) !wire.Raw {
+    var buf: [32]u8 = undefined;
+    return .{ .bytes = try wire.encode(a, .{ .type = .message, .id = id, .parentId = parent, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message }) };
+}
+
 pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize) !wire.Raw {
     const item = items[i];
     if (i == 0) return error.MissingSource;

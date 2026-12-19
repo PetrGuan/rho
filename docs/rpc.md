@@ -53,7 +53,7 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 命令矩阵
 
-[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 27 项支持或部分支持、6 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 28 项支持或部分支持、5 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
 
 ```sh
 python3 -B tests/check_rpc.py /path/to/pinned-pi
@@ -88,7 +88,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `bash` | 否 | command, excludeFromContext? | — |
 | `abort_bash` | 否 | — | — |
 | `get_session_stats` | 部分 | — | 空闲时按整份原始记录计量；费用未知为 null，包含按模型分组、预热小计和缓存未命中估算，见[用量与费用](m3-usage.md) |
-| `export_html` | 否 | outputPath? | — |
+| `export_html` | 部分 | outputPath? | 只将原始活动分支导出至私有 exports/；仅接受 .html 文件名，返回 path |
 | `switch_session` | 部分 | sessionPath | cancelled；只打开同项目已有 Rho 日志，不从内存模式切换到磁盘 |
 | `fork` | 是 | entryId、position? | cancelled、text?；默认 before 仅用户消息，返回待编辑的原文；Rho 扩展 at 保留所选条目 |
 | `clone` | 是 | — | cancelled；以当前叶节点为目标的 at，复制活动父链 |
@@ -110,7 +110,9 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 
 `get_tree` 空闲时返回 `tree`（根节点数组）和 `leafId`。节点包含原始 `entry`、`children` 及当前有效的 `label`、`labelTimestamp`。根按日志顺序，子节点按 UTC 时间、同一时间按写入顺序排列；无有效时间的子节点排在最后。读取预算同 `get_entries`。深树采用迭代输出；客户端若有 JSON 嵌套上限，请用扁平的 `get_entries` 和 `parentId`。
 
-Rho 的扩展命令不计入 Pi 的 33 条。下例在同一份日志内移动：
+Rho 的扩展命令不计入 Pi 的 33 条。`export_html` 与 `rho_export_jsonl` 分别接受可选 `outputPath` 文件名，后者可用 `presentation:true` 增加展示记录。成功返回 `data:{path}`（绝对路径）。仅空闲且无队列、无待答问题时启动；`get_state.isExporting:true` 期间可以 `abort`。保持 stdin 开放直至收到应答；EOF 可以取消仍未提交的导出。`$EXPORT_FILE` 表示测试用户私有目录下的 `exports/sample.html`。见[本地导出边界](m4-export.md)。
+
+下例在同一份日志内移动：
 
 ```json
 {"id":"go","type":"rho_navigate_tree","entryId":"ENTRY_ID","label":"checkpoint"}

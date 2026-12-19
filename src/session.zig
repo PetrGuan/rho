@@ -213,7 +213,7 @@ pub const Session = struct {
     }
 
     pub const Tree = struct { id: Bytes, label: ?Bytes = null, summary: ?Bytes = null, replace: bool = false, reply_budget: ?u64 = null };
-    pub const Action = union(enum) { tree: Tree, compact: Bytes, stats, warm };
+    pub const Action = union(enum) { tree: Tree, compact: Bytes, stats, warm, export_file: @import("store/export.zig").Destination };
     pub const ChangeResult = struct {
         draft: ?[]u8 = null,
         data: ?[]u8 = null,
@@ -261,6 +261,7 @@ pub const Session = struct {
                 },
                 .compact => |focus| .{ .compact = try a.dupe(u8, focus) },
                 .stats, .warm => action,
+                .export_file => |dest| .{ .export_file = try dest.own(a) },
             };
             s.cancel = .{};
             s.changing = true;
@@ -287,6 +288,10 @@ pub const Session = struct {
             const s = self.s;
             const a = self.pool.allocator();
             const cp = switch (self.action) {
+                .export_file => |dest| {
+                    self.reply.data = try @import("store/export.zig").live(s, dest);
+                    return;
+                },
                 .warm => {
                     const receipt = try cache.refresh(s, a);
                     if (s.journal) |j| return self.publish(try j.previewWarm(a, receipt.model, receipt.usage));
@@ -353,7 +358,7 @@ pub const Session = struct {
                 try self.checkCurrent();
                 if (s.journal) |j| try j.check();
                 if (self.warmed) |receipt| self.reply.data = try cache.commitMemory(s, receipt);
-            } else if (self.publication == null) {
+            } else if (self.action != .export_file and self.publication == null) {
                 s.gate.lock();
                 defer s.gate.unlock();
                 s.commits.lock();

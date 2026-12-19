@@ -44,7 +44,7 @@ def check(root):
     assert commands==dispatch==client==set(status),(commands^dispatch,commands^client,commands^set(status))
     code=(ROOT/'src/rpc.zig').read_text().split('const Kind = enum {',1)[1].split('}',1)[0]
     implemented=set(re.findall('[a-z_]+',code))
-    assert implemented-commands=={'rho_navigate_tree','rho_reload'}
+    assert implemented-commands=={'rho_navigate_tree','rho_reload','rho_export_jsonl'}
     implemented &= commands
     assert implemented=={k for k,v in status.items() if v!='否'}
     print(PI_SHA,len(commands),'Pi commands,',len(implemented),'supported or partial,',len(commands-implemented),'explicitly unsupported')

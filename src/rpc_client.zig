@@ -120,7 +120,7 @@ pub const Client = struct {
         defer pool.deinit();
         for (options.args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.BadArgument;
         const args = try @import("cli.zig").parse(pool.allocator(), options.args);
-        if ((args.selected != null and args.selected != .rpc) or args.show_help or args.show_version or args.context_edit != null or args.management != null or args.messages.items.len != 0 or args.files.items.len != 0 or (args.session != null and (args.session.? == .list or args.session.? == .import))) return error.InvalidRpcArguments;
+        if ((args.selected != null and args.selected != .rpc) or args.show_help or args.show_version or args.context_edit != null or args.export_name != null or args.management != null or args.messages.items.len != 0 or args.files.items.len != 0 or (args.session != null and (args.session.? == .list or args.session.? == .import))) return error.InvalidRpcArguments;
         try args.resolveFlags(&.{});
         return .{ .gpa = gpa, .child = try process.Child.spawn(gpa, options), .reader = .{ .kind = .jsonl, .allocator = gpa, .jsonl_limit = limits.max.history } };
     }
@@ -516,7 +516,7 @@ const Wait = struct {
 
 test "RPC mode cannot be overridden but an option may literally contain --mode" {
     const t = std.testing;
-    for ([_][]const Bytes{ &.{ "--mode", "json" }, &.{ "--base-url", "http://127.0.0.1:1/v1", "--mode", "text" }, &.{ "--set-settings", "{}" }, &.{ "--context-edit", "u", "--session", "s" } }) |args| {
+    for ([_][]const Bytes{ &.{ "--mode", "json" }, &.{ "--base-url", "http://127.0.0.1:1/v1", "--mode", "text" }, &.{ "--set-settings", "{}" }, &.{ "--context-edit", "u", "--session", "s" }, &.{ "--export", "copy.html", "--session", "s" } }) |args| {
         try t.expectError(error.InvalidRpcArguments, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = args }));
     }
     try t.expectError(error.SpawnFailed, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = &.{ "--system-prompt", "--mode" } }));

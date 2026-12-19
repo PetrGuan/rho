@@ -8,7 +8,6 @@ const wire = @import("protocol/wire.zig");
 const Journal = @import("store/journal.zig").Journal;
 const branch = @import("store/branch.zig");
 const cli = @import("cli.zig");
-const os = @import("platform.zig");
 const limits = @import("limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -186,12 +185,11 @@ pub fn entries(a: Allocator, out: *Output, since: ?Bytes) !Journal.Snapshot {
     var total: usize = 0;
     for (rows, raw, start + 1..) |item, *dest, i| {
         const id = try memoryId(a, out, item, i);
-        var buf: [32]u8 = undefined;
         const data = if (item.memory != .none) blk: {
             s.commits.lock();
             defer s.commits.unlock();
             break :blk (try @import("store/memory.zig").change(a, s.history.entries.items, out.id, i - 1)).bytes;
-        } else try wire.encode(a, .{ .type = .message, .id = id, .parentId = leaf, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message });
+        } else (try @import("store/memory.zig").message(a, item, id, leaf)).bytes;
         try limits.check(total, data.len, limits.max.history);
         total += data.len;
         dest.* = .{ .bytes = data };
@@ -227,6 +225,7 @@ pub const State = struct {
     isPreflighting: ?bool = null,
     isNavigating: ?bool = null,
     isReadingStats: ?bool = null,
+    isExporting: ?bool = null,
     cacheWarming: ?struct { state: enum { inactive, scheduled, refreshing }, nextInMs: ?u32 = null } = null,
     isRetrying: ?bool = null,
     resourceReloadRequired: ?bool = null,

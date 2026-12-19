@@ -78,6 +78,10 @@ RPC 可以显式启用[一次空闲缓存预热](docs/m3-usage.md#一次空闲�
 
 交互中键入 `/bug` 查看当前可见消息的脱敏统计。已有 JSONL 时，`rho --bug-report < events.jsonl` 生成一行本地 JSON，重定向即可导出。默认不提交，不访问账户、设置或会话目录。**不要把原始日志当作报告上传**；文件、对话和凭据可能仍在原始日志里。见[报告字段、取消和仅限回环的确认提交](docs/m3-reports.md)。
 
+### 本地导出
+
+`rho --session 完整ID --export copy.jsonl` 或 `--export view.html`。也可在会话中键入 `/export view.html`。只在用户目录的 `exports/` 新建私有文件，不上传。**导出的是原始活动分支，不是脱敏报告**，包括被编辑、隐藏和压缩的旧记录。见[导出范围与格式](docs/m4-export.md)。
+
 ### 检索文件
 
 `--tools +ls,+find,+grep` 在现有选择中增加只读搜索；`--tools read,ls,find,grep` 只选这四项。`ls` 是内置实现。`find` 需要 `fd`，`grep` 需要 `rg`，都不需要开启 Shell。只选用 PATH 中工作树以外的已安装程序；不可用时明确报错，不联网下载。
