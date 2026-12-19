@@ -98,23 +98,13 @@ pub const Http = struct {
             if (c.curl_slist_append(headers, auth.ptr) == null) return error.OutOfMemory;
         }
         var state = State{ .decoder = decoder, .cancel = request.cancel, .handle = handle, .clock = .{ .start = os.nowMs(.MONOTONIC), .limits = self.timeouts } };
-        try set(handle, c.CURLOPT_URL, url.ptr);
-        try set(handle, c.CURLOPT_PROXY, @as([*:0]const u8, ""));
-        try set(handle, c.CURLOPT_NETRC, @as(c_long, c.CURL_NETRC_IGNORED));
-        try set(handle, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 0));
-        try set(handle, c.CURLOPT_NOSIGNAL, @as(c_long, 1));
-        try set(handle, c.CURLOPT_HTTP_VERSION, @as(c_long, c.CURL_HTTP_VERSION_1_1));
+        try post(handle, url, headers, request.body, self.timeouts);
         try set(handle, c.CURLOPT_SSL_VERIFYPEER, @as(c_long, 1));
         try set(handle, c.CURLOPT_SSL_VERIFYHOST, @as(c_long, 2));
         try set(handle, c.CURLOPT_SSLVERSION, @as(c_long, c.CURL_SSLVERSION_TLSv1_2));
         if (fixture) if (std.c.getenv("RHO_TEST_TLS_CA")) |ca| {
             try set(handle, c.CURLOPT_CAINFO, ca);
         };
-        try set(handle, c.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, self.timeouts.connect));
-        try set(handle, c.CURLOPT_TIMEOUT_MS, @as(c_long, self.timeouts.total));
-        try set(handle, c.CURLOPT_HTTPHEADER, headers);
-        try set(handle, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(request.body.len)));
-        try set(handle, c.CURLOPT_POSTFIELDS, request.body.ptr);
         try set(handle, c.CURLOPT_HEADERFUNCTION, @as(c.curl_write_callback, header));
         try set(handle, c.CURLOPT_HEADERDATA, &state);
         try set(handle, c.CURLOPT_WRITEFUNCTION, @as(c.curl_write_callback, receive));
@@ -141,6 +131,54 @@ pub const Http = struct {
 
 fn set(handle: *c.CURL, option: c.CURLoption, value: anytype) !void {
     if (c.curl_easy_setopt(handle, option, value) != c.CURLE_OK) return error.HttpSetup;
+}
+
+fn post(handle: *c.CURL, url: [:0]const u8, headers: [*c]c.struct_curl_slist, body: Bytes, timeouts: Timeouts) !void {
+    try set(handle, c.CURLOPT_URL, url.ptr);
+    try set(handle, c.CURLOPT_PROXY, @as([*:0]const u8, ""));
+    try set(handle, c.CURLOPT_NETRC, @as(c_long, c.CURL_NETRC_IGNORED));
+    try set(handle, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 0));
+    try set(handle, c.CURLOPT_NOSIGNAL, @as(c_long, 1));
+    try set(handle, c.CURLOPT_HTTP_VERSION, @as(c_long, c.CURL_HTTP_VERSION_1_1));
+    try set(handle, c.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, timeouts.connect));
+    try set(handle, c.CURLOPT_TIMEOUT_MS, @as(c_long, timeouts.total));
+    try set(handle, c.CURLOPT_HTTPHEADER, headers);
+    try set(handle, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(body.len)));
+    try set(handle, c.CURLOPT_POSTFIELDS, body.ptr);
+}
+
+pub fn reportUrl(a: Allocator, port: u16) ![:0]const u8 {
+    if (port == 0) return error.InvalidPort;
+    return a.printSentinel("http://127.0.0.1:{d}/rho/reports", .{port}, 0);
+}
+
+fn rejectBody(_: [*c]u8, _: usize, _: usize, _: ?*anyopaque) callconv(.c) usize {
+    return 0;
+}
+fn reportProgress(_: ?*anyopaque, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t) callconv(.c) c_int {
+    return @intFromBool(os.signalStatus() != 0);
+}
+
+// Explicit local handoff only. Never reuse a model endpoint, credentials or response body.
+pub fn submitReport(a: Allocator, port: u16, body: Bytes) !void {
+    const handle = c.curl_easy_init() orelse return error.HttpSetup;
+    defer c.curl_easy_cleanup(handle);
+    const headers = c.curl_slist_append(null, "Content-Type: application/json");
+    if (headers == null) return error.OutOfMemory;
+    defer c.curl_slist_free_all(headers);
+    if (c.curl_slist_append(headers, "Expect:") == null) return error.OutOfMemory;
+    try post(handle, try reportUrl(a, port), headers, body, .{ .connect = 1000, .total = 5000 });
+    try set(handle, c.CURLOPT_WRITEFUNCTION, @as(c.curl_write_callback, rejectBody));
+    try set(handle, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
+    try set(handle, c.CURLOPT_XFERINFOFUNCTION, @as(c.curl_xferinfo_callback, reportProgress));
+    if (os.signalStatus() != 0) return error.Aborted;
+    switch (c.curl_easy_perform(handle)) {
+        c.CURLE_OK => {},
+        c.CURLE_COULDNT_CONNECT => return error.ReportConnectionFailed,
+        else => return error.ReportOutcomeUnknown,
+    }
+    var code: c_long = 0;
+    if (c.curl_easy_getinfo(handle, c.CURLINFO_RESPONSE_CODE, &code) != c.CURLE_OK or code != 204) return error.ReportOutcomeUnknown;
 }
 
 const Clock = struct {

@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /bug  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -218,6 +218,19 @@ const Ui = struct {
         if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
             self.stopping = true;
             return;
+        }
+        if (std.mem.cutPrefix(u8, command, "/bug")) |tail| {
+            if (tail.len == 0 or (try cli.trimPipe(tail)).len != tail.len) {
+                self.editor.reset();
+                try self.newline();
+                if (tail.len != 0) return self.term.write("[Use /bug without arguments · nothing sent]\r\n");
+                const s = self.out.session;
+                const report = try @import("../bug_report.zig").Report.preview(s.gpa, &s.history);
+                defer s.gpa.free(report);
+                try self.term.write("[Local report · visible messages only · nothing sent]\r\n");
+                try self.term.write(report);
+                return self.term.write("\r\n");
+            }
         }
         if (std.mem.eql(u8, command, "/reload")) {
             self.editor.reset();

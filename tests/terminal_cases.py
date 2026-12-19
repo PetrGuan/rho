@@ -328,6 +328,17 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_bug_preview_is_local_and_never_submits_a_description(self):
+        with terminal(self,'--no-session',script=dict(responses=CASES['length'])) as t:
+            t.until(READY);t.send(b'private prompt\r');t.until(b'partial');t.until(READY)
+            t.send(b'/bug private\r');t.until(b'Use /bug without arguments');t.until(READY)
+            t.send(b'/bug\r');t.until(b'nothing sent]\r\n');start=t.mark;t.until(b'\r\n')
+            report=json.loads(t.data[start:t.mark]);t.until(READY);t.send(b'\x04')
+        self.assertEqual(report['messages'],dict(user=1,assistant=1,toolResult=0))
+        self.assertEqual(report['diagnostics'],[dict(source='assistant',severity='warning',code='length',count=1)])
+        self.assertNotIn('private',pack(report));self.assertNotIn('partial',pack(report))
+        self.assertEqual(len([r for r in t.trace if r['type']=='request']),1);self.assertFalse(self.logs())
+
     def test_pty_reload_swaps_only_idle_resources_and_fails_closed(self):
         from instruction_cases import put
         agent=self.resource_home();put(agent/'prompts/item.md','old prompt')

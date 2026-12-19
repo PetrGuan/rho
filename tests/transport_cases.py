@@ -26,7 +26,8 @@ class Exchange(http.server.BaseHTTPRequestHandler):
         server=self.server
         try:
             payload=self.rfile.read(int(self.headers['Content-Length']))
-            assert self.path=='/v1/chat/completions'
+            assert self.path==server.expected_path
+            self.payload=payload
             server.requests.append(json.loads(payload))
             server.auth.append(self.headers.get_all('Authorization',[]))
             server.entered.set()
@@ -53,8 +54,9 @@ class Exchange(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def endpoint(respond,cert=None):
+def endpoint(respond,cert=None,*,path='/v1/chat/completions'):
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Exchange)
+    server.expected_path=path
     server.daemon_threads=False
     server.respond=respond
     server.requests=[]

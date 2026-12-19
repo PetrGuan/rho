@@ -32,6 +32,8 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.SessionProjectMismatch => "the saved working directory differs; open the session from its original project",
             error.IncompleteSessionTurn => "session has unfinished tool calls; inspect the previous run before continuing",
             error.UseImportSession => "use --import-session FILE for an explicit read-only import",
+            error.ReportOutcomeUnknown => "report delivery not confirmed; check the local receiver before retrying",
+            error.ReportConfirmationMismatch => "report or destination changed; review the preview again (nothing sent)",
             error.InvalidUserSettings => "cannot read, validate or update user settings.json; check JSON and private permissions",
             error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
             error.InvalidContextFile => "cannot safely load AGENTS.md or CLAUDE.md; check instruction files or pass --no-context-files",
@@ -92,6 +94,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidUtf8;
         s.* = v;
     }
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--bug-report")) return @import("bug_report.zig").run(a, gpa, args[1..], replay);
     var options = try cli.parse(a, args);
     if (options.show_version or options.show_help) {
         try os.write(1, if (options.show_version) cli.version else cli.help);
@@ -299,6 +302,7 @@ test {
     _ = @import("templates.zig");
     _ = @import("frontmatter.zig");
     _ = @import("resource_rules.zig");
+    _ = @import("bug_report.zig");
     _ = rpc;
     _ = @import("rpc_client.zig");
     _ = http;

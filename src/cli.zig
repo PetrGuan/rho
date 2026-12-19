@@ -11,6 +11,8 @@ pub const help =
     \\       rho -p prompt --model openai/ID    (HTTPS; uses OPENAI_API_KEY)
     \\       rho --mode json --model ID --base-url URL prompt
     \\       rho --mode rpc       JSONL commands, responses and live session events
+    \\       rho --bug-report [--submit PORT [--confirm DIGEST]] < events.jsonl
+    \\                         Redacted JSON preview; confirmed delivery to 127.0.0.1 only
     \\  -p, --print            Print the last answer and exit; also used with pipes
     \\      --mode MODE        text (default), json events or RPC preview
     \\      --agent-dir DIR    User state (overrides RHO_CODING_AGENT_DIR; default ~/.rho/agent)
