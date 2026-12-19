@@ -29,6 +29,7 @@ pub const Key = union(enum) {
     attributes,
     status,
 };
+const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const State = enum { normal, esc, csi, ss3, control, control_esc, pasting };
 
@@ -42,6 +43,8 @@ pub const Parser = struct {
     paste: std.ArrayList(u8) = .empty,
     matched: usize = 0,
     dropped: bool = false,
+    prefix: usize = 0,
+    cut: usize = 0,
     utf: [4]u8 = undefined,
     used: usize = 0,
     need: usize = 0,
@@ -53,6 +56,7 @@ pub const Parser = struct {
     pub fn reset(self: *Parser) void {
         self.state = .normal;
         self.used = 0;
+        self.prefix = 0;
         self.paste.clearRetainingCapacity();
     }
     pub fn interrupt(self: *Parser) void {
@@ -60,7 +64,16 @@ pub const Parser = struct {
             self.dropped = true;
             return;
         }
+        const prefix = if (self.state == .esc) @as(usize, 1) else if (self.state == .csi and std.mem.startsWith(u8, "200", self.sequence[0..self.len])) 2 + self.len else self.prefix;
         self.reset();
+        self.prefix = prefix;
+        self.cut = prefix;
+    }
+    fn beginPaste(self: *Parser, drop: bool) void {
+        self.state = .pasting;
+        self.matched = 0;
+        self.dropped = drop;
+        self.paste.clearRetainingCapacity();
     }
     fn begin(self: *Parser, state: State) void {
         self.state = state;
@@ -76,13 +89,26 @@ pub const Parser = struct {
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
         if (self.state == .esc and now - self.last >= 35) {
-            self.state = .normal;
+            self.interrupt();
             try sink.key(.escape);
         }
     }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
+            if (self.prefix != 0) {
+                if (byte == paste_start[self.prefix]) {
+                    self.prefix += 1;
+                    if (self.prefix == paste_start.len) {
+                        self.prefix = 0;
+                        self.beginPaste(true);
+                    }
+                    continue;
+                }
+                // If this wasn't a paste after all, keep only characters typed after cancellation.
+                if (self.prefix > self.cut) try sink.key(.{ .text = paste_start[self.cut..self.prefix] });
+                self.prefix = 0;
+            }
             if (self.state == .pasting) {
                 // Even an over-budget paste owns its input through the closing marker.
                 if (self.paste.items.len == limits.max.frame + paste_end.len) self.dropped = true;
@@ -178,10 +204,7 @@ pub const Parser = struct {
         if (final == 'c' and std.mem.startsWith(u8, params, "?")) return sink.key(.attributes);
         if (final == 'u' and std.mem.startsWith(u8, params, "?")) return sink.key(.kitty);
         if (final == '~' and std.mem.eql(u8, params, "200")) {
-            self.state = .pasting;
-            self.matched = 0;
-            self.dropped = false;
-            self.paste.clearRetainingCapacity();
+            self.beginPaste(false);
             return;
         }
         if (final == 'u') return kitty(params, sink);
@@ -320,6 +343,17 @@ test "oversized paste discards even control characters through a fragmented term
 }
 
 test "an interrupt while pasting never turns a pending suffix into commands" {
+    for (1..paste_start.len) |cut| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{ .bad_paste, .{ .text = "x" } } };
+        try p.feed(paste_start[0..cut], 0, &q);
+        p.interrupt();
+        try p.expire(100, &q);
+        try p.feed(paste_start[cut..], 101, &q);
+        try p.feed("do not submit\r\n\x1b[201~x", 102, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
     for (0..paste_end.len) |cut| {
         var p: Parser = .{ .gpa = std.testing.allocator };
         defer p.deinit();

@@ -186,12 +186,25 @@ class TerminalCases:
 
     def test_pty_external_interrupt_discards_the_remainder_of_paste(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-            t.until(READY);t.send(b'draft\x1b[200~partial');t.until(b'draft')
-            t.proc.send_signal(signal.SIGINT);t.until(READY)
-            t.send(b'do not send\r/quit\r\x1b[201~');t.until(b'edit rejected');t.until(READY)
+            t.until(READY)
+            start=b'\x1b[200~'
+            for cut in range(1,len(start)+1):
+                t.send(b'draft'+start[:cut]);t.until(b'draft')
+                t.proc.send_signal(signal.SIGINT);t.until(READY)
+                t.send(start[cut:]+b'do not send\r/quit\r\x1b[201~');t.until(b'edit rejected');t.until(READY)
             t.send(b'only this\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         request,=[e['body'] for e in t.trace if e['type']=='request']
         self.assertEqual(request['messages'][-1]['content'][0]['text'],'only this')
+
+    def test_pty_resume_does_not_wait_for_a_marker_from_the_previous_stream(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'draft\x1b[200~old');t.until(b'draft')
+            t.proc.send_signal(signal.SIGTSTP);t.stopped()
+            self.assertEqual(t.original,termios.tcgetattr(t.slave))
+            t.proc.send_signal(signal.SIGCONT);t.until(ENTER);t.until(b'draft')
+            t.send(b' fresh\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'draft fresh')
 
     def test_pty_confirmed_tool_turn_does_not_report_unknown_post_on_exit(self):
         command='echo $$ > running; sleep 30'

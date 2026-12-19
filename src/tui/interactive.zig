@@ -203,7 +203,7 @@ const Ui = struct {
         self.redraw = true;
     }
     fn rejectEdit(self: *Ui) !void {
-        if (!self.rejected) try self.term.write("\r\n[Input invalid or over 8 MiB; edit rejected, draft kept]\r\n");
+        if (!self.rejected) try self.term.write("\r\n[Input cancelled, invalid or over 8 MiB; edit rejected, draft kept]\r\n");
         self.rejected = true;
         self.redraw = true;
     }
@@ -307,7 +307,8 @@ const Ui = struct {
             }
             if (tty.pause_requested.swap(false, .acq_rel)) try self.key(.pause);
             if (self.pause and !self.run.active()) {
-                self.parser.interrupt();
+                // Suspension hands the input device back to the shell, ending this byte stream.
+                self.parser.reset();
                 try self.newline();
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;
