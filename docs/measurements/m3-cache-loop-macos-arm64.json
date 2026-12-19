@@ -1,0 +1,210 @@
+{
+  "commit": "c950483c560fdbcbb2c4c26932ace9df96837047",
+  "sha256": "62b8fa42fe7bc4a612225888d2ae773f6c30533d007212aba0c88ff85c8e63d7",
+  "cpu": "Apple M5",
+  "os": "27.3",
+  "zig": "0.17.1",
+  "mode": "ReleaseSmall",
+  "warmup": 5,
+  "iterations": 50,
+  "method": "Idle RPC write get_session_stats to parsed response. Alternating user/assistant; each assistant has 4004 tokens and 0.125 reported cost, with enough overlap for every turn after the first to count as a possible miss. Eight response model groups. No endpoint. vmmap physical footprint after warmup and again after 50 queries.",
+  "results": [
+    {
+      "messages": 1000,
+      "idle_footprint_bytes": {
+        "main": [
+          3555328,
+          3555328,
+          3571712
+        ],
+        "candidate": [
+          3522560,
+          3538944,
+          3522560
+        ]
+      },
+      "bytes": 257405,
+      "fixture_sha256_except_header": "faa47b2d046b665e99f28958ccec84e23e4591405c58e91b0f2d0121b7bc6e64",
+      "before": {
+        "private_resident_bytes": 2933064,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 257293420,
+          "SHM": 49152,
+          "PRV": 2933064,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 7798784,
+        "physical_footprint_bytes": 3588096
+      },
+      "after": {
+        "private_resident_bytes": 2949448,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 257293420,
+          "SHM": 49152,
+          "PRV": 2949448,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 7815168,
+        "physical_footprint_bytes": 3604480
+      },
+      "p50_ms": 2.8646,
+      "p95_ms": 2.9561,
+      "failed": 0,
+      "samples_ns": [
+        2856459,
+        2723458,
+        2763000,
+        2860334,
+        2878208,
+        2849000,
+        2746625,
+        2791292,
+        2726208,
+        2793708,
+        2821916,
+        2802583,
+        2828167,
+        2776000,
+        2739666,
+        2789084,
+        2760208,
+        2791041,
+        2789833,
+        2821958,
+        2884375,
+        2872333,
+        2855625,
+        2900208,
+        2980458,
+        2917667,
+        2899375,
+        2907417,
+        2956125,
+        2865917,
+        2879541,
+        2828375,
+        2918292,
+        2892750,
+        2847000,
+        2865791,
+        2883917,
+        2889459,
+        2865000,
+        2903125,
+        2892541,
+        2952292,
+        2864625,
+        2905958,
+        2885792,
+        2863625,
+        3038958,
+        2873708,
+        2872458,
+        2862083
+      ]
+    },
+    {
+      "messages": 10000,
+      "idle_footprint_bytes": {
+        "main": [
+          17720934,
+          17720934,
+          17720934
+        ],
+        "candidate": [
+          17616077,
+          17616077,
+          17616077
+        ]
+      },
+      "bytes": 2592905,
+      "fixture_sha256_except_header": "bf806a104b6e2c914741afd6c98a0380f3d0af375d9cb0317f77dc443acdb42d",
+      "before": {
+        "private_resident_bytes": 17056072,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 257293420,
+          "SHM": 49152,
+          "PRV": 17056072,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 21921792,
+        "physical_footprint_bytes": 17720934
+      },
+      "after": {
+        "private_resident_bytes": 9748808,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 264617068,
+          "SHM": 49152,
+          "PRV": 9748808,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 21938176,
+        "physical_footprint_bytes": 17720934
+      },
+      "p50_ms": 27.6185,
+      "p95_ms": 28.0155,
+      "failed": 0,
+      "samples_ns": [
+        28085500,
+        27414792,
+        27702500,
+        27949041,
+        27545333,
+        27443083,
+        27671125,
+        27366875,
+        27295834,
+        27788209,
+        27625334,
+        27301416,
+        28080041,
+        27393542,
+        27641167,
+        28015541,
+        27375333,
+        27778083,
+        27748583,
+        27293209,
+        27745792,
+        27737334,
+        27495791,
+        27474208,
+        27663500,
+        27465666,
+        27322417,
+        27719000,
+        27485542,
+        27325125,
+        27810666,
+        27785708,
+        27751792,
+        27699792,
+        27368084,
+        27652208,
+        27796583,
+        27396625,
+        27463292,
+        27494416,
+        27308792,
+        27943208,
+        27525125,
+        27384291,
+        27754875,
+        27662000,
+        27618500,
+        27571542,
+        27422208,
+        27634917
+      ]
+    }
+  ],
+  "base": {
+    "commit": "7bc2cec02949c05487a270a2255b208d4ee0634c",
+    "sha256": "be3cfaaaa258126b05ddda9b9ffcbc8b7c40c4a669d7ab215fbced93a6abb629",
+    "method": "Before any stats query, physical footprint after get_state; alternating three times on the same snapshot."
+  }
+}

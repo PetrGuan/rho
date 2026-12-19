@@ -15,6 +15,14 @@
 
 控制线程把查询交给单个可取消的只读任务。查询期间 `get_state.isReadingStats` 为 true，可用 RPC `abort` 或终端 Ctrl+C 取消；收回任务前切换、提问和再次查询返回 `Busy`。单次管道关闭 stdin 仍等待已受理的只读应答。已知损坏记录拒绝不完整统计，读取前后验证同一个日志。磁盘按偏移逐条读取需要检查的助手、工具、摘要及用量记录，合计至多 64 MiB。最多 1024 个分组、1 MiB 分组键；超限返回错误，不输出半份统计。
 
+## 缓存未命中估算
+
+`/session` 在可能重复付费时单列提示。RPC `get_session_stats.cacheWaste` 仅在有未命中时出现，包含 `missCount`、`missedTokens`、`missedCost` 和 `lastMiss`。**这是根据记录估计的重叠量，不是额外的账单**，不会再加到 `cost`，也不会触发预热或写日志。
+
+- 与 [Pi 的扫描](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/cache-stats.ts#L56-L163) 一样按物理顺序比较助手请求，包含不同分支。取前后提示 token 数的较小者，减去本次读缓存量，严格超过 1024 才计。只有本段曾报告缓存活动时才推断未命中；提示量为 0 时不推进参考点。压缩和分支摘要重置比较起点，模型变化不重置。成功的 `cache_warm` 更新参考点但自身不算未命中；其他独立用量和工具不更新它。与 Pi 不同，仅成功发出预热、始终没有非零读写缓存计数时，不能推断本机服务支持缓存，也不会据此报告未命中。
+- `lastMiss.idleMs` 来自前一参考点至本次的记录时间差，优先取消息时间，否则取条目的 ISO UTC 时间，倒序按 0 处理；`modelChanged` 比较供应商和实际响应模型，预热后不会因所选别名与响应 ID 不同就报切换。时间或模型无法确认时省略对应字段。没有校验两份提示逐字相同；编辑、分支改道、服务端缓存粒度等都可能影响结果。
+- 若当前记录提供分项价格，使用普通输入和写缓存的加权单价，减去读缓存单价，差值最低为 0。没有读取量、缺少所需分项或金额溢出时，相关估价和累计估价为 `null`。与 Pi 的目录回退不同，不用本次启动的费率猜历史价格。`tests/compare_cache.py` 覆盖 100 组普通消息、独立用量、预热、压缩、分支摘要、别名与噪声边界。
+
 ## 一次空闲预热
 
 **默认关闭，可能额外收费。** 仅限 `--mode rpc` 明确给出本机 `--model` 和回环 `--base-url`。`--cache-warming` 只在本次进程生效，不采纳持久设置、项目选项或会话授权。只有确认本机服务支持前缀缓存、单 token 输出限制且价格已知时才开启。示例数字是假设的每百万 token 美元价格，不是内置目录。
@@ -30,6 +38,12 @@ rho --mode rpc --model MODEL --base-url http://127.0.0.1:8080/v1 \
 - [RPC 事件](rpc.md#可选的缓存预热事件) · [上游计时与决策](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/cache-warming.ts#L43-L108) · [调度与取消](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/cache-warmer.ts#L194-L295) · [前缀身份](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/sdk.ts#L362-L381)。`tests/compare_warming.py` 核对 64 次空闲决策及计时范围，Zig 假钟与本机回环另验边界和真实请求体。
 
 ## 实测
+
+### 缓存未命中
+
+`c950483`，macOS arm64、Zig 0.17.1。[标准版](measurements/m3-cache-macos-arm64.json) ReleaseSmall 923,728 B（对 `7bc2cec` +880 B），ReleaseFast 1,460,736 B；[headless](measurements/m3-cache-headless-macos-arm64.json) 882,816 B（+16,256 B）。默认关闭预热时[交错各 150 次](measurements/m3-cache-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4057/3.8515 → 3.4187/3.8576 ms，PTY 首帧 4.5285/5.2503 → 4.5622/5.0447 ms。
+
+[查询压力样本](measurements/m3-cache-loop-macos-arm64.json)：已恢复的会话，用户与助手交替，8 个实际响应模型，首轮后的每次助手用量均可推断未命中。各预热查询 5 次，实测 50 次。1,000 条查询 P50/P95 2.8646/2.9561 ms，10,000 条 27.6185/28.0155 ms；后者核对 4,999 次未命中及单列估价，预跑后与实测结束时 physical footprint 均约 16.9 MiB。样本与下方初次计量实测不同，不作同场耗时差分。
 
 ### 空闲预热
 

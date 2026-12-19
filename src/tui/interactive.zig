@@ -206,7 +206,12 @@ const Ui = struct {
             const stats = snapshot.data;
             const tok = stats.tokens;
             const cost = if (stats.cost == .null) "unknown" else try a.print("{d} ({s})", .{ stats.cost.float, if (stats.totalFromProvider) @as(Bytes, "reported") else "not fully reported" });
-            return self.term.write(try a.print("[Session: {d} messages, {d} tool calls · {d} tokens{s} (in {d}, out {d}, read {d}, write {d}) · cost {s}]\r\n", .{ stats.totalMessages, stats.toolCalls, tok.total, if (tok.overflowed == true) @as(Bytes, " (capped)") else "", tok.input, tok.output, tok.cacheRead, tok.cacheWrite, cost }));
+            try self.term.write(try a.print("[Session: {d} messages, {d} tool calls · {d} tokens{s} (in {d}, out {d}, read {d}, write {d}) · cost {s}]\r\n", .{ stats.totalMessages, stats.toolCalls, tok.total, if (tok.overflowed == true) @as(Bytes, " (capped)") else "", tok.input, tok.output, tok.cacheRead, tok.cacheWrite, cost }));
+            if (stats.cacheWaste) |w| {
+                const extra = if (w.missedCost == .null) "unknown" else try a.print("{d}", .{w.missedCost.float});
+                try self.term.write(try a.print("[Possible cache misses: {d} · {d} tokens{s} · estimated extra cost {s}]\r\n", .{ w.missCount, w.missedTokens, if (w.overflowed == true) @as(Bytes, " (capped)") else "", extra }));
+            }
+            return;
         }
         try self.reporter.sync(false);
         if (compact) {
