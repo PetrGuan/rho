@@ -371,6 +371,9 @@ class RpcCases:
                     if case=='bad-switch':
                         proc.stdin.write(b'{"type":"new_session","parentSession":"x","id":"bad"}\n{"type":"switch_session","id":"missing"}\n')
                         proc.stdin.write(b'{"type":"switch_session","sessionPath":"/other/log.jsonl","id":"outside"}\n')
+                        current=next(path for path in self.logs() if path.stem==ident)
+                        for key,target in [('same-id',ident),('same-path',str(current.parent)+'/./'+current.name)]:
+                            proc.stdin.write((pack(dict(type='switch_session',sessionPath=target,id=key))+'\n').encode())
                     if case=='queued':
                         proc.stdin.write(b'{"type":"prompt","message":"later","streamingBehavior":"followUp","id":"q"}\n')
                     if case in ('full','overloaded'):
@@ -398,7 +401,7 @@ class RpcCases:
                     self.assertEqual(len(big['data']['messages'][0]['content'][0]['text']),2*1024*1024)
                     self.assertEqual(sum(r.get('id')=='a' for r in events),int(case not in ('eof','overloaded')))
                     if case=='bad-switch':
-                        self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing','outside')],['ParentSessionUnsupported','MissingField','UseImportSession'])
+                        self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing','outside','same-id','same-path')],['ParentSessionUnsupported','MissingField','UseImportSession','SessionBusy','SessionBusy'])
                     if case=='queued':
                         answer,=[r for r in events if r.get('id')=='q']
                         self.assertEqual(answer['data'],{'disposition':'queued'})

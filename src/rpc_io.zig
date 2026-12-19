@@ -19,7 +19,9 @@ pub fn target(a: std.mem.Allocator, v: std.json.Value, new: bool, journal: ?*con
     }
     const path = try wire.str(v, "sessionPath") orelse return error.MissingField;
     const j = journal orelse return error.InMemorySession;
-    _ = try j.checkChoice(a, path);
+    const id = (try j.checkChoice(a, path)) orelse path;
+    // The current ID is reserved through handoff, including lazy log creation.
+    if (std.mem.eql(u8, j.id, id)) return error.SessionBusy;
     return path;
 }
 
