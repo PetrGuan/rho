@@ -1,0 +1,32 @@
+"""Build-only: archive the three named Zig inputs, never the contents of an installation directory."""
+import gzip
+import io
+from pathlib import Path
+import re
+import sys
+import tarfile
+
+
+def package(root, binary, license_path, notices, destination):
+    if not re.fullmatch(r'rho-[0-9][0-9A-Za-z.+-]*-macos-arm64(?:-headless)?', root):
+        raise ValueError('unexpected package name')
+    files = [(binary, 'bin/rho', 0o755), (license_path, 'share/doc/rho/LICENSE', 0o644),
+             (notices, 'share/doc/rho/THIRD_PARTY_NOTICES', 0o644)]
+    output = io.BytesIO()
+    # Exclude host paths, uid/gid, timestamps, xattrs and AppleDouble files.
+    with gzip.GzipFile(fileobj=output, mode='wb', mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+            for source, name, mode in files:
+                data = Path(source).read_bytes()
+                if not data:
+                    raise ValueError(f'empty package input: {name}')
+                entry = tarfile.TarInfo(f'{root}/{name}')
+                entry.size = len(data)
+                entry.mode = mode
+                archive.addfile(entry, io.BytesIO(data))
+    with open(destination, 'xb') as target:
+        target.write(output.getbuffer())
+
+
+if __name__ == '__main__':
+    package(*sys.argv[1:])

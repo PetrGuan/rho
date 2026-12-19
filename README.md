@@ -6,13 +6,15 @@
 
 ## 构建与使用
 
-需要 [Zig 0.17.1](https://ziglang.org/download/) 和 macOS SDK。默认安装只生成 `zig-out/bin/rho`。测试额外使用 Python 3 标准库和系统 `/usr/bin/openssl`（临时回环证书）。
+需要 [Zig 0.17.1](https://ziglang.org/download/) 和 macOS SDK。默认安装生成 `zig-out/bin/rho` 及 `zig-out/share/doc/rho/` 下的两份许可声明。测试额外使用 Python 3 标准库和系统 `/usr/bin/openssl`（临时回环证书）。
 
 ```sh
 zig build -Doptimize=ReleaseSmall
 ./zig-out/bin/rho --version
 zig build test
 ```
+
+从源码生成本机开发包：`zig build dist -Doptimize=ReleaseSmall`。输出位于 `zig-out/dist/`，请连同许可声明分发。打包用 Python 3 标准库；执行 `rho` 不需要 Python。见[平台、安装与许可核对](docs/m4-distribution.md)。
 
 已有本机兼容 Chat Completions 的服务时，换成实际端口和模型 ID。服务需支持流式回复和函数调用；本地模式不启动模型、不读取 API 密钥。
 
