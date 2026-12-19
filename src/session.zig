@@ -540,8 +540,10 @@ pub const Session = struct {
         return saved;
     }
 
+    const Restart = enum { none, refusal, recovery, continuation, queued, queued_turn };
     const Prepared = enum { ready, queue_empty, queue_full };
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, queued: bool) !Prepared {
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart) !Prepared {
+        const queued = restart == .queued or restart == .queued_turn;
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
             if (!entry.hidden and entry.message.role == .system) break;
@@ -581,10 +583,10 @@ pub const Session = struct {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };
-        // An acknowledged checkpoint can be followed by a queue mode change. Announce
-        // this new run only after claiming a stable prefix and admitting its full size.
+        // A queue can change even after the checkpoint was acknowledged. Announce
+        // each continuation only after claiming a stable prefix and admitting its full size.
         if (queued) {
-            try self.sink.emit(.{ .type = .agent_start });
+            if (restart == .queued) try self.sink.emit(.{ .type = .agent_start });
             try self.sink.emit(.{ .type = .turn_start });
             try self.cancel.check();
         }
@@ -816,7 +818,7 @@ pub const Session = struct {
         var follow = initial == null and self.history.lastRole() == .assistant;
         var last: msg.Message = undefined;
         var turns: usize = 0;
-        var restart: enum { none, refusal, recovery, continuation, queued } = .none;
+        var restart: Restart = .none;
         var trigger = if (initial == null and self.compaction.enabled) self.continuationSource() else null;
         var recovered = false;
         while (true) {
@@ -825,7 +827,7 @@ pub const Session = struct {
             const a = pool.allocator();
             var observed: recovery.Observed = .{};
             const resubmitting = restart == .recovery;
-            const queued = restart == .queued;
+            const queued = restart == .queued or restart == .queued_turn;
             if (restart != .none and !queued) try self.sink.emit(.{ .type = .agent_start });
             if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) {
                 if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
@@ -843,13 +845,11 @@ pub const Session = struct {
                     if (restart != .none) try self.cancel.check();
                     // A recovery rebuilds system/tool declarations only; new steering waits.
                     const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
-                    switch (try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, queued)) {
-                        .ready => {},
-                        .queue_empty => return self.settleAnswer(last),
-                        .queue_full => {
-                            try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = "Queued input retained: HistoryLimitExceeded" });
-                            return last;
-                        },
+                    const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart);
+                    if (prepared != .ready) {
+                        if (restart == .queued_turn) try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
+                        try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
+                        return last;
                     }
                     if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
                         if (entry.message.role == .system) continue;
@@ -932,6 +932,7 @@ pub const Session = struct {
             if (!more and self.pendingCount() == 0 and next != .again) break;
             trigger = tool_source;
             follow = !more;
+            if (self.compaction.enabled and can_continue and last.stopReason == .stop and next != .again) restart = .queued_turn;
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
         try self.finishRetry(attempt, if (self.cancel.stopped()) "Retry cancelled" else last.errorMessage orelse "Retry failed");

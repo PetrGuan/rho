@@ -88,6 +88,22 @@ class CompactionCases:
         self.assertEqual(requests[3]['messages'][-1],requests[1]['messages'][-1]);self.assertEqual(requests[4]['messages'][-1]['content'],'from example\n')
         self.assertFalse((self.wd/'never').exists());self.assertFalse(self.logs())
 
+    def test_compact_memory_post_checkpoint_queue_preflight_remains_cancellable(self):
+        from recovery_cases import completion,events
+        self.auto_settings(keepRecentTokens=1)
+        for extra in (False,True):
+            script=dict(wait_input='waiting',responses=[completion('good',9500),summary('memo'),summary('first follow-up')])
+            with self.rpc('--no-session',script=script) as c:
+                if extra:c.call('follow_up',message='first')
+                c.call('follow_up',message='waiting');c.call('prompt',message='start');c.until('compaction_end')
+                if extra:c.until('turn_end')
+                self.assertTrue(c.call('get_state')['isStreaming']);c.call('abort')
+                self.assertEqual([r['aborted'] for r in events(c,'agent_settled')],[True])
+                self.assertEqual(c.call('clear_queue')['followUp'],['waiting'])
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'first follow-up' if extra else 'good')
+            self.assertEqual(sum(r['type']=='request' for r in c.trace),2+int(extra))
+        self.assertFalse(self.logs())
+
     def test_compact_memory_fork_between_omissions_keeps_reused_tool_ids_separate(self):
         self.auto_settings(keepRecentTokens=1,maxTokens=1024)
         (self.wd/'sample').write_text('ok')
