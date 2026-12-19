@@ -42,11 +42,14 @@ pub const File = struct {
 
     fn find(a: Allocator, cwd: Bytes, path: Bytes, cancel: *const os.Cancel) !File {
         const target = try tree.Path.parse(a, cwd, path);
-        return openRelative(std.c.AT.FDCWD, target.name, cancel) catch |err| {
+        var absolute: [std.posix.PATH_MAX]u8 = undefined;
+        const root = try tree.Root.launch(if (std.mem.eql(u8, cwd, ".")) try os.cwd(&absolute) else cwd);
+        defer root.close();
+        return openRelative(root.fd, target.name, cancel) catch |err| {
             if (err != error.FileNotFound) return err;
             const variants = try target.candidates(a);
             for (variants[1..]) |name| {
-                return openRelative(std.c.AT.FDCWD, name, cancel) catch |e| {
+                return openRelative(root.fd, name, cancel) catch |e| {
                     if (e != error.FileNotFound) return e;
                     continue;
                 };

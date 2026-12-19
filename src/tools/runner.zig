@@ -17,6 +17,19 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
 
+/// A run can lose authority, never inherit a replacement project's grant. The owner
+/// keeps each scope and the original cwd bytes alive until all its workers have joined.
+pub const Binding = struct {
+    cwd: Bytes,
+    writes: ?*WriteScope,
+    live_cwd: *const Bytes,
+    live_writes: *const ?*WriteScope,
+
+    pub fn pin(cwd: *const Bytes, writes: *const ?*WriteScope) Binding {
+        return .{ .cwd = cwd.*, .writes = writes.*, .live_cwd = cwd, .live_writes = writes };
+    }
+};
+
 pub const Tool = struct {
     declaration: msg.Declaration,
     sequential: bool = false,
@@ -25,11 +38,13 @@ pub const Tool = struct {
     prepare: ?*const fn (?*anyopaque, Allocator, *Value) anyerror!void = null,
     execute: *const fn (Context, Value) anyerror!rt.Result,
 
-    pub fn checkAccess(self: Tool, cwd: Bytes, writes: ?*WriteScope) !void {
+    pub fn checkAccess(self: Tool, binding: Binding) !void {
+        if (!std.mem.eql(u8, binding.cwd, binding.live_cwd.*)) return error.ProjectChanged;
         if (std.meta.stringToEnum(mutation.Kind, self.declaration.name)) |kind| {
             if (!std.meta.eql(self, if (kind == .write) write else edit)) return error.ToolIdentityChanged;
-            const scope = writes orelse return error.WriteNotAuthorized;
-            try scope.require(cwd, kind);
+            const scope = binding.writes orelse return error.WriteNotAuthorized;
+            if (binding.live_writes.* != scope) return error.WriteNotAuthorized;
+            try scope.require(binding.cwd, kind);
         } else if (self.execute == changeFile) return error.ToolIdentityChanged;
     }
 };
@@ -164,10 +179,8 @@ pub fn terminated(results: []const rt.Result) bool {
 
 pub const Runner = struct {
     gpa: Allocator,
-    // Borrow owner fields, not snapshots: hooks may revoke a grant between worker groups.
-    cwd: *const Bytes,
+    binding: Binding,
     tools: *const []const Tool,
-    writes: *const ?*WriteScope,
     write_error: ?WriteError = null,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
@@ -186,7 +199,7 @@ pub const Runner = struct {
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name);
         const tool = self.lookup(job.call.name) orelse return .failure(if (kind != null) "WriteNotAuthorized" else "Tool not found");
         if (parent != null and !tool.callable) return .failure("Tool not callable");
-        try tool.checkAccess(self.cwd.*, self.writes.*);
+        try tool.checkAccess(self.binding);
         const a = job.pool.allocator();
         job.args = try schema.arguments(a, job.call);
         if (tool.prepare) |hook| try hook(tool.ctx, a, &job.args);
@@ -196,7 +209,7 @@ pub const Runner = struct {
             else => return err,
         };
         if (self.hooks.before) |before| {
-            if (kind) |k| _ = try mutation.Request.init(a, self.writes.* orelse return error.WriteNotAuthorized, self.cwd.*, k, job.args);
+            if (kind) |k| _ = try mutation.Request.init(a, self.binding.writes.?, self.binding.cwd, k, job.args);
             const blocked = try before(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = a });
             if (self.cancel.stopped()) return .failure("Operation aborted");
             if (blocked) |r| return .{ .text = r.text, .is_error = true, .terminate = r.terminate };
@@ -212,8 +225,7 @@ pub const Runner = struct {
     fn checkCurrent(self: Runner, job: *const Job) !void {
         const current = self.lookup(job.call.name) orelse return error.ToolIdentityChanged;
         if (!std.meta.eql(job.tool.?, current)) return error.ToolIdentityChanged;
-        if (job.change) |request| if (self.writes.* != request.scope) return error.WriteNotAuthorized;
-        try current.checkAccess(self.cwd.*, self.writes.*);
+        try current.checkAccess(self.binding);
     }
 
     /// Recheck the live registry, grant and rewritten arguments after *all* before hooks.
@@ -223,13 +235,13 @@ pub const Runner = struct {
         const a = job.pool.allocator();
         if (tool.execute == readFile) {
             // A lexical scope denial must block sibling writes. Actual I/O stays on the worker.
-            _ = try Path.parse(a, self.cwd.*, try wire.str(job.args, "path") orelse return error.MissingPath);
+            _ = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
         }
         if (tool.execute != changeFile) return;
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
-        const scope = self.writes.* orelse return error.WriteNotAuthorized;
+        const scope = self.binding.writes orelse return error.WriteNotAuthorized;
         const request = try a.create(mutation.Request);
-        request.* = try mutation.Request.init(a, scope, self.cwd.*, kind, job.args);
+        request.* = try mutation.Request.init(a, scope, self.binding.cwd, kind, job.args);
         job.change = request;
     }
 
@@ -295,7 +307,7 @@ pub const Runner = struct {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;
             };
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.cwd.*, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change };
             if (job.change) |request| request.reserve() catch |err| {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;

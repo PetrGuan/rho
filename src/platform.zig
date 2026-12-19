@@ -48,6 +48,22 @@ pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
     return std.mem.sliceTo(path[0..buf.len], 0);
 }
 
+/// Staging changes where ACLs would be inherited, and cleanup needs exclusive control
+/// of directory entries. Do not strip a user's ACL or try to infer it from mode bits.
+pub fn requireWriteDirectory(fd: c_int) !c.Stat {
+    const sys = @import("system");
+    var info: c.Stat = undefined;
+    if (c.fstat(fd, &info) != 0) return error.StatFailed;
+    if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o022 != 0) return error.SharedWriteDirectory;
+    if (sys.acl_get_fd_np(fd, sys.ACL_TYPE_EXTENDED)) |acl| {
+        _ = sys.acl_free(acl);
+        return error.DirectoryAclUnsupported;
+    }
+    // Darwin returns ENOENT for an open descriptor with no extended ACL.
+    if (c.errno(-1) != .NOENT) return error.DirectoryAclUnavailable;
+    return info;
+}
+
 pub fn read(fd: c_int, buf: []u8) !usize {
     while (signalStatus() == 0) {
         const n = c.read(fd, buf.ptr, buf.len);

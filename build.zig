@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .strip = optimize == .small or optimize == .fast,
     }) });
+    fixture.root_module.addImport("system", header);
     const install_replay = b.addInstallArtifact(fixture, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("replay", "Build a separate, offline test CLI at test/rho").dependOn(&install_replay.step);
 

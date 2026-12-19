@@ -33,7 +33,7 @@ zig build test
   --allow-effects write --tools read,edit --mode json -p '把 README.md 标题中的错字修正'
 ```
 
-- 单独传 `--allow-effects write` 会同时开放 `edit` 和 `write`。`write` 可创建目录、创建或覆盖文件，**包括隐藏文件**。不会逐项询问。`--tools` 只选工具，不授权；`--exclude-tools` 和 `--no-tools` 优先。`--no-session` 不阻止工具写盘。
+- 单独传 `--allow-effects write` 会同时开放 `edit` 和 `write`。`write` 可创建目录、创建或覆盖文件，**包括隐藏文件**。不会逐项询问。创建或替换时，如果目标的父目录不归当前用户所有、可由组或其他用户写入、或有 macOS 扩展 ACL，则拒绝。`--tools` 只选工具，不授权；`--exclude-tools` 和 `--no-tools` 优先。`--no-session` 不阻止工具写盘。
 - `edit` 一次只改一个文件，任一替换匹配失败则该次编辑不落盘。JSON 事件 `tool_execution_end.result.details` 含 diff 和 patch，可能包含文件内容。多次工具调用不是一个事务；中止不意味着撤销。见[写入边界与验证](docs/m2-files.md)。
 
 ## 没有模型？离线重放

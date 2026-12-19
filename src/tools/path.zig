@@ -119,6 +119,50 @@ fn vary(a: Allocator, input: Bytes, kind: enum { space, clock, quote }) !Bytes {
     return out.items;
 }
 
+pub fn stat(fd: c_int) !c.Stat {
+    var info: c.Stat = undefined;
+    if (c.fstat(fd, &info) != 0) return error.StatFailed;
+    return info;
+}
+
+pub fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
+    var info: c.Stat = undefined;
+    if (c.fstatat(dir, name, &info, c.AT.SYMLINK_NOFOLLOW) == 0) return info;
+    return switch (c.errno(-1)) {
+        .NOENT => null,
+        .ACCES, .PERM => error.AccessDenied,
+        else => error.StatFailed,
+    };
+}
+
+pub fn sameFile(a: c.Stat, b: c.Stat) bool {
+    return a.dev == b.dev and a.ino == b.ino;
+}
+
+pub const Root = struct {
+    fd: c_int,
+    cwd: Bytes,
+
+    pub fn launch(cwd: Bytes) !Root {
+        // Open the actual launch directory, not a possible replacement at getcwd()'s path.
+        const root: Root = .{ .cwd = cwd, .fd = try std.posix.openat(c.AT.FDCWD, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) };
+        errdefer root.close();
+        try root.verify();
+        return root;
+    }
+
+    pub fn close(self: Root) void {
+        _ = c.close(self.fd);
+    }
+
+    pub fn verify(self: Root) !void {
+        if (!std.fs.path.isAbsolute(self.cwd) or std.mem.findScalar(u8, self.cwd, 0) != null) return error.BadPathName;
+        const z = try std.posix.toPosixPath(self.cwd);
+        const now = try lookup(c.AT.FDCWD, &z) orelse return error.ProjectChanged;
+        if (!sameFile(try stat(self.fd), now)) return error.ProjectChanged;
+    }
+};
+
 /// Holds the parent directory open across stat, open and rename. Never follows a symlink.
 pub const Parent = struct {
     dir: c_int,
@@ -140,6 +184,7 @@ pub const Parent = struct {
             const child = std.posix.openat(dir, part, flags, 0) catch |err| blk: {
                 if (!create or err != error.FileNotFound) return err;
                 const z = try std.posix.toPosixPath(part);
+                _ = try os.requireWriteDirectory(dir);
                 if (cancel) |token| try token.check();
                 if (c.mkdirat(dir, &z, 0o700) != 0 and c.errno(-1) != .EXIST) return error.CreateDirectoryFailed;
                 break :blk try std.posix.openatZ(dir, &z, flags, 0);

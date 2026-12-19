@@ -192,7 +192,7 @@ pub const Session = struct {
         return saved;
     }
 
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, allow_follow_up: bool) !void {
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, allow_follow_up: bool, binding: tools.Binding) !void {
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
             if (entry.message.role == .system) break;
@@ -208,7 +208,7 @@ pub const Session = struct {
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;
         for (self.registry) |tool| {
-            tool.checkAccess(self.cwd, self.writes) catch continue;
+            tool.checkAccess(binding) catch continue;
             decls[count] = tool.declaration;
             count += 1;
         }
@@ -277,9 +277,8 @@ pub const Session = struct {
         self.sink.progress = &self.progress;
         var runner: tools.Runner = .{
             .gpa = self.gpa,
-            .cwd = &self.cwd,
+            .binding = .pin(&self.cwd, &self.writes),
             .tools = &self.registry,
-            .writes = &self.writes,
             .cancel = &self.cancel,
             .ticket = .{ .generation = self.generation, .run = self.run_id, .operation = 0 },
             .sink = self.sink,
@@ -310,7 +309,7 @@ pub const Session = struct {
                 try self.sink.emit(.{ .type = .message_start, .message = failure });
                 last = try self.commit(failure);
             } else {
-                try self.prepare(a, if (turns == 0) initial else null, follow);
+                try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
                 turns += 1;
                 last = try self.respond(a);
             }

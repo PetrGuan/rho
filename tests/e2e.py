@@ -394,6 +394,25 @@ class Case(unittest.TestCase):
             self.assertTrue((self.wd/'link').is_symlink())
             self.assertFalse((self.wd/'safe').exists())
 
+    def test_shared_or_inheriting_parent_is_refused_without_changing_permissions(self):
+        for name, acl in [('shared', None), ('inherited', 'user:nobody allow search,add_file,delete_child,directory_inherit'),
+                          ('fileonly', 'user:nobody deny write,file_inherit,limit_inherit')]:
+            directory = self.wd / name
+            directory.mkdir(mode=0o700)
+            if acl:
+                subprocess.run(['/bin/chmod','+a',acl,directory], check=True, timeout=3)
+                self.assertEqual(directory.stat().st_mode & 0o077, 0)
+            else:
+                directory.chmod(0o770)
+            permissions = subprocess.check_output(['/bin/ls','-lde',directory])
+            for leaf in ('file', 'nested/file'):
+                op = batch(('write',dict(path=f'{name}/{leaf}', content='never')))
+                p, requests, _ = self.replay([op, CASES['read'][1]], [*ALLOW,*PROMPT])
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(requests[1]['messages'][-1]['content'], 'DirectoryAclUnsupported' if acl else 'SharedWriteDirectory')
+                self.assertFalse(list(directory.iterdir()))
+            self.assertEqual(subprocess.check_output(['/bin/ls','-lde',directory]), permissions)
+
     def test_path_variants_only_follow_absence_and_writes_are_literal(self):
         plain, narrow = 'shot%# 10 AM.txt', 'shot%# 10\u202fAM.txt'
         url = (self.wd/plain).as_uri()

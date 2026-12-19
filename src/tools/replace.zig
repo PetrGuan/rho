@@ -6,25 +6,10 @@ const limits = @import("../limits.zig");
 const tree = @import("path.zig");
 const Bytes = []const u8;
 
-fn stat(fd: c_int) !c.Stat {
-    var info: c.Stat = undefined;
-    if (c.fstat(fd, &info) != 0) return error.StatFailed;
-    return info;
-}
-
-fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
-    var info: c.Stat = undefined;
-    if (c.fstatat(dir, name, &info, c.AT.SYMLINK_NOFOLLOW) == 0) return info;
-    return switch (c.errno(-1)) {
-        .NOENT => null,
-        .ACCES, .PERM => error.AccessDenied,
-        else => error.StatFailed,
-    };
-}
-
-fn sameFile(a: c.Stat, b: c.Stat) bool {
-    return a.dev == b.dev and a.ino == b.ino;
-}
+const stat = tree.stat;
+const lookup = tree.lookup;
+const sameFile = tree.sameFile;
+pub const Root = tree.Root;
 
 fn sameVersion(a: c.Stat, b: c.Stat, renamed: bool) bool {
     return sameFile(a, b) and a.nlink == b.nlink and a.size == b.size and a.mode == b.mode and
@@ -32,32 +17,8 @@ fn sameVersion(a: c.Stat, b: c.Stat, renamed: bool) bool {
         (renamed or std.meta.eql(a.ctime(), b.ctime()));
 }
 
-pub const Root = struct {
-    fd: c_int,
-    cwd: Bytes,
-
-    pub fn launch(cwd: Bytes) !Root {
-        // Open the actual launch directory, not a possible replacement at getcwd()'s path.
-        const root: Root = .{ .cwd = cwd, .fd = try std.posix.openat(c.AT.FDCWD, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) };
-        errdefer root.close();
-        try root.verify();
-        return root;
-    }
-
-    pub fn close(self: Root) void {
-        _ = c.close(self.fd);
-    }
-
-    pub fn verify(self: Root) !void {
-        if (!std.fs.path.isAbsolute(self.cwd) or std.mem.findScalar(u8, self.cwd, 0) != null) return error.BadPathName;
-        const z = try std.posix.toPosixPath(self.cwd);
-        const now = try lookup(c.AT.FDCWD, &z) orelse return error.ProjectChanged;
-        if (!sameFile(try stat(self.fd), now)) return error.ProjectChanged;
-    }
-};
-
-/// The shared parent only contains a private directory. All regular-file removal is
-/// relative to its pinned descriptor, never to a replaceable name in the worktree.
+/// Only stage under an owner-controlled parent. Regular-file cleanup always uses
+/// the pinned private directory, never a name resolved through its parent.
 const Stage = struct {
     parent: c_int,
     name: [:0]const u8,
@@ -65,6 +26,7 @@ const Stage = struct {
     file: ?c.Stat = null,
 
     fn create(parent: c_int, name: [:0]const u8) !Stage {
+        _ = try os.requireWriteDirectory(parent);
         if (c.mkdirat(parent, name.ptr, 0o700) != 0) return error.CreateStageFailed;
         const dir = std.posix.openatZ(parent, name.ptr, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.StagingCleanupFailed;
         errdefer _ = c.close(dir);
@@ -74,9 +36,10 @@ const Stage = struct {
     }
 
     fn verify(self: *const Stage) !void {
+        _ = try os.requireWriteDirectory(self.parent);
         const entry = try lookup(self.parent, self.name.ptr) orelse return error.StageChanged;
-        const pinned = try stat(self.dir);
-        if (!sameFile(entry, pinned) or pinned.uid != c.geteuid() or pinned.mode & 0o077 != 0) return error.StageChanged;
+        const pinned = try os.requireWriteDirectory(self.dir);
+        if (!sameFile(entry, pinned) or pinned.mode & 0o077 != 0) return error.StageChanged;
     }
 
     fn cleanup(self: *const Stage, published: bool) !void {
@@ -92,6 +55,22 @@ const Stage = struct {
         if (c.unlinkat(self.parent, self.name.ptr, c.AT.REMOVEDIR) != 0) return error.CleanupFailed;
     }
 };
+
+test "cleanup refuses a newly shared parent or an empty directory replacing the stage" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const stage = try Stage.create(tmp.dir.handle, ".rho-empty");
+    defer _ = c.close(stage.dir);
+    try t.expectEqual(0, c.fchmod(tmp.dir.handle, 0o770));
+    try t.expectError(error.SharedWriteDirectory, stage.cleanup(false));
+    try t.expectEqual(0, c.fchmod(tmp.dir.handle, 0o700));
+    try stage.verify();
+    try tmp.dir.rename(".rho-empty", tmp.dir, "moved", t.io);
+    try tmp.dir.createDirPath(t.io, ".rho-empty");
+    try t.expectError(error.StageChanged, stage.cleanup(false));
+    try t.expect((try lookup(tmp.dir.handle, ".rho-empty")) != null);
+}
 
 test "replacing the stage directory or its contents after swap never unlinks the replacement" {
     const t = std.testing;

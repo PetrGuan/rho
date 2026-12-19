@@ -15,7 +15,7 @@ const Owner = struct {
 };
 
 fn runner(cancel: *os.Cancel, owner: *const Owner) tools.Runner {
-    return .{ .gpa = t.allocator, .tools = &owner.registry, .cwd = &owner.cwd, .writes = &owner.writes, .cancel = cancel, .ticket = .{ .generation = 1, .run = 3, .operation = 10 } };
+    return .{ .gpa = t.allocator, .tools = &owner.registry, .binding = .pin(&owner.cwd, &owner.writes), .cancel = cancel, .ticket = .{ .generation = 1, .run = 3, .operation = 10 } };
 }
 
 const Trace = struct {
@@ -197,14 +197,21 @@ test "one sequential tool serializes the entire group, including hooks" {
 
 test "write authorization is scoped, rechecked after hooks and required for nested calls" {
     const Rewrite = struct {
-        mode: enum { escape, project, identity, revoke, valid, cancel },
+        mode: enum { escape, project, redirect, new_grant, identity, revoke, valid, cancel },
         owner: *Owner,
+        other: *tools.WriteScope,
+        renewed: *tools.WriteScope,
 
         fn before(ptr: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
             const self: *@This() = @ptrCast(@alignCast(ptr.?));
             switch (self.mode) {
                 .escape => inv.args.object.getPtr("path").?.* = .{ .string = "../escape" },
                 .project => self.owner.cwd = "/another/project",
+                .redirect => {
+                    self.owner.cwd = self.other.root.cwd;
+                    self.owner.writes = self.other;
+                },
+                .new_grant => self.owner.writes = self.renewed,
                 .identity => self.owner.registry = &.{},
                 .revoke => self.owner.writes = null,
                 .valid => inv.args.object.getPtr("path").?.* = .{ .string = "actual" },
@@ -221,6 +228,12 @@ test "write authorization is scoped, rechecked after hooks and required for nest
     const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
     defer scope.queue.gate.deinit();
+    var other = t.tmpDir(.{});
+    defer other.cleanup();
+    var second: tools.WriteScope = .{ .root = .{ .cwd = try other.dir.realPathFileAlloc(t.io, ".", a), .fd = other.dir.handle }, .allowed = .initOne(.write) };
+    defer second.queue.gate.deinit();
+    var renewed: tools.WriteScope = .{ .root = scope.root, .allowed = .initOne(.write) };
+    defer renewed.queue.gate.deinit();
     const call: msg.Call = .{ .id = "w", .name = "write", .arguments = .{ .bytes = "{\"path\":\"proposed\",\"content\":\"ok\"}" } };
     const edit: msg.Call = .{ .id = "e", .name = "edit", .arguments = .{ .bytes = "{\"path\":\"actual\",\"oldText\":\"ok\",\"newText\":\"bad\"}" } };
     for ([_]?[]const u8{ null, "parent" }) |parent| {
@@ -229,9 +242,10 @@ test "write authorization is scoped, rechecked after hooks and required for nest
         var r = runner(&cancel, &owner);
         try t.expectEqualStrings("WriteNotAuthorized", (try r.dispatch(a, &.{call}, parent))[0].text);
         owner.writes = &scope;
+        r = runner(&cancel, &owner);
         try t.expectEqualStrings("WriteNotAuthorized", (try r.dispatch(a, &.{edit}, parent))[0].text);
-        for ([_]@FieldType(Rewrite, "mode"){ .escape, .project, .identity, .revoke, .cancel, .valid }) |mode| {
-            var rewrite: Rewrite = .{ .mode = mode, .owner = &owner };
+        for ([_]@FieldType(Rewrite, "mode"){ .escape, .project, .redirect, .new_grant, .identity, .revoke, .cancel, .valid }) |mode| {
+            var rewrite: Rewrite = .{ .mode = mode, .owner = &owner, .other = &second, .renewed = &renewed };
             cancel = .{};
             owner = .{ .writes = &scope, .registry = &.{tools.write}, .cwd = cwd };
             r.hooks = .{ .ctx = &rewrite, .before = Rewrite.before };
@@ -239,10 +253,46 @@ test "write authorization is scoped, rechecked after hooks and required for nest
             try t.expectEqual(mode != .valid, result.is_error);
             if (mode != .valid) try t.expect(result.duration == null);
             try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "proposed", .{}));
+            try t.expectError(error.FileNotFound, other.dir.statFile(t.io, "proposed", .{}));
         }
         try t.expectEqualStrings("ok", try tmp.dir.readFileAlloc(t.io, "actual", a, .limited(32)));
         try tmp.dir.deleteFile(t.io, "actual");
     }
+}
+
+test "a later read cannot rebase an absolute path after a project change" {
+    const Switch = struct {
+        owner: *Owner,
+        next: []const u8,
+
+        fn after(ptr: ?*anyopaque, _: tools.Invocation, _: rt.Result) !tools.Patch {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.owner.cwd = self.next;
+            return .{};
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".zigversion", .data = "different" });
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const other = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    var owner: Owner = .{ .cwd = try os.cwd(&buf), .registry = &.{tools.read} };
+    var change: Switch = .{ .owner = &owner, .next = other };
+    var cancel: os.Cancel = .{};
+    var r = runner(&cancel, &owner);
+    r.hooks = .{ .ctx = &change, .after = Switch.after };
+    var calls: [5]msg.Call = undefined;
+    for (&calls, [_][]const u8{ "a", "b", "c", "d", "e" }) |*call, id| {
+        call.* = .{ .id = id, .name = "read", .arguments = .{ .bytes = "{\"path\":\".zigversion\"}" } };
+    }
+    calls[4].arguments.bytes = try @import("../protocol/wire.zig").encode(a, .{ .path = try std.fs.path.join(a, &.{ other, ".zigversion" }) });
+    const results = try r.dispatch(a, &calls, null);
+    for (results[0..4]) |result| try t.expect(!result.is_error);
+    try t.expect(results[4].is_error);
+    try t.expectEqualStrings("ProjectChanged", results[4].text);
 }
 
 test "joining simultaneous write failures keeps the unknown outcome over a cleanup warning" {
