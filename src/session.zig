@@ -37,15 +37,19 @@ pub const Hooks = struct {
 };
 
 pub const Queue = struct {
+    const Item = struct { pool: std.heap.ArenaAllocator, message: msg.Message, cost: wire.Cost };
     mode: enum { one, all } = .one,
-    items: std.ArrayList(msg.Entry) = .empty,
+    items: std.ArrayList(Item) = .empty,
     bytes: usize = 0,
+    cost: wire.Cost = .{},
     claimed: usize = 0,
 
-    fn available(self: *const Queue) []const msg.Entry {
+    fn available(self: *const Queue) []const Item {
         return self.items.items[self.claimed..];
     }
-    fn drop(self: *Queue, item: msg.Entry) void {
+    fn drop(self: *Queue, item: Item) void {
+        self.cost.bytes -= item.cost.bytes;
+        self.cost.tokens -= item.cost.tokens;
         self.bytes -= item.pool.queryCapacity() + @sizeOf(msg.Entry);
         item.pool.deinit();
     }
@@ -57,26 +61,24 @@ pub const Queue = struct {
         self.items.deinit(gpa);
         self.* = .{ .mode = self.mode };
     }
-    fn add(self: *Queue, gpa: Allocator, m: msg.Message) !void {
+    fn add(self: *Queue, gpa: Allocator, m: msg.Message, cost: wire.Cost) !void {
         try limits.check(self.items.items.len, 1, limits.max.events);
         const item = try msg.Entry.init(gpa, m);
         errdefer item.pool.deinit();
         const bytes = item.pool.queryCapacity() + @sizeOf(msg.Entry);
         try limits.check(self.bytes, bytes, limits.max.queued_bytes);
-        try self.items.append(gpa, item);
+        try self.items.append(gpa, .{ .pool = item.pool, .message = item.message, .cost = cost });
         self.bytes += bytes;
+        self.cost.bytes += cost.bytes;
+        self.cost.tokens += cost.tokens;
     }
-    fn text(item: msg.Entry) Bytes {
-        for (item.message.content) |part| if (part == .text) return part.text;
+    fn text(m: msg.Message) Bytes {
+        for (m.content) |part| if (part == .text) return part.text;
         return "";
-    }
-    fn allTexts(self: *const Queue, buf: *[limits.max.events]Bytes) []const Bytes {
-        for (self.items.items, 0..) |item, i| buf[i] = text(item);
-        return buf[0..self.items.items.len];
     }
     fn texts(self: *const Queue, a: Allocator) ![]const Bytes {
         const items = try a.alloc(Bytes, self.available().len);
-        for (self.available(), items) |item, *dest| dest.* = try a.dupe(u8, text(item));
+        for (self.available(), items) |item, *dest| dest.* = try a.dupe(u8, text(item.message));
         return items;
     }
     fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message), maximum: usize) !void {
@@ -395,13 +397,19 @@ pub const Session = struct {
     fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message) !void {
         if (self.changing) return error.Busy;
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
-        try target.add(self.gpa, input);
-        errdefer target.drop(target.items.pop().?);
-        // Include claimed entries: a rejected preflight can return them at any time.
-        var steer: [limits.max.events]Bytes = undefined;
-        var follow: [limits.max.events]Bytes = undefined;
-        const q = Queued{ .steering = self.steering.allTexts(&steer), .followUp = self.follow_up.allTexts(&follow) };
-        try wire.checkFrame(self.gpa, q.event());
+        // Count every entry, including claims that may return. Never re-encode old text under the lock.
+        const empty = Queued{ .steering = &.{}, .followUp = &.{} };
+        var total = try wire.frameCost(self.gpa, empty.event());
+        for ([_]*Queue{ &self.steering, &self.follow_up }) |q| {
+            const after = q.items.items.len + @as(usize, @intFromBool(q == target));
+            const commas = after -| 1;
+            total.bytes += q.cost.bytes + commas;
+            total.tokens += q.cost.tokens;
+        }
+        const cost = try wire.frameCost(self.gpa, Queue.text(input));
+        try limits.check(total.bytes, cost.bytes, limits.max.frame);
+        try limits.check(total.tokens, cost.tokens, limits.max.tokens);
+        try target.add(self.gpa, input, cost);
     }
     pub fn pendingCount(self: *Session) usize {
         self.gate.lock();
@@ -747,7 +755,7 @@ pub const Session = struct {
         const notes = self.boundary_notes orelse return error.NotAtTurnBoundary;
         try limits.check(0, content.len, limits.max.blocks);
         for (content) |block| if (block != .text or !std.unicode.utf8ValidateSlice(block.text)) return error.InvalidUserBlock;
-        try notes.add(self.gpa, .{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
+        try notes.add(self.gpa, .{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) }, .{});
     }
 
     fn endTurn(self: *Session, last: msg.Message, results: []const msg.Entry) !Decision {

@@ -150,6 +150,15 @@ class ResourceCases:
             self.assertFalse(any(e['type']=='agent_start' for e in c.seen));ask(c,'plain')
         self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
 
+    def test_resource_rpc_checks_disposition_token_budget_before_input_hook_or_start(self):
+        with self.rpc('--no-session',script=dict(rpc_hooks=True,responses=[stream([dict(content='ok')])])) as c:
+            for ch,text in (('\n','/shutdown'),('\t','prompt')):
+                reply=c.until('response',c.send('prompt',id=ch*131060,message=text))
+                self.assertEqual((reply['success'],reply.get('error')),(False,'LimitExceeded'))
+            self.assertEqual(c.call('get_state')['messageCount'],0)
+            ask(c,'safe')
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+
     def test_resource_rpc_limits_encoded_queue_and_clear_reply_before_mutation(self):
         agent=self.resource_home();put(agent/'prompts'/'repeat.md','$1'*50)
         with self.rpc('--no-session',script={}) as c:

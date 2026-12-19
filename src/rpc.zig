@@ -333,6 +333,8 @@ const Controller = struct {
         if (expand != .bool) return error.InvalidExpansionOption;
         const behavior = try wire.str(v, "streamingBehavior");
         if (behavior) |b| if (kind != .prompt or (!eq(b, "steer") and !eq(b, "followUp"))) return error.InvalidStreamingBehavior;
+        // started and handled tie for the largest disposition. Check before any input side effect.
+        try r.checkData(.{ .disposition = .started });
         const hooks = self.options.hooks;
         if (hooks.input) |f| {
             const action = f(hooks.ctx.?, text);
@@ -353,7 +355,6 @@ const Controller = struct {
         const m = try self.out.prepareInput(a, text, parts, expand.bool);
         if (start_now) return self.start(r, m);
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
-        try r.checkData(.{ .disposition = .queued });
         try self.s.queue(delivery, m);
         try r.disposition(.queued);
         try self.queueEvent(true);
