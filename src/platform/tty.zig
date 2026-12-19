@@ -235,6 +235,12 @@ pub const Terminal = struct {
     /// Untrusted text never enters the terminal control path. Keep actual model
     /// newlines only outside the editor; CR and bidi overrides cannot repaint a label.
     pub fn display(self: *const Terminal, bytes: Bytes, multiline: bool) !void {
+        return self.render(bytes, multiline, false);
+    }
+    pub fn draft(self: *const Terminal, bytes: Bytes, multiline: bool) !void {
+        return self.render(bytes, multiline, true);
+    }
+    fn render(self: *const Terminal, bytes: Bytes, multiline: bool, is_draft: bool) !void {
         const view = try std.unicode.Utf8View.init(bytes);
         var it = view.iterator();
         var buf: [4096]u8 = undefined;
@@ -242,6 +248,7 @@ pub const Terminal = struct {
         while (it.i < bytes.len) {
             const start_byte = it.i;
             const ch = it.nextCodepoint().?;
+            if (is_draft and ch == '\r' and it.i < bytes.len and bytes[it.i] == '\n') continue;
             const text: Bytes = switch (ch) {
                 '\n' => if (multiline) "\r\n" else "↵",
                 '\t' => " ",

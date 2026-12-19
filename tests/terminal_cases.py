@@ -185,7 +185,10 @@ class TerminalCases:
             t.until(READY);t.send(b'/tree draft\r');t.until(b'[Selecting branch');t.send(b'\x03')
             t.until(b'[Cancelled]');t.until(READY);t.send(b'/tree\r');t.until(b'* answer  assistant');t.until(READY)
             t.send(b'/tree draft\r');t.until(b'[Selecting branch');t.send(b'\r\x1b[13u')
-            t.until(b'Draft restored');t.until(READY);t.until(b'b')
+            t.until(b'Draft restored');t.until(READY);t.until('a↵b'.encode())
+            t.size(6);t.until(READY);t.until('↵b'.encode())
+            t.send(b'\x01');t.until(READY);t.until('a↵'.encode())
+            self.assertNotIn('a?↵'.encode(),t.data)
             while t.read(.06): pass
             self.assertEqual(src.read_bytes(),before)
             t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')

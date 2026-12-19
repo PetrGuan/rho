@@ -22,6 +22,7 @@ fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
     var end = max;
     while (end != 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    if (end > 0 and text[end] == '\n' and text[end - 1] == '\r') end -= 1;
     return text[0..end];
 }
 
@@ -82,7 +83,7 @@ const Ui = struct {
         if (!t.ansi) {
             if (text.len > 0) try t.write("\r\n");
             try t.write("> ");
-            return t.display(visible(text, 4096), false);
+            return t.draft(visible(text, 4096), false);
         }
         try t.write("\r\x1b[2K");
         const cols = t.columns();
@@ -98,20 +99,21 @@ const Ui = struct {
             while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
             const cells: usize = if (text[i] < 128 and text[i] != '\n') 1 else 2;
             if (cells > room) break;
-            start = i;
+            start = if (i > 0 and text[i] == '\n' and text[i - 1] == '\r') i - 1 else i;
             room -= cells;
         }
-        try t.display(text[start..cursor], false);
+        try t.draft(text[start..cursor], false);
         if (cursor < text.len and room > 0) {
             var end = cursor;
             while (end < text.len) {
-                const cells: usize = if (text[end] < 128 and text[end] != '\n') 1 else 2;
+                const pair = std.mem.startsWith(u8, text[end..], "\r\n");
+                const cells: usize = if (!pair and text[end] < 128 and text[end] != '\n') 1 else 2;
                 if (cells > room) break;
                 room -= cells;
-                end += try std.unicode.utf8ByteSequenceLength(text[end]);
+                end += if (pair) @as(usize, 2) else try std.unicode.utf8ByteSequenceLength(text[end]);
             }
             try t.write("\x1b7");
-            try t.display(text[cursor..end], false);
+            try t.draft(text[cursor..end], false);
             try t.write("\x1b8");
         }
     }
@@ -126,7 +128,7 @@ const Ui = struct {
         @memcpy(blocks[1..], images);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
-        try self.term.display(visible(text, 4096), true);
+        try self.term.draft(visible(text, 4096), true);
         if (text.len > 4096) try self.term.write(" …");
         try self.newline();
         self.completed = false;
