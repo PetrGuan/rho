@@ -158,8 +158,6 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
     var fds: [2]c_int = undefined;
     if (c.pipe(&fds) != 0) return error.PipeFailed;
     defer _ = c.close(fds[0]);
-    _ = os.live_children.fetchAdd(1, .seq_cst);
-    defer os.childFinished();
     const pid = blk: {
         defer _ = c.close(fds[1]);
         if (fds[0] < 3 or fds[1] < 3 or c.fcntl(fds[0], sys.F_SETFL, @as(c_int, sys.O_NONBLOCK)) < 0) return error.PipeFailed;

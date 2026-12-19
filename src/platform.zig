@@ -88,7 +88,7 @@ pub fn requireWriteDirectory(fd: c_int) !c.Stat {
     var info: c.Stat = undefined;
     if (c.fstat(fd, &info) != 0) return error.StatFailed;
     if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o022 != 0) return error.SharedWriteDirectory;
-    if (info.mode & 0o300 != 0o300) return error.AccessDenied;
+    if (info.mode & 0o300 != 0o300 or info.flags & (sys.UF_IMMUTABLE | sys.SF_IMMUTABLE | sys.UF_APPEND | sys.SF_APPEND) != 0) return error.AccessDenied;
     if (sys.acl_get_fd_np(fd, sys.ACL_TYPE_EXTENDED)) |acl| {
         _ = sys.acl_free(acl);
         return error.DirectoryAclUnsupported;

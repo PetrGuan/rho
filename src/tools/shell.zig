@@ -32,6 +32,9 @@ pub const Command = struct {
 
     pub fn run(self: Command, a: Allocator, mailbox: *rt.Mailbox, key: rt.Ticket) !rt.Result {
         try mailbox.cancel.check();
+        // A forced shutdown must also wait for unfinished spill files to be discarded.
+        _ = os.live_children.fetchAdd(1, .seq_cst);
+        defer os.childFinished();
         var pool = std.heap.ArenaAllocator.init(mailbox.gpa);
         defer pool.deinit();
         const scratch = pool.allocator();

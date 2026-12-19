@@ -8,6 +8,7 @@ import plistlib
 import queue
 import select
 import signal
+import stat
 import shlex
 import time
 import struct
@@ -339,6 +340,15 @@ class Case(unittest.TestCase):
                 self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
                 self.assertEqual(list(shared.iterdir()),[])
         shared.chmod(0o700)
+        os.chflags(shared,stat.UF_IMMUTABLE)
+        try:
+            denied = ('write',dict(path='shared/new',content='no'))
+            p, req, _ = self.replay([batch(action,denied),end], ['--allow-effects','shell,write',*PROMPT])
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertIn('batch rejected',req[1]['messages'][-2]['content'])
+            self.assertFalse((self.wd/'marker').exists())
+        finally:
+            os.chflags(shared,0)
         p, _, _ = self.replay([batch(action,finish='length')], ['--allow-effects','shell',*PROMPT])
         self.assertEqual(p.returncode,1)
         self.assertFalse((self.wd/'marker').exists())
@@ -459,7 +469,8 @@ class Case(unittest.TestCase):
                 child.terminate()
                 time.sleep(.03)
                 child.send_signal(signal.SIGHUP)
-                self.assertEqual(child.wait(timeout=4),129)
+                self.assertEqual(child.wait(timeout=2),129)
+                self.assertEqual(list(self.wd.glob('rho-bash-*.log')),[])
             finally:
                 if child.poll() is None:child.kill()
 
