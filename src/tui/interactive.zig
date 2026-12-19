@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /compact [focus]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -138,12 +138,13 @@ const Ui = struct {
         try self.reporter.set(.working);
         try self.run.start(.{ .role = .user, .content = blocks });
     }
-    fn tree(self: *Ui, id: Bytes) !void {
+    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
         const t = self.term;
         const s = self.out.session;
         const j = s.journal orelse return error.InMemorySession;
         if (j.file == null) return error.UnsavedSession;
         if (id.len == 0) {
+            if (summarize) return error.EntryNotFound;
             try j.check();
             const nodes = j.index.nodes.items;
             try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
@@ -161,13 +162,10 @@ const Ui = struct {
             }
             return;
         }
-        const summarized = std.mem.cutPrefix(u8, id, "--summarize ");
-        if (std.mem.eql(u8, id, "--summarize")) return error.EntryNotFound;
-        const target = if (summarized) |value| try cli.trimPipe(value) else id;
         self.warned = false;
-        try self.run.startChange(.{ .tree = .{ .id = target, .summary = if (summarized != null) "" else null } });
+        try self.run.startChange(.{ .tree = .{ .id = id, .summary = if (summarize) "" else null } });
         try self.reporter.set(.working);
-        try t.write(if (summarized != null) "[Summarizing branch · Ctrl+C to cancel]\r\n" else "[Selecting branch · Ctrl+C to cancel]\r\n");
+        try t.write(if (summarize) "[Summarizing branch · Ctrl+C to cancel]\r\n" else "[Selecting branch · Ctrl+C to cancel]\r\n");
     }
     fn finishChange(self: *Ui) !void {
         const compact = self.run.change.?.action == .compact;
@@ -231,10 +229,11 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
         }
-        if (std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
+        const summarize = std.mem.eql(u8, command, "/tree-summary") or std.mem.startsWith(u8, command, "/tree-summary ");
+        if (summarize or std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
             try self.newline();
-            const id = try cli.trimPipe(command[5..]);
-            self.tree(id) catch |err| switch (err) {
+            const id = try cli.trimPipe(if (summarize) command["/tree-summary".len..] else command["/tree".len..]);
+            self.tree(id, summarize) catch |err| switch (err) {
                 error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
                 else => {
                     try self.term.write("[Tree: ");

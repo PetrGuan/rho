@@ -2,7 +2,7 @@
 from compaction_cases import answer,summary
 from context_cases import compact,edit,message
 from contract import Server,batch,pack,CASES
-from fork_cases import ask
+from fork_cases import ask,label
 from session_cases import file_rows
 
 
@@ -85,6 +85,50 @@ class BranchSummaryCases:
         body,=[pack(r['body']) for r in c.trace if r['type']=='request']
         for included in ('seen','usable checkpoint','edited task','previous branch','alternative focus'):self.assertIn(included,body)
         for hidden in ('pre-compaction original','sensitive body','sensitive result','failed attempt','hidden response','Summarize only this abandoned'):self.assertNotIn(hidden,body)
+
+    def test_branch_summary_limits_combined_reply_before_commit_and_escaped_draft_before_generation(self):
+        for key,body,requests in [('combined','x'*(7*1048576),1),('escaped','x'*(8*1048576-32768)+'\x01'*10000,0)]:
+            rows=siblings();rows[2]['message']['content']=body
+            log=self.context_log(rows,name=key);before=log.read_bytes()
+            with self.rpc('--session',key,script=dict(responses=[summary('z'*1153434)],chunk=65536)) as c:
+                self.assertEqual(c.call('rho_navigate_tree',entryId='target',summarize=True,label='must not commit',ok=False),'NavigationReplyTooLarge')
+                self.assertEqual(c.call('get_entries',since='last'),dict(entries=[],leafId='last'))
+            self.assertEqual(len([r for r in c.trace if r['type']=='request']),requests)
+            self.assertEqual(before,log.read_bytes())
+
+    def test_branch_summary_charge_only_serialized_content_and_include_instructions_in_budget(self):
+        rows=[message('user',None,'user','a'*300000),answer('thinking','user',[dict(type='thinking',thinking='x'*160000)])]
+        self.context_log(rows,name='ignored')
+        with self.rpc('--session','ignored',script=dict(responses=[summary('ok')])) as c:
+            self.assertIn('summaryEntry',c.call('rho_navigate_tree',entryId='user',summarize=True))
+        req,=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertIn('a'*300000,pack(req));self.assertNotIn('x'*1024,pack(req))
+        for key,large,extra in [('checkpoint',[compact('cp','user','cp','x'*1048576)],{}),
+                                ('instructions',[],dict(customInstructions='b'*180000))]:
+            src=self.context_log([rows[0],*large],name=key);before=src.read_bytes()
+            with self.rpc('--session',key,script={}) as c:
+                self.assertEqual(c.call('rho_navigate_tree',entryId='user',summarize=True,ok=False,**extra),'BranchSummaryTooLarge')
+            self.assertFalse(any(r['type']=='request' for r in c.trace));self.assertEqual(src.read_bytes(),before)
+
+    def test_branch_summary_empty_label_deletes_the_original_and_nested_calls_supply_only_paths(self):
+        rows=siblings();rows.insert(4,label('mark','dest','target','before'))
+        call=dict(type='toolCall',id='q',name='codemode',arguments={})
+        rows+=[message('call','last','assistant',[call],stopReason='toolUse'),
+               message('result','call','toolResult','do not send',toolCallId='q',toolName='codemode',
+                       nestedCalls=dict(calls=[dict(name='write',arguments=dict(path='child',content='not part of result'))]))]
+        src=self.context_log(rows)
+        with self.rpc('--session','context',script=dict(responses=[summary('ok')])) as c:
+            data=c.call('rho_navigate_tree',entryId='target',summarize=True,label='')
+            self.assertEqual(data['summaryEntry']['details'],dict(readFiles=[],modifiedFiles=['child']))
+            marker=file_rows(src)[-1]
+            self.assertEqual((marker['parentId'],marker['targetId']),(data['summaryEntry']['id'],'target'))
+            self.assertNotIn('label',marker)
+            children=c.call('get_tree')['tree'][0]['children'][0]['children']
+            target,=[n for n in children if n['entry']['id']=='target']
+            self.assertNotIn('label',target)
+        req,=[pack(r['body']) for r in c.trace if r['type']=='request']
+        self.assertNotIn('do not send',req);self.assertNotIn('not part of result',req)
+        with self.rpc('--session','context') as c:self.assertEqual(c.call('get_tree')['leafId'],marker['id'])
 
     def test_branch_summary_bad_completion_has_no_commit_and_no_side_effect(self):
         src=self.context_log(siblings());before=src.read_bytes()

@@ -49,6 +49,13 @@ pub fn number(value: Value, key: Bytes) !?u64 {
     return @intCast(v.integer);
 }
 
+pub fn encodedSize(v: anytype) !u64 {
+    var buf: [4096]u8 = undefined;
+    var sink = std.Io.Writer.Discarding.init(&buf);
+    try std.json.Stringify.value(v, .{ .emit_null_optional_fields = false }, &sink.writer);
+    return sink.fullCount();
+}
+
 pub fn encode(a: Allocator, v: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(a, v, .{ .emit_null_optional_fields = false });
 }

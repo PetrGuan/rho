@@ -269,12 +269,21 @@ class TerminalCases:
                 self.assertEqual(log.read_bytes(),before);t.send(b'\x04')
             self.assertFalse([e for e in t.trace if e['type']=='request'])
 
+    def test_pty_branch_summary_keyword_in_an_id_is_never_an_opt_in(self):
+        from context_cases import message
+        rows=[message('x',None,'user','wrong'),message('--summarize x',None,'user','correct'),message('old',None,'user','old task')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.send(b'/tree --summarize x\r');t.until(b'Draft restored');t.until(b'> correct');t.send(b'\x03\x04')
+        self.assertFalse([e for e in t.trace if e['type']=='request'])
+        self.assertEqual(before,src.read_bytes())
+
     def test_pty_branch_summary_leaves_draft_unsent(self):
         from branch_summary_cases import siblings
         from compaction_cases import summary
         src=self.context_log(siblings())
         with terminal(self,'--session','context',script=dict(responses=[summary('handoff')])) as t:
-            t.until(READY);t.send(b'/tree --summarize target\r')
+            t.until(READY);t.send(b'/tree-summary target\r')
             t.until(b'Summarizing branch');t.until(b'Branch summary saved');t.until(b'Draft restored');t.until(b'> destination question')
             t.send(b'\x03\x04')
         req,=[pack(r['body']) for r in t.trace if r['type']=='request']

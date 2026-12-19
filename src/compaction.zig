@@ -111,9 +111,13 @@ fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, pr
         try contents.message(item.message);
     }
     if (contents.bytes.items.len == 0) return null;
+    return try request(s, a, try promptText(tmp, contents.bytes.items, previous, instructions, base));
+}
+
+fn promptText(tmp: Allocator, contents: Bytes, previous: ?Bytes, instructions: Bytes, base: Bytes) !Bytes {
     var prompt: Text = .{ .a = tmp };
     try prompt.add("<conversation>\n");
-    try prompt.add(contents.bytes.items);
+    try prompt.add(contents);
     try prompt.add("\n</conversation>\n\n");
     if (previous) |old| {
         try prompt.add("<previous-summary>\n");
@@ -122,14 +126,20 @@ fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, pr
     }
     try prompt.add(base);
     if (instructions.len != 0) try prompt.part("Additional focus: ", instructions);
+    return prompt.bytes.items;
+}
+fn request(s: *Session, a: Allocator, prompt: Bytes) !Bytes {
+    var scratch = std.heap.ArenaAllocator.init(s.gpa);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var input: msg.History = .{};
     defer input.deinit(s.gpa);
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .system, summary_system));
-    _ = try input.append(s.gpa, try msg.Message.text(tmp, .user, prompt.bytes.items));
+    _ = try input.append(s.gpa, try msg.Message.text(tmp, .user, prompt));
     return try a.dupe(u8, try chat.request(tmp, s.model, input.entries.items));
 }
 
-fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !void {
+fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !void {
     var pool = std.heap.ArenaAllocator.init(s.gpa);
     defer pool.deinit();
     const a = pool.allocator();
@@ -139,7 +149,7 @@ fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !voi
     // Usage frames are cumulative per request, including a filtered or invalid answer.
     var direct: ?msg.Usage = null;
     defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
-    const answer = s.sendRequest(a, &decoder, request) catch |err| {
+    const answer = s.sendRequest(a, &decoder, payload) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
         if (err != error.OutOfMemory and s.cancel.stopped()) return error.Aborted;
         return err;
@@ -204,10 +214,45 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     const index = &j.index;
     const previous = index.leaf() orelse return null;
     if (move.leaf == previous) return null;
-    const plan = try planning.leaving(a, j, s.history.entries.items, move.leaf, &s.cancel);
-    const focus = options.summary.?;
-    const input = try summaryRequest(s, a, plan.items, null, if (options.replace) "" else focus, if (options.replace) focus else branch_focus) orelse return null;
-    const label = if (options.label) |value| value.len != 0 else false;
+    const items = try planning.leaving(a, j, s.history.entries.items, move.leaf, &s.cancel);
+    if (items.len == 0) return null;
+    const focus = if (options.replace) "" else options.summary.?;
+    const base = if (options.replace) options.summary.? else branch_focus;
+    // Budget what is actually sent. A discarded thinking block costs nothing;
+    // the system prompt, instructions, separators and old summaries all count.
+    const chars = std.unicode.calcUtf16LeLen;
+    const fixed = try promptText(a, "", null, focus, base);
+    const budget = 128000 - 16384;
+    var remaining: usize = (budget - (try chars(summary_system) + 3) / 4) * 4;
+    const overhead = try chars(fixed);
+    if (overhead >= remaining) return error.BranchSummaryTooLarge;
+    remaining -= overhead;
+    var parts: std.ArrayList(Bytes) = .empty;
+    var start = items.len;
+    var i = items.len;
+    while (i > 0) {
+        try s.cancel.check();
+        i -= 1;
+        if (items[i].message.role == .toolResult) continue;
+        var row = std.heap.ArenaAllocator.init(s.gpa);
+        defer row.deinit();
+        var part: Text = .{ .a = row.allocator() };
+        try part.message(items[i].message);
+        if (part.bytes.items.len == 0) continue;
+        const cost = try chars(part.bytes.items) + @as(usize, if (parts.items.len == 0) 0 else 2);
+        if (cost > remaining) {
+            if (parts.items.len == 0) return error.BranchSummaryTooLarge;
+            break;
+        }
+        start = i;
+        remaining -= cost;
+        try parts.append(a, try a.dupe(u8, part.bytes.items));
+    }
+    if (parts.items.len == 0) return null;
+    std.mem.reverse(Bytes, parts.items);
+    const input = try request(s, a, try promptText(a, try std.mem.join(a, "\n\n", parts.items), null, focus, base));
+    const details = try planning.branchFiles(a, j, items, start, &s.cancel);
+    const label = options.label != null;
     const count: usize = if (label) 2 else 1;
     try limits.check(index.nodes.items.len, count, limits.max.tokens);
     try limits.check(index.id_bytes, 32 * count, limits.max.frame);
@@ -217,21 +262,22 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     var text = Text{ .a = a };
     try text.add(branch_preamble);
     try generate(s, input, &text, usage);
-    try text.files(plan.details);
+    try text.files(details);
     try s.cancel.check();
     const id = try @import("store/journal.zig").freshId(a);
     const from = index.nodes.items[previous].id;
     const time = os.nowMs(.REALTIME);
     var buf: [32]u8 = undefined;
     const stamp = try os.timestampMs(&buf, time);
-    const raw = try wire.encode(a, .{ .type = .branch_summary, .id = id, .parentId = index.parentValue(move.leaf), .fromId = from, .timestamp = stamp, .summary = text.bytes.items, .details = plan.details, .usage = usage.* });
+    const raw = try wire.encode(a, .{ .type = .branch_summary, .id = id, .parentId = index.parentValue(move.leaf), .fromId = from, .timestamp = stamp, .summary = text.bytes.items, .details = details, .usage = usage.* });
     try wire.validate(a, raw, limits.max.record);
     const label_id = if (label) try @import("store/journal.zig").freshId(a) else null;
     var line: std.ArrayList(u8) = .empty;
     try line.appendSlice(a, raw);
     try line.append(a, '\n');
     if (label_id) |key| {
-        const entry = try wire.encode(a, .{ .type = .label, .id = key, .parentId = id, .targetId = id, .timestamp = stamp, .label = options.label.? });
+        const clear = options.label.?.len == 0;
+        const entry = try wire.encode(a, .{ .type = .label, .id = key, .parentId = id, .targetId = if (clear) options.id else id, .timestamp = stamp, .label = if (clear) null else options.label });
         try wire.validate(a, entry, limits.max.record);
         try line.appendSlice(a, entry);
         try line.append(a, '\n');

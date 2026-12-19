@@ -224,7 +224,7 @@ const Controller = struct {
         const index = &self.s.journal.?.index;
         if (summarizing) try self.out.line(.{ .type = .branch_summary_end, .aborted = false, .generated = result.data != null, .usage = self.job.change_usage });
         if (previous != index.leaf()) try self.out.line(.{ .type = .session_tree, .previousLeafId = index.parentValue(previous), .leafId = index.parentValue(index.leaf()) });
-        try reply.success(.{ .cancelled = false, .editorText = result.draft, .summaryEntry = if (result.data) |raw| @as(?wire.Raw, .{ .bytes = raw }) else null });
+        try reply.success(result.treeData());
     }
     fn pump(self: *Controller) !void {
         if (self.change != null) {
@@ -440,7 +440,10 @@ const Controller = struct {
                 const instructions = try wire.str(v, "customInstructions");
                 if (!summarize.bool and (customize.bool or instructions != null)) return error.InvalidSummaryOptions;
                 const label = if (wire.field(v, "label") != null) try cli.trimPipe(try required(v, "label")) else null;
-                try self.startChange(r, .{ .tree = .{ .id = try required(v, "entryId"), .label = label, .summary = if (summarize.bool) try cli.trimPipe(instructions orelse "") else null, .replace = customize.bool } });
+                // Count the escaped request ID and response envelope; the worker
+                // checks the exact returned data before committing a new branch.
+                const overhead = try wire.encodedSize(.{ .type = .response, .id = r.id, .command = r.command, .success = true, .data = .{} }) - 2;
+                try self.startChange(r, .{ .tree = .{ .id = try required(v, "entryId"), .label = label, .summary = if (summarize.bool) try cli.trimPipe(instructions orelse "") else null, .replace = customize.bool, .reply_budget = limits.max.frame -| overhead } });
             },
             .compact => try self.startChange(r, .{ .compact = try wire.str(v, "customInstructions") orelse "" }),
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
