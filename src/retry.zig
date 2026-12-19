@@ -70,7 +70,7 @@ pub fn omitMemory(gpa: Allocator, a: Allocator, history: *msg.History, session: 
     errdefer while (history.entries.items.len > first) history.undoAppend();
     for (indices, first.., raw) |target, n, *row| {
         if (target >= first or history.entries.items[target].hidden) return error.MissingSource;
-        _ = try history.append(gpa, .{ .role = .custom, .timestamp = os.nowMs(.REALTIME) });
+        _ = history.append(gpa, .{ .role = .custom, .timestamp = os.nowMs(.REALTIME) }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
         history.entries.items[n].edit_of = target;
         row.* = try memoryEdit(a, history.entries.items, session, n);
     }

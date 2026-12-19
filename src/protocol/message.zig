@@ -220,6 +220,11 @@ pub const History = struct {
     pub fn count(self: *const History) usize {
         return self.entries.items.len - self.excluded;
     }
+    pub fn lastRole(self: *const History) ?Role {
+        var cursor = std.mem.reverseIterator(self.entries.items);
+        while (cursor.next()) |item| if (!item.hidden and item.message.role != .system) return item.message.role;
+        return null;
+    }
     pub fn visible(self: *const History, a: Allocator) ![]const Entry {
         if (self.excluded == 0) return self.entries.items;
         return self.snapshot(a);

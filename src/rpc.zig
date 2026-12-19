@@ -423,7 +423,7 @@ const Controller = struct {
                 try r.success(@as(?bool, null));
             },
             .abort_retry => {
-                self.s.abortRetry();
+                _ = self.s.abortRetry();
                 try r.success(@as(?bool, null));
             },
             .clear_queue => {
@@ -497,9 +497,9 @@ const Controller = struct {
     fn dispatchBuffered(self: *Controller) anyerror!void {
         const frame = self.out.stream.?.pop() orelse return error.MissingCommand;
         defer self.s.gpa.free(frame.payload);
-        try self.command(frame.busy_generation, frame.payload);
+        try self.command(frame.busy_generation, frame.payload, frame.retry_cancelled);
     }
-    fn command(self: *Controller, busy_generation: ?u64, payload: Bytes) !void {
+    fn command(self: *Controller, busy_generation: ?u64, payload: Bytes, retry_cancelled: bool) !void {
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
         defer pool.deinit();
         const a = pool.allocator();
@@ -510,6 +510,7 @@ const Controller = struct {
         };
         reply.id = wire.str(v, "id") catch return reply.fail("Invalid id");
         reply.command = required(v, "type") catch return reply.fail("Missing command type");
+        if (retry_cancelled) return reply.success(@as(?bool, null));
         if (eq(reply.command, "extension_ui_response")) return self.ui(reply.id, v);
         const kind = std.meta.stringToEnum(Kind, reply.command) orelse return reply.fail("Unsupported RPC command");
         self.execute(a, &reply, kind, v) catch |err| {

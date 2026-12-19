@@ -308,6 +308,14 @@ test "local transport never accepts a public authority or a credential" {
     try t.expectError(error.InvalidOpenAIKey, validateKey("bad\r\nheader"));
 }
 
+test "retry-after floors round up and reject ambiguous or excessive waits" {
+    const t = std.testing;
+    try t.expectEqual(4, retryAfter("0.0031", false, 0).?);
+    try t.expectEqual(2, retryAfter("1.2", true, 0).?);
+    try t.expectEqual(2000, retryAfter("Thu, 01 Jan 1970 00:00:03 GMT", false, 1000).?);
+    for ([_]Bytes{ "-1", "invalid", "inf", "1x", "3601", "" }) |raw| try t.expect(retryAfter(raw, false, 0) == null);
+}
+
 test "late cancellation does not hide curl completion or callback failure" {
     const t = std.testing;
     var cancel: os.Cancel = .{};

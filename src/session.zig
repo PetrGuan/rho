@@ -325,10 +325,12 @@ pub const Session = struct {
         defer self.gate.unlock();
         self.retrying = waiting;
     }
-    pub fn abortRetry(self: *Session) void {
+    pub fn abortRetry(self: *Session) bool {
         self.gate.lock();
         defer self.gate.unlock();
-        if (self.retrying) self.cancel.stop();
+        if (!self.retrying or self.cancel.stopped()) return false;
+        self.cancel.stop();
+        return true;
     }
     pub fn abort(self: *Session) void {
         self.gate.lock();
@@ -426,11 +428,8 @@ pub const Session = struct {
             return false;
         }
         if (initial == null) {
-            const entries = self.history.entries.items;
-            for (entries) |entry| {
-                if (entry.message.role != .system) break;
-            } else return error.NoContext;
-            if (entries[entries.len - 1].message.role == .assistant and self.steering.items.items.len == 0 and self.follow_up.items.items.len == 0) return error.NoInput;
+            const last = self.history.lastRole() orelse return error.NoContext;
+            if (last == .assistant and self.steering.items.items.len == 0 and self.follow_up.items.items.len == 0) return error.NoInput;
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
         self.request_uncertain = false;
@@ -699,7 +698,7 @@ pub const Session = struct {
     fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner, attempt: *u8) !msg.Message {
         var base = self.history.entries.items.len;
         try self.sink.emit(.{ .type = .agent_start });
-        var follow = initial == null and self.history.entries.items[base - 1].message.role == .assistant;
+        var follow = initial == null and self.history.lastRole() == .assistant;
         var last: msg.Message = undefined;
         var turns: usize = 0;
         var restarted = false;
@@ -726,7 +725,15 @@ pub const Session = struct {
                 last = try self.respond(a, &hint);
             }
             restarted = false;
-            if (attempt.* > 0 and last.stopReason != .@"error") try self.finishRetry(attempt, if (last.stopReason == .aborted or self.cancel.stopped()) "Retry cancelled" else null);
+            if (attempt.* > 0 and last.stopReason != .@"error") {
+                const reason: ?Bytes = if (self.cancel.stopped()) "Retry cancelled" else switch (last.stopReason.?) {
+                    .stop, .toolUse => null,
+                    .aborted => "Retry cancelled",
+                    .length => "Response truncated",
+                    else => return error.InvalidFinishReason,
+                };
+                try self.finishRetry(attempt, reason);
+            }
             const first_result = self.history.entries.items.len;
             const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, runner, last) else false;
             const results = self.history.entries.items[first_result..];
@@ -738,12 +745,14 @@ pub const Session = struct {
                 attempt.* += 1;
                 try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
                 try self.omitAttempt(a, first_result - 1);
+                // All borrowed events have been acknowledged. Drop request bytes before sleeping.
+                _ = pool.reset(.free_all);
                 retry.wait(self.clock, ms, &self.cancel) catch |err| {
                     if (err != error.Aborted) return err;
                     self.setRetryWait(false);
                     try self.finishRetry(attempt, "Retry cancelled");
                     try self.sink.emit(.{ .type = .agent_settled, .aborted = true });
-                    return last;
+                    return .{ .role = .assistant, .stopReason = .aborted, .errorMessage = "Retry cancelled", .timestamp = last.timestamp };
                 };
                 base = self.history.entries.items.len;
                 restarted = true;

@@ -1,5 +1,8 @@
 """Only a confirmed refusal can trigger a fresh agent attempt. Never replay effects."""
 import json
+import os
+import select
+import signal
 import subprocess as sp
 import time
 
@@ -83,6 +86,77 @@ class RetryCases:
             with self.rpc('--session',command) as c:
                 self.assertEqual([m['role'] for m in c.call('get_messages')['messages']],['user'])
                 self.assertEqual(raw,c.call('get_entries')['entries'])
+
+    def test_retry_abort_behind_a_large_response_does_not_turn_a_busy_prompt_into_a_new_run(self):
+        self.retry_settings(baseDelayMs=30000)
+        from context_cases import message
+        self.context_log([message('first',None,'user','X'*(2*1048576))])
+        with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv,sp.Popen(
+                [self.app,'--mode','rpc','--model','m','--base-url',srv.url,'--session','context'],
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,cwd=self.wd,env=self.env) as proc:
+            seen=bytearray()
+            def until(marker):
+                end=time.monotonic()+6
+                while marker not in seen:
+                    self.assertTrue(time.monotonic()<end and select.select([proc.stdout],[],[],5)[0])
+                    data=os.read(proc.stdout.fileno(),16384);self.assertTrue(data);seen.extend(data)
+            def send(data):proc.stdin.write(data);proc.stdin.flush()
+            try:
+                send(b'{"type":"prompt","id":"start","message":"inspect"}\n')
+                until(b'"type":"context_edit"')
+                send(b'{"type":"get_entries","id":"big"}\n');until(b'"id":"big"')
+                send(b'{"type":"get_state"}\n'*12+b'{"type":"prompt","message":"must stay busy","id":"b"}\n'+
+                     b'{"type":"abort_retry","id":"cancel"}\n')
+                until(b'"id":"cancel"');until(b'"type":"agent_settled"')
+                rest,err=proc.communicate(timeout=6);self.assertEqual((proc.returncode,err),(0,b''))
+                events=list(map(json.loads,(seen+rest).splitlines()))
+                self.assertEqual([r.get('error') for r in events if r.get('id')=='b'],['Busy'])
+                self.assertEqual([r['success'] for r in events if r.get('id')=='cancel'],[True])
+                self.assertEqual([r['aborted'] for r in events if r['type']=='agent_settled'],[True])
+            finally:
+                if proc.poll() is None:proc.kill()
+        self.assertEqual(len(srv.requests),1)
+
+    def test_retry_memory_omission_capacity_is_recoverable_and_cloneable(self):
+        self.retry_settings()
+        with self.rpc('--no-session',script=dict(full_on_retry=True,responses=[''])) as c:
+            c.call('prompt',message='test')
+            self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
+            raw=c.call('get_entries')
+            self.assertEqual([r['type'] for r in raw['entries']],['message']*3)
+            self.assertEqual(raw['entries'][-1]['message']['errorMessage'],'RateLimited')
+            self.assertEqual(c.call('clone'),dict(cancelled=False))
+            self.assertEqual(c.call('get_entries'),raw)
+            self.assertEqual(c.call('get_state')['messageCount'],3)
+        self.assertFalse(self.logs())
+
+    def test_retry_truncated_recovery_is_not_success_and_never_executes_tools(self):
+        self.retry_settings()
+        truncated=batch(('bash',dict(command='touch never')),finish='length')
+        with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(truncated)) as srv,self.rpc(
+                '--no-session','--model','m','--base-url',srv.url,'--allow-effects','shell') as c:
+            c.call('prompt',message='test');c.until('agent_settled')
+            result,=[e for e in c.seen if e['type']=='auto_retry_end']
+            self.assertEqual(result,dict(type='auto_retry_end',attempt=1,success=False,finalError='Response truncated'))
+            self.assertEqual([e['willRetry'] for e in c.seen if e['type']=='agent_end'],[True,False])
+        self.assertFalse((self.wd/'never').exists());self.assertEqual(len(srv.requests),2)
+
+    def test_retry_print_interrupt_reports_cancel_without_overwriting_raw_error(self):
+        self.retry_settings(baseDelayMs=30000)
+        with endpoint(lambda peer,i:reject(peer)) as srv,sp.Popen([self.app,'--session-id','cancelled','--model','m',
+                '--base-url',srv.url,'-p','test'],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            try:
+                self.assertTrue(srv.entered.wait(4));log,=self.logs()
+                end=time.monotonic()+4
+                while b'"type":"context_edit"' not in log.read_bytes():
+                    self.assertLess(time.monotonic(),end);time.sleep(.005)
+                proc.send_signal(signal.SIGINT)
+                output,err=proc.communicate(timeout=4)
+                self.assertEqual((proc.returncode,output,err),(1,b'',b'Retry cancelled\n'))
+                self.assertEqual(file_rows(log)[-2]['message']['errorMessage'],'RateLimited')
+            finally:
+                if proc.poll() is None:proc.kill()
+        self.assertEqual(len(srv.requests),1)
 
     def test_retry_tool_turn_recovery_resets_count_and_keeps_old_results(self):
         self.retry_settings(baseDelayMs=0,maxRetries=1)
