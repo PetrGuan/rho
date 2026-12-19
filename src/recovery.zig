@@ -64,7 +64,7 @@ pub fn estimate(s: *Session, a: Allocator, items: []const msg.Entry) !u64 {
             else => change = node.parent,
         }
     }
-    return planning.tokens(items, s.model, try summary.systemTokens(s, a), change);
+    return planning.tokens(a, items, s.model, try summary.systemTokens(s, a), change);
 }
 
 pub fn threshold(s: *Session, a: Allocator) !bool {
@@ -107,7 +107,13 @@ pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Ou
         else => return err,
     };
     // Checkpoint, restored system and at least one new answer for continuation.
-    if (protect != null) try j.requireRows(3);
+    if (answer == null) {
+        // A pre-prompt checkpoint cannot spend the slots needed for the pending turn.
+        s.gate.lock();
+        defer s.gate.unlock();
+        const queued = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
+        try j.requireBatch(s.model, s.title, 4 + queued);
+    } else if (protect != null) try j.requireRows(3);
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
     publish(&change, inputs, action == .recover) catch |err| {
         const fatal = switch (err) {

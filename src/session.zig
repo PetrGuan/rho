@@ -565,6 +565,8 @@ pub const Session = struct {
             count += 1;
         }
         try msg.declare(arena, self.history.entries.items, &batch, decls[0..count]);
+        // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
+        if (self.autoEnabled()) try self.journal.?.requireBatch(self.model, self.title, batch.items.len + 1);
         for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
     }
 
@@ -805,7 +807,7 @@ pub const Session = struct {
                         break;
                     };
                 }
-                if (resubmitting or restart == .continuation) try self.requireRetryRoom();
+                if (self.autoEnabled()) try self.requireRetryRoom();
                 turns += 1;
                 last = try self.respond(a, &observed);
             }

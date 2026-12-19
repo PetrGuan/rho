@@ -565,7 +565,7 @@ pub const Journal = struct {
         view.current = count;
         var problem: usize = 0;
         _ = try transcript.restore(self.gpa, a, &view, self.source(), 3, history, &problem, .{ .draft = raw, .cancel = cancel });
-        const after = try @import("compaction.zig").tokens(history.entries.items, null, system_tokens, count);
+        const after = try @import("compaction.zig").tokens(a, history.entries.items, plan.model, system_tokens, count);
         const result = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .estimatedTokensAfter = after, .usage = usage, .details = plan.details });
         try wire.validate(a, result, limits.max.record);
         return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result, .estimated_after = after };
@@ -685,7 +685,24 @@ pub const Journal = struct {
         return node.id;
     }
 
-    pub fn record(self: *Journal, entries: []msg.Entry, model: @import("../providers/chat.zig").Model, title: ?Bytes) !void {
+    const Model = @import("../providers/chat.zig").Model;
+    const Changes = struct { provider: ?msg.ProviderId, level: ?msg.Thinking, title: bool };
+    fn changes(self: *const Journal, model: Model, title: ?Bytes) !Changes {
+        const provider = std.meta.stringToEnum(msg.ProviderId, model.provider) orelse return error.UnsupportedProvider;
+        const level = std.meta.stringToEnum(msg.Thinking, model.thinking) orelse return error.InvalidSavedThinking;
+        const switched = self.saved.provider != provider;
+        return .{
+            .provider = if (switched or !std.mem.eql(u8, self.saved.model orelse "", model.id)) provider else null,
+            .level = if (switched or self.saved.thinking != level) level else null,
+            .title = !std.mem.eql(u8, self.saved.title orelse "", title orelse ""),
+        };
+    }
+    pub fn requireBatch(self: *const Journal, model: Model, title: ?Bytes, rows: usize) !void {
+        const extra = try self.changes(model, title);
+        try self.requireRows(rows + @intFromBool(extra.provider != null) + @intFromBool(extra.level != null) + @intFromBool(extra.title));
+    }
+
+    pub fn record(self: *Journal, entries: []msg.Entry, model: Model, title: ?Bytes) !void {
         if (self.closed) return error.SessionClosed;
         const last = entries[entries.len - 1].message;
         if (self.file == null and last.role != .user and last.role != .assistant) return;
@@ -705,19 +722,17 @@ pub const Journal = struct {
         } else if (self.index.needs_lf) try batch.bytes.append(a, '\n');
         var next = self.saved;
         if (last.role == .user or last.role == .assistant) {
-            const provider = std.meta.stringToEnum(msg.ProviderId, model.provider) orelse return error.UnsupportedProvider;
-            if (next.provider != provider or !std.mem.eql(u8, next.model orelse "", model.id)) {
-                if (next.provider != provider) next.thinking = null;
+            const extra = try self.changes(model, title);
+            if (extra.provider) |provider| {
                 next.provider = provider;
                 next.model = try owned.dupe(u8, model.id);
                 try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });
             }
-            const level = std.meta.stringToEnum(msg.Thinking, model.thinking) orelse return error.InvalidSavedThinking;
-            if (next.thinking != level) {
+            if (extra.level) |level| {
                 next.thinking = level;
                 try batch.add(.thinking_level_change, .{ .thinkingLevel = model.thinking });
             }
-            if (!std.mem.eql(u8, next.title orelse "", title orelse "")) {
+            if (extra.title) {
                 next.title = if (title) |name| try owned.dupe(u8, name) else null;
                 try batch.add(.session_info, .{ .name = next.title });
             }
@@ -865,7 +880,7 @@ test "worker sync does not advance the owner cursor and late cancellation cannot
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cancel: os.Cancel = .{};
-    const cp = try j.previewCheckpoint(arena.allocator(), .{ .firstKeptEntryId = j.index.nodes.items[old].id, .tokensBefore = 10, .history = &.{}, .prefix = &.{}, .previous = null, .previous_details = .{ .readFiles = &.{}, .modifiedFiles = &.{} }, .details = .{ .readFiles = &.{}, .modifiedFiles = &.{} } }, "summary", null, 0, &projected, &cancel);
+    const cp = try j.previewCheckpoint(arena.allocator(), .{ .model = .{ .id = "test" }, .firstKeptEntryId = j.index.nodes.items[old].id, .tokensBefore = 10, .history = &.{}, .prefix = &.{}, .previous = null, .previous_details = .{ .readFiles = &.{}, .modifiedFiles = &.{} }, .details = .{ .readFiles = &.{}, .modifiedFiles = &.{} } }, "summary", null, 0, &projected, &cancel);
     var reservation = try j.reserveCheckpoint(cp);
     cancel.stop();
     try t.expectError(error.Aborted, reservation.write(cp.line, &cancel));

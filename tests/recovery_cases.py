@@ -210,7 +210,7 @@ class RecoveryCases:
 
     def test_auto_stale_usage_not_recovered_and_valid_pre_prompt_threshold_excludes_new_input(self):
         self.auto_settings()
-        old=answer('history','tail','old answer',usage=dict(input=20000,totalTokens=20000))
+        old=answer('history','tail','old answer',usage=dict(input=19996,output=4,totalTokens=20000))
         for n,tail in enumerate(([old,edit('e','history','old','replacement')],
                 [old,compact('cp','history','tail','prior'),message('keep','cp','user','recent')],
                 [dict(old,message=dict(old['message'],model='other'))],
@@ -302,6 +302,34 @@ class RecoveryCases:
             self.assertEqual(len(srv.requests),5);self.assertEqual(srv.requests[3],srv.requests[4])
         self.assertEqual((self.wd/'marks').read_text(),'once\n')
 
+    def test_auto_blocked_images_cost_one_placeholder_not_four_attachments(self):
+        self.auto_settings(contextWindow=4096,reserveTokens=512,keepRecentTokens=8,maxTokens=1024);self.recovery_log()
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        with self.rpc('--session','context','--model','m','--block-images',script=dict(responses=[completion('part',60,12,'length'),summary('memo'),summary('done')])) as c:
+            c.call('prompt',message='photo',images=[image]*4);c.until('agent_settled')
+            end,=events(c,'compaction_end');self.assertTrue(end['willRetry'])
+            self.assertLess(end['result']['tokensBefore'],4096);self.assertLess(end['result']['estimatedTokensAfter'],4096)
+            self.assertEqual(pack(c.call('get_messages')).count(image['data']),4)
+        first,short,after=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual(first['max_tokens'],1024);self.assertEqual(first['messages'][-1],after['messages'][-1]);self.assertNotIn(image['data'],pack([first,short,after]))
+        self.assertEqual(pack(first).count('Image reading is disabled.'),1)
+
+    def test_auto_pre_prompt_checkpoint_reserves_queued_inputs_metadata_and_answer(self):
+        self.auto_settings()
+        for i,(n,steer,meta,ok) in enumerate(((3,False,False,False),(4,False,False,True),(4,True,False,False),(5,True,True,False),(6,True,True,True))):
+            key='capacity-'+str(i)
+            log=self.recovery_log(key,[answer('last','tail','answer',usage=dict(totalTokens=9500),thinkingLevel='off')])
+            self.reserve_log_rows(log,n);before=log.read_bytes()
+            with self.rpc('--session',key,'--model','m',*(['--name','named'] if meta else []),script=dict(responses=[summary('memo'),summary('done')])) as c:
+                if steer:c.call('steer',message='early')
+                c.call('prompt',message='ask');end=c.until('agent_settled')
+                if ok:
+                    self.assertFalse(end['aborted']);self.assertEqual(c.call('get_last_assistant_text')['text'],'done')
+                else:
+                    self.assertEqual(end['error'],'HistoryLimitExceeded');self.assertEqual(log.read_bytes(),before)
+                    self.assertEqual(c.call('clear_queue')['steering'],['early'] if steer else [])
+            self.assertEqual(sum(e['type']=='request' for e in c.trace),2 if ok else 0)
+
     def test_auto_small_window_does_not_clamp_a_fresh_request_to_one_token(self):
         self.auto_settings(contextWindow=4096,reserveTokens=512,keepRecentTokens=512,maxTokens=1024)
         with self.rpc('--no-tools','--model','m',script=dict(responses=[completion('done')])) as c:
@@ -322,14 +350,44 @@ class RecoveryCases:
 
     def test_auto_legacy_zero_input_and_null_input_cannot_anchor_estimates(self):
         self.auto_settings()
-        for i,usage in enumerate((dict(input=0,output=10,totalTokens=10),dict(input=None,output=10))):
+        for i,usage in enumerate((dict(input=10,output=0,totalTokens=10),dict(input=0,output=10,totalTokens=10),dict(input=None,output=10))):
             key='legacy'+str(i)
-            self.recovery_log(key,[message('large','tail','user','x'*38000),answer('last','large','done',usage=usage)])
-            with self.rpc('--session',key,'--model','m',script=dict(responses=[summary('memo'),summary('ok')])) as c:
+            self.recovery_log(key,[message('large','tail','user','x'*38000 if i else 'question'),answer('last','large','done' if i else 'y'*38000,usage=usage)])
+            responses=[summary('memo')]+([summary('prefix')] if i==0 else [])+[summary('ok')]
+            with self.rpc('--session',key,'--model','m',script=dict(responses=responses)) as c:
                 c.call('prompt',message='unsent-marker');c.until('agent_settled')
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'ok')
                 self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
                 self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
             self.assertNotIn('unsent-marker',pack([r['body'] for r in c.trace if r['type']=='request'][0]))
+
+    def test_auto_verified_zero_output_survives_restart_as_distinct_from_legacy_partial_usage(self):
+        self.auto_settings();log=self.recovery_log()
+        with self.rpc('--session','context','--model','m',script=dict(responses=[completion('answer',9500,0),summary(' ')])) as c:
+            c.call('prompt',message='short');c.until('agent_settled')
+            self.assertEqual(events(c,'compaction_end')[0]['errorMessage'],'EmptySummary')
+        self.assertIs(file_rows(log)[-1]['message']['usage']['contextIncomplete'],False)
+        with self.rpc('--session','context','--model','m',script=dict(responses=[summary('memo'),summary('ok')])) as c:
+            c.call('prompt',message='other');c.until('agent_settled')
+            self.assertEqual(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
+            self.assertEqual(c.call('get_last_assistant_text')['text'],'ok')
+
+    def test_auto_pre_prompt_sync_failure_responds_to_a_held_abort(self):
+        self.auto_settings();self.recovery_log(tail=[answer('last','tail','answer',usage=dict(totalTokens=9500))])
+        self.script.write_text(pack(dict(responses=[summary('memo')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session','context','--model','m'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_FAIL_CHECKPOINT_SYNC='1',RHO_TEST_CHECKPOINT_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                c.call('prompt',message='not sent');c.until('compaction_start');self.assertEqual(parent.recv(1),b'!')
+                stop=c.send('abort');self.assertTrue(c.call('get_state')['isCompacting']);parent.sendall(b'!')
+                self.assertEqual(c.until('agent_settled')['error'],'SessionSyncFailed')
+                c.finish(1);self.assertIn(b'sync failed',proc.stderr.read())
+                self.assertEqual([e.get('error') for e in c.seen if e.get('id')==stop],['SessionSyncFailed'])
+            finally:
+                if proc.poll() is None:proc.kill()
 
     def test_auto_recovery_does_not_consume_new_steering_on_resubmission(self):
         self.auto_settings();self.retry_settings()

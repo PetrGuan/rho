@@ -7,7 +7,8 @@ const limits = @import("../limits.zig");
 const os = @import("../platform.zig");
 const records = @import("records.zig");
 const Journal = @import("journal.zig").Journal;
-const Model = @import("../providers/chat.zig").Model;
+const context = @import("../providers/chat_context.zig");
+const Model = context.Model;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -16,6 +17,7 @@ const chars = std.unicode.calcUtf16LeLen;
 
 pub const Details = struct { readFiles: []const Bytes, modifiedFiles: []const Bytes };
 pub const Plan = struct {
+    model: Model,
     firstKeptEntryId: Bytes,
     tokensBefore: u64,
     history: []const Entry,
@@ -29,9 +31,9 @@ pub fn includesCall(reason: ?msg.Stop, part: msg.Block) bool {
     return reason == .toolUse and part == .call and part.call.argumentsError == null;
 }
 
-fn estimate(m: msg.Message) !u64 {
+fn estimate(a: Allocator, model: Model, m: msg.Message) !u64 {
     var count: u64 = if (m.summary) |s| try chars(s) else 0;
-    for (m.content) |part| count += switch (part) {
+    for (try context.blocks(a, model, m)) |part| count += switch (part) {
         .text => |s| try chars(s),
         .thinking => |t| try chars(t.thinking),
         .image => 4800,
@@ -69,15 +71,15 @@ const Visible = struct {
 };
 
 /// Only a same-model assistant recorded after the last invalidation is an anchor.
-pub fn tokens(items: []const msg.Entry, model: ?Model, system_tokens: u64, last_change: ?usize) !u64 {
+pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system_tokens: u64, last_change: ?usize) !u64 {
     var total: u64 = system_tokens;
     var visible: Visible = .{};
     for (items) |*item| {
         if (!visible.accept(item)) continue;
-        const measured = if (model) |route| usage(item.message, route) else 0;
+        const measured = usage(item.message, model);
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
             total = measured;
-        } else total +|= try estimate(item.message);
+        } else total +|= try estimate(a, model, item.message);
     }
     return @min(total, std.math.maxInt(i64));
 }
@@ -189,7 +191,7 @@ fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *con
 }
 
 const Cut = struct { physical: usize, starts_turn: bool };
-fn boundary(j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
+fn boundary(a: Allocator, model: Model, j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
     var accumulated: u64 = 0;
     var candidate: ?usize = null;
     var pos = rows.len;
@@ -198,7 +200,7 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, ca
         try cancel.check();
         const item = rows[pos].item orelse continue;
         if (item.message.role != .toolResult) candidate = pos;
-        accumulated +|= try estimate(item.message);
+        accumulated +|= try estimate(a, model, item.message);
         if (accumulated >= keep and candidate != null) break;
     }
     var cut = candidate orelse return error.NothingToCompact;
@@ -275,7 +277,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
-    const point = try boundary(j, rows, keep, protect, cancel);
+    const point = try boundary(a, model, j, rows, keep, protect, cancel);
     const cut = point.physical;
     if (cut == 0 or cut >= rows.len) return error.NothingToCompact;
     var split = cut;
@@ -293,7 +295,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     }
     if (history.items.len == 0 and prefix.items.len == 0) return error.NothingToCompact;
     try j.check();
-    return .{ .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(items, model, system_tokens, change), .details = try files.finish(a) };
+    return .{ .model = model, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system_tokens, change), .details = try files.finish(a) };
 }
 
 // Both paths are strictly decreasing in physical index. Merge back to the
@@ -346,10 +348,12 @@ test "usage is anchored to original rows after edits; UTF-16, tools and images a
     history.entries.items[0].source = 9;
     _ = try history.append(t.allocator, .{ .role = .user, .content = &.{.{ .image = .{ .data = "unused", .mimeType = "image/png" } }} });
     const items = history.entries.items;
-    try t.expectEqual(10200, try tokens(items, model, 19, 8));
-    try t.expectEqual(1221, try tokens(items, model, 19, 10));
-    try t.expectEqual(1221, try tokens(items, .{ .id = "different" }, 19, null));
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
+    const a = pool.allocator();
+    try t.expectEqual(10200, try tokens(a, items, model, 19, 8));
+    try t.expectEqual(1221, try tokens(a, items, model, 19, 10));
+    try t.expectEqual(1221, try tokens(a, items, .{ .id = "different" }, 19, null));
+    try t.expectEqual(28, try tokens(a, items, .{ .id = "different", .images = .blocked }, 19, null));
     try t.expect(try systemTokens(pool.allocator(), "hi", &.{.{ .name = "read", .description = "read", .parameters = .{ .bytes = "{}" } }}) > 1);
 }

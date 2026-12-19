@@ -230,23 +230,20 @@ const Controller = struct {
         if (previous != index.leaf()) try self.out.line(.{ .type = .session_tree, .previousLeafId = index.parentValue(previous), .leafId = index.parentValue(index.leaf()) });
         try reply.success(result.treeData());
     }
+    fn finishAbort(self: *Controller, outcome: anyerror!void) !void {
+        var reply = self.change_abort orelse return outcome;
+        self.change_abort = null;
+        defer reply.release();
+        outcome catch |err| {
+            if (err != error.WriteFailed) reply.fail(@errorName(err)) catch {};
+            return err;
+        };
+        try reply.success(@as(?bool, null));
+    }
     fn pump(self: *Controller) !void {
-        if (self.change != null) {
-            const outcome = self.finishChange();
-            if (self.change_abort) |held| {
-                self.change_abort = null;
-                var reply = held;
-                defer reply.release();
-                outcome catch |err| {
-                    if (err != error.WriteFailed) try reply.fail(@errorName(err));
-                    return err;
-                };
-                return reply.success(@as(?bool, null));
-            }
-            return outcome;
-        }
+        if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
-        while (try self.take()) |e| {
+        while (self.take() catch |err| return self.finishAbort(err)) |e| {
             const omission = e.type == .entry_appended and e.entry.? == .edit;
             try self.deliver(e);
             if (omission) return; // A cancellable backoff can follow the last edit.
@@ -255,12 +252,7 @@ const Controller = struct {
                 else => return,
             }
         }
-        if (self.change_abort) |held| {
-            self.change_abort = null;
-            var reply = held;
-            defer reply.release();
-            try reply.success(@as(?bool, null));
-        }
+        try self.finishAbort({});
         // A fully delivered settlement and joined worker need no later pipe-loss warning.
         self.s.request_uncertain = false;
     }

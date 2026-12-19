@@ -149,7 +149,7 @@ fn image(a: Allocator, item: msg.Image) !Input {
     return .{ .type = .image_url, .image_url = .{ .url = try a.print("data:{s};base64,{s}", .{ item.mimeType, item.data }) } };
 }
 
-fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
+pub fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
     if (model.images == .enabled) return m.content;
     const note: Bytes = if (model.images == .blocked) "Image reading is disabled." else if (m.role == .toolResult) "(tool image omitted: model does not support images)" else "(image omitted: model does not support images)";
     for (m.content) |part| {

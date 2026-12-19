@@ -60,7 +60,8 @@ pub const Usage = struct {
     contextIncomplete: ?bool = null,
 
     pub fn ambiguousTotal(self: Usage) bool {
-        return self.input == 0 and self.cacheRead == 0 and self.cacheWrite == 0 and self.output != 0 and self.totalTokens == self.output;
+        const prompt = self.input +| self.cacheRead +| self.cacheWrite;
+        return self.totalTokens != 0 and ((prompt == 0 and self.output == self.totalTokens) or (self.output == 0 and prompt == self.totalTokens));
     }
 
     // Tokens on disk must round-trip through JSON's signed integer representation.
