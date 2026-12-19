@@ -25,8 +25,12 @@ const CallRow = struct { message: struct { content: []const Part } };
 fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, index: usize, parts: *?[]const Part) !msg.Block {
     const kind = try string(v, "type");
     if (std.mem.eql(u8, kind, "text")) return .{ .text = try wire.str(v, "text") orelse return error.InvalidContent };
-    if (std.mem.eql(u8, kind, "thinking") and role == .assistant) return .{ .thinking = try wire.str(v, "thinking") orelse return error.InvalidContent };
-    if (std.mem.eql(u8, kind, "image") and role == .user) {
+    if (std.mem.eql(u8, kind, "thinking") and role == .assistant) {
+        const redacted = wire.field(v, "redacted") orelse Value.null;
+        if (redacted != .null and redacted != .bool) return error.InvalidContent;
+        return .{ .thinking = .{ .thinking = try wire.str(v, "thinking") orelse return error.InvalidContent, .thinkingSignature = try wire.str(v, "thinkingSignature"), .redacted = if (redacted == .bool) redacted.bool else null } };
+    }
+    if (std.mem.eql(u8, kind, "image") and (role == .user or role == .custom or role == .toolResult)) {
         const data = try string(v, "data");
         const mime = try string(v, "mimeType");
         return .{ .image = try @import("../attachments.zig").fromEncoded(a, data, mime) };
@@ -38,7 +42,7 @@ fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, index: usize, parts
         if (index >= parts.*.?.len) return error.InvalidArguments;
         const bytes = (parts.*.?[index].arguments orelse return error.InvalidArguments).bytes;
         try limits.check(0, bytes.len, limits.max.frame);
-        return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError") } };
+        return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError"), .thoughtSignature = try wire.str(v, "thoughtSignature") } };
     }
     return error.UnsupportedSessionBlock;
 }
@@ -79,7 +83,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
     m.timestamp = std.math.cast(i64, time) orelse return error.InvalidTimestamp;
     if (try wire.number(v, "durationMs")) |ms| m.durationMs = std.math.cast(i64, ms) orelse return error.InvalidTimestamp;
     if (role == .assistant) {
-        inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId" }) |key| @field(m, key) = try wire.str(v, key);
+        inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel" }) |key| @field(m, key) = try wire.str(v, key);
         m.stopReason = std.meta.stringToEnum(msg.Stop, try string(v, "stopReason")) orelse return error.InvalidFinishReason;
         if (m.stopReason == .pending) return error.IncompleteSessionTurn;
         if (wire.field(v, "usage")) |usage| {

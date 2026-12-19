@@ -17,6 +17,12 @@
 
 扫描按 LF 分行，最后一条完整记录可无 LF；忽略语法损坏行，恢复时报告行号。只在下次成功写入时隔开旧末行，不截断它。拒绝重复 ID、缺失/前向/循环父项和没有配齐结果的可执行工具调用。单记录 32 MiB、最多 131072 个条目、ID 合计 8 MiB、内存历史与导入各限 64 MiB；显式打开通过偏移索引选取父链，不整文件读入内存。
 
+### 历史与模型请求
+
+- 历史是已发生的事件。请求另做投影：自定义消息作为 user，系统指令折叠到请求开头，不截断工具配对。遇到下一条 user、assistant 或输入末尾，只为当前批次确实缺失的 ID 补 `No result provided`。它只可能来自调用方过滤后的请求视图；磁盘恢复仍拒绝未配齐的可执行批次。绝不把补出的结果写回或触发执行。跨模型的组合调用 ID 与结果引用一起映射；同批映射冲突报错。
+- 仅 provider、api、model 三者相同才重放思考块。保留 `reasoning_content`、`reasoning`、`reasoning_text` 的来源，核对带空文本的 `reasoning_opaque` 或结构化 `reasoning_details`；不把思考或签名转成可见文本。实际响应型号不同时在 `responseModel` 单列。与 [Pi 的 Chat 适配器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/openai-completions.ts#L1309-L1319) 一致，只有推理而无正文、无工具调用的 assistant 留在日志，不发空 `content:null` 消息。与 Pi 的差异：相邻明细的 ID、签名或格式冲突时不拼接，独立字段和多组明细分别保留。支持这些字段不等于验证过具体云端适配器。
+- `--block-images` 和 `images.blockImages` 只影响内联图片的请求投影。混合工具结果保留原顺序；允许发送时，Chat Completions 在整批工具结果后另加一条图片消息，以批内编号和映射后调用 ID 标明图片归属。只合并相邻图片产生的占位符，不去掉同文的真实输入。事件、历史、磁盘和显式文件操作不因此脱敏。空文件的 read 结果仍按原字节给出空字符串，不替换成 `(no tool output)`。
+
 ## 故障恢复
 
 首条 user/assistant 前不建档。首次独占创建后写入头、配置、已有消息；之后追加新记录。历史调用的参数对象保留原数值文本；含物理换行或外围空白时另存 `argumentText` 并校验一致性。提交工具请求前，按整批结果所需的索引、ID 字节和内置工具的最大结果容量检查剩余额度。额度不足就拒绝整批，不保证抵御之后的外部 I/O 或内存分配失败。单写者持有非阻塞排他文件锁，写后 fsync 并检查身份和大小，再提交内存索引。不能防御恶意同用户进程，不保证断电零丢失。同步失败、关闭失败或短写可能留下部分甚至完整记录，**不要自动重试**。先核对文件尾部、目标文件和已执行命令，再显式打开核对过的日志或开始新会话。日志不是撤销机制。
@@ -26,3 +32,5 @@
 `zig build install replay test -Doptimize=ReleaseSmall -p zig-out/ReleaseSmall`。仅运行会话进程样本：`python3 -B tests/e2e.py zig-out/ReleaseSmall/bin/rho zig-out/ReleaseSmall/test/rho -k jsonl`。测试在隔离 HOME 内生成记录和本机 HTTP 请求，不读真实会话或密钥。`tests/bench.py` 的 `journal` 是两次脚本化回复和一次实际 read，`restore_1000` 是打开 1000 条合成消息到首个 RPC 状态响应，均包含进程启动。
 
 [原始数据](measurements/m2-sessions-macos-arm64.json) · `712474b`，Apple M5 / macOS 27.3 arm64，Zig 0.17.1。每项每档预热 5 次、交错 50 次。ReleaseSmall 签名后 **516,320 B**（比引入日志前增加 56,480 B，包含 JSONL 索引、投影、迁移及写入检查），ReleaseFast 752,816 B；无新增随包动态库。ReleaseSmall 热启动 `--version` P50/P95 为 3.2792/3.6768 ms，空 RPC 状态 3.1464/3.3544 ms，带日志读工具重放 2.7756/3.0189 ms，恢复 1000 条到首个状态响应 9.4081/9.9606 ms。10 个空闲进程的单实例 physical footprint 中位数 1,736,704 B。未测冷启动、实际推理或断电恢复。
+
+后续 [请求投影 `ef50038` 原始数据](measurements/m2-projection-macos-arm64.json)：同机同工具链，ReleaseSmall 570,896 B，ReleaseFast 851,408 B。ReleaseSmall `--version` P50/P95 3.3094/3.7740 ms，空 RPC 3.2680/3.7023 ms，两轮回环 HTTP 含一次 read 5.6676/6.1970 ms。

@@ -28,7 +28,7 @@ test "fragmented tools keep independent identities, reasoning, usage tail and ra
     try t.expectEqual(.toolUse, m.stopReason.?);
     try t.expectEqualStrings("tool_calls", m.rawStopReason.?);
     try t.expectEqual(10, m.usage.?.input);
-    try t.expectEqualStrings("think", m.content[0].thinking);
+    try t.expectEqualStrings("think", m.content[0].thinking.thinking);
     try t.expectEqualStrings("hi", m.content[1].text);
     try t.expectEqualStrings("{\"path\":\"a\"}", m.content[2].call.arguments.bytes);
     try t.expectEqualStrings("{\"path\":\"b\"}", m.content[3].call.arguments.bytes);
@@ -65,6 +65,111 @@ test "empty and unset tools omitted, system updates folded only on the model sid
     try t.expectEqualStrings("first\n\npatch", (try wire.str(items[0], "content")).?);
     try t.expectEqualStrings("user", (try wire.str(items[1], "role")).?);
     try t.expectEqual(.custom, history.entries.items[1].message.role);
+}
+
+const Bytes = []const u8;
+fn call(id: Bytes) msg.Block {
+    return .{ .call = .{ .id = id, .name = "read", .arguments = .{ .bytes = "{}" }, .thoughtSignature = "original" } };
+}
+
+test "pending calls span system patches; synthetic results never enter history" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var log: msg.History = .{};
+    defer log.deinit(t.allocator);
+    const calls = [_]msg.Block{ call("call|one"), call("call|two") };
+    _ = try log.append(t.allocator, .{ .role = .assistant, .stopReason = .toolUse, .model = "foreign", .provider = "local", .api = "openai-responses", .content = &calls });
+    _ = try log.append(t.allocator, try msg.Message.text(a, .system, "patch"));
+    _ = try log.append(t.allocator, .{ .role = .toolResult, .toolCallId = "call|two", .toolName = "read", .content = &.{.{ .text = "second" }} });
+    _ = try log.append(t.allocator, try msg.Message.text(a, .custom, "next"));
+    _ = try log.append(t.allocator, .{ .role = .assistant, .stopReason = .toolUse, .content = &.{call("end")} });
+    const original = try wire.encode(a, log.entries.items);
+    const request = try wire.parse(a, try chat.request(a, .{ .id = "mock" }, log.entries.items));
+    const rows = wire.field(request, "messages").?.array.items;
+    try t.expectEqual(7, rows.len);
+    try t.expectEqualStrings("patch", (try wire.str(rows[0], "content")).?);
+    try t.expectEqualStrings("call_one", (try wire.str(wire.field(rows[1], "tool_calls").?.array.items[0], "id")).?);
+    try t.expectEqualStrings("call_two", (try wire.str(rows[2], "tool_call_id")).?);
+    try t.expectEqualStrings("second", (try wire.str(rows[2], "content")).?);
+    try t.expectEqualStrings("call_one", (try wire.str(rows[3], "tool_call_id")).?);
+    try t.expectEqualStrings("No result provided", (try wire.str(rows[3], "content")).?);
+    try t.expectEqualStrings("user", (try wire.str(rows[4], "role")).?);
+    try t.expectEqualStrings("end", (try wire.str(rows[6], "tool_call_id")).?);
+    try t.expectEqualStrings(original, try wire.encode(a, log.entries.items));
+    _ = try log.append(t.allocator, .{ .role = .assistant, .stopReason = .toolUse, .content = &.{ call("a|b"), call("a_b") } });
+    try t.expectError(error.ToolIdCollision, chat.request(a, .{ .id = "mock" }, log.entries.items));
+}
+
+test "Pi's UTF-16 shortening vectors and three-part reasoning identity" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var log: msg.History = .{};
+    defer log.deinit(t.allocator);
+    const pad: [77]u8 = @splat('k');
+    const blocks = [_]msg.Block{ .{ .thinking = .{ .thinking = "plan", .thinkingSignature = "reasoning" } }, .{ .thinking = .{ .thinking = "", .thinkingSignature = "{\"field\":\"reasoning\",\"reasoning_opaque\":\"hidden\"}" } }, call(try a.print("call_a|{s}", .{&pad})), call(try a.print("💡-中|{s}", .{pad[0..56]})) };
+    const m: msg.Message = .{ .role = .assistant, .model = "mock", .api = "openai-completions", .provider = "local", .stopReason = .toolUse, .content = &blocks };
+    _ = try log.append(t.allocator, m);
+    const same = try chat.request(a, .{ .id = "mock" }, log.entries.items);
+    try t.expect(std.mem.find(u8, same, "hidden") != null and std.mem.find(u8, same, "plan") != null);
+    for ([_]Bytes{ "provider", "api", "model" }) |field| {
+        var foreign = m;
+        if (std.mem.eql(u8, field, "provider")) foreign.provider = "else" else if (std.mem.eql(u8, field, "api")) foreign.api = "openai-responses" else foreign.model = "foreign";
+        _ = try log.append(t.allocator, foreign);
+        const bytes = try chat.request(a, .{ .id = "mock" }, log.entries.items[1..]);
+        for ([_]Bytes{ "hidden", "plan", "original", "reasoning" }) |needle| try t.expect(std.mem.find(u8, bytes, needle) == null);
+        try t.expect(std.mem.find(u8, bytes, "call_a_4bjaog1q") != null);
+        try t.expect(std.mem.find(u8, bytes, "__-__16vy6e02") != null);
+    }
+}
+
+test "an oversized same-model signature fails the request, not the restored history" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const bytes = try a.alloc(u8, @import("../limits.zig").max.frame + 1);
+    for ([_]bool{ false, true }) |legacy| {
+        @memset(bytes, 'x');
+        const prefix: Bytes = if (legacy) "{\"type\":\"reasoning.encrypted\",\"id\":\"r\",\"data\":\"" else "[{\"type\":\"reasoning.summary\",\"summary\":\"";
+        const suffix: Bytes = if (legacy) "\"}" else "\"}]";
+        @memcpy(bytes[0..prefix.len], prefix);
+        @memcpy(bytes[bytes.len - suffix.len ..], suffix);
+        try wire.validate(a, bytes, bytes.len);
+        var detail = call("a");
+        if (legacy) detail.call.thoughtSignature = bytes else detail = .{ .thinking = .{ .thinking = "", .thinkingSignature = bytes } };
+        const parts = [_]msg.Block{ detail, .{ .text = "ok" } };
+        var history: msg.History = .{};
+        defer history.deinit(t.allocator);
+        _ = try history.append(t.allocator, .{ .role = .assistant, .model = "m", .provider = "local", .api = "openai-completions", .stopReason = if (legacy) .toolUse else .stop, .content = &parts });
+        try t.expectError(error.ReasoningSignatureTooLarge, chat.request(a, .{ .id = "m" }, history.entries.items));
+        _ = try chat.request(a, .{ .id = "other" }, history.entries.items);
+        var truncated = history.entries.items[0];
+        truncated.message.stopReason = .length;
+        truncated.message.content = truncated.message.content[0..1];
+        const packet = try wire.parse(a, try chat.request(a, .{ .id = "m" }, &.{truncated}));
+        try t.expectEqual(0, wire.field(packet, "messages").?.array.items.len);
+    }
+}
+
+test "text-only requests replace runs of images without rewriting the mixed result" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var log: msg.History = .{};
+    defer log.deinit(t.allocator);
+    const image: msg.Block = .{ .image = .{ .mimeType = "image/png", .data = "YWJj" } };
+    const mixed = [_]msg.Block{ .{ .text = "start" }, image, image, .{ .text = "end" } };
+    _ = try log.append(t.allocator, .{ .role = .user, .content = &mixed });
+    _ = try log.append(t.allocator, .{ .role = .assistant, .stopReason = .toolUse, .content = &.{ call("a"), call("b") } });
+    _ = try log.append(t.allocator, .{ .role = .toolResult, .toolCallId = "a", .content = &mixed });
+    const text = try chat.request(a, .{ .id = "mock", .images = .text_only }, log.entries.items);
+    try t.expectEqual(2, std.mem.count(u8, text, "model does not support images"));
+    try t.expect(std.mem.find(u8, text, "YWJj") == null);
+    const visual = try chat.request(a, .{ .id = "mock" }, log.entries.items);
+    try t.expectEqual(4, std.mem.count(u8, visual, "YWJj"));
+    try t.expect(std.mem.find(u8, visual, "No result provided").? < std.mem.find(u8, visual, "Attached image(s)").?);
+    try t.expectEqualDeep(@as([]const msg.Block, &mixed), log.entries.items[2].message.content);
 }
 
 test "missing finish reason requires explicit compatibility and a transport terminator" {

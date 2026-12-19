@@ -145,7 +145,7 @@ pub fn compatible(kind: Kind, value: Value, version: u64) !void {
     for (body.array.items) |part| {
         const tag = try string(part, "type");
         if (std.mem.eql(u8, tag, "text")) continue;
-        if (role == .user and std.mem.eql(u8, tag, "image")) continue;
+        if ((role == .user or role == .custom or role == .toolResult) and std.mem.eql(u8, tag, "image")) continue;
         if (role == .assistant and (std.mem.eql(u8, tag, "thinking") or std.mem.eql(u8, tag, "toolCall"))) continue;
         return error.UnsupportedSessionBlock;
     }

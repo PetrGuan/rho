@@ -86,6 +86,7 @@ const View = struct {
     model: ?Bytes = null,
     base_url: ?Bytes = null,
     thinking: cli.Thinking = .off,
+    block_images: bool = false,
     tools: cli.Tools = cli.defaults,
     steering: cli.QueueMode = .@"one-at-a-time",
     follow_up: cli.QueueMode = .@"one-at-a-time",
@@ -97,6 +98,11 @@ const View = struct {
         if (try field(data, "defaultThinkingLevel")) |level| self.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSetting;
         if (try field(data, "steeringMode")) |mode| self.steering = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
         if (try field(data, "followUpMode")) |mode| self.follow_up = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
+        if (wire.field(try child(data, "images"), "blockImages")) |value| {
+            if (value != .bool) return error.InvalidSetting;
+            // A project may restrict image transmission, never relax the user's restriction.
+            self.block_images = self.block_images or value.bool;
+        }
         if (data.object.get("defaultTools")) |values| {
             if (values != .array or values.array.items.len > 256) return error.InvalidSetting;
             var names: std.ArrayList(Bytes) = .empty;
@@ -199,6 +205,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
         options.base_url = try owned.dupe(u8, value);
     };
     if (!options.explicit_thinking) options.thinking = view.thinking;
+    options.block_images = options.block_images or view.block_images;
     try options.selectTools(view.tools);
     if (options.allow_write and (options.tools.contains(.edit) or options.tools.contains(.write))) try @import("store/directory.zig").checkFileScope(a, cwd, user);
     options.steering = view.steering;

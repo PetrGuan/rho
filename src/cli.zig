@@ -35,6 +35,7 @@ pub const help =
     \\      --list-sessions    List saved IDs in this project and exit
     \\      --import-session PATH   Read source without changing it, save a copy, print ID
     \\      --use-current-cwd  Import only: use this project if the stored directory is missing
+    \\      --block-images     Replace inline images with text in model requests only
     \\      --thinking LEVEL   off, minimal, low, medium, high, xhigh, max
     \\      --system-prompt S  Replace the default instructions
     \\  -h, --help             Show this help
@@ -65,6 +66,7 @@ pub const Options = struct {
     model: ?Bytes = null,
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
+    block_images: bool = false,
     invalid_thinking: bool = false,
     explicit_thinking: bool = false,
     agent_dir: ?Bytes = null,
@@ -197,6 +199,8 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (!@import("protocol/message.zig").validModel(o.model.?)) return error.InvalidModel;
         } else if (eql(arg, "--base-url")) {
             o.base_url = try take(argv, &i);
+        } else if (eql(arg, "--block-images")) {
+            o.block_images = true;
         } else if (eql(arg, "--thinking")) {
             const level = try take(argv, &i);
             if (std.meta.stringToEnum(Thinking, level)) |t| {

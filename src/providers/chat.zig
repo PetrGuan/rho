@@ -10,88 +10,9 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
 
-const Function = struct { name: Bytes, arguments: Bytes };
-const RequestCall = struct { id: Bytes, type: enum { function } = .function, function: Function };
-const Input = struct { type: enum { text, image_url }, text: ?Bytes = null, image_url: ?struct { url: Bytes } = null };
-const RequestMessage = struct {
-    role: enum { system, user, assistant, tool },
-    content: wire.Raw,
-    tool_call_id: ?Bytes = null,
-    tool_calls: ?[]const RequestCall = null,
-    reasoning_content: ?Bytes = null,
-};
-const RequestTool = struct { type: enum { function } = .function, function: msg.Declaration };
-
-pub const Model = struct {
-    id: Bytes,
-    provider: Bytes = "local",
-    thinking: Bytes = "off",
-    require_finish: bool = true,
-};
-
-/// The request, including its tool declarations, is a projection; the source entries are not mutated.
-pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Bytes {
-    const active = try msg.replay(arena, history);
-    const tools = try arena.alloc(RequestTool, active.items.len);
-    for (tools, active.items) |*t, d| t.* = .{ .function = d };
-    var messages: std.ArrayList(RequestMessage) = .empty;
-    var system: std.ArrayList(u8) = .empty;
-    for (history) |entry| {
-        const m = entry.message;
-        switch (m.role) {
-            .system => for (m.content) |b| {
-                if (b != .text or b.text.len == 0) continue;
-                if (system.items.len != 0) try system.appendSlice(arena, "\n\n");
-                try system.appendSlice(arena, b.text);
-            },
-            .user, .custom => {
-                var parts: std.ArrayList(Input) = .empty;
-                for (m.content) |b| switch (b) {
-                    .text => |t| try parts.append(arena, .{ .type = .text, .text = t }),
-                    .image => |image| try parts.append(arena, .{ .type = .image_url, .image_url = .{ .url = try std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ image.mimeType, image.data }) } }),
-                    else => return error.InvalidUserBlock,
-                };
-                try messages.append(arena, .{ .role = .user, .content = .{ .bytes = try wire.encode(arena, parts.items) } });
-            },
-            .assistant => {
-                if (m.stopReason == .@"error" or m.stopReason == .aborted) continue;
-                var text: std.ArrayList(u8) = .empty;
-                var reasoning: std.ArrayList(u8) = .empty;
-                var calls: std.ArrayList(RequestCall) = .empty;
-                for (m.content) |b| switch (b) {
-                    .text => |t| try text.appendSlice(arena, t),
-                    .thinking => |t| if (std.mem.eql(u8, model.id, m.model orelse "") and std.mem.eql(u8, model.provider, m.provider orelse "")) {
-                        try reasoning.appendSlice(arena, t);
-                    },
-                    .call => |c| if (m.stopReason == .toolUse) try calls.append(arena, .{ .id = c.id, .function = .{ .name = c.name, .arguments = c.arguments.bytes } }),
-                    .image => return error.InvalidAssistantBlock,
-                };
-                try messages.append(arena, .{
-                    .role = .assistant,
-                    .content = .{ .bytes = if (text.items.len == 0) "null" else try wire.encode(arena, text.items) },
-                    .tool_calls = if (calls.items.len > 0) calls.items else null,
-                    .reasoning_content = if (reasoning.items.len > 0) reasoning.items else null,
-                });
-            },
-            .toolResult => {
-                var text: std.ArrayList(u8) = .empty;
-                for (m.content) |b| if (b == .text) try text.appendSlice(arena, b.text);
-                try messages.append(arena, .{ .role = .tool, .tool_call_id = m.toolCallId, .content = .{ .bytes = try wire.encode(arena, text.items) } });
-            },
-        }
-    }
-    if (system.items.len != 0) try messages.insert(arena, 0, .{ .role = .system, .content = .{ .bytes = try wire.encode(arena, system.items) } });
-    const encoded = try wire.encode(arena, .{
-        .model = model.id,
-        .messages = messages.items,
-        .stream = true,
-        .stream_options = .{ .include_usage = true },
-        .reasoning_effort = if (std.mem.eql(u8, model.thinking, "off")) null else @as(?Bytes, model.thinking),
-        .tools = if (tools.len == 0) null else @as(?[]const RequestTool, tools),
-    });
-    try limits.check(0, encoded.len, limits.max.record);
-    return encoded;
-}
+const context = @import("chat_context.zig");
+pub const Model = context.Model;
+pub const request = context.request;
 
 const Part = struct {
     slot: ?usize = null,
@@ -112,9 +33,14 @@ pub const Decoder = struct {
     usage: msg.Usage = .{},
     raw: ?Bytes = null,
     response_id: ?Bytes = null,
+    response_model: ?Bytes = null,
     timestamp: i64,
     bytes: usize = 0,
     tool_count: usize = 0,
+    last_thought: ?usize = null,
+    detail_block: ?usize = null,
+    reasoning_opaque: ?Bytes = null,
+    reasoning_details: @import("reasoning.zig").Stream = .{},
 
     pub fn init(arena: Allocator, scratch: Allocator, sink: events.Sink, model: Model) Decoder {
         return .{ .arena = arena, .scratch = scratch, .sink = sink, .model = model, .framer = .{ .allocator = scratch, .kind = .sse }, .timestamp = os.nowMs(.REALTIME) };
@@ -135,7 +61,7 @@ pub const Decoder = struct {
         try self.sink.emit(.{ .type = .message_start, .message = m });
     }
     pub fn snapshot(self: *Decoder, reason: msg.Stop) msg.Message {
-        return .{ .role = .assistant, .content = self.blocks.items, .api = "openai-completions", .provider = self.model.provider, .model = self.model.id, .timestamp = self.timestamp, .stopReason = reason, .rawStopReason = self.raw, .usage = self.usage, .responseId = self.response_id, .thinkingLevel = self.model.thinking };
+        return .{ .role = .assistant, .content = self.blocks.items, .api = context.api, .provider = self.model.provider, .model = self.model.id, .timestamp = self.timestamp, .stopReason = reason, .rawStopReason = self.raw, .usage = self.usage, .responseId = self.response_id, .responseModel = self.response_model, .thinkingLevel = self.model.thinking };
     }
     fn update(self: *Decoder, d: events.Delta) !void {
         try self.sink.update(self.usage, d, self.blocks.items);
@@ -153,15 +79,25 @@ pub const Decoder = struct {
         }, .contentIndex = i });
         return i;
     }
-    fn prose(self: *Decoder, thinking: bool, value: ?Bytes) !void {
+    fn prose(self: *Decoder, field: ?Bytes, value: ?Bytes) !void {
         const s = value orelse return;
         if (s.len == 0) return;
+        const thinking = field != null;
         const tag: std.meta.Tag(msg.Block) = if (thinking) .thinking else .text;
-        const n = self.blocks.items.len;
-        const i = if (n != 0 and self.blocks.items[n - 1] == tag) n - 1 else try self.add(if (thinking) .{ .thinking = "" } else .{ .text = "" }, null);
+        var n = self.blocks.items.len;
+        // Wire-only metadata is not a visible paragraph boundary. Reuse the published index.
+        if (!thinking) while (n > 0 and self.blocks.items[n - 1] == .thinking and self.blocks.items[n - 1].thinking.thinking.len == 0) {
+            n -= 1;
+        };
+        const reuse = n != 0 and self.detail_block != n - 1 and self.blocks.items[n - 1] == tag and (!thinking or std.mem.eql(u8, self.blocks.items[n - 1].thinking.thinkingSignature orelse field.?, field.?));
+        const i = if (reuse) n - 1 else try self.add(if (thinking) .{ .thinking = .{ .thinking = "" } } else .{ .text = "" }, null);
         const buf = &self.parts.items[i].bytes;
         try limits.append(self.arena, buf, s, limits.max.frame);
-        self.blocks.items[i] = if (thinking) .{ .thinking = buf.items } else .{ .text = buf.items };
+        if (thinking) {
+            self.last_thought = i;
+            self.blocks.items[i].thinking.thinking = buf.items;
+            if (self.blocks.items[i].thinking.thinkingSignature == null) self.blocks.items[i].thinking.thinkingSignature = field;
+        } else self.blocks.items[i].text = buf.items;
         try self.update(.{ .type = if (thinking) .thinking_delta else .text_delta, .contentIndex = i, .delta = s });
     }
     fn tool(self: *Decoder, item: Value) !void {
@@ -212,6 +148,9 @@ pub const Decoder = struct {
         if (self.response_id == null) if (try wire.str(packet, "id")) |v| {
             self.response_id = try self.arena.dupe(u8, v);
         };
+        if (self.response_model == null) if (try wire.str(packet, "model")) |id| {
+            if (id.len > 0 and !std.mem.eql(u8, id, self.model.id)) self.response_model = try self.arena.dupe(u8, id);
+        };
         if (wire.field(packet, "usage")) |u| if (u != .null) {
             if (u != .object) return error.InvalidUsage;
             const prompt = (try wire.number(u, "prompt_tokens")) orelse 0;
@@ -236,8 +175,21 @@ pub const Decoder = struct {
         if (((try wire.number(choice, "index")) orelse 0) != 0) return error.InvalidChoices;
         if (wire.field(choice, "delta")) |d| {
             if (d != .object) return error.InvalidDelta;
-            try self.prose(true, (try wire.str(d, "reasoning_content")) orelse try wire.str(d, "reasoning"));
-            try self.prose(false, try wire.str(d, "content"));
+            for ([_]Bytes{ "reasoning_content", "reasoning", "reasoning_text" }) |field| {
+                const text = try wire.str(d, field) orelse continue;
+                if (text.len == 0) continue;
+                try self.prose(field, text);
+                break;
+            }
+            if (try wire.str(d, "reasoning_opaque")) |hidden| if (hidden.len != 0) {
+                if (self.last_thought == null) self.last_thought = try self.add(.{ .thinking = .{ .thinking = "" } }, null);
+                self.reasoning_opaque = try self.arena.dupe(u8, hidden);
+            };
+            if (wire.field(d, "reasoning_details")) |details| if (details == .array) {
+                for (details.array.items) |delta| try self.reasoning_details.add(self.arena, pool.allocator(), delta);
+                if (self.reasoning_details.items.items.len > 0 and self.detail_block == null) self.detail_block = try self.add(.{ .thinking = .{ .thinking = "" } }, null);
+            };
+            try self.prose(null, try wire.str(d, "content"));
             if (wire.field(d, "tool_calls")) |calls| if (calls != .null) {
                 if (calls != .array) return error.InvalidTool;
                 for (calls.array.items) |c| try self.tool(c);
@@ -282,6 +234,13 @@ pub const Decoder = struct {
             if (obj != .object) return error.InvalidArguments;
             block.call.arguments.bytes = part.bytes.items;
         }
+        if (self.detail_block) |index| self.blocks.items[index].thinking.thinkingSignature = try self.reasoning_details.signature(self.arena);
+        if (self.reasoning_opaque) |hidden| {
+            const thought = &self.blocks.items[self.last_thought.?].thinking;
+            const signature = try wire.encode(self.arena, .{ .field = thought.thinkingSignature, .reasoning_opaque = hidden });
+            try limits.check(0, signature.len, limits.max.frame);
+            thought.thinkingSignature = signature;
+        }
         try self.endBlocks(true);
         // Streaming indices stay stable through toolcall_end. The completed message, history
         // and execution batch all use the provider's slot order, leaving prose in place.
@@ -298,7 +257,7 @@ pub const Decoder = struct {
     fn endBlocks(self: *Decoder, include_calls: bool) !void {
         for (self.blocks.items, 0..) |b, i| switch (b) {
             .text => |s| try self.update(.{ .type = .text_end, .contentIndex = i, .content = s }),
-            .thinking => |s| try self.update(.{ .type = .thinking_end, .contentIndex = i, .content = s }),
+            .thinking => |s| try self.update(.{ .type = .thinking_end, .contentIndex = i, .content = s.thinking }),
             .call => |c| if (include_calls) try self.update(.{ .type = .toolcall_end, .contentIndex = i, .toolCall = c }),
             .image => unreachable,
         };
