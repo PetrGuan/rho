@@ -38,13 +38,16 @@ def main(pi,app):
         def run(*args):return sp.run([app,*args],cwd=work,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=6,check=True).stdout
         policy=dict(enabled=True,contextWindow=10000,reserveTokens=1000,keepRecentTokens=2)
         run('--set-settings',pack(dict(compaction=policy)))
+        peer.script.append(completion('sample'))
+        sample=run('--model','m','--base-url',peer.url,'--no-tools','--mode','json','-p','sample')
+        anchor=[e['message']['usage'] for e in map(json.loads,sample.splitlines()) if e['type']=='message_end' and e['message']['role']=='assistant'][0]
         counts={'no-call':0,'compact':0,'retry':0}
         for i,(case,(limit,reason,retry)) in enumerate(zip(cases,ref)):
             if limit and 'maxTokens' not in policy:
                 policy['maxTokens']=case['desired'];run('--set-settings',pack(dict(compaction=policy)))
             key=f'compare-{i}'
             rows=[dict(type='session',version=3,id=key,cwd=str(work)),message('o',None,'user','old text '*50),
-                  message('a','o','assistant','prior',provider='local',model='m',stopReason='stop',usage=dict(totalTokens=5000)),
+                  message('a','o','assistant','prior',provider='local',model='m',stopReason='stop',usage=dict(totalTokens=5000,contextKey=anchor['contextKey'])),
                   message('t','a','user','recent')]
             (work/'source').write_text('\n'.join(map(pack,rows))+'\n');run('--import-session','source')
             first=len(peer.requests)

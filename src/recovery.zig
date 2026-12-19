@@ -64,7 +64,7 @@ pub fn estimate(s: *Session, a: Allocator, items: []const msg.Entry) !u64 {
             else => change = node.parent,
         }
     }
-    return planning.tokens(a, items, s.model, try summary.systemTokens(s, a), change);
+    return planning.tokens(a, items, s.model, try summary.systemContext(s, a), change);
 }
 
 pub fn threshold(s: *Session, a: Allocator) !bool {

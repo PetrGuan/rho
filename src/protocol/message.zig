@@ -60,10 +60,12 @@ pub const Usage = struct {
     overflowed: ?bool = null,
     contextIncomplete: ?bool = null,
     imageProjection: ?ImageProjection = null,
+    contextKey: ?u64 = null,
 
     pub fn ambiguousTotal(self: Usage) bool {
         const prompt = self.input +| self.cacheRead +| self.cacheWrite;
-        return self.totalTokens != 0 and ((prompt == 0 and self.output == self.totalTokens) or (self.output == 0 and prompt == self.totalTokens));
+        if (self.totalTokens == 0) return (prompt == 0) != (self.output == 0);
+        return (prompt == 0 and self.output == self.totalTokens) or (self.output == 0 and prompt == self.totalTokens);
     }
 
     // Tokens on disk must round-trip through JSON's signed integer representation.
@@ -81,7 +83,10 @@ pub const Usage = struct {
         const y = right orelse Usage{};
         var total: Usage = .{ .overflowed = if ((x.overflowed orelse false) or (y.overflowed orelse false)) true else null };
         if (x.contextIncomplete != null or y.contextIncomplete != null) total.contextIncomplete = (x.contextIncomplete orelse false) or (y.contextIncomplete orelse false);
-        if (left == null or right == null) total.imageProjection = x.imageProjection orelse y.imageProjection;
+        if (left == null or right == null) {
+            total.imageProjection = x.imageProjection orelse y.imageProjection;
+            total.contextKey = x.contextKey orelse y.contextKey;
+        }
         inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
         if (x.reasoning != null or y.reasoning != null) total.reasoning = sum(x.reasoning orelse 0, y.reasoning orelse 0, &total.overflowed);
         return total;

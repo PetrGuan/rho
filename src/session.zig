@@ -557,6 +557,13 @@ pub const Session = struct {
             };
             try self.cancel.check();
         };
+        try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
+        // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
+        if (self.autoEnabled()) try self.journal.?.requireBatch(self.model, self.title, batch.items.len + 1);
+        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
+    }
+
+    pub fn declarations(self: *Session, arena: Allocator, binding: tools.Binding) ![]const msg.Declaration {
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;
         for (self.registry) |tool| {
@@ -564,10 +571,7 @@ pub const Session = struct {
             decls[count] = tool.declaration;
             count += 1;
         }
-        try msg.declare(arena, self.history.entries.items, &batch, decls[0..count]);
-        // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.autoEnabled()) try self.journal.?.requireBatch(self.model, self.title, batch.items.len + 1);
-        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
+        return decls[0..count];
     }
 
     fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
@@ -575,12 +579,9 @@ pub const Session = struct {
         const history = try self.history.visible(arena);
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
         var model = self.model;
-        for (transformed) |entry| if (entry.message.hasImages()) {
-            decoder.usage.imageProjection = model.images;
-            break;
-        };
         if (self.autoEnabled() and self.compaction.maxTokens != null) model.output_limit = self.compaction.limit(try recovery.estimate(self, arena, transformed));
-        const answer = try self.sendRequest(arena, decoder, try chat.request(arena, model, transformed));
+        const body = try @import("providers/chat_context.zig").project(arena, model, transformed, if (self.autoEnabled()) &decoder.usage else null);
+        const answer = try self.sendRequest(arena, decoder, body);
         try self.cancel.check();
         return answer;
     }

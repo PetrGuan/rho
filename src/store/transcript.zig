@@ -103,6 +103,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
         var totals: msg.Usage = .{};
         inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(totals, key) = try wire.number(usage, key) orelse 0;
         totals.reasoning = try wire.number(usage, "reasoning");
+        totals.contextKey = try wire.number(usage, "contextKey");
         if (wire.field(usage, "overflowed")) |flag| {
             if (flag != .bool) return error.InvalidUsage;
             totals.overflowed = flag.bool;

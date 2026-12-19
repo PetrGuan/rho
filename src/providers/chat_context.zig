@@ -287,7 +287,20 @@ const Projection = struct {
     }
 };
 
+/// Cache identity for token accounting, not authentication.
+pub fn contextKey(system: Bytes, tools: []const msg.Declaration) u64 {
+    const hash = std.hash.Wyhash.hash;
+    var key = hash(0, system);
+    for (tools) |tool| {
+        key = hash(hash(hash(key, tool.name), tool.description), tool.parameters.bytes);
+    }
+    return key & std.math.maxInt(u53); // Exact even in a JavaScript JSON reader.
+}
+
 pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Bytes {
+    return project(arena, model, history, null);
+}
+pub fn project(arena: Allocator, model: Model, history: []const msg.Entry, usage: ?*msg.Usage) !Bytes {
     const active = try msg.replay(arena, history);
     const tools = try arena.alloc(RequestTool, active.items.len);
     for (tools, active.items) |*t, d| t.* = .{ .function = d };
@@ -295,6 +308,9 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     var system: std.ArrayList(u8) = .empty;
     for (history) |entry| {
         const m = entry.message;
+        if (usage) |u| if (u.imageProjection == null and m.hasImages()) {
+            u.imageProjection = model.images;
+        };
         if (m.role != .system and m.role != .toolResult) try projection.finish();
         switch (m.role) {
             .system => for (m.content) |b| {
@@ -316,6 +332,7 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     }
     try projection.finish();
     if (system.items.len != 0) try projection.messages.insert(arena, 0, .{ .role = .system, .content = .{ .bytes = try wire.encode(arena, system.items) } });
+    if (usage) |u| u.contextKey = contextKey(system.items, active.items);
     const local = eq(model.provider, "local");
     const encoded = try wire.encode(arena, .{
         .model = model.id,

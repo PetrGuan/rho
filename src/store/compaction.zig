@@ -42,11 +42,14 @@ fn estimate(a: Allocator, model: Model, m: msg.Message) !u64 {
     return (count + 3) / 4;
 }
 
-fn usage(m: msg.Message, model: Model, images: bool) u64 {
+pub const System = struct { tokens: u64, key: ?u64 = null };
+
+fn usage(m: msg.Message, model: Model, images: bool, key: ?u64) u64 {
     if (m.role != .assistant or m.stopReason == .@"error" or m.stopReason == .aborted) return 0;
     if (!std.mem.eql(u8, m.model orelse "", model.id) or !std.mem.eql(u8, m.provider orelse "", model.provider)) return 0;
     if (m.api != null and !model.same(m)) return 0;
     const info = m.usage orelse return 0;
+    if (key != null and info.contextKey != key) return 0;
     if (images and info.imageProjection != model.images) return 0;
     if ((info.overflowed orelse false) or (info.contextIncomplete orelse false)) return 0;
     if (info.totalTokens != 0) return info.totalTokens;
@@ -72,14 +75,14 @@ const Visible = struct {
 };
 
 /// Only a same-model assistant recorded after the last invalidation is an anchor.
-pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system_tokens: u64, last_change: ?usize) !u64 {
-    var total: u64 = system_tokens;
+pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system: System, last_change: ?usize) !u64 {
+    var total = system.tokens;
     var visible: Visible = .{};
     var images = false;
     for (items) |*item| {
         if (!visible.accept(item)) continue;
         images = images or item.message.hasImages();
-        const measured = usage(item.message, model, images);
+        const measured = usage(item.message, model, images, system.key);
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
             total = measured;
         } else total +|= try estimate(a, model, item.message);
@@ -231,7 +234,7 @@ fn boundary(a: Allocator, model: Model, j: *const Journal, rows: []const Row, ke
 }
 
 /// All slices borrow the caller's arena and the pinned history through summary generation.
-pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system_tokens: u64, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Plan {
+pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system: System, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Plan {
     try cancel.check();
     try j.check();
     const index = &j.index;
@@ -298,7 +301,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     }
     if (history.items.len == 0 and prefix.items.len == 0) return error.NothingToCompact;
     try j.check();
-    return .{ .model = model, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system_tokens, change), .details = try files.finish(a) };
+    return .{ .model = model, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system, change), .details = try files.finish(a) };
 }
 
 // Both paths are strictly decreasing in physical index. Merge back to the
@@ -354,9 +357,11 @@ test "usage is anchored to original rows after edits; UTF-16, tools and images a
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    try t.expectEqual(10200, try tokens(a, items, model, 19, 8));
-    try t.expectEqual(1221, try tokens(a, items, model, 19, 10));
-    try t.expectEqual(1221, try tokens(a, items, .{ .id = "different" }, 19, null));
-    try t.expectEqual(28, try tokens(a, items, .{ .id = "different", .images = .blocked }, 19, null));
+    const system: System = .{ .tokens = 19 };
+    try t.expectEqual(10200, try tokens(a, items, model, system, 8));
+    try t.expectEqual(1221, try tokens(a, items, model, .{ .tokens = 19, .key = 1 }, 8));
+    try t.expectEqual(1221, try tokens(a, items, model, system, 10));
+    try t.expectEqual(1221, try tokens(a, items, .{ .id = "different" }, system, null));
+    try t.expectEqual(28, try tokens(a, items, .{ .id = "different", .images = .blocked }, system, null));
     try t.expect(try systemTokens(pool.allocator(), "hi", &.{.{ .name = "read", .description = "read", .parameters = .{ .bytes = "{}" } }}) > 1);
 }

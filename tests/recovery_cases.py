@@ -29,6 +29,14 @@ class RecoveryCases:
         policy=dict(enabled=True,contextWindow=10000,keepRecentTokens=8,reserveTokens=1000)
         self.manage('--set-settings',pack(dict(compaction={**policy,**options})))
 
+    def measured(self,**usage):
+        # Restore the exact launch projection (including cwd) rather than inventing a key.
+        if not hasattr(self,'context_key'):
+            with self.rpc('--model','m',script=dict(responses=[summary('sample')])) as c:
+                c.call('prompt',message='sample');c.until('agent_settled')
+                self.context_key=c.call('get_messages')['messages'][-1]['usage']['contextKey']
+        return dict(usage,contextKey=self.context_key)
+
     def recovery_log(self,name='context',tail=()):
         return self.context_log([message('old',None,'user','old material '*40),answer('a','old','prior reply'),
                                  message('tail','a','user','retained text '*6),*tail],name)
@@ -212,7 +220,7 @@ class RecoveryCases:
 
     def test_auto_stale_usage_not_recovered_and_valid_pre_prompt_threshold_excludes_new_input(self):
         self.auto_settings()
-        old=answer('history','tail','old answer',usage=dict(input=19996,output=4,totalTokens=20000))
+        old=answer('history','tail','old answer',usage=self.measured(input=19996,output=4,totalTokens=20000))
         for n,tail in enumerate(([old,edit('e','history','old','replacement')],
                 [old,compact('cp','history','tail','prior'),message('keep','cp','user','recent')],
                 [dict(old,message=dict(old['message'],model='other'))],
@@ -345,7 +353,7 @@ class RecoveryCases:
         self.auto_settings()
         for i,(n,steer,meta,ok) in enumerate(((3,False,False,False),(4,False,False,True),(4,True,False,False),(5,True,True,False),(6,True,True,True))):
             key='capacity-'+str(i)
-            log=self.recovery_log(key,[answer('last','tail','answer',usage=dict(totalTokens=9500),thinkingLevel='off')])
+            log=self.recovery_log(key,[answer('last','tail','answer',usage=self.measured(totalTokens=9500),thinkingLevel='off')])
             self.reserve_log_rows(log,n);before=log.read_bytes()
             with self.rpc('--session',key,'--model','m',*(['--name','named'] if meta else []),script=dict(responses=[summary('memo'),summary('done')])) as c:
                 if steer:c.call('steer',message='early')
@@ -387,6 +395,32 @@ class RecoveryCases:
                 self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
                 self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
             self.assertNotIn('unsent-marker',pack([r['body'] for r in c.trace if r['type']=='request'][0]))
+
+    def test_auto_cache_only_legacy_report_is_not_a_context_total(self):
+        self.auto_settings(contextWindow=4096,reserveTokens=512)
+        usage=dict(input=0,output=0,cacheRead=100,totalTokens=0)
+        self.recovery_log(tail=[message('long','tail','user','x'*16000),answer('previous','long','prior',usage=usage)])
+        with self.rpc('--session','context','--model','m',script=dict(responses=[summary('memo'),summary('ok')])) as c:
+            cached=c.call('get_messages')['messages'][-1]['usage']
+            c.call('prompt',message='after');c.until('agent_settled')
+            self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+            self.assertTrue(cached.get('contextIncomplete'));self.assertEqual(cached['cacheRead'],100)
+
+    def test_auto_changed_system_and_tools_cannot_reuse_previous_usage(self):
+        self.auto_settings(contextWindow=4096,reserveTokens=512,maxTokens=1024)
+        for n,flags in enumerate((['--no-tools','--append-system-prompt','a'*11200],['--tools','read'])):
+            key='change-'+str(n);log=self.recovery_log(key)
+            with self.rpc('--session',key,'--system-prompt','same','--no-tools','--model','m',script=dict(responses=[completion('short',996)])) as c:
+                c.call('prompt',message='x'*(3600 if n==0 else 14500));c.until('agent_settled')
+                self.assertFalse(events(c,'compaction_start'))
+            old=file_rows(log)[-1]['message']['usage']
+            with self.rpc('--session',key,'--system-prompt','same','--model','m',*flags,script=dict(responses=[summary('memo'),summary('done')])) as c:
+                c.call('prompt',message='new');c.until('agent_settled')
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+                self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],3584)
+            sent=[r['body'] for r in c.trace if r['type']=='request']
+            self.assertLess(sent[-1]['max_tokens'],1024)
+            self.assertNotEqual(old['contextKey'],file_rows(log)[-1]['message']['usage']['contextKey'])
 
     def test_auto_verified_zero_output_survives_restart_as_distinct_from_legacy_partial_usage(self):
         self.auto_settings();log=self.recovery_log()
@@ -430,7 +464,7 @@ class RecoveryCases:
                 if proc.poll() is None:proc.kill()
 
     def test_auto_pre_prompt_sync_failure_responds_to_a_held_abort(self):
-        self.auto_settings();self.recovery_log(tail=[answer('last','tail','answer',usage=dict(totalTokens=9500))])
+        self.auto_settings();self.recovery_log(tail=[answer('last','tail','answer',usage=self.measured(totalTokens=9500))])
         self.script.write_text(pack(dict(responses=[summary('memo')])))
         parent,child=socket.socketpair()
         with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session','context','--model','m'],cwd=self.wd,
@@ -468,7 +502,7 @@ class RecoveryCases:
         for queued in (False,True):self.pre_prompt_abort(queued)
 
     def pre_prompt_abort(self,queued):
-        key='sync-'+str(queued);log=self.recovery_log(key,[answer('last','tail','answer',usage=dict(totalTokens=9500))])
+        key='sync-'+str(queued);log=self.recovery_log(key,[answer('last','tail','answer',usage=self.measured(totalTokens=9500))])
         self.script.write_text(pack(dict(responses=[summary('memo')])))
         parent,child=socket.socketpair()
         with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session',key,'--model','m'],cwd=self.wd,

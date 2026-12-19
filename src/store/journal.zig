@@ -565,7 +565,7 @@ pub const Journal = struct {
         view.current = count;
         var problem: usize = 0;
         _ = try transcript.restore(self.gpa, a, &view, self.source(), 3, history, &problem, .{ .draft = raw, .cancel = cancel });
-        const after = try @import("compaction.zig").tokens(a, history.entries.items, plan.model, system_tokens, count);
+        const after = try @import("compaction.zig").tokens(a, history.entries.items, plan.model, .{ .tokens = system_tokens }, count);
         const result = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .estimatedTokensAfter = after, .usage = usage, .details = plan.details });
         try wire.validate(a, result, limits.max.record);
         return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result, .estimated_after = after };

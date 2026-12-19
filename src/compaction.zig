@@ -174,17 +174,20 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
     try result.add(trimmed);
 }
 
-pub fn systemTokens(s: *Session, a: Allocator) !u64 {
-    const tools = try a.alloc(msg.Declaration, s.registry.len);
-    for (s.registry, tools) |tool, *dest| dest.* = tool.declaration;
-    return planning.systemTokens(a, s.system, tools);
+pub fn systemContext(s: *Session, a: Allocator) !planning.System {
+    const binding = @import("tools/runner.zig").Binding.pin(&s.cwd, &s.writes);
+    const tools = try s.declarations(a, binding);
+    return .{
+        .tokens = try planning.systemTokens(a, s.system, tools),
+        .key = if (s.autoEnabled()) @import("providers/chat_context.zig").contextKey(s.system, tools) else null,
+    };
 }
 
 /// Prepare both inputs before the first paid call. A split is not two history summaries.
 pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize) !Inputs {
     const j = s.journal orelse return error.InMemorySession;
     if (j.file == null) return error.NothingToCompact;
-    const system = try systemTokens(s, a);
+    const system = try systemContext(s, a);
     const plan = try planning.prepare(a, j, try s.history.visible(a), s.model, system, s.compaction.keepRecentTokens, protect, &s.cancel);
     try j.requireRows(1);
     var previous = plan.previous;
@@ -196,7 +199,7 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize) !Inputs
     const history = try summaryRequest(s, a, plan.history, previous, focus, history_focus);
     const prefix = try summaryRequest(s, a, plan.prefix, null, focus, prefix_focus);
     if (history == null and prefix == null) return error.NothingToCompact;
-    return .{ .plan = plan, .system = system, .previous = previous, .history = history, .prefix = prefix };
+    return .{ .plan = plan, .system = system.tokens, .previous = previous, .history = history, .prefix = prefix };
 }
 
 pub const Inputs = struct {
