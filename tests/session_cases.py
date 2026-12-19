@@ -179,11 +179,17 @@ class SessionCases:
         rows=file_rows(newer)
         call=dict(type='toolCall',id='call',name='bash',arguments={'command':'touch never'})
         rows[-1]['message'].update(stopReason='toolUse',content=[call],thinkingLevel='bogus')
-        for earlier in [False,True]:
-            if earlier: rows[1]['modelId']='bad\nmodel'
-            data='\n'.join(map(pack,rows)).encode()
+        for earlier in (None,'stop','model'):
+            chain=list(rows)
+            if earlier=='model': rows[1]['modelId']='bad\nmodel'
+            if earlier=='stop':
+                chain.insert(-1,dict(type='message',id='bad',parentId=rows[-2]['id'],message=dict(role='assistant',content=[],stopReason='invalid')))
+                chain[-1]=dict(rows[-1],parentId='bad')
+            data='\n'.join(map(pack,chain)).encode()
             newer.write_bytes(data)
-            self.assertIn('unfinished tool calls',self.manage('-c','--mode','rpc',fail=True))
+            with Server([]) as peer:
+                self.assertIn('unfinished tool calls',self.manage('-c','--model','m','--base-url',peer.url,'-p','next',fail=True))
+                self.assertEqual(peer.requests,[])
             self.assertEqual(older.read_bytes(),original)
             self.assertEqual(newer.read_bytes(),data)
         rows.append(dict(type='message',id='answer',parentId=rows[-1]['id'],message=dict(role='toolResult',toolCallId='call',toolName='bash',content='done')))
@@ -241,6 +247,21 @@ class SessionCases:
             p,_,_=self.saved('-c')
             self.assertEqual(p.returncode,0,p.stderr)
             self.assertIn(b'skipping invalid session raw',p.stderr)
+
+    def test_jsonl_legacy_hook_cannot_split_an_active_tool_batch(self):
+        source=self.wd/'split.jsonl'
+        call=dict(type='toolCall',id='q',name='read',arguments={})
+        for version in (1,2):
+            rows=[dict(type='session',version=version,id='legacy',cwd=str(self.wd))]
+            for i,m in enumerate([dict(role='assistant',content=[call],stopReason='toolUse'),dict(role='hookMessage',content='early'),
+                                  dict(role='toolResult',toolName='read',toolCallId='q',content='done')]):
+                ids={} if version==1 else dict(id=str(i),parentId=str(i-1) if i else None)
+                rows.append(dict(type='message',message=m,**ids))
+            data='\n'.join(map(pack,rows)).encode()
+            source.write_bytes(data)
+            self.assertIn('unfinished tool calls',self.manage('--import-session',str(source),fail=True))
+            self.assertEqual(source.read_bytes(),data)
+            self.assertFalse(self.logs())
 
     def test_jsonl_explicit_readonly_import_collision_migration_and_active_branch(self):
         source=self.wd/'source.jsonl'

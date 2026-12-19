@@ -55,9 +55,14 @@ fn restoreArguments(a: Allocator, parts: []msg.Block, originals: Value) !void {
     }
 }
 
-fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) !?msg.Message {
+fn roleOf(v: Value, version: u64) !msg.Role {
     const tag = try string(v, "role");
-    const role = if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) msg.Role.custom else std.meta.stringToEnum(msg.Role, tag) orelse return error.UnsupportedSessionRole;
+    if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) return .custom;
+    return std.meta.stringToEnum(msg.Role, tag) orelse error.UnsupportedSessionRole;
+}
+
+fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) !?msg.Message {
+    const role = try roleOf(v, version);
     // Rebuild system instructions and the callable set from today's launch, never from disk.
     if (role == .system) return null;
     const body = wire.field(v, "content") orelse return error.InvalidContent;
@@ -125,10 +130,10 @@ const Turns = struct {
     line: usize = 0,
     pool: std.heap.ArenaAllocator,
 
-    fn observe(self: *Turns, node: records.Node, value: Value) !bool {
+    fn observe(self: *Turns, node: records.Node, value: Value, version: u64) !bool {
         if (node.kind != .message and node.kind != .custom_message) return true;
         const v = wire.field(value, "message") orelse Value.null;
-        const role = if (node.kind == .custom_message) msg.Role.custom else std.meta.stringToEnum(msg.Role, (wire.str(v, "role") catch null) orelse "") orelse return true;
+        const role = if (node.kind == .custom_message) msg.Role.custom else try roleOf(v, version);
         if (role == .system) return true;
         if (role == .toolResult) {
             const id = try string(v, "toolCallId");
@@ -185,9 +190,14 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         const a = row.allocator();
         const raw = try node.raw(a, fd);
         const value = try wire.parseLimited(a, raw, limits.max.record);
-        const keep = turns.observe(node, value) catch |err| {
-            if (turns.count != 0 and !turns.truncated and err != error.OutOfMemory) return error.IncompleteSessionTurn;
-            return err;
+        const keep = turns.observe(node, value, version) catch |err| {
+            if (err == error.OutOfMemory or err == error.IncompleteSessionTurn) return err;
+            if (turns.count != 0 and !turns.truncated) return error.IncompleteSessionTurn;
+            if (rejected == null) {
+                rejected = err;
+                bad_line = node.line;
+            }
+            continue;
         };
         if (!keep or rejected != null) continue;
         project(a, gpa, history, &selected, &model_buf, node.kind, value, raw, version) catch |err| {
