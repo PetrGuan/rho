@@ -10,6 +10,7 @@ const chat = @import("providers/chat.zig");
 const tools = @import("tools/runner.zig");
 const Journal = @import("store/journal.zig").Journal;
 const limits = @import("limits.zig");
+const retry = @import("retry.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
@@ -100,6 +101,9 @@ pub const Session = struct {
     pending_title: ?[]u8 = null,
     explicit_model: bool = false,
     keep_recent_tokens: u32 = 20000,
+    retry_policy: retry.Policy = .{},
+    retrying: bool = false,
+    memory_id: [32]u8 = @splat('0'),
     steering: Queue = .{},
     follow_up: Queue = .{},
     initial_steers: usize = 0,
@@ -136,7 +140,7 @@ pub const Session = struct {
     pub fn appendStartup(self: *Session, content: []const msg.Block) !void {
         if (self.busy()) return error.Busy;
         const saved = try self.record(.{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
-        try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .content = saved.content } });
+        try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .custom_message = saved.content } });
     }
 
     pub fn reset(self: *Session) !void {
@@ -311,6 +315,21 @@ pub const Session = struct {
         }
     };
 
+    pub fn isRetrying(self: *Session) bool {
+        self.gate.lock();
+        defer self.gate.unlock();
+        return self.retrying;
+    }
+    fn setRetryWait(self: *Session, waiting: bool) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.retrying = waiting;
+    }
+    pub fn abortRetry(self: *Session) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.retrying) self.cancel.stop();
+    }
     pub fn abort(self: *Session) void {
         self.gate.lock();
         defer self.gate.unlock();
@@ -426,6 +445,7 @@ pub const Session = struct {
         self.progress = .{};
         self.sink.progress = null;
         self.active = false;
+        self.retrying = false;
         self.changing = false;
         self.gate.wake();
     }
@@ -527,7 +547,7 @@ pub const Session = struct {
 
     fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
         try self.cancel.check();
-        const history = self.history.entries.items;
+        const history = try self.history.visible(arena);
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
         const answer = try self.sendRequest(arena, decoder, try chat.request(arena, self.model, transformed));
         try self.cancel.check();
@@ -550,7 +570,7 @@ pub const Session = struct {
         return decoder.finish();
     }
 
-    fn respond(self: *Session, arena: Allocator) !msg.Message {
+    fn respond(self: *Session, arena: Allocator, retry_after: *?u32) !msg.Message {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
         defer decoder.deinit();
         const start = rt.Timing.begin(self.clock);
@@ -560,6 +580,7 @@ pub const Session = struct {
             self.request_uncertain = decoder.request_sent and !decoder.terminated();
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
+            if (!aborted and !decoder.request_sent and !decoder.started and (err == error.RateLimited or err == error.HttpTransport)) retry_after.* = decoder.retry_after_ms;
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
             if (self.request_uncertain) failed.requestOutcomeUnknown = true;
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
@@ -615,7 +636,11 @@ pub const Session = struct {
             .hooks = self.tool_hooks,
             .clock = self.clock,
         };
-        const outcome = self.drive(initial, &runner);
+        var attempt: u8 = 0;
+        const outcome = self.drive(initial, &runner, &attempt);
+        if (outcome) |_| {} else |err| {
+            if (err != error.WriteFailed) self.finishRetry(&attempt, @errorName(err)) catch |emit_err| return runner.write_error orelse emit_err;
+        }
         // File recovery takes precedence even when the event sink or history has failed.
         if (runner.write_error) |err| return err;
         return outcome;
@@ -649,22 +674,45 @@ pub const Session = struct {
         };
         for (notes.items.items) |note| {
             const saved = try self.record(note.message);
-            try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .content = saved.content } });
+            try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .custom_message = saved.content } });
         }
         return decision;
     }
 
-    fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner) !msg.Message {
-        const base = self.history.entries.items.len;
+    fn omitAttempt(self: *Session, a: Allocator, at: usize) !void {
+        const edits = blk: {
+            self.commits.lock();
+            defer self.commits.unlock();
+            const targets = try retry.targets(a, self.history.entries.items, at);
+            const rows = if (self.journal) |j| try j.omit(a, self.history.entries.items, targets) else try retry.omitMemory(self.gpa, a, &self.history, self.memory_id, targets);
+            for (targets) |target| self.history.hide(target);
+            break :blk rows;
+        };
+        for (edits) |row| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .edit = row } });
+    }
+    fn finishRetry(self: *Session, attempt: *u8, reason: ?Bytes) !void {
+        const n = attempt.*;
+        if (n == 0) return;
+        attempt.* = 0;
+        try self.sink.emit(.{ .type = .auto_retry_end, .attempt = n, .success = reason == null, .finalError = reason });
+    }
+    fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner, attempt: *u8) !msg.Message {
+        var base = self.history.entries.items.len;
         try self.sink.emit(.{ .type = .agent_start });
         var follow = initial == null and self.history.entries.items[base - 1].message.role == .assistant;
         var last: msg.Message = undefined;
         var turns: usize = 0;
+        var restarted = false;
         while (true) {
             var pool = std.heap.ArenaAllocator.init(self.gpa);
             defer pool.deinit();
             const a = pool.allocator();
-            if (turns > 0 and turns < limits.max.turns) if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
+            var hint: ?u32 = null;
+            if (restarted) {
+                try self.sink.emit(.{ .type = .agent_start });
+            } else if (turns > 0 and turns < limits.max.turns) {
+                if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
+            }
             try self.sink.emit(.{ .type = .turn_start });
             if (turns == limits.max.turns) {
                 // Close the lifecycle without allowing a runaway model another request.
@@ -672,19 +720,41 @@ pub const Session = struct {
                 try self.sink.emit(.{ .type = .message_start, .message = failure });
                 last = try self.commit(failure);
             } else {
-                try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
+                // A refused request has already committed its inputs and previous tools.
+                if (!restarted) try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
                 turns += 1;
-                last = try self.respond(a);
+                last = try self.respond(a, &hint);
             }
+            restarted = false;
+            if (attempt.* > 0 and last.stopReason != .@"error") try self.finishRetry(attempt, if (last.stopReason == .aborted or self.cancel.stopped()) "Retry cancelled" else null);
             const first_result = self.history.entries.items.len;
             const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, runner, last) else false;
             const results = self.history.entries.items[first_result..];
             const next = try self.endTurn(last, results);
+            if (next != .end and !self.cancel.stopped() and turns < limits.max.turns and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, hint)) |ms| {
+                self.setRetryWait(true);
+                defer self.setRetryWait(false);
+                try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = true });
+                attempt.* += 1;
+                try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
+                try self.omitAttempt(a, first_result - 1);
+                retry.wait(self.clock, ms, &self.cancel) catch |err| {
+                    if (err != error.Aborted) return err;
+                    self.setRetryWait(false);
+                    try self.finishRetry(attempt, "Retry cancelled");
+                    try self.sink.emit(.{ .type = .agent_settled, .aborted = true });
+                    return last;
+                };
+                base = self.history.entries.items.len;
+                restarted = true;
+                continue;
+            };
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
             if (!more and self.pendingCount() == 0 and next != .again) break;
             follow = !more;
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
+        try self.finishRetry(attempt, if (self.cancel.stopped()) "Retry cancelled" else last.errorMessage orelse "Retry failed");
         try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
         return last;
     }

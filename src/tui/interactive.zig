@@ -393,6 +393,10 @@ const Ui = struct {
     fn render(self: *Ui, e: events.Event) !void {
         const t = self.term;
         switch (e.type) {
+            .auto_retry_start => {
+                var buf: [128]u8 = undefined;
+                try t.write(try std.fmt.bufPrint(&buf, "[Request not accepted · retry {d}/{d} in {d} ms · Ctrl+C cancels]\r\n", .{ e.attempt.?, e.maxAttempts.?, e.delayMs.? }));
+            },
             .agent_start => {
                 self.started = true;
                 try t.write("[working · Ctrl+C to cancel]\r\n");

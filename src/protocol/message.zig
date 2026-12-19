@@ -172,7 +172,14 @@ pub const Entry = struct {
     source: ?usize = null,
     // A memory fork keeps the IDs of its inherited prefix, not IDs of discarded siblings.
     memory_origin: ?[32]u8 = null,
+    // Retain owned data through the session for in-flight snapshots and raw memory cursors.
+    hidden: bool = false,
+    edit_of: ?usize = null,
     detached_result: bool = false,
+    pub fn memoryId(self: Entry, a: Allocator, session: [32]u8, number: usize) !Bytes {
+        const origin = self.memory_origin orelse session;
+        return a.print("{s}-{d}", .{ &origin, number });
+    }
     pub fn init(gpa: Allocator, m: Message) !Entry {
         try limits.check(0, m.content.len, limits.max.blocks);
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -203,6 +210,30 @@ fn resultSize(id: Bytes, name: Bytes, text: usize, details: usize) usize {
 pub const History = struct {
     entries: std.ArrayList(Entry) = .empty,
     bytes: usize = 0,
+    excluded: usize = 0,
+
+    pub fn hide(self: *History, index: usize) void {
+        if (self.entries.items[index].hidden) return;
+        self.entries.items[index].hidden = true;
+        self.excluded += 1;
+    }
+    pub fn count(self: *const History) usize {
+        return self.entries.items.len - self.excluded;
+    }
+    pub fn visible(self: *const History, a: Allocator) ![]const Entry {
+        if (self.excluded == 0) return self.entries.items;
+        return self.snapshot(a);
+    }
+    pub fn snapshot(self: *const History, a: Allocator) ![]const Entry {
+        if (self.excluded == 0) return a.dupe(Entry, self.entries.items);
+        const result = try a.alloc(Entry, self.count());
+        var n: usize = 0;
+        for (self.entries.items) |item| if (!item.hidden) {
+            result[n] = item;
+            n += 1;
+        };
+        return result;
+    }
 
     pub fn append(self: *History, gpa: Allocator, m: Message) !Message {
         var item = try Entry.init(gpa, m);

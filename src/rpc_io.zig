@@ -153,6 +153,7 @@ pub const Stream = struct {
                     self.future_prompt = true;
                     return;
                 }
+                if (std.mem.eql(u8, k, "abort_retry") and self.fence == null) self.session.abortRetry();
                 if (std.mem.eql(u8, k, "abort")) {
                     self.preempt();
                     return;

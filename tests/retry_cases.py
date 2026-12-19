@@ -1,0 +1,132 @@
+"""Only a confirmed refusal can trigger a fresh agent attempt. Never replay effects."""
+import json
+import subprocess as sp
+import time
+
+from contract import CASES,batch,pack,stream
+from session_cases import file_rows
+from transport_cases import endpoint
+
+
+def reject(peer,delay=None,code=429):
+    peer.send_response(code)
+    if delay is not None:peer.send_header(*delay)
+    peer.send_header('Content-Length','0');peer.send_header('Connection','close');peer.end_headers()
+
+
+class RetryCases:
+    def retry_settings(self,**overrides):
+        self.manage('--set-settings',pack(dict(retry={'enabled':True,'maxRetries':2,'baseDelayMs':1,**overrides})))
+
+    def test_retry_refuses_uncertain_posts_disabled_and_nontransient_errors(self):
+        self.manage('--approve','--set-project-settings',pack(dict(retry=dict(enabled=True,maxRetries=4,baseDelayMs=1))))
+        for enabled,code,delay in [(False,429,None),(True,503,None),(True,400,None),(True,401,None),
+                                   (True,429,('Retry-After','invalid')),(True,429,('retry-after-ms','5000'))]:
+            if enabled:self.retry_settings(provider=dict(maxRetryDelayMs=50))
+            with endpoint(lambda peer,i:reject(peer,delay,code)) as srv,self.rpc('--no-session','--approve','--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='no retry');c.until('agent_settled')
+                self.assertEqual([r['willRetry'] for r in c.seen if r['type']=='agent_end'],[False])
+                self.assertFalse([r for r in c.seen if r['type']=='auto_retry_start'])
+                self.assertEqual(c.call('get_messages')['messages'][-1].get('requestOutcomeUnknown',False),code==503)
+            self.assertEqual(len(srv.requests),1)
+        for broken in (CASES['eof'][0],CASES['length'][0],stream([dict(content='RateLimited')],'content_filter'),
+                       'data: {"error":{"message":"overloaded, please retry 429"}}\n\n'):
+            with endpoint(lambda peer,i:peer.reply(broken)) as srv,self.rpc('--no-session','--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='no retry');c.until('agent_settled')
+                self.assertFalse([r for r in c.seen if r['type']=='auto_retry_start'])
+            self.assertEqual(len(srv.requests),1)
+        for bad in [dict(enabled=1),dict(maxRetries=9),dict(maxRetries=-1),dict(baseDelayMs=3600001),dict(maxAgentDelayMs='20')]:
+            self.assertIn('settings',self.manage('--set-settings',pack(dict(retry=bad)),fail=True))
+
+    def test_retry_attempts_exhaustion_delays_events_and_explicit_toggle(self):
+        self.retry_settings(enabled=False,baseDelayMs=10,maxAgentDelayMs=20)
+        def respond(peer,i):reject(peer,('Retry-After','0.03') if i==1 else None)
+        with endpoint(respond) as srv,self.rpc('--model','m','--base-url',srv.url) as c:
+            self.assertEqual(c.call('set_auto_retry',enabled=1,ok=False),'InvalidRetrySetting')
+            c.call('set_auto_retry',enabled=True)
+            self.assertTrue(c.call('get_state')['autoRetryEnabled'])
+            c.call('prompt',message='test');c.until('agent_settled')
+            starts=[r for r in c.seen if r['type']=='auto_retry_start']
+            self.assertEqual([(r['attempt'],r['maxAttempts'],r['delayMs']) for r in starts],[(1,2,10),(2,2,30)])
+            end,=[r for r in c.seen if r['type']=='auto_retry_end']
+            self.assertEqual(end,dict(type='auto_retry_end',attempt=2,success=False,finalError='RateLimited'))
+            self.assertEqual([e['willRetry'] for e in c.seen if e['type']=='agent_end'],[True,True,False])
+            self.assertEqual(len(srv.requests),3);self.assertEqual(srv.requests[1:],[srv.requests[0]]*2)
+            visible=c.call('get_messages')['messages']
+            self.assertEqual([m['role'] for m in visible],['system','user','assistant'])
+            self.assertEqual(visible[-1]['errorMessage'],'RateLimited')
+            c.call('set_auto_retry',enabled=False);c.call('prompt',message='last');c.until('agent_settled')
+            self.assertEqual(len(srv.requests),4)
+            self.assertEqual(sum(e['type']=='agent_settled' for e in c.seen),2)
+        self.assertFalse(json.loads((self.logs()[0].parents[2]/'settings.json').read_text())['retry']['enabled'])
+
+    def test_retry_wait_cancel_preserves_raw_edit_and_does_not_consume_queued_input(self):
+        self.retry_settings(baseDelayMs=30000)
+        for command in ('abort_retry','abort'):
+            with endpoint(lambda peer,i:reject(peer)) as srv,self.rpc('--session-id',command,'--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='wait');c.until('auto_retry_start');event=c.until('entry_appended')
+                self.assertTrue(c.call('get_state')['isRetrying'])
+                c.call('follow_up',message='pending')
+                self.assertEqual(c.call('set_auto_retry',enabled=False,ok=False),'Busy')
+                start=time.monotonic()
+                if command=='abort_retry':c.call(command);c.until('agent_settled')
+                else:c.call(command)
+                self.assertLess(time.monotonic()-start,2)
+                self.assertNotIn('isRetrying',c.call('get_state'))
+                self.assertEqual(c.call('clear_queue')['followUp'],['pending'])
+                self.assertEqual([e['finalError'] for e in c.seen if e['type']=='auto_retry_end'],['Retry cancelled'])
+                self.assertEqual([e['aborted'] for e in c.seen if e['type']=='agent_settled'],[True])
+                raw=c.call('get_entries')['entries'];self.assertEqual(raw[-1],event['entry'])
+                self.assertEqual(raw[-1]['targetId'],raw[-2]['id']);self.assertIsNone(raw[-1]['replacement'])
+                self.assertEqual([m['role'] for m in c.call('get_messages')['messages']],['system','user'])
+            self.assertEqual(len(srv.requests),1)
+            with self.rpc('--session',command) as c:
+                self.assertEqual([m['role'] for m in c.call('get_messages')['messages']],['user'])
+                self.assertEqual(raw,c.call('get_entries')['entries'])
+
+    def test_retry_tool_turn_recovery_resets_count_and_keeps_old_results(self):
+        self.retry_settings(baseDelayMs=0,maxRetries=1)
+        (self.wd/'example.txt').write_text('read me')
+        def respond(peer,i):
+            if i in (1,3):return reject(peer)
+            if i==0:return peer.reply(batch(('bash',dict(command='echo once >> effects'))))
+            if i==2:return peer.reply(batch(('read',dict(path='example.txt'))))
+            peer.reply(CASES['read'][1])
+        for memory in (True,False):
+            flags=['--no-session'] if memory else ['--session-id','real']
+            with endpoint(respond) as srv,self.rpc(*flags,'--model','m','--base-url',srv.url,'--allow-effects','shell') as c:
+                c.call('prompt',message='one run');self.assertFalse(c.until('agent_settled')['aborted'])
+                self.assertEqual([r['attempt'] for r in c.seen if r['type']=='auto_retry_start'],[1,1])
+                self.assertEqual([r['success'] for r in c.seen if r['type']=='auto_retry_end'],[True,True])
+                self.assertEqual([r['willRetry'] for r in c.seen if r['type']=='agent_end'],[True,True,False])
+                self.assertEqual([r['toolName'] for r in c.seen if r['type']=='tool_execution_start'],['bash','read'])
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'done:月')
+                self.assertEqual(c.call('get_state')['messageCount'],7)
+                visible=c.call('get_messages')['messages'];self.assertNotIn('RateLimited',pack(visible))
+                raw=c.call('get_entries');rows=raw['entries']
+                edits=[r for r in rows if r['type']=='context_edit']
+                self.assertEqual(edits,[e['entry'] for e in c.seen if e['type']=='entry_appended'])
+                self.assertEqual([r['targetId'] for r in edits],[r['id'] for r in rows if r.get('message',{}).get('stopReason')=='error'])
+                self.assertEqual(c.call('get_entries',since=edits[0]['targetId'])['entries'][0],edits[0])
+                if memory:
+                    c.call('clone');self.assertEqual(raw,c.call('get_entries'));self.assertEqual(visible,c.call('get_messages')['messages'])
+                    self.assertFalse(self.logs())
+                else:self.assertEqual(file_rows(self.logs()[0])[1:],rows)
+            self.assertEqual(len(srv.requests),5)
+            self.assertEqual(srv.requests[1],srv.requests[2]);self.assertEqual(srv.requests[3],srv.requests[4])
+            self.assertEqual(srv.requests[4]['messages'][-1]['content'],'read me')
+            self.assertEqual((self.wd/'effects').read_text(),'once\n');(self.wd/'effects').unlink()
+
+    def test_retry_print_recovery_preserves_single_answer_and_rpc_abort_retry_outside_wait_is_inert(self):
+        self.retry_settings()
+        with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv:
+            p=sp.run([self.app,'--no-session','--model','m','--base-url',srv.url,'-p','test'],cwd=self.wd,env=self.env,
+                     stdin=sp.DEVNULL,capture_output=True,timeout=8)
+            self.assertEqual((p.returncode,p.stdout,p.stderr),(0,'done:月\n'.encode(),b''));self.assertEqual(len(srv.requests),2)
+        def wait(peer,_):
+            assert peer.server.release.wait(5)
+            peer.reply(CASES['read'][1])
+        with endpoint(wait) as srv,self.rpc('--no-session','--model','m','--base-url',srv.url) as c:
+            c.call('prompt',message='go');self.assertTrue(srv.entered.wait(4));c.call('abort_retry');srv.release.set()
+            self.assertFalse(c.until('agent_settled')['aborted'])
+            self.assertEqual(c.call('get_last_assistant_text')['text'],'done:月')

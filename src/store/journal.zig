@@ -608,6 +608,30 @@ pub const Journal = struct {
         std.mem.swap(msg.History, history, projected);
     }
 
+    /// An omitted attempt and all its matching results form one append batch.
+    /// Return exactly the persisted rows, borrowed from the turn arena.
+    pub fn omit(self: *Journal, a: Allocator, items: []const msg.Entry, targets: []const usize) ![]const wire.Raw {
+        try self.check();
+        const file = self.file orelse return error.UnsavedSession;
+        const count = self.index.nodes.items.len;
+        for (targets) |target| {
+            if (target >= items.len or items[target].hidden) return error.MissingSource;
+            const i = items[target].source orelse return error.MissingSource;
+            if (i >= count or self.index.nodes.items[i].kind != .message or self.index.nodes.items[i].role != items[target].message.role) return error.MissingSource;
+        }
+        errdefer self.index.rollback(count);
+        var batch: Batch = .{ .a = a, .owned = self.pool.allocator(), .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        for (targets) |target| {
+            const id = self.index.nodes.items[items[target].source.?].id;
+            try batch.add(.context_edit, .{ .targetId = id, .replacement = .{ .bytes = "null" } });
+        }
+        const edits = try a.alloc(wire.Raw, targets.len);
+        for (self.index.nodes.items[count..], edits) |node, *raw| raw.* = .{ .bytes = batch.bytes.items[node.offset - batch.start ..][0..node.len] };
+        try self.flush(batch);
+        return edits;
+    }
+
     /// Offline management: open and lock an exact log, materialize only the new projection.
     /// The returned ID borrows this journal. No model, tool or session hooks run.
     pub fn editFile(self: *Journal, choice: Bytes, target: Bytes, input: Bytes, cancel: *const os.Cancel) !Bytes {

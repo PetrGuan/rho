@@ -20,11 +20,28 @@ pub const ToolView = struct {
     details: ?wire.Raw = null,
 };
 
+const Appended = union(enum) {
+    custom_message: []const msg.Block,
+    edit: wire.Raw,
+    pub fn jsonStringify(self: Appended, w: *std.json.Stringify) !void {
+        switch (self) {
+            .custom_message => |content| try w.write(.{ .type = .custom_message, .content = content }),
+            .edit => |raw| try w.write(raw),
+        }
+    }
+};
+
 pub const Event = struct {
-    type: enum { agent_start, turn_start, message_start, message_update, message_end, tool_execution_start, tool_execution_update, tool_execution_end, turn_end, agent_end, agent_settled, entry_appended },
+    type: enum { agent_start, turn_start, message_start, message_update, message_end, tool_execution_start, tool_execution_update, tool_execution_end, turn_end, agent_end, agent_settled, entry_appended, auto_retry_start, auto_retry_end },
     message: ?msg.Message = null,
     textReplaced: ?bool = null,
-    entry: ?struct { type: enum { custom_message } = .custom_message, content: []const msg.Block } = null,
+    entry: ?Appended = null,
+    attempt: ?u8 = null,
+    maxAttempts: ?u8 = null,
+    delayMs: ?u32 = null,
+    errorMessage: ?Bytes = null,
+    finalError: ?Bytes = null,
+    success: ?bool = null,
     messages: ?[]const msg.Entry = null,
     assistantMessageEvent: ?Delta = null,
     usage: ?msg.Usage = null,

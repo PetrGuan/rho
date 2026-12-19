@@ -79,6 +79,7 @@ pub const Output = struct {
         var random: [16]u8 = undefined;
         std.c.arc4random_buf(&random, random.len);
         self.id = std.fmt.bytesToHex(random, .lower);
+        if (self.session.journal == null) self.session.memory_id = self.id;
         if (self.mode == .json) {
             var buf: [32]u8 = undefined;
             try self.line(.{ .type = .session, .version = 3, .id = self.sessionId(), .timestamp = if (self.session.journal) |j| j.timestamp else try os.timestamp(&buf), .cwd = self.session.cwd });

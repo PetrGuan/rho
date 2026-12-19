@@ -167,6 +167,7 @@ const State = struct {
     handle: *c.CURL,
     clock: Clock,
     failure: ?anyerror = null,
+    retry_after_ms: ?u32 = 0,
 
     fn status(self: *State) !c_long {
         var code: c_long = 0;
@@ -205,6 +206,10 @@ const State = struct {
         if (record == null or record.*.msg != c.CURLMSG_DONE or record.*.easy_handle != self.handle) return error.HttpTransport;
         switch (record.*.data.result) {
             c.CURLE_OK => try success(try self.status()),
+            c.CURLE_COULDNT_CONNECT => {
+                self.decoder.retry_after_ms = 0;
+                return error.HttpTransport;
+            },
             c.CURLE_OPERATION_TIMEDOUT => return error.HttpTimeout,
             c.CURLE_PEER_FAILED_VERIFICATION, c.CURLE_SSL_CACERT_BADFILE => return error.CertificateVerificationFailed,
             c.CURLE_SSL_CONNECT_ERROR => return error.TlsHandshakeFailed,
@@ -228,13 +233,39 @@ fn success(status: c_long) !void {
     }
 }
 
+fn retryAfter(value: Bytes, milliseconds: bool, now_ms: i64) ?u32 {
+    if (value.len == 0 or value.len > 64) return null;
+    if (!milliseconds and value.len == 29 and std.mem.endsWith(u8, value, " GMT")) {
+        var buf: [29:0]u8 = undefined;
+        @memcpy(&buf, value);
+        const seconds = c.curl_getdate(&buf, null);
+        if (seconds < 0 or seconds > std.math.maxInt(i64) / 1000) return null;
+        return std.math.cast(u32, @max(0, seconds * 1000 -| now_ms));
+    }
+    for (value) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return null;
+    const number = std.fmt.parseFloat(f64, value) catch return null;
+    const ms = if (milliseconds) number else number * 1000;
+    if (!std.math.isFinite(ms) or ms > 3600000) return null;
+    return @intFromFloat(@ceil(ms));
+}
+
 fn header(ptr: [*c]u8, size: usize, count: usize, p: ?*anyopaque) callconv(.c) usize {
     const s: *State = @ptrCast(@alignCast(p.?));
     const len = std.math.mul(usize, size, count) catch return s.stop(error.HttpTransport);
     _ = s.check() catch |err| return s.stop(err);
+    const line = ptr[0..len];
+    if (std.mem.startsWith(u8, line, "HTTP/")) s.retry_after_ms = 0;
+    if (s.retry_after_ms) |previous| if (std.mem.cutScalar(u8, line, ':')) |pair| {
+        const ms = std.ascii.eqlIgnoreCase(pair[0], "retry-after-ms");
+        if (ms or std.ascii.eqlIgnoreCase(pair[0], "retry-after")) {
+            const parsed = retryAfter(std.mem.trim(u8, pair[1], " \r\n\t"), ms, os.nowMs(.REALTIME));
+            s.retry_after_ms = if (parsed) |value| @max(previous, value) else null;
+        }
+    };
     if (s.clock.last == null and (std.mem.eql(u8, ptr[0..len], "\r\n") or std.mem.eql(u8, ptr[0..len], "\n"))) {
         const code = s.status() catch |err| return s.stop(err);
         if (code >= 200) {
+            if (code == 429) s.decoder.retry_after_ms = s.retry_after_ms;
             success(code) catch |err| return s.stop(err);
             s.clock.last = os.nowMs(.MONOTONIC);
         }

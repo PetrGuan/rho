@@ -614,15 +614,14 @@
       "stdin": {
         "type": "set_auto_retry",
         "id": "sample-set_auto_retry",
-        "enabled": true
+        "enabled": false
       },
       "stdout": [
         {
           "type": "response",
           "id": "sample-set_auto_retry",
           "command": "set_auto_retry",
-          "success": false,
-          "error": "Unsupported RPC command"
+          "success": true
         }
       ]
     },
@@ -636,8 +635,7 @@
           "type": "response",
           "id": "sample-abort_retry",
           "command": "abort_retry",
-          "success": false,
-          "error": "Unsupported RPC command"
+          "success": true
         }
       ]
     },

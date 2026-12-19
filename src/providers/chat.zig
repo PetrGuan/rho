@@ -37,6 +37,8 @@ pub const Decoder = struct {
     response_id: ?Bytes = null,
     response_model: ?Bytes = null,
     request_sent: bool = false,
+    // Set by the transport, never by assistant prose or server error text.
+    retry_after_ms: ?u32 = null,
     timestamp: i64,
     bytes: usize = 0,
     tool_count: usize = 0,

@@ -90,12 +90,28 @@ const View = struct {
     thinking: cli.Thinking = .off,
     block_images: bool = false,
     keep_recent_tokens: u32 = 20000,
+    retry: @import("retry.zig").Policy = .{},
     tools: cli.Tools = cli.defaults,
     steering: cli.QueueMode = .@"one-at-a-time",
     follow_up: cli.QueueMode = .@"one-at-a-time",
     policy: trust.Policy = .ask,
 
     fn apply(self: *View, a: Allocator, data: Value, project: bool) !void {
+        if (!project and data.object.contains("retry")) {
+            const policy = try child(data, "retry");
+            if (wire.field(policy, "enabled")) |v| {
+                if (v != .bool) return error.InvalidSetting;
+                self.retry.enabled = v.bool;
+            }
+            inline for (.{ "maxRetries", "baseDelayMs", "maxAgentDelayMs", "maxRetryDelayMs" }) |key| {
+                const scope = if (comptime std.mem.eql(u8, key, "maxRetryDelayMs")) try child(policy, "provider") else policy;
+                if (wire.field(scope, key)) |v| {
+                    const maximum = if (comptime std.mem.eql(u8, key, "maxRetries")) 8 else 3600000;
+                    if (v != .integer or v.integer < 0 or v.integer > maximum) return error.InvalidSetting;
+                    @field(self.retry, key) = @intCast(v.integer);
+                }
+            }
+        }
         if (!project) if (try field(data, "defaultProvider")) |name| {
             self.provider = std.meta.stringToEnum(ProviderId, name) orelse return error.UnsupportedProvider;
         };
@@ -226,6 +242,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
     options.keep_recent_tokens = view.keep_recent_tokens;
+    options.retry = user_view.retry;
     try options.selectTools(view.tools);
     if ((options.allow_write or options.confirm_effects) and (options.tools.contains(.edit) or options.tools.contains(.write))) {
         @import("store/directory.zig").checkFileScope(a, cwd, user) catch |err| {
