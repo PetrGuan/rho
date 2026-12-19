@@ -89,7 +89,11 @@ class CompactionCases:
         self.assertFalse((self.wd/'never').exists());self.assertFalse(self.logs())
 
     def test_compact_memory_republishes_a_released_claim_before_settlement(self):
-        self.auto_settings();a='A'*65536
+        self.auto_settings()
+        for abort in (False,True):self.release_memory_claim(abort)
+
+    def release_memory_claim(self,abort):
+        a='A'*65536
         self.script.write_text(pack(dict(history_room=20000,wait_input=a,responses=[summary('good')])))
         parent,child=socket.socketpair()
         with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session'],cwd=self.wd,
@@ -97,11 +101,15 @@ class CompactionCases:
                 stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
             c=Client(proc);parent.settimeout(5)
             try:
-                c.call('follow_up',message=a);c.call('follow_up',message='B');c.call('prompt',message='start')
-                self.assertEqual(parent.recv(1),b'!');self.assertEqual(c.call('clear_queue')['followUp'],['B'])
-                parent.sendall(b'!');end=c.until('agent_settled');self.assertFalse(end['aborted'])
-                self.assertIn('HistoryLimitExceeded',end['errorMessage'])
-                self.assertEqual(c.seen[-2]['type'],'queue_update');self.assertEqual(c.seen[-2]['followUp'],[a])
+                c.call('follow_up',message=a);c.call('prompt',message='start')
+                self.assertEqual(parent.recv(1),b'!');c.call('follow_up',message='B')
+                self.assertEqual(c.call('clear_queue')['followUp'],['B'])
+                if abort:
+                    c.call('abort');self.assertTrue(c.seen[-2]['aborted'])
+                else:
+                    parent.sendall(b'!');end=c.until('agent_settled');self.assertFalse(end['aborted'])
+                    self.assertIn('HistoryLimitExceeded',end['errorMessage'])
+                self.assertEqual([e['followUp'] for e in c.seen if e['type']=='queue_update'][-3:],[['B'],[],[a]])
                 self.assertEqual(c.call('get_state')['pendingMessageCount'],1)
                 self.assertEqual(c.call('clear_queue')['followUp'],[a]);c.finish();self.assertFalse(proc.stderr.read())
             finally:

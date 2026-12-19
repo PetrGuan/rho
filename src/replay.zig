@@ -111,6 +111,13 @@ pub const Replay = struct {
         if (wait) if (self.hold_fd) |hold| {
             self.hold_fd = null;
             try os.write(hold, "!");
+            var fds = [_]std.c.pollfd{.{ .fd = hold, .events = std.c.POLL.IN, .revents = 0 }};
+            while (true) {
+                try cancel.check();
+                const n = std.c.poll(&fds, 1, 10);
+                if (n > 0) break;
+                if (n < 0 and std.c.errno(n) != .INTR) return error.Aborted;
+            }
             var byte: [1]u8 = undefined;
             if (try os.read(hold, &byte) != 1) return error.Aborted;
             return cancel.check();

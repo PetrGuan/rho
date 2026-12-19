@@ -458,7 +458,8 @@ const Controller = struct {
             },
             .clear_queue => {
                 const removed = try self.s.queueSnapshot(a, true);
-                try self.queueEvent(false);
+                // A preflight may return its claim after clear, replacing the same number of inputs.
+                try self.queueEvent(removed.steering.len != 0 or removed.followUp.len != 0);
                 try r.success(removed);
             },
             .get_state => {
