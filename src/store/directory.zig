@@ -166,19 +166,23 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location, reserved: *Reserved
         else => return err,
     };
     if (user) |active| if (std.mem.eql(u8, active.name, name)) return null;
-    // A temporarily absent state root still owns this name inside a resource tree.
     const absolute = canonical(a, name) catch |err| switch (err) {
         error.InvalidAgentDir, error.NameTooLong => name,
         else => return err,
     };
-    reserved.keys[1] = name;
-    if (!std.mem.eql(u8, name, absolute)) reserved.keys[2] = absolute;
     // The alias is never a load path. Pin its real directory only if it qualifies as private state.
     const location = Location{ .name = absolute };
-    const dir = (location.openFor(.compare) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
+    const dir = location.openFor(.compare) catch |err| switch (err) {
+        error.UnsafeStateDirectory => blk: {
+            reserved.shared_alternate = true;
+            break :blk null;
+        },
+        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
         else => return err,
-    }) orelse return null;
+    };
+    // Even an initially shared directory can be briefly replaced by a private restore.
+    reserved.keys[1] = name;
+    if (!std.mem.eql(u8, name, absolute)) reserved.keys[2] = absolute;
     return dir;
 }
 
@@ -188,6 +192,7 @@ pub const Reserved = struct {
     keys: [5]Bytes = @splat(""),
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
+    shared_alternate: bool = false,
     pi: ?c.Stat = null,
     pub fn close(self: Reserved) void {
         for (self.held) |value| if (value) |dir| dir.close();
@@ -200,7 +205,7 @@ pub const Reserved = struct {
         const latest = try resourceRoots(a, cwd, user, self.project);
         defer latest.close();
         for (self.keys, latest.keys) |old, new| if (!std.mem.eql(u8, old, new)) return error.ResourceRootsChanged;
-        if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
+        if (self.project != latest.project or self.shared_alternate != latest.shared_alternate or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
     }
     pub fn excluded(self: *const Reserved, name: Bytes, info: c.Stat) !bool {
         if (self.contains(info)) return true;
@@ -208,6 +213,8 @@ pub const Reserved = struct {
         // Let the volume resolve case and Data aliases against the directory actually observed.
         for (self.keys, 0..) |private, i| {
             if (private.len == 0) continue;
+            const alternate_key = i == 1 or i == 2;
+            if (alternate_key and self.shared_alternate and info.mode & 0o077 != 0) continue;
             if (std.mem.eql(u8, name, private)) return true;
             const z = try std.posix.toPosixPath(private);
             var current: c.Stat = undefined;
@@ -215,7 +222,7 @@ pub const Reserved = struct {
                 if (path.sameFile(info, current)) return true;
             } else switch (c.errno(-1)) {
                 .NOENT, .NOTDIR => {},
-                .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (i != 1 and i != 2) return error.StatFailed,
+                .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (!alternate_key) return error.StatFailed,
                 else => return error.StatFailed,
             }
         }
