@@ -143,6 +143,19 @@ const Harness = struct {
     }
 };
 
+test "known result budget exhaustion stops before assistant commit and dispatch" {
+    var h: Harness = .{ .mode = .bad, .input = read_response };
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.history.bytes = @import("limits.zig").max.history - 16 * 1024;
+    try s.bind(.{ .listeners = &.{.{ .ctx = &h, .notify = Harness.onEvent }} });
+    try t.expectError(error.ToolResultsExceedHistoryBudget, s.prompt(prompt));
+    try t.expectEqual(1, h.calls);
+    try t.expectEqual(0, h.results);
+    try t.expectEqual(0, h.assistant_ends);
+    try t.expectEqual(.user, s.history.entries.items[s.history.entries.items.len - 1].message.role);
+}
+
 test "a closed session log cannot advance memory or issue the next model call" {
     var h: Harness = .{};
     var journal = try @import("store/journal.zig").Journal.init(t.allocator, .{ .name = "" }, "/", null);

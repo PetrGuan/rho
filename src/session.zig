@@ -191,6 +191,7 @@ pub const Session = struct {
     fn record(self: *Session, m: msg.Message) !msg.Message {
         const saved = try self.history.append(self.gpa, m);
         errdefer self.history.undoAppend();
+        if (m.role == .assistant) try self.history.checkResults(m);
         if (self.journal) |journal| try journal.record(self.history.entries.items, self.model, self.title);
         return saved;
     }

@@ -233,7 +233,7 @@ pub const Journal = struct {
                 self.problem = candidate.problem;
                 // A busy, unreadable or incomplete run must never redirect a prompt to another file.
                 switch (err) {
-                    error.InvalidSessionRecord, error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult => {},
+                    error.InvalidSessionRecord, error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult, error.InvalidImage, error.InvalidImageSize, error.InvalidCharacter, error.InvalidPadding, error.InvalidArguments, error.DuplicateToolId, error.InvalidFinishReason, error.InvalidUsage, error.ExpectedString, error.ExpectedUnsigned, error.InvalidTimestamp, error.InvalidSessionName, error.DuplicateField => {},
                     else => return err,
                 }
                 if (i + 1 == found.len) return err;
@@ -279,6 +279,24 @@ pub const Journal = struct {
         }
     }
 
+    // Raw JSON objects lose surrounding whitespace and physical newlines in a JSONL frame.
+    fn originals(a: Allocator, message: ?msg.Message) !?[]const ?Bytes {
+        const m = message orelse return null;
+        if (m.role != .assistant) return null;
+        var items: ?[]?Bytes = null;
+        for (m.content, 0..) |part, i| {
+            if (part != .call) continue;
+            const raw = part.call.arguments.bytes;
+            if (std.mem.findAny(u8, raw, "\r\n") == null and std.mem.trim(u8, raw, " \t").len == raw.len) continue;
+            if (items == null) {
+                items = try a.alloc(?Bytes, m.content.len);
+                @memset(items.?, null);
+            }
+            items.?[i] = raw;
+        }
+        return items;
+    }
+
     const Batch = struct {
         a: Allocator,
         index: *records.Index,
@@ -291,7 +309,7 @@ pub const Journal = struct {
             const parent = self.index.leaf();
             const id = try freshId(self.owned);
             var buf: [32]u8 = undefined;
-            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name });
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
             try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });

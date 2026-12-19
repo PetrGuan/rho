@@ -43,7 +43,19 @@ fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, index: usize, parts
     return error.UnsupportedSessionBlock;
 }
 
-fn message(a: Allocator, v: Value, version: u64, raw: Bytes) !?msg.Message {
+fn restoreArguments(a: Allocator, parts: []msg.Block, originals: Value) !void {
+    if (originals != .array or originals.array.items.len != parts.len) return error.InvalidArguments;
+    for (originals.array.items, parts) |source, *b| {
+        if (source == .null) continue;
+        if (source != .string or b.* != .call) return error.InvalidArguments;
+        try wire.validate(a, source.string, limits.max.frame);
+        const encoded = try wire.encode(a, wire.Raw{ .bytes = source.string });
+        if (!std.mem.eql(u8, std.mem.trim(u8, encoded, " \t"), b.call.arguments.bytes)) return error.InvalidArguments;
+        b.call.arguments.bytes = source.string;
+    }
+}
+
+fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) !?msg.Message {
     const tag = try string(v, "role");
     const role = if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) msg.Role.custom else std.meta.stringToEnum(msg.Role, tag) orelse return error.UnsupportedSessionRole;
     // Rebuild system instructions and the callable set from today's launch, never from disk.
@@ -57,6 +69,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes) !?msg.Message {
             const parts = try a.alloc(msg.Block, items.items.len);
             var spans: ?[]const Part = null;
             for (parts, items.items, 0..) |*part, item, i| part.* = try block(a, item, role, raw, i, &spans);
+            if (originals) |texts| try restoreArguments(a, parts, texts);
             m.content = parts;
         },
         else => return error.InvalidContent,
@@ -123,12 +136,12 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         const raw = try node.raw(a, fd);
         const value = try wire.parseLimited(a, raw, limits.max.record);
         const m = switch (node.kind) {
-            .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw) orelse continue,
+            .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw, wire.field(value, "argumentText")) orelse continue,
             .custom_message => blk: {
                 var v = value;
                 try v.object.put(a, "role", .{ .string = "custom" });
                 _ = v.object.orderedRemove("timestamp");
-                break :blk (try message(a, v, version, raw)).?;
+                break :blk (try message(a, v, version, raw, null)).?;
             },
             .model_change => {
                 selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) std.fmt.bufPrint(&model_buf, "{s}", .{try string(value, "modelId")}) catch return error.InvalidSavedModel else null;

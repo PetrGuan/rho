@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import select
 import signal
 import struct
 import subprocess
@@ -153,6 +154,7 @@ class SessionCases:
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
             proc.stdin.write(b'{"type":"get_state"}\n')
             proc.stdin.flush()
+            self.assertTrue(select.select([proc.stdout],[],[],4)[0])
             self.assertTrue(json.loads(proc.stdout.readline())['success'])
             self.assertIn('another process',self.manage('-c','--mode','rpc',fail=True))
             proc.communicate(timeout=4)
@@ -177,19 +179,29 @@ class SessionCases:
         self.assertEqual(self.manage('--import-session',str(source)),'photo\n')
         log, = self.logs()
         self.assertEqual(self.manage('--session','photo','--mode','rpc'),'')
+        self.saved('--session-id','valid')
         log.write_bytes(log.read_bytes().replace(b'image/png',b'image/gif'))
         self.assertIn('InvalidImage',self.manage('--session','photo','--mode','rpc',fail=True))
+        p,_,_=self.saved('-c')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertIn(b'skipping invalid session photo',p.stderr)
 
     def test_jsonl_preserves_argument_lexemes_across_resume(self):
         raw=r'{ "extra": [1.00000000000000001, -0.0, 23e-1, "\u0061"], "path": "does-not-exist" }'
-        call=dict(index=0,id='raw-id',function=dict(name='read',arguments=raw))
-        p,req,_=self.replay([stream([dict(content='first',tool_calls=[call])],'tool_calls'),CASES['read'][1]],['--session-id','raw','-p','inspect'])
+        pretty=' \t{\r\n "path": "file"\n}\n'
+        calls=[dict(index=i,id=f'raw-{i}',function=dict(name='read',arguments=text)) for i,text in enumerate((raw,pretty))]
+        p,req,_=self.replay([stream([dict(content='first',tool_calls=calls)],'tool_calls'),CASES['read'][1]],['--session-id','raw','-p','inspect'])
         self.assertEqual(p.returncode,0,p.stderr)
-        self.assertEqual(req[1]['messages'][-2]['tool_calls'][0]['function']['arguments'],raw)
+        self.assertEqual(req[1]['messages'][-3]['tool_calls'][0]['function']['arguments'],raw)
         p,req,_=self.saved('--session','raw')
         self.assertEqual(p.returncode,0,p.stderr)
         old=next(m for m in req[0]['messages'] if 'tool_calls' in m)
-        self.assertEqual(old['tool_calls'][0]['function']['arguments'],raw)
+        self.assertEqual([c['function']['arguments'] for c in old['tool_calls']],[raw,pretty])
+        log,=self.logs()
+        rows=file_rows(log)
+        next(r for r in rows if 'argumentText' in r)['argumentText'][-1]='{}'
+        log.write_text('\n'.join(map(pack,rows)))
+        self.assertIn('InvalidArguments',self.manage('--session','raw','--mode','rpc',fail=True))
 
     def test_jsonl_explicit_readonly_import_collision_migration_and_active_branch(self):
         source=self.wd/'source.jsonl'
