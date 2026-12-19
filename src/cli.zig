@@ -14,8 +14,9 @@ pub const help =
     \\  -p, --print            Print the last answer and exit; also used with pipes
     \\      --mode MODE        text (default), json events or RPC preview
     \\      --agent-dir DIR    User state (overrides RHO_CODING_AGENT_DIR; default ~/.rho/agent)
-    \\  -a, --approve          Load .rho/settings.json for this run only; does not grant effects
-    \\ -na, --no-approve       Ignore project settings for this run (takes precedence)
+    \\  -a, --approve          Trust project settings and named ancestor instructions for this run
+    \\ -na, --no-approve       Ignore project resources for this run (takes precedence)
+    \\ -nc, --no-context-files Skip user and project AGENTS.md / CLAUDE.md instructions
     \\      --trust-project status|yes|no|clear   Inspect or remember trust; no model request
     \\      --set-settings JSON   Merge a user settings patch, then exit
     \\      --set-project-settings JSON   Merge settings only for a trusted project
@@ -94,6 +95,7 @@ pub const Options = struct {
     steering: QueueMode = .@"one-at-a-time",
     follow_up: QueueMode = .@"one-at-a-time",
     needs_resources: bool = false,
+    no_context_files: bool = false,
     tools: Tools = defaults,
     tool_input: ?Bytes = null,
     excluded: Tools = .empty,
@@ -276,7 +278,10 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else if (eql(arg, "--no-approve") or eql(arg, "-na")) {
             o.trust = false;
             remember = true;
-        } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
+        } else if (member(arg, &.{ "--no-context-files", "-nc" })) {
+            o.no_context_files = true;
+            remember = true;
+        } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes" })) {
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
             // Never persist this in resume_flags or accept it through extension options.

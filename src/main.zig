@@ -34,6 +34,7 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.UseImportSession => "use --import-session FILE for an explicit read-only import",
             error.InvalidUserSettings => "cannot read, validate or update user settings.json; check JSON and private permissions",
             error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
+            error.InvalidContextFile => "cannot safely load AGENTS.md or CLAUDE.md; check instruction files or pass --no-context-files",
             error.InvalidTrustStore => "cannot read, validate or update user trust.json",
             error.NoUserState, error.AgentDirInProject => "choose a private --agent-dir outside the project and Pi directories",
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and a loopback --base-url, or explicitly select --model openai/ID (see --help)",
@@ -163,7 +164,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             }
         } else if (choice != null) return error.NoUserState;
     }
-    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults);
+    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults, startup);
     if (journal) |*book| try book.finish();
     return outcome;
 }
@@ -176,7 +177,7 @@ fn sessionError(err: anyerror, line: usize) anyerror {
     return err;
 }
 
-fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults) !u8 {
+fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults, startup: config.Startup) !u8 {
     if (headless and mode == .interactive) return error.HeadlessRequiresMode;
     const model = options.model orelse if (replay) "mock" else "";
     const provider_id = options.provider.?;
@@ -227,6 +228,11 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         try system.appendSlice(a, "\n\n");
         try system.appendSlice(a, part);
     }
+
+    if (!options.no_context_files) @import("instructions.zig").append(a, gpa, &system, cwd, startup.user, startup.project_root) catch |err| switch (err) {
+        error.Aborted, error.OutOfMemory => return err,
+        else => return error.InvalidContextFile,
+    };
 
     var agent: session.Session = .{
         .gpa = gpa,

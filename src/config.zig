@@ -214,7 +214,7 @@ fn manageTrust(a: Allocator, user: ?Location, cwd: Bytes, command: cli.TrustComm
     try os.write(1, if (decision) |allow| (if (allow) "trusted\n" else "denied\n") else "undecided\n");
 }
 
-pub const Startup = struct { user: ?Location, trusted: bool = false, handled: bool = false };
+pub const Startup = struct { user: ?Location, project_root: ?Bytes = null, handled: bool = false };
 
 pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler) !Startup {
     const user = try Location.agent(owned, cwd, options.agent_dir);
@@ -243,7 +243,9 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
         view.thinking = .off;
     }
     const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
-    const trusted = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
+    // Context files may be present without .rho. Decide trust before probing their names.
+    const project_root = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs or !options.no_context_files, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
+    const trusted = project_root != null;
     if (options.management) |cmd| {
         if (!trusted) return error.ProjectNotTrusted;
         save(a, try Location.local(a, cwd), cmd.project) catch |err| return source(err, error.InvalidProjectSettings);
@@ -277,7 +279,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     options.steering = view.steering;
     options.follow_up = view.follow_up;
-    return .{ .user = user, .trusted = trusted and needs };
+    return .{ .user = user, .project_root = if (needs or !options.no_context_files) project_root else null };
 }
 
 test "migration is idempotent; nested patches retain unknown, unrelated and explicitly set keys" {

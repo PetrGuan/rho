@@ -21,6 +21,7 @@ import unittest
 from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream
 from search_cases import SearchCases
 from config_cases import ConfigCases
+from instruction_cases import InstructionCases
 from session_cases import SessionCases
 from context_cases import ContextCases
 from fork_cases import ForkCases
@@ -101,7 +102,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+class Case(ConfigCases, InstructionCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE

@@ -9,7 +9,8 @@ path candidates, write queues, edit matching, diff formatting, directory listing
 and file search), session JSONL framing, migration and restoration, branch-local
 context edits, compaction cuts, summary preparation, nested file tracking and
 compaction/branch summary projection and branch summarization, settings
-migration, project trust decisions, Bash process
+migration, project trust decisions, AGENTS.md and CLAUDE.md discovery,
+worktree shadowing and instruction rendering, Bash process
 handling, output accumulation and truncation, event and
 message streams, agent loop, session event boundaries, retry delays and recovery
 omissions, context overflow checks, output ceilings, automatic compaction,

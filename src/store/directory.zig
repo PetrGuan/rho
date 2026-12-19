@@ -99,7 +99,7 @@ fn under(a: Allocator, name: Bytes, directory: Bytes) !bool {
     return tail.len == 0 or tail[0] == '/' or base.len == 1;
 }
 
-fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
+pub fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
     var parts = std.mem.tokenizeScalar(u8, name, '/');
     while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
     const raw = c.getenv("PI_CODING_AGENT_DIR") orelse return null;
