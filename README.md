@@ -1,8 +1,8 @@
 # ρ Rho
 
-**A native, read-only coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Connect a local streaming Chat Completions server, ask a question, and let the model inspect text files. No Node.js or Bun runtime required.
+**A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server to inspect a project and, with explicit permission, change files. No Node.js or Bun runtime required.
 
-**M1 · 0.1.0-dev** — 首个可运行的开发版。支持 `-p`、JSON 事件、`@file`、多轮工具调用和内存会话。当前仅验证 macOS arm64；不含交互式 TUI、文件写入、Shell、云端登录或完整 RPC。
+**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、内存会话和显式授权的 `edit` / `write`。当前仅验证 macOS arm64；不含交互式 TUI、Shell、云端登录或完整 RPC。
 
 ## 构建与使用
 
@@ -22,7 +22,19 @@ zig build test
 ```
 
 - `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 目前仅支持 `get_state` 和 `new_session`。
-- **只连接显式指定的本机 HTTP 服务**。提示和文件内容会交给该服务。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型读取；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。
+- **只连接显式指定的本机 HTTP 服务**。提示和文件内容会交给该服务。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。
+
+### 允许修改文件
+
+仅在你愿意交给模型修改的目录中运行。以下只允许读取和局部编辑，不开放整文件覆盖工具：
+
+```sh
+./zig-out/bin/rho --base-url http://127.0.0.1:8080/v1 --model MODEL_ID \
+  --allow-effects write --tools read,edit --mode json -p '把 README.md 标题中的错字修正'
+```
+
+- 单独传 `--allow-effects write` 会同时开放 `edit` 和 `write`。`write` 可创建目录、创建或覆盖文件，**包括隐藏文件**。不会逐项询问。写入仅限启用所有权检查的本地卷。目标父目录须归当前用户所有、没有组写或其他用户写权限、没有 macOS 扩展 ACL。`--tools` 只选工具，不授权；`--exclude-tools` 和 `--no-tools` 优先。`--no-session` 不阻止工具写盘。
+- `edit` 一次只改一个文件，任一替换匹配失败则该次编辑不落盘。JSON 事件 `tool_execution_end.result.details` 含 diff 和 patch，可能包含文件内容。多次工具调用不是一个事务；中止不意味着撤销。见[写入边界与验证](docs/m2-files.md)。
 
 ## 没有模型？离线重放
 
@@ -45,6 +57,7 @@ zig build replay -Doptimize=ReleaseSmall
 
 ## 项目文档
 
+- [M2 文件工具](docs/m2-files.md) — 授权、并发与故障边界、Pi 编辑差分
 - [M1 实现与验证](docs/m1.md) — 25 个工作单、差分样本、兼容边界和[实测数据](docs/measurements/m1-macos-arm64.json)
 - [Design Spec](docs/design-spec.md) — 目标架构、内存所有权、执行语义、性能预算和验收门禁
 - [GitHub Issues](https://github.com/PetrGuan/rho/issues) — 任务进度、源码分析与验收标准

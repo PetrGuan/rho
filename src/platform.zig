@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = std.c;
+const sys = @import("system");
 
 // No allocator, I/O or application callbacks in the signal handler. Main owns cleanup.
 var signal_status: std.atomic.Value(u8) = .init(0);
@@ -46,6 +47,36 @@ pub fn nowMs(clock: c.clockid_t) i64 {
 pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
     const path = c.getcwd(buf, buf.len) orelse return error.WorkingDirectoryUnavailable;
     return std.mem.sliceTo(path[0..buf.len], 0);
+}
+
+// Lookup of a known child requires directory search, not permission to list names.
+pub const search_dir: c.O = @bitCast(@as(u32, sys.O_SEARCH | sys.O_CLOEXEC | sys.O_NOFOLLOW));
+
+fn enforcesOwnership(flags: u32) bool {
+    return flags & sys.MNT_LOCAL != 0 and flags & sys.MNT_IGNORE_OWNERSHIP == 0;
+}
+
+test "writes need a local mount enforcing ownership" {
+    try std.testing.expect(enforcesOwnership(sys.MNT_LOCAL));
+    try std.testing.expect(!enforcesOwnership(sys.MNT_LOCAL | sys.MNT_IGNORE_OWNERSHIP));
+    try std.testing.expect(!enforcesOwnership(0));
+}
+
+/// Staging changes where ACLs would be inherited, and cleanup needs exclusive control
+/// of directory entries. Do not strip a user's ACL or try to infer it from mode bits.
+pub fn requireWriteDirectory(fd: c_int) !c.Stat {
+    var volume: sys.struct_statfs = undefined;
+    if (sys.fstatfs(fd, &volume) != 0 or !enforcesOwnership(volume.f_flags)) return error.UnsupportedWriteVolume;
+    var info: c.Stat = undefined;
+    if (c.fstat(fd, &info) != 0) return error.StatFailed;
+    if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o022 != 0) return error.SharedWriteDirectory;
+    if (sys.acl_get_fd_np(fd, sys.ACL_TYPE_EXTENDED)) |acl| {
+        _ = sys.acl_free(acl);
+        return error.DirectoryAclUnsupported;
+    }
+    // Darwin returns ENOENT for an open descriptor with no extended ACL.
+    if (c.errno(-1) != .NOENT) return error.DirectoryAclUnavailable;
+    return info;
 }
 
 pub fn read(fd: c_int, buf: []u8) !usize {

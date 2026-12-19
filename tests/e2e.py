@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import plistlib
 import queue
 import select
 import signal
@@ -14,7 +15,7 @@ import tempfile
 import threading
 import unittest
 
-from contract import CASES, SYSTEM, Server, isolated, load, normalized, pack, read_call, stream
+from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -28,6 +29,9 @@ MISSING = "ENOENT: no such file or directory, access '$WORK/missing.txt'"
 def lines(raw):
     assert not raw or raw.endswith(b'\n'), 'incomplete last line'
     return [json.loads(line) for line in raw.split(b'\n')[:-1]]
+
+
+ALLOW = ['--allow-effects', 'write']
 
 
 def expected_events(data):
@@ -232,6 +236,274 @@ class Case(unittest.TestCase):
                 self.assertEqual(p.stdout,b'denied\n',p.stderr)
                 self.assertNotIn('outside-contents', pack(req))
                 self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
+
+    def test_loopback_write_edit_read_and_owned_diff(self):
+        path = 'src/hello.txt'
+        original = '\ufeffheader\r\n月\r\nlight\n'
+        args = dict(path='./src/hello.txt', edits=pack(dict(oldText='light', newText='shine')),
+                    oldText='月', newText='日\nSun')
+        commands = batch(('write', dict(path=path, content=original)), ('edit', args))
+        with Server([commands, read_call(path), stream([dict(content='ok')])]) as server:
+            p = subprocess.run([APP, '--model', 'mock', '--base-url', server.url, '--mode', 'json', *ALLOW, *PROMPT],
+                               input=b'', cwd=self.wd, env=self.env, capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stderr, len(server.requests)), (0, b'', 3))
+        decls = {item['function']['name']: item['function']['parameters'] for item in server.requests[0]['tools']}
+        self.assertEqual(set(decls), {'read', 'write', 'edit'})
+        self.assertEqual(set(decls['edit']['properties']), {'path', 'edits'})
+        messages = server.requests[1]['messages']
+        self.assertEqual(json.loads(messages[-3]['tool_calls'][1]['function']['arguments']), args)
+        self.assertEqual(messages[-2:], [dict(role='tool', tool_call_id='op-0', content='Successfully wrote to src/hello.txt'),
+                                       dict(role='tool', tool_call_id='op-1', content='Successfully replaced 2 block(s) in ./src/hello.txt.')])
+        expected = '\ufeffheader\r\n日\r\nSun\r\nshine\n'
+        self.assertEqual((self.wd/path).read_bytes(), expected.encode())
+        self.assertEqual(server.requests[2]['messages'][-1]['content'], expected)
+        events = lines(p.stdout)
+        ends = [e for e in events if e['type'] == 'tool_execution_end']
+        self.assertEqual([e['isError'] for e in ends], [False]*3)
+        details = dict(firstChangedLine=2, diff=' 1 header\n-2 月\n-3 light\n+2 日\n+3 Sun\n+4 shine',
+                       patch='--- ./src/hello.txt\n+++ ./src/hello.txt\n@@ -1,3 +1,4 @@\n header\n-月\n-light\n+日\n+Sun\n+shine\n')
+        self.assertEqual(ends[1]['result']['details'], details)
+        saved = next(m for m in events[-2]['messages'] if m.get('toolName') == 'edit')
+        self.assertEqual(saved['details'], details)
+        self.assertEqual(sorted(f.name for f in self.wd.rglob('*')), ['hello.txt', 'src'])
+
+    def test_reverse_first_fragments_use_slots_for_mutation_and_model_history(self):
+        edit = dict(index=1, id='edit', function=dict(name='edit', arguments=pack(dict(path='f', oldText='old', newText='new'))))
+        write = dict(index=0, id='write', function=dict(name='write', arguments=pack(dict(path='f', content='old'))))
+        reply = stream([dict(tool_calls=[edit]), dict(content='middle'), dict(tool_calls=[write])], 'tool_calls')
+        p, requests, events = self.replay([reply, CASES['read'][1]], [*ALLOW, *PROMPT], chunk=1)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.wd/'f').read_bytes(), b'new')
+        messages = requests[1]['messages']
+        self.assertEqual([c['id'] for c in messages[-3]['tool_calls']], ['write','edit'])
+        self.assertEqual([m['tool_call_id'] for m in messages[-2:]], ['write','edit'])
+        deltas = [e['assistantMessageEvent'] for e in events if e['type']=='message_update']
+        self.assertEqual([(e['contentIndex'],e['toolCall']['id']) for e in deltas if e['type']=='toolcall_end'],
+                         [(0,'edit'),(2,'write')])
+        turn = next(e for e in events if e['type']=='turn_end')
+        self.assertEqual([b.get('id',b.get('text')) for b in turn['message']['content']], ['write','middle','edit'])
+        self.assertEqual([m['toolCallId'] for m in turn['toolResults']], ['write','edit'])
+
+    def test_write_grants_are_direct_only_and_exclusions_win(self):
+        (self.wd/'.rho').mkdir()
+        (self.wd/'.rho/settings.json').write_text('{"allowEffects":["write"],"trusted":true}')
+        self.env['RHO_ALLOW_EFFECTS'] = 'write'
+        request = batch(('write', dict(path='out', content='never')))
+        for flags, selected in [([], ['read']), (['-t','write'], []), (['--no-tools', *ALLOW], []),
+                                ([*ALLOW,'-t','read'], ['read']), (['-xt','write',*ALLOW,'-t','*'], ['read','edit']),
+                                (['--', *ALLOW], ['read'])]:
+            with self.subTest(flags=flags):
+                replies = [CASES['read'][1]] * (3 if flags[:1] == ['--'] else 1)
+                p, req, events = self.replay([request, *replies], [*PROMPT, *flags], b'--allow-effects write')
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual([t['function']['name'] for t in req[0].get('tools', [])], selected)
+                self.assertEqual(req[1]['messages'][-1]['content'], 'WriteNotAuthorized')
+                self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
+                self.assertFalse((self.wd/'out').exists())
+        for arg in ('shell', 'write,shell', 'WRITE', 'all', 'write,'):
+            p = subprocess.run([APP, '--allow-effects', arg, '--mode', 'rpc'], cwd=self.wd, env=self.env,
+                               capture_output=True, input=b'', timeout=3)
+            self.assertEqual((p.returncode, p.stdout), (1, b''))
+            self.assertIn(b'only --allow-effects write', p.stderr)
+
+    def test_malformed_or_truncated_batch_never_starts_a_write(self):
+        create = ('write', dict(path='not/created', content='never'))
+        pair = dict(oldText='a', newText='b')
+        for invalid in [('edit', dict(path='f', edits=edits)) for edits in ([], [pair]*257, [dict(oldText='')], 'bad', None)] + [
+                ('edit', dict(path='f', edits='bad', **pair)), ('edit', dict(path='f', oldText='a')),
+                ('write', dict(path='bad/../name', content='x')), ('write', dict(path='out',content=1)),
+                ('write', dict(path='out', content='x', extra=True)), ('read', dict(offset=1)), ('missing', {})]:
+            p, req, events = self.replay([batch(create, invalid), CASES['read'][1]], [*ALLOW, *PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual([r['isError'] for r in next(e['toolResults'] for e in events if e['type']=='turn_end')], [True,True])
+            self.assertIn('batch rejected', req[-1]['messages'][-2]['content'])
+            self.assertFalse((self.wd/'not').exists())
+        for finish in ('length', None, 'stop'):
+            p, req, _ = self.replay([batch(create, finish=finish)], [*ALLOW, *PROMPT])
+            self.assertEqual((p.returncode, len(req)), (1, 1))
+            self.assertFalse((self.wd/'not').exists())
+
+    def test_read_scope_rejection_blocks_writes_across_worker_groups(self):
+        (self.wd/'inside').write_text('ok')
+        for count in (0, 3):
+            commands = [('write', dict(path='out',content='never'))] + [('read',dict(path='inside'))]*count
+            commands.append(('read',dict(path='../outside')))
+            p, _, events = self.replay([batch(*commands), CASES['read'][1]], [*ALLOW,*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            results = next(e['toolResults'] for e in events if e['type']=='turn_end')
+            self.assertEqual([r['toolCallId'] for r in results], [f'op-{i}' for i in range(len(commands))])
+            self.assertIn('batch rejected', results[0]['content'][0]['text'])
+            self.assertEqual(results[-1]['content'][0]['text'], 'OutsideWorktree')
+            self.assertFalse((self.wd/'out').exists())
+
+    def test_writing_a_file_or_its_parent_respects_call_order(self):
+        for first, second in [('a/b', 'a'), ('c', 'c/d')]:
+            commands = batch(('write', dict(path=first, content='first')), ('write', dict(path=second, content='second')))
+            p, _, events = self.replay([commands, CASES['read'][1]], [*ALLOW,*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual((self.wd/first).read_text(), 'first')
+            results = next(e['toolResults'] for e in events if e['type']=='turn_end')
+            self.assertEqual([r['isError'] for r in results], [False,True])
+
+    def test_failed_edit_releases_the_path_for_later_writers_in_order(self):
+        path = self.wd/'file'
+        ops = [('write', dict(path='file', content='first')),
+               ('edit', dict(path='./file', oldText='missing', newText='wrong')),
+               ('edit', dict(path=str(path), oldText='first', newText='second')),
+               ('write', dict(path=path.as_uri(), content='third')),
+               ('edit', dict(path='file', oldText='third', newText='last'))]
+        p, req, events = self.replay([batch(*ops), CASES['read'][1]], [*ALLOW,*PROMPT])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        results = next(e['toolResults'] for e in events if e['type']=='turn_end')
+        self.assertEqual([r['isError'] for r in results], [False,True,False,False,False])
+        self.assertEqual([r['tool_call_id'] for r in req[1]['messages'][-5:]], [f'op-{i}' for i in range(5)])
+        self.assertEqual(path.read_bytes(), b'last')
+
+    def test_failed_edit_keeps_the_original_inode_and_bytes(self):
+        path = self.wd/'f'
+        for data, pairs in [(b'abc', [('a','A'), ('A','B')]), (b'abc', [('ab','A'),('bc','B')]),
+                            (b'abcabc', [('a','A')]), (b'abc', [('a','a')]), (b'a\xff', [('a','A')]),
+                            ('e\u0301|ｅ|Ａ'.encode(), [('e','X'), ('A','Y')]),
+                            (b'a\0', [('a','A')]), (b'a'+b'x'*262144, [('a','A')])]:
+            path.write_bytes(data)
+            before = path.stat()
+            action = batch(('edit', dict(path='f', edits=[dict(oldText=x,newText=y) for x,y in pairs])))
+            p, req, events = self.replay([action, CASES['read'][1]], [*ALLOW, *PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
+            if len(data) > 262144:
+                self.assertEqual(req[-1]['messages'][-1]['content'], 'DiffTooLarge')
+            self.assertEqual((path.stat().st_ino, path.stat().st_ctime_ns, path.read_bytes()),
+                             (before.st_ino, before.st_ctime_ns, data))
+            self.assertEqual(sorted(f.name for f in self.wd.iterdir()), ['f','replay.json'])
+
+    def test_write_boundary_refuses_links_nonfiles_and_escapes(self):
+        with tempfile.TemporaryDirectory() as private:
+            target = Path(private).resolve()/'target'
+            target.write_bytes(b'safe')
+            (self.wd/'link').symlink_to(target)
+            (self.wd/'dir').symlink_to(target.parent)
+            os.link(target, self.wd/'hard')
+            os.mkfifo(self.wd/'pipe')
+            for path in ('link','dir/target','hard','pipe',str(target),target.as_uri(),'../target','safe\0x',
+                         self.wd.as_uri()+'/%2e%2e/target',self.wd.as_uri()+'/dir%2ftarget'):
+                for op in [('edit', dict(path=path,oldText='safe',newText='bad')), ('write', dict(path=path,content='bad'))]:
+                    p, _, events = self.replay([batch(op), CASES['read'][1]], [*ALLOW, *PROMPT])
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'), op)
+                    self.assertEqual(target.read_bytes(), b'safe')
+            self.assertTrue((self.wd/'link').is_symlink())
+            self.assertFalse((self.wd/'safe').exists())
+
+    @unittest.skipIf(os.geteuid()==0, 'root can list search-only directories')
+    def test_known_readable_files_need_search_not_directory_listing(self):
+        work = self.wd/'search'
+        nested = work/'more'
+        nested.mkdir(parents=True)
+        for folder in (work, nested):
+            path = folder/'known'
+            path.write_bytes(b'known')
+            path.chmod(0o444)
+        calls = batch(*[('read', dict(path=path)) for path in ('known','more/known','../outside')])
+        self.script.write_text(pack(dict(responses=[calls, CASES['read'][1]])))
+        try:
+            nested.chmod(0o111)
+            work.chmod(0o111)
+            with self.assertRaises(PermissionError):
+                list(work.iterdir())
+            p = subprocess.run([REPLAY,'--mode','json',*PROMPT], cwd=work, env=self.env, input=b'', capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            results = next(e['toolResults'] for e in lines(p.stdout) if e['type']=='turn_end')
+            self.assertEqual([r['content'][0]['text'] for r in results], ['known','known','OutsideWorktree'])
+        finally:
+            work.chmod(0o700)
+            nested.chmod(0o700)
+
+    @unittest.skipUnless(os.getenv('RHO_TEST_NOOWNERS_APFS'), 'requires a disposable APFS image mounted with -owners off')
+    def test_noowners_volume_rejects_before_creating_any_directory_entry(self):
+        mount = Path(os.environ['RHO_TEST_NOOWNERS_APFS']).resolve(strict=True)
+        self.assertTrue(os.path.ismount(mount))
+        volume = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil','info','-plist',mount], timeout=10))
+        self.assertEqual(volume['FilesystemType'], 'apfs')
+        self.assertIs(volume['GlobalPermissionsEnabled'], False)
+        with tempfile.TemporaryDirectory(dir=mount) as directory:
+            work = Path(directory)
+            self.assertEqual(work.stat().st_mode & 0o777, 0o700)
+            for path in ('file', 'nested/file'):
+                action = batch(('write', dict(path=path, content='never')))
+                self.script.write_text(pack(dict(responses=[action, CASES['read'][1]])))
+                p = subprocess.run([REPLAY,'--mode','json',*ALLOW,*PROMPT], cwd=work, env=self.env,
+                                   input=b'', capture_output=True, timeout=5)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                result = next(e['toolResults'][0] for e in lines(p.stdout) if e['type']=='turn_end')
+                self.assertTrue(result['isError'])
+                self.assertEqual(result['content'][0]['text'], 'UnsupportedWriteVolume')
+                self.assertEqual(list(work.iterdir()), [])
+
+    def test_shared_or_inheriting_parent_is_refused_without_changing_permissions(self):
+        for name, acl in [('shared', None), ('inherited', 'user:nobody allow search,add_file,delete_child,directory_inherit'),
+                          ('fileonly', 'user:nobody deny write,file_inherit,limit_inherit')]:
+            directory = self.wd / name
+            directory.mkdir(mode=0o700)
+            if acl:
+                subprocess.run(['/bin/chmod','+a',acl,directory], check=True, timeout=3)
+                self.assertEqual(directory.stat().st_mode & 0o077, 0)
+            else:
+                directory.chmod(0o770)
+            permissions = subprocess.check_output(['/bin/ls','-lde',directory])
+            for leaf in ('file', 'nested/file'):
+                op = batch(('write',dict(path=f'{name}/{leaf}', content='never')))
+                p, requests, _ = self.replay([op, CASES['read'][1]], [*ALLOW,*PROMPT])
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(requests[1]['messages'][-1]['content'], 'DirectoryAclUnsupported' if acl else 'SharedWriteDirectory')
+                self.assertFalse(list(directory.iterdir()))
+            self.assertEqual(subprocess.check_output(['/bin/ls','-lde',directory]), permissions)
+
+    def test_path_variants_only_follow_absence_and_writes_are_literal(self):
+        plain, narrow = 'shot%# 10 AM.txt', 'shot%# 10\u202fAM.txt'
+        url = (self.wd/plain).as_uri()
+        fallback = self.wd/narrow
+        fallback.write_text('original')
+        action = batch(('edit', dict(path=url, oldText='original', newText='new')),
+                       ('edit', dict(path=narrow, oldText='new', newText='later')),
+                       ('write', dict(path=plain, content='literal')))
+        p, req, events = self.replay([read_call(url), action, read_call(url), CASES['read'][1]], [*ALLOW,*PROMPT])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([req[i]['messages'][-1]['content'] for i in (1,3)], ['original','literal'])
+        self.assertEqual(fallback.read_text(), 'later')
+        first = next(e['result'] for e in events if e['type']=='tool_execution_end' and e['toolName']=='edit')
+        actual_url = normalized(fallback.as_uri(), self.wd)
+        self.assertIn(actual_url, first['content'][0]['text'])
+        self.assertTrue(first['details']['patch'].startswith(f'--- {actual_url}\n'))
+        (self.wd/plain).unlink()
+        for kind in ('dangling', 'directory', 'readonly'):
+            exact = self.wd/plain
+            if kind == 'dangling': exact.symlink_to('missing')
+            if kind == 'directory': exact.mkdir()
+            if kind == 'readonly':
+                exact.write_text('later')
+                exact.chmod(0o400)
+            change = ('edit', dict(path=plain, oldText='later', newText='wrong'))
+            p, _, events = self.replay([batch(change), CASES['read'][1]], [*ALLOW,*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
+            self.assertEqual(fallback.read_text(), 'later')
+            if kind != 'readonly':
+                _, _, reads = self.replay([read_call(plain), CASES['read'][1]])
+                self.assertTrue(next(e['isError'] for e in reads if e['type']=='tool_execution_end'))
+            if exact.is_dir():
+                exact.rmdir()
+            else:
+                exact.unlink()
+        (self.wd/'a\u3000dir').write_text('not a directory')
+        (self.wd/'a dir').mkdir()
+        (self.wd/'a dir/f').write_text('safe')
+        _, _, events = self.replay([read_call('a\u3000dir/f'), CASES['read'][1]])
+        self.assertTrue(next(e['isError'] for e in events if e['type']=='tool_execution_end'))
+        for given, actual in [("d'écran.txt", 'd’écran.txt'), ('~/a\u3000b', 'a b')]:
+            (self.wd/actual).write_text('variant')
+            _, req, _ = self.replay([read_call(given), CASES['read'][1]])
+            self.assertEqual(req[-1]['messages'][-1]['content'], 'variant')
 
     def test_length_and_missing_finish(self):
         (self.wd/'example.txt').write_text('do-not-execute')

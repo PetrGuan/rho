@@ -8,8 +8,14 @@ const msg = @import("../protocol/message.zig");
 const Value = std.json.Value;
 const example: msg.Call = .{ .id = "a", .name = "probe", .arguments = .{ .bytes = "{\"n\":\"42\"}" } };
 
-fn runner(cancel: *os.Cancel, registry: []const tools.Tool) tools.Runner {
-    return .{ .gpa = t.allocator, .tools = registry, .cwd = ".", .cancel = cancel, .ticket = .{ .generation = 1, .run = 3, .operation = 10 } };
+const Owner = struct {
+    cwd: []const u8 = ".",
+    registry: []const tools.Tool,
+    writes: ?*tools.WriteScope = null,
+};
+
+fn runner(cancel: *os.Cancel, owner: *const Owner) tools.Runner {
+    return .{ .gpa = t.allocator, .tools = &owner.registry, .binding = .pin(&owner.cwd, &owner.writes), .cancel = cancel, .ticket = .{ .generation = 1, .run = 3, .operation = 10 } };
 }
 
 const Trace = struct {
@@ -84,7 +90,7 @@ test "top-level and nested calls share validation and hooks; no events leak out 
     defer trace.steps.deinit(t.allocator);
     var cancel: os.Cancel = .{};
     const tool: tools.Tool = .{ .declaration = probe, .ctx = &trace, .prepare = Trace.prepare, .execute = Trace.execute };
-    var r = runner(&cancel, &.{tool});
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
     r.clock = .{ .ctx = &trace, .get = Trace.now };
     r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
     r.sink.listeners = &.{.{ .ctx = &trace, .notify = Trace.notify }};
@@ -159,7 +165,7 @@ test "cancellation by another thread during a blocked preflight does not reach e
     defer pause.gate.deinit();
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
-    var r = runner(&cancel, &.{.{ .declaration = probe, .execute = Pause.forbidden }});
+    var r = runner(&cancel, &.{ .registry = &.{.{ .declaration = probe, .execute = Pause.forbidden }} });
     r.hooks = .{ .before = Pause.hook, .ctx = &pause };
     const thread = try std.Thread.spawn(.{}, Pause.cancelWhileWaiting, .{&pause});
     defer thread.join();
@@ -178,7 +184,7 @@ test "one sequential tool serializes the entire group, including hooks" {
     var second = first;
     second.declaration.name = "serial";
     second.sequential = true;
-    var r = runner(&cancel, &.{ first, second });
+    var r = runner(&cancel, &.{ .registry = &.{ first, second } });
     r.clock = .{ .ctx = &trace, .get = Trace.now };
     r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
     var other = example;
@@ -187,6 +193,169 @@ test "one sequential tool serializes the entire group, including hooks" {
     const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
     try t.expectEqualStrings("pbxapbxa", trace.steps.items);
     try t.expect(!out[0].is_error and !out[1].is_error);
+}
+
+test "write authorization is scoped, rechecked after hooks and required for nested calls" {
+    const Rewrite = struct {
+        mode: enum { escape, project, redirect, new_grant, identity, revoke, valid, cancel },
+        owner: *Owner,
+        other: *tools.WriteScope,
+        renewed: *tools.WriteScope,
+
+        fn before(ptr: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            switch (self.mode) {
+                .escape => inv.args.object.getPtr("path").?.* = .{ .string = "../escape" },
+                .project => self.owner.cwd = "/another/project",
+                .redirect => {
+                    self.owner.cwd = self.other.root.cwd;
+                    self.owner.writes = self.other;
+                },
+                .new_grant => self.owner.writes = self.renewed,
+                .identity => self.owner.registry = &.{},
+                .revoke => self.owner.writes = null,
+                .valid => inv.args.object.getPtr("path").?.* = .{ .string = "actual" },
+                .cancel => inv.cancel.stop(),
+            }
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    var other = t.tmpDir(.{});
+    defer other.cleanup();
+    var second: tools.WriteScope = .{ .root = .{ .cwd = try other.dir.realPathFileAlloc(t.io, ".", a), .fd = other.dir.handle }, .allowed = .initOne(.write) };
+    defer second.queue.gate.deinit();
+    var renewed: tools.WriteScope = .{ .root = scope.root, .allowed = .initOne(.write) };
+    defer renewed.queue.gate.deinit();
+    const call: msg.Call = .{ .id = "w", .name = "write", .arguments = .{ .bytes = "{\"path\":\"proposed\",\"content\":\"ok\"}" } };
+    const edit: msg.Call = .{ .id = "e", .name = "edit", .arguments = .{ .bytes = "{\"path\":\"actual\",\"oldText\":\"ok\",\"newText\":\"bad\"}" } };
+    for ([_]?[]const u8{ null, "parent" }) |parent| {
+        var cancel: os.Cancel = .{};
+        var owner: Owner = .{ .registry = &.{ tools.write, tools.edit }, .cwd = cwd };
+        var r = runner(&cancel, &owner);
+        try t.expectEqualStrings("WriteNotAuthorized", (try r.dispatch(a, &.{call}, parent))[0].text);
+        owner.writes = &scope;
+        r = runner(&cancel, &owner);
+        try t.expectEqualStrings("WriteNotAuthorized", (try r.dispatch(a, &.{edit}, parent))[0].text);
+        for ([_]@FieldType(Rewrite, "mode"){ .escape, .project, .redirect, .new_grant, .identity, .revoke, .cancel, .valid }) |mode| {
+            var rewrite: Rewrite = .{ .mode = mode, .owner = &owner, .other = &second, .renewed = &renewed };
+            cancel = .{};
+            owner = .{ .writes = &scope, .registry = &.{tools.write}, .cwd = cwd };
+            r.hooks = .{ .ctx = &rewrite, .before = Rewrite.before };
+            const result = (try r.dispatch(a, &.{call}, parent))[0];
+            try t.expectEqual(mode != .valid, result.is_error);
+            if (mode != .valid) try t.expect(result.duration == null);
+            try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "proposed", .{}));
+            try t.expectError(error.FileNotFound, other.dir.statFile(t.io, "proposed", .{}));
+        }
+        try t.expectEqualStrings("ok", try tmp.dir.readFileAlloc(t.io, "actual", a, .limited(32)));
+        try tmp.dir.deleteFile(t.io, "actual");
+    }
+}
+
+test "broadening the live scope cannot grant a new tool to the active batch" {
+    const Broaden = struct {
+        fn before(ptr: ?*anyopaque, _: tools.Invocation) !?rt.Result {
+            const scope: *tools.WriteScope = @ptrCast(@alignCast(ptr.?));
+            scope.allowed.insert(.write);
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x", .data = "old" });
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.edit) };
+    defer scope.queue.gate.deinit();
+    var cancel: os.Cancel = .{};
+    var r = runner(&cancel, &.{ .registry = &.{ tools.edit, tools.write }, .cwd = cwd, .writes = &scope });
+    r.hooks = .{ .ctx = &scope, .before = Broaden.before };
+    const calls = [_]msg.Call{
+        .{ .id = "e", .name = "edit", .arguments = .{ .bytes = "{\"path\":\"x\",\"oldText\":\"old\",\"newText\":\"new\"}" } },
+        .{ .id = "w", .name = "write", .arguments = .{ .bytes = "{\"path\":\"y\",\"content\":\"never\"}" } },
+    };
+    const results = try r.dispatch(a, &calls, null);
+    try t.expect(scope.allowed.contains(.write) and results[0].is_error and results[1].is_error);
+    try t.expectEqualStrings("WriteNotAuthorized", results[1].text);
+    try t.expectEqualStrings("old", try tmp.dir.readFileAlloc(t.io, "x", a, .limited(16)));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "y", .{}));
+}
+
+test "a later read cannot rebase an absolute path after a project change" {
+    const Switch = struct {
+        owner: *Owner,
+        next: []const u8,
+
+        fn after(ptr: ?*anyopaque, _: tools.Invocation, _: rt.Result) !tools.Patch {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.owner.cwd = self.next;
+            return .{};
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".zigversion", .data = "different" });
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const other = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    var owner: Owner = .{ .cwd = try os.cwd(&buf), .registry = &.{tools.read} };
+    var change: Switch = .{ .owner = &owner, .next = other };
+    var cancel: os.Cancel = .{};
+    var r = runner(&cancel, &owner);
+    r.hooks = .{ .ctx = &change, .after = Switch.after };
+    var calls: [5]msg.Call = undefined;
+    for (&calls, [_][]const u8{ "a", "b", "c", "d", "e" }) |*call, id| {
+        call.* = .{ .id = id, .name = "read", .arguments = .{ .bytes = "{\"path\":\".zigversion\"}" } };
+    }
+    calls[4].arguments.bytes = try @import("../protocol/wire.zig").encode(a, .{ .path = try std.fs.path.join(a, &.{ other, ".zigversion" }) });
+    const results = try r.dispatch(a, &calls, null);
+    for (results[0..4]) |result| try t.expect(!result.is_error);
+    try t.expect(results[4].is_error);
+    try t.expectEqualStrings("ProjectChanged", results[4].text);
+}
+
+test "joining simultaneous write failures keeps the unknown outcome over a cleanup warning" {
+    const Pair = struct {
+        gate: rt.Gate = .{},
+        arrived: usize = 0,
+
+        fn execute(ctx: tools.Context, _: Value) !rt.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx.ctx.?));
+            self.gate.lock();
+            defer self.gate.unlock();
+            self.arrived += 1;
+            self.gate.wake();
+            while (self.arrived < 2) self.gate.wait();
+            if (ctx.key.operation == 10) return error.WriteOutcomeUnknown;
+            return error.AppliedButCleanupFailed;
+        }
+    };
+    var pair: Pair = .{};
+    defer pair.gate.deinit();
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .ctx = &pair, .execute = Pair.execute };
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var other = example;
+    other.id = "b";
+    const results = try r.dispatch(pool.allocator(), &.{ example, other }, null);
+    try t.expectEqualStrings("WriteOutcomeUnknown", results[0].text);
+    try t.expectEqualStrings("AppliedButCleanupFailed", results[1].text);
+    try t.expectEqual(error.WriteOutcomeUnknown, r.write_error.?);
+    try t.expect(cancel.stopped());
 }
 
 test "out-of-order completion keeps ordered records, rejects late updates, drains accepted ones" {
@@ -234,7 +403,7 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
     defer b.events.deinit(t.allocator);
     var cancel: os.Cancel = .{};
     const tool: tools.Tool = .{ .declaration = probe, .ctx = &b, .execute = Barrier.execute };
-    var r = runner(&cancel, &.{tool});
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
     r.sink.listeners = &.{.{ .ctx = &b, .notify = Barrier.notify }};
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();

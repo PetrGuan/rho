@@ -14,7 +14,7 @@ const Bytes = []const u8;
 const trigger: msg.Message = .{ .role = .user, .content = &.{.{ .text = "test" }} };
 
 const Scenario = struct {
-    stage: enum { preflight, executing, draining, listener_failure, replace },
+    stage: enum { preflight, executing, draining, listener_failure, replace, lost_packet, lost_settlement },
     s: *session.Session,
     gate: rt.Gate = .{},
     arrived: bool = false,
@@ -43,6 +43,7 @@ const Scenario = struct {
             return error.ExpectedCancellation;
         }
         try ctx.update("progress");
+        if (self.stage == .lost_packet or self.stage == .lost_settlement) return error.WriteOutcomeUnknown;
         if (self.stage == .executing or self.stage == .replace) {
             self.gate.lock();
             while (!self.release) self.gate.wait();
@@ -75,6 +76,7 @@ const Scenario = struct {
             },
             .tool_execution_update => {
                 if (self.stage == .listener_failure) return error.ListenerFailed;
+                if (self.stage == .lost_packet) return error.WriteFailed;
                 if (self.stage == .executing) self.s.abort();
                 self.gate.lock();
                 self.arrived = true;
@@ -94,6 +96,7 @@ const Scenario = struct {
             .agent_settled => {
                 try t.expect(event.aborted.?);
                 self.settled += 1;
+                if (self.stage == .lost_settlement) return error.WriteFailed;
             },
             else => {},
         }
@@ -111,7 +114,7 @@ const Scenario = struct {
 };
 
 test "preflight, worker and terminal-drain aborts settle once; failing listener releases producer; replacement waits for old job" {
-    for ([_]@FieldType(Scenario, "stage"){ .preflight, .executing, .draining, .listener_failure, .replace }) |stage| {
+    for ([_]@FieldType(Scenario, "stage"){ .preflight, .executing, .draining, .listener_failure, .replace, .lost_packet, .lost_settlement }) |stage| {
         var s: session.Session = undefined;
         var ctx: Scenario = .{ .stage = stage, .s = &s };
         defer ctx.gate.deinit();
@@ -142,6 +145,12 @@ test "preflight, worker and terminal-drain aborts settle once; failing listener 
         try t.expect(!s.busy() and s.progress.streaming == null and s.progress.pending == 0);
         if (stage == .listener_failure) {
             try t.expect(ctx.failure != null and ctx.failure.? == error.ListenerFailed);
+            continue;
+        }
+        if (stage == .lost_packet or stage == .lost_settlement) {
+            try t.expectEqual(error.WriteOutcomeUnknown, ctx.failure.?);
+            try t.expectEqual(1, ctx.tools_started);
+            try t.expectEqual(@as(usize, @intFromBool(stage == .lost_settlement)), ctx.tools_finished);
             continue;
         }
         try t.expect(ctx.failure == null);

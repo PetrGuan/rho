@@ -9,9 +9,33 @@ const events = @import("../protocol/events.zig");
 const wire = @import("../protocol/wire.zig");
 const schema = @import("schema.zig");
 const reader = @import("read.zig");
+const Path = @import("path.zig").Path;
+const mutation = @import("mutation.zig");
+pub const WriteScope = mutation.Scope;
+const WriteError = error{ WriteOutcomeUnknown, AppliedButCleanupFailed, StagingCleanupFailed };
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
+
+/// A run can lose authority, never inherit a replacement project's grant. The owner
+/// keeps each scope and the original cwd bytes alive until all its workers have joined.
+pub const Binding = struct {
+    cwd: Bytes,
+    writes: ?*WriteScope,
+    allowed: std.EnumSet(mutation.Kind),
+    live_cwd: *const Bytes,
+    live_writes: *const ?*WriteScope,
+
+    pub fn pin(cwd: *const Bytes, writes: *const ?*WriteScope) Binding {
+        return .{
+            .cwd = cwd.*,
+            .writes = writes.*,
+            .allowed = if (writes.*) |scope| scope.allowed else .empty,
+            .live_cwd = cwd,
+            .live_writes = writes,
+        };
+    }
+};
 
 pub const Tool = struct {
     declaration: msg.Declaration,
@@ -20,6 +44,16 @@ pub const Tool = struct {
     ctx: ?*anyopaque = null,
     prepare: ?*const fn (?*anyopaque, Allocator, *Value) anyerror!void = null,
     execute: *const fn (Context, Value) anyerror!rt.Result,
+
+    pub fn checkAccess(self: Tool, binding: Binding) !void {
+        if (!std.mem.eql(u8, binding.cwd, binding.live_cwd.*)) return error.ProjectChanged;
+        if (std.meta.stringToEnum(mutation.Kind, self.declaration.name)) |kind| {
+            if (!std.meta.eql(self, if (kind == .write) write else edit)) return error.ToolIdentityChanged;
+            const scope = binding.writes orelse return error.WriteNotAuthorized;
+            if (binding.live_writes.* != scope or !binding.allowed.contains(kind)) return error.WriteNotAuthorized;
+            try scope.require(binding.cwd, kind);
+        } else if (self.execute == changeFile) return error.ToolIdentityChanged;
+    }
 };
 
 pub const read: Tool = .{
@@ -32,6 +66,34 @@ pub const read: Tool = .{
     },
     .execute = readFile,
 };
+
+pub const edit: Tool = .{
+    .declaration = .{
+        .name = "edit",
+        .description = "Edit a text file in the working directory. Each oldText must uniquely match the original file; edits must not overlap.",
+        .parameters = .{ .bytes =
+        \\{"type":"object","required":["path","edits"],"properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","required":["oldText","newText"],"properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"additionalProperties":false}}},"additionalProperties":false}
+        },
+    },
+    .prepare = @import("edit.zig").prepare,
+    .execute = changeFile,
+};
+
+pub const write: Tool = .{
+    .declaration = .{
+        .name = "write",
+        .description = "Create or overwrite a file with UTF-8 text inside the working directory. Creates missing parent directories.",
+        .parameters = .{ .bytes =
+        \\{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}},"additionalProperties":false}
+        },
+    },
+    .execute = changeFile,
+};
+
+fn changeFile(ctx: Context, _: Value) !rt.Result {
+    const request = ctx.change orelse return error.WriteNotAuthorized;
+    return request.run(ctx.arena, ctx.mailbox.gpa, ctx.cancel);
+}
 
 fn readFile(ctx: Context, args: Value) !rt.Result {
     const path = (try wire.str(args, "path")) orelse return error.MissingPath;
@@ -49,6 +111,7 @@ pub const Context = struct {
     cancel: *const os.Cancel,
     mailbox: *rt.Mailbox,
     key: rt.Ticket,
+    change: ?*mutation.Request = null,
 
     /// Borrowed by execute only. The mailbox takes a copy before this call returns.
     pub fn update(self: Context, partial: Bytes) !void {
@@ -83,11 +146,14 @@ const Job = struct {
     args: Value = .null,
     tool: ?Tool = null,
     immediate: ?rt.Result = null,
+    change: ?*mutation.Request = null,
+    write_error: ?WriteError = null,
     thread: ?std.Thread = null,
     executed: bool = false,
     oom: bool = false,
 
     fn execute(job: *Job, ctx: Context, clock: rt.Clock) void {
+        defer if (job.change) |request| request.release();
         if (ctx.cancel.stopped()) {
             ctx.mailbox.finish(ctx.key, .failure("Operation aborted"), true);
             return;
@@ -95,7 +161,17 @@ const Job = struct {
         job.executed = true;
         const start = rt.Timing.begin(clock);
         var outcome = job.tool.?.execute(ctx, job.args) catch |err| blk: {
-            if (err == error.OutOfMemory) job.oom = true;
+            switch (err) {
+                error.OutOfMemory => {
+                    job.oom = true;
+                    ctx.mailbox.stop();
+                },
+                error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => |e| {
+                    job.write_error = e;
+                    ctx.mailbox.stop();
+                },
+                else => {},
+            }
             break :blk rt.Result.failure(@errorName(err));
         };
         outcome.duration = start.elapsed(clock, outcome.timestamp, outcome.duration);
@@ -110,8 +186,9 @@ pub fn terminated(results: []const rt.Result) bool {
 
 pub const Runner = struct {
     gpa: Allocator,
-    cwd: Bytes,
-    tools: []const Tool,
+    binding: Binding,
+    tools: *const []const Tool,
+    write_error: ?WriteError = null,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
     sink: events.Sink = .{},
@@ -119,15 +196,17 @@ pub const Runner = struct {
     clock: rt.Clock = .{},
 
     fn lookup(self: Runner, name: Bytes) ?Tool {
-        for (self.tools) |tool| if (std.mem.eql(u8, tool.declaration.name, name)) return tool;
+        for (self.tools.*) |tool| if (std.mem.eql(u8, tool.declaration.name, name)) return tool;
         return null;
     }
 
     fn prepare(self: Runner, job: *Job, parent: ?Bytes) !?rt.Result {
         if (self.cancel.stopped()) return .failure("Operation aborted");
         if (job.call.argumentsError) |reason| return .failure(reason);
-        const tool = self.lookup(job.call.name) orelse return .failure("Tool not found");
+        const kind = std.meta.stringToEnum(mutation.Kind, job.call.name);
+        const tool = self.lookup(job.call.name) orelse return .failure(if (kind != null) "WriteNotAuthorized" else "Tool not found");
         if (parent != null and !tool.callable) return .failure("Tool not callable");
+        try tool.checkAccess(self.binding);
         const a = job.pool.allocator();
         job.args = try schema.arguments(a, job.call);
         if (tool.prepare) |hook| try hook(tool.ctx, a, &job.args);
@@ -137,6 +216,7 @@ pub const Runner = struct {
             else => return err,
         };
         if (self.hooks.before) |before| {
+            if (kind) |k| _ = try mutation.Request.init(a, self.binding.writes.?, self.binding.cwd, k, job.args);
             const blocked = try before(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = a });
             if (self.cancel.stopped()) return .failure("Operation aborted");
             if (blocked) |r| return .{ .text = r.text, .is_error = true, .terminate = r.terminate };
@@ -149,6 +229,29 @@ pub const Runner = struct {
         return null;
     }
 
+    fn checkCurrent(self: Runner, job: *const Job) !void {
+        const current = self.lookup(job.call.name) orelse return error.ToolIdentityChanged;
+        if (!std.meta.eql(job.tool.?, current)) return error.ToolIdentityChanged;
+        try current.checkAccess(self.binding);
+    }
+
+    /// Recheck the live registry, grant and rewritten arguments after *all* before hooks.
+    fn authorize(self: Runner, job: *Job) !void {
+        const tool = job.tool orelse return;
+        try self.checkCurrent(job);
+        const a = job.pool.allocator();
+        if (tool.execute == readFile) {
+            // A lexical scope denial must block sibling writes. Actual I/O stays on the worker.
+            _ = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
+        }
+        if (tool.execute != changeFile) return;
+        const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
+        const scope = self.binding.writes orelse return error.WriteNotAuthorized;
+        const request = try a.create(mutation.Request);
+        request.* = try mutation.Request.init(a, scope, self.binding.cwd, kind, job.args);
+        job.change = request;
+    }
+
     fn validationFailure(job: *Job, problem: Bytes) !?rt.Result {
         // Only the model's tool result, never stderr. Keep malformed large inputs out of the reply.
         const raw = job.call.arguments.bytes;
@@ -156,9 +259,9 @@ pub const Runner = struct {
         return .failure(try std.fmt.allocPrint(job.pool.allocator(), "{s}\nReceived arguments: {s}", .{ problem, raw }));
     }
 
-    fn finalize(self: Runner, job: *Job, parent: ?Bytes, result: rt.Result) !rt.Result {
+    fn finalize(self: *Runner, job: *Job, parent: ?Bytes, result: rt.Result) !rt.Result {
         if (job.oom) return error.OutOfMemory;
-        if (!job.executed) return result;
+        if (!job.executed or job.write_error != null) return result;
         const after = self.hooks.after orelse return result;
         const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator() }, result) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -170,6 +273,7 @@ pub const Runner = struct {
         if (patch.text) |text| {
             out.text = text;
             out.structured = null;
+            out.details = null;
         }
         if (patch.structured) |v| out.structured = v;
         out.terminate = patch.terminate orelse result.terminate;
@@ -190,7 +294,15 @@ pub const Runner = struct {
         self.ticket.operation = try std.math.add(u64, first.operation, jobs.len);
         var box = try rt.Mailbox.init(self.gpa, self.cancel, first, jobs.len);
         defer box.deinit();
-        defer for (jobs) |job| if (job.thread) |thread| thread.join();
+        // The owner can lose stdout before consuming a terminal packet. Always collect
+        // recovery errors after join, and never downgrade an unknown publication.
+        defer for (jobs) |*job| {
+            if (job.thread) |thread| thread.join();
+            if (job.write_error) |err| {
+                if (self.write_error == null or err == error.WriteOutcomeUnknown or self.write_error.? == error.StagingCleanupFailed)
+                    self.write_error = err;
+            }
+        };
         errdefer box.stop();
         for (jobs, 0..) |*job, i| {
             const key = first.at(i);
@@ -198,8 +310,17 @@ pub const Runner = struct {
                 box.finish(key, r, true);
                 continue;
             }
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.cwd, .cancel = self.cancel, .key = key, .mailbox = &box };
+            self.checkCurrent(job) catch |err| {
+                box.finish(key, .failure(@errorName(err)), true);
+                continue;
+            };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change };
+            if (job.change) |request| request.reserve() catch |err| {
+                box.finish(key, .failure(@errorName(err)), true);
+                continue;
+            };
             job.thread = std.Thread.spawn(.{}, Job.execute, .{ job, context, self.clock }) catch |err| {
+                if (job.change) |request| request.release();
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;
             };
@@ -219,6 +340,7 @@ pub const Runner = struct {
                     var result = try self.finalize(job, parent, value);
                     const text = try arena.dupe(u8, result.text);
                     if (result.structured) |value_copy| result.structured = if (value_copy.ptr == result.text.ptr and value_copy.len == result.text.len) text else try arena.dupe(u8, value_copy);
+                    if (result.details) |v| result.details = .{ .bytes = try arena.dupe(u8, v.bytes) };
                     result.text = text;
                     results[packet.index] = result;
                     if (parent == null) try self.sink.emit(.{
@@ -227,7 +349,7 @@ pub const Runner = struct {
                         .toolName = call.name,
                         .isError = result.is_error,
                         .durationMs = result.duration,
-                        .result = .{ .content = &.{.{ .text = text }}, .structuredContent = result.structured },
+                        .result = .{ .content = &.{.{ .text = text }}, .structuredContent = result.structured, .details = result.details },
                     });
                 },
             }
@@ -239,22 +361,43 @@ pub const Runner = struct {
     pub fn dispatch(self: *Runner, arena: Allocator, calls: []const msg.Call, parent: ?Bytes) ![]rt.Result {
         try limits.check(0, calls.len, limits.max.blocks);
         var serial = false;
+        var mutating = false;
         for (calls, 0..) |c, i| {
             if (c.id.len == 0 or c.name.len == 0) return error.InvalidTool;
             for (calls[0..i]) |prior| if (std.mem.eql(u8, prior.id, c.id)) return error.DuplicateToolId;
-            if (self.lookup(c.name)) |tool| serial = serial or tool.sequential;
+            if (self.lookup(c.name)) |tool| {
+                serial = serial or tool.sequential;
+                mutating = mutating or tool.execute == changeFile;
+            }
         }
         const results = try arena.alloc(rt.Result, calls.len);
         const jobs = try self.gpa.alloc(Job, calls.len);
         defer self.gpa.free(jobs);
         for (jobs, calls) |*job, call| job.* = .{ .pool = std.heap.ArenaAllocator.init(self.gpa), .call = call };
-        defer for (jobs) |job| job.pool.deinit();
-        if (!serial) for (jobs) |*job| try self.start(job, parent);
         var i: usize = 0;
+        defer for (jobs[i..]) |job| job.pool.deinit();
+        // A bad or denied sibling must not leave a partially executed batch of writes.
+        if (!serial or mutating) {
+            for (jobs) |*job| try self.start(job, parent);
+            if (mutating) {
+                var rejected = false;
+                for (jobs) |*job| {
+                    self.authorize(job) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        job.immediate = .failure(@errorName(err));
+                    };
+                    rejected = rejected or job.immediate != null;
+                }
+                if (rejected) for (jobs) |*job| {
+                    if (job.change != null) job.immediate = .failure("Mutation batch rejected before execution");
+                };
+            }
+        }
         while (i < calls.len) {
             const end = @min(calls.len, i + if (serial) @as(usize, 1) else limits.max.tasks);
-            if (serial) try self.start(&jobs[i], parent);
+            if (serial and !mutating) try self.start(&jobs[i], parent);
             try self.group(arena, jobs[i..end], results[i..end], parent);
+            for (jobs[i..end]) |job| job.pool.deinit();
             i = end;
         }
         return results;

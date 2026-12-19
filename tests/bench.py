@@ -1,4 +1,4 @@
-"""macOS M1 comparison. Run from the repo after building both install and replay targets."""
+"""macOS CLI comparison. Run from the repo after building both install and replay targets."""
 import argparse
 import contextlib
 import json
@@ -13,7 +13,7 @@ import subprocess as sp
 import tempfile
 import time
 
-from contract import FIXTURES, PI_SHA, Server, isolated, load, pack, sha256
+from contract import FIXTURES, PI_SHA, Server, batch, isolated, load, pack, sha256, stream
 
 VERSION = b'rho 0.1.0-dev\n'
 STATE = b'{"type":"get_state","id":"bench"}\n'
@@ -102,6 +102,30 @@ def run_timed(command, work, env, expected):
     return done
 
 
+def timed_edit(replay, work, env, miss):
+    # Fixture setup and assertions are outside the interval; the subprocess includes JSON output.
+    path = work/'edit.txt'
+    if miss:
+        path.write_bytes(b'a'*(512*1024))
+    else:
+        path.unlink(missing_ok=True)
+    start = time.perf_counter_ns()
+    p = sp.run([replay,'--mode','json','--allow-effects','write','-p','edit'], cwd=work,
+               env=env, input=b'', capture_output=True, timeout=10)
+    end = time.perf_counter_ns()
+    assert p.returncode == 0 and not p.stderr, p.stderr[:180]
+    events = [json.loads(s) for s in p.stdout.split(b'\n') if s]
+    results = next(e['toolResults'] for e in events if e['type']=='turn_end')
+    assert events[-1]['type']=='agent_settled' and events[-3]['message']['stopReason']=='stop'
+    if miss:
+        assert len(results)==1 and results[0]['isError'] and results[0]['content'][0]['text']=='OldTextNotFound'
+        assert path.read_bytes()==b'a'*(512*1024)
+    else:
+        assert [r['isError'] for r in results]==[False,False] and results[1]['details']['firstChangedLine']==2
+        assert path.read_bytes()=='header\r\nnew\r\nlast\n'.encode()
+    return start,end
+
+
 def peak(replay, work, env, large):
     size = 200 * 1024 * 1024 if large else 11
     if large:
@@ -159,7 +183,17 @@ def main():
         replay_env = dict(env,RHO_TEST_SCRIPT=str(work/'script'))
         for name,path in profiles.items():
             report['profiles'][name]=binaries(path,work)
-        for task in ['version','get_state','replay','loopback']:
+        operations = {
+            'write_edit':batch(('write',dict(path='edit.txt',content='header\r\nold\r\nlast\n')),
+                               ('edit',dict(path='edit.txt',edits=[dict(oldText='old',newText='new')]))),
+            'edit_miss':batch(('edit',dict(path='edit.txt',oldText='a'*8191+'b',newText='x'))),
+        }
+        for task in ['version','get_state','replay','loopback',*operations]:
+            if task in operations:
+                script=pack(dict(responses=[operations[task],stream([dict(content='ok')])])).encode()
+                (work/'edits').write_bytes(script)
+                report['fixture_hashes'][task]=sha256(script)
+                edit_env=dict(env,RHO_TEST_SCRIPT=str(work/'edits'))
             samples={name:[] for name in profiles}
             with Server(case['responses'] * 110 if task=='loopback' else []) as srv:
                 for i in range(55):
@@ -172,6 +206,8 @@ def main():
                         elif task=='get_state':
                             proc,end = spawn_rpc(app,work)
                             close_rpc(proc)
+                        elif task in operations:
+                            start,end = timed_edit(path/'test/rho',work,edit_env,task=='edit_miss')
                         elif task=='replay':
                             end = run_timed([path/'test/rho','--no-session','-p','inspect'],work,replay_env,'done:月\n'.encode())
                         else:

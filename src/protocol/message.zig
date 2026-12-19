@@ -62,6 +62,7 @@ pub const Message = struct {
     toolCallId: ?Bytes = null,
     toolName: ?Bytes = null,
     isError: ?bool = null,
+    details: ?wire.Raw = null,
     durationMs: ?i64 = null,
     usage: ?Usage = null,
     stopReason: ?Stop = null,
@@ -83,6 +84,7 @@ pub const Message = struct {
         inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "thinkingLevel", "errorMessage" }) |key| {
             if (@field(m, key)) |v| @field(copy, key) = try a.dupe(u8, v);
         }
+        if (m.details) |v| copy.details = .{ .bytes = try a.dupe(u8, v.bytes) };
         const blocks = try a.dupe(Block, m.content);
         for (blocks) |*block| switch (block.*) {
             .text => |*v| v.* = try a.dupe(u8, v.*),

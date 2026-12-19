@@ -67,6 +67,7 @@ pub const Timing = struct {
 pub const Result = struct {
     text: Bytes,
     structured: ?Bytes = null,
+    details: ?@import("protocol/wire.zig").Raw = null,
     is_error: bool = false,
     terminate: bool = false,
     duration: ?i64 = null,

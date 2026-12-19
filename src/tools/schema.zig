@@ -139,6 +139,8 @@ pub const Validator = struct {
             if (v.integer < min.integer) return self.fail(path, "below minimum");
         };
         if (v.* == .array) {
+            if (try wire.number(schema, "minItems")) |min| if (v.array.items.len < min) return self.fail(path, "too few items");
+            if (try wire.number(schema, "maxItems")) |max| if (v.array.items.len > max) return self.fail(path, "too many items");
             const items = field(schema, "items") orelse return true;
             for (v.array.items, 0..) |*el, i| {
                 const p = try std.fmt.allocPrint(self.arena, "{s}/{d}", .{ path, i });
