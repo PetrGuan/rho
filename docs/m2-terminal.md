@@ -43,6 +43,8 @@ python3 -B tests/compare_modes.py zig-out/ReleaseSmall/bin/rho zig-out/Headless/
 
 脚本对正式程序核对 `nm -u` 中的终端专用符号、`otool -L` 和交互资源标记，再分别运行 [33 条命令样本](rpc-examples.json)。对读成功、文件不存在、输出截断、缺少终态的 EOF 和主动取消，逐项比较两版 print、JSON、RPC 的请求、退出码、stdout 和 stderr。跨模式只比较同一次对话的模型请求和 JSON/RPC 的公共事件，不把三个模式的退出约定混为一谈。无回复的 UI 仅在测试构建可注入，须在两版各跑一次 `zig build test`。
 
+`ccafc1f` 的[逐模式检查结果](measurements/m3-modes-macos-arm64.json)与[交错计时](measurements/m3-headless-macos-arm64.json)：Apple M5，macOS arm64，Zig 0.17.1，预热 5 次、各 50 次。标准版 684,096 B、headless 645,264 B（少 38,832 B）。首次 `get_state` P50/P95 分别为 3.4396/3.9324 和 3.4568/3.8816 ms；标准版 PTY 首帧 4.6718/4.9683 ms。两版只直接链接 libSystem 和系统 libcurl，headless 未导入本次检查的六个终端模式符号，仍使用 `isatty` 判断输入和输出。两版的 5 组 × 3 模式比较一致；另对工具失败、截断、EOF 结果未知和取消分别检查预期，不能用两版同时犯同样错误证明正确。
+
 [终端及裁剪对照](measurements/m2-terminal-headless-macos-arm64.json) · [全套基础指标](measurements/m2-terminal-macos-arm64.json)，`d0d43be`，Apple M5，macOS arm64，Zig 0.17.1。ReleaseSmall 预热 5 次、测量 50 次，标准版 626,112 B，headless 589,264 B。包含创建伪终端、启动进程和收到可输入首帧的 P50/P95 为 **4.3629 / 5.0307 ms**。首次 `get_state` 标准版 3.3012 / 3.7251 ms，headless 3.3150 / 3.6786 ms。终端模拟器绘制、真机输入法、冷启动和真实模型耗时未计入。
 
 逐次确认加入后 `f3d419d` 的[两档对照](measurements/m2-approval-headless-macos-arm64.json)和[标准版样本](measurements/m2-approval-macos-arm64.json)：ReleaseSmall 标准版 626,272 B，headless 606,400 B，标准版首帧 P50/P95 4.3823/4.8107 ms。授权策略和工具检查两档共用，headless 不带终端问答界面。首帧样本为未成为控制终端的独立 PTY，逐次授权另在设置了控制终端和前台进程组的 PTY 中测试。

@@ -1,0 +1,118 @@
+{
+  "pi": "fae62104252ec8ff765fcac8ee16b9692033d66e",
+  "profiles": {
+    "standard": {
+      "sha256": "481f8c92e0826ff81a34559e16613b8001bc8a2bb81333844ba2a22b4f8a5979",
+      "signed_bytes": 684096,
+      "terminal_imports": [
+        "_cfmakeraw",
+        "_tcflush",
+        "_tcgetattr",
+        "_tcgetpgrp",
+        "_tcsetattr",
+        "_ttyname_r"
+      ],
+      "dylibs": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libcurl.4.dylib"
+      ]
+    },
+    "headless": {
+      "sha256": "0057759602bc6a872d886e370cab98e0362e6f3ff2c079a0053608ebf7bca2ab",
+      "signed_bytes": 645264,
+      "terminal_imports": [],
+      "dylibs": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libcurl.4.dylib"
+      ]
+    }
+  },
+  "commands_sha256": "963f0fab094cf5955eb64dbf18de5c5dcc4103cd38a539a5070047cdd36e42b6",
+  "cases": {
+    "read": {
+      "print": {
+        "exit": 0,
+        "requests": 2,
+        "normalized_sha256": "c5acaf119ec585e5c6b6d5c0896cbb89fb6b442d4274212833c2b077dae91407"
+      },
+      "json": {
+        "exit": 0,
+        "requests": 2,
+        "normalized_sha256": "4da47831da113b2c2533b0ccc7ed475edd64f87dbc985f048c109076a21cee97"
+      },
+      "rpc": {
+        "exit": 0,
+        "requests": 2,
+        "normalized_sha256": "a6a84ff6eb89956775b492198684834660e0fed544e1dadcd6f491bb49a5e4c9"
+      }
+    },
+    "missing": {
+      "print": {
+        "exit": 0,
+        "requests": 2,
+        "normalized_sha256": "7bbe4f0dfd047e3b368934b33a7a946034d7317d209861ddff41f06b846a8eb2"
+      },
+      "json": {
+        "exit": 0,
+        "requests": 2,
+        "normalized_sha256": "c3a38830c0c338a7d098cc5266b6cb5f09f0f32acad5d25c8e96302e567b9424"
+      },
+      "rpc": {
+        "exit": 0,
+        "requests": 2,
+        "normalized_sha256": "16a230f22f639993b1563b83c1e505028dce3d4f3e101248b77a0e5964a7a833"
+      }
+    },
+    "length": {
+      "print": {
+        "exit": 1,
+        "requests": 1,
+        "normalized_sha256": "6a08acf50b27be7ae28314d4eac5c0ef1076b6f9afc072702e24d24f08d06cbc"
+      },
+      "json": {
+        "exit": 0,
+        "requests": 1,
+        "normalized_sha256": "adb32e04414ee216f9b33b537399ff76806dc8f45531cc0f03ea91ce476d930b"
+      },
+      "rpc": {
+        "exit": 0,
+        "requests": 1,
+        "normalized_sha256": "7b12e921733cc849647ab5d2e9077a1c4b1ac9189940b27e1a9130ea2ebd47b1"
+      }
+    },
+    "eof": {
+      "print": {
+        "exit": 1,
+        "requests": 1,
+        "normalized_sha256": "d8445f148691ffa11c8e791fdca486d7c29d99fde22b3ab1697535191356ab81"
+      },
+      "json": {
+        "exit": 0,
+        "requests": 1,
+        "normalized_sha256": "e11b443b7181881d4f823319559121603152d51d0439b86e11e6cb268785286f"
+      },
+      "rpc": {
+        "exit": 0,
+        "requests": 1,
+        "normalized_sha256": "38014fd4de687ed8092b295fb016e8d68b1acc13fdd5d1f7ae1dbb7b9bcbc2b2"
+      }
+    },
+    "cancel": {
+      "print": {
+        "exit": 1,
+        "requests": 1,
+        "normalized_sha256": "7ced76fef2d0416c890cd16026f69b504d12374136e795d9a5b817c495cc3ef2"
+      },
+      "json": {
+        "exit": 1,
+        "requests": 1,
+        "normalized_sha256": "920a5361f9fa9bdc915f108dde48394b68792ef95fb3b6122e54e008e70c2c54"
+      },
+      "rpc": {
+        "exit": 0,
+        "requests": 1,
+        "normalized_sha256": "b806b8ac414a9ce2bb5b2aa387777dd583656b1d44ca49bcebb77dde690104e8"
+      }
+    }
+  }
+}
