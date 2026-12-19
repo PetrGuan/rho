@@ -15,9 +15,10 @@ pub const Model = struct {
     provider: Bytes = "local",
     thinking: Bytes = "off",
     require_finish: bool = true,
+    output_limit: ?u32 = null,
     images: enum { enabled, text_only, blocked } = .enabled,
 
-    fn same(self: Model, m: msg.Message) bool {
+    pub fn same(self: Model, m: msg.Message) bool {
         return eq(api, m.api orelse "") and eq(self.id, m.model orelse "") and eq(self.provider, m.provider orelse "");
     }
 };
@@ -286,7 +287,17 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     }
     try projection.finish();
     if (system.items.len != 0) try projection.messages.insert(arena, 0, .{ .role = .system, .content = .{ .bytes = try wire.encode(arena, system.items) } });
-    const encoded = try wire.encode(arena, .{ .model = model.id, .messages = projection.messages.items, .stream = true, .stream_options = .{ .include_usage = true }, .reasoning_effort = if (eq(model.thinking, "off")) null else @as(?Bytes, model.thinking), .tools = if (tools.len == 0) null else @as(?[]const RequestTool, tools) });
+    const local = eq(model.provider, "local");
+    const encoded = try wire.encode(arena, .{
+        .model = model.id,
+        .messages = projection.messages.items,
+        .stream = true,
+        .stream_options = .{ .include_usage = true },
+        .max_tokens = if (local) model.output_limit else null,
+        .max_completion_tokens = if (local) null else model.output_limit,
+        .reasoning_effort = if (eq(model.thinking, "off")) null else @as(?Bytes, model.thinking),
+        .tools = if (tools.len == 0) null else @as(?[]const RequestTool, tools),
+    });
     try limits.check(0, encoded.len, limits.max.record);
     return encoded;
 }

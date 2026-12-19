@@ -11,6 +11,7 @@ const tools = @import("tools/runner.zig");
 const Journal = @import("store/journal.zig").Journal;
 const limits = @import("limits.zig");
 const retry = @import("retry.zig");
+const recovery = @import("recovery.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
@@ -100,7 +101,8 @@ pub const Session = struct {
     title: ?Bytes = null,
     pending_title: ?[]u8 = null,
     explicit_model: bool = false,
-    keep_recent_tokens: u32 = 20000,
+    compaction: recovery.Policy = .{},
+    compacted_answer: ?std.heap.ArenaAllocator = null,
     retry_policy: retry.Policy = .{},
     retrying: bool = false,
     memory_id: [32]u8 = @splat('0'),
@@ -122,6 +124,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.abort();
         self.waitForIdle();
+        self.releaseAnswer();
         self.freeTitle();
         self.history.deinit(self.gpa);
         self.steering.clear(self.gpa);
@@ -163,12 +166,21 @@ pub const Session = struct {
             std.mem.swap(Journal, old, journal.?);
         }
         self.generation = generation;
+        self.releaseAnswer();
         self.request_uncertain = false;
         self.freeTitle();
         self.title = if (self.journal) |j| j.saved.title else null;
         std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
+    }
+
+    pub fn autoEnabled(self: *const Session) bool {
+        return self.compaction.enabled and self.journal != null;
+    }
+    pub fn releaseAnswer(self: *Session) void {
+        if (self.compacted_answer) |pool| pool.deinit();
+        self.compacted_answer = null;
     }
 
     fn freeTitle(self: *Session) void {
@@ -245,10 +257,13 @@ pub const Session = struct {
             return .{ .s = s, .action = owned, .previous = j.index.leaf(), .generation = s.generation, .pool = pool };
         }
         pub fn deinit(self: *Change) void {
+            self.dispose();
+            self.s.settled();
+        }
+        pub fn dispose(self: *Change) void {
             self.reply.deinit(self.s.gpa);
             self.move.history.deinit(self.s.gpa);
             self.pool.deinit();
-            self.s.settled();
         }
         fn current(self: *Change) !*Journal {
             const s = self.s;
@@ -269,8 +284,12 @@ pub const Session = struct {
                     if (t.summary == null) return;
                     break :blk try @import("compaction.zig").branch(s, a, t, &self.move, &self.usage) orelse return;
                 },
-                .compact => |focus| try @import("compaction.zig").prepare(s, a, focus, &self.move.history, &self.usage),
+                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus)).finish(s, a, &self.move.history, &self.usage),
             };
+            try self.publish(cp);
+        }
+        pub fn publish(self: *Change, cp: Journal.Checkpoint) !void {
+            const s = self.s;
             self.reply.data = try s.gpa.dupe(u8, cp.result);
             if (self.action == .tree) try self.reply.check(self.action.tree);
             {
@@ -283,7 +302,7 @@ pub const Session = struct {
             try self.publication.?.write(cp.line, &s.cancel);
             if (@hasDecl(@import("root"), "checkpointSynced")) @import("root").checkpointSynced();
         }
-        /// Owner after join, including disconnect. Cancellation cannot undo a confirmed append.
+        /// The owner (after join for a manual change) must install even after late cancellation.
         pub fn finishWrite(self: *Change) void {
             const pub_result = self.publication orelse return;
             const s = self.s;
@@ -294,7 +313,8 @@ pub const Session = struct {
             s.journal.?.finishCheckpoint(pub_result, &s.history, &self.move.history);
             if (pub_result.confirmed) {
                 if (self.action == .tree) s.journal.?.installRoute(&self.move);
-                s.generation += 1;
+                // An automatic checkpoint does not rebind a running tool ticket or its queue.
+                if (s.changing) s.generation += 1;
             }
         }
         pub fn apply(self: *Change) !ChangeResult {
@@ -393,7 +413,7 @@ pub const Session = struct {
         return list.items;
     }
 
-    /// Receives one user or custom message. The answer borrows this session until reset/deinit.
+    /// The answer borrows this session until history replacement, reset or deinit.
     pub fn prompt(self: *Session, input: msg.Message) !msg.Message {
         return (try self.submit(input, null)).?;
     }
@@ -548,7 +568,9 @@ pub const Session = struct {
         try self.cancel.check();
         const history = try self.history.visible(arena);
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
-        const answer = try self.sendRequest(arena, decoder, try chat.request(arena, self.model, transformed));
+        var model = self.model;
+        if (self.autoEnabled() and self.compaction.maxTokens != null) model.output_limit = self.compaction.limit(try recovery.estimate(self, arena, transformed));
+        const answer = try self.sendRequest(arena, decoder, try chat.request(arena, model, transformed));
         try self.cancel.check();
         return answer;
     }
@@ -571,8 +593,9 @@ pub const Session = struct {
         return decoder.finish();
     }
 
-    fn respond(self: *Session, arena: Allocator, retry_after: *?u32) !msg.Message {
+    fn respond(self: *Session, arena: Allocator, observed: *recovery.Observed) !msg.Message {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
+        decoder.check_overflow = self.autoEnabled();
         defer decoder.deinit();
         const start = rt.Timing.begin(self.clock);
         var m = self.invoke(arena, &decoder) catch |err| blk: {
@@ -581,7 +604,11 @@ pub const Session = struct {
             self.request_uncertain = decoder.request_sent and !decoder.terminated();
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
-            if (!aborted and !decoder.request_sent and !decoder.started and (err == error.RateLimited or err == error.HttpTransport)) retry_after.* = decoder.retry_after_ms;
+            if (!aborted and !decoder.request_sent and !decoder.started) switch (err) {
+                error.RateLimited, error.HttpTransport => observed.retry_after = decoder.retry_after_ms,
+                error.ContextLengthExceeded => observed.refused = true,
+                else => {},
+            };
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
             if (self.request_uncertain) failed.requestOutcomeUnknown = true;
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
@@ -590,6 +617,8 @@ pub const Session = struct {
             };
             break :blk failed;
         };
+        observed.input = decoder.input_known;
+        observed.output = decoder.output_known;
         m.thinkingLevel = self.model.thinking;
         if (m.timestamp == 0) m.timestamp = start.wall;
         m.durationMs = start.elapsed(self.clock, m.timestamp, m.durationMs);
@@ -715,18 +744,29 @@ pub const Session = struct {
         try self.sink.emit(.{ .type = .auto_retry_end, .attempt = n, .success = reason == null, .finalError = reason });
     }
     fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner, attempt: *u8) !msg.Message {
-        var base = self.history.entries.items.len;
         try self.sink.emit(.{ .type = .agent_start });
+        if (self.autoEnabled() and initial != null and self.history.count() != 0) {
+            var check = std.heap.ArenaAllocator.init(self.gpa);
+            defer check.deinit();
+            if (try recovery.threshold(self, check.allocator())) {
+                if (try recovery.compact(self, .threshold, null) == .failed) {
+                    try self.cancel.check();
+                    return error.AutoCompactionFailed;
+                }
+            }
+        }
+        var base = self.history.entries.items.len;
         var follow = initial == null and self.history.lastRole() == .assistant;
         var last: msg.Message = undefined;
         var turns: usize = 0;
-        var restarted = false;
+        var restart: enum { none, refusal, checkpoint } = .none;
+        var recovered = false;
         while (true) {
             var pool = std.heap.ArenaAllocator.init(self.gpa);
             defer pool.deinit();
             const a = pool.allocator();
-            var hint: ?u32 = null;
-            if (restarted) {
+            var observed: recovery.Observed = .{};
+            if (restart != .none) {
                 try self.sink.emit(.{ .type = .agent_start });
             } else if (turns > 0 and turns < limits.max.turns) {
                 if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
@@ -739,11 +779,12 @@ pub const Session = struct {
                 last = try self.commit(failure);
             } else {
                 // A refused request has already committed its inputs and previous tools.
-                if (!restarted) try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
+                if (restart != .refusal) try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
+                if (restart == .checkpoint) try self.requireRetryRoom();
                 turns += 1;
-                last = try self.respond(a, &hint);
+                last = try self.respond(a, &observed);
             }
-            restarted = false;
+            restart = .none;
             if (attempt.* > 0 and last.stopReason != .@"error") {
                 const reason: ?Bytes = if (self.cancel.stopped()) "Retry cancelled" else switch (last.stopReason.?) {
                     .stop, .toolUse => null,
@@ -757,7 +798,33 @@ pub const Session = struct {
             const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, runner, last) else false;
             const results = self.history.entries.items[first_result..];
             const next = try self.endTurn(last, results);
-            if (next != .end and !self.cancel.stopped() and turns < limits.max.turns and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, hint)) |ms| {
+            const can_continue = next != .end and !self.cancel.stopped() and turns < limits.max.turns;
+            if (can_continue and self.autoEnabled()) {
+                var action = self.compaction.classify(last, self.model, observed);
+                const completed = last.stopReason == .stop or (last.stopReason == .length and observed.output);
+                if (action == null and completed and try recovery.threshold(self, a)) action = .threshold;
+                if (action) |kind| {
+                    try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
+                    try self.finishRetry(attempt, last.errorMessage);
+                    if (kind == .recover) {
+                        if (recovered) {
+                            try recovery.exhausted(self);
+                            return self.settleAnswer(last);
+                        }
+                        recovered = true;
+                        try self.omitAttempt(a, first_result - 1);
+                    }
+                    _ = pool.reset(.free_all);
+                    const outcome = try recovery.compact(self, kind, first_result - 1);
+                    const again = if (kind == .recover) outcome == .committed else last.stopReason == .stop and (self.pendingCount() != 0 or next == .again);
+                    if (!again or self.cancel.stopped() or outcome == .failed) return self.settleAnswer(last);
+                    base = self.history.entries.items.len;
+                    follow = kind != .recover;
+                    restart = .checkpoint;
+                    continue;
+                }
+            }
+            if (can_continue and !recovered and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, observed.retry_after)) |ms| {
                 self.setRetryWait(true);
                 defer self.setRetryWait(false);
                 try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = true });
@@ -775,7 +842,7 @@ pub const Session = struct {
                     return .{ .role = .assistant, .stopReason = .aborted, .errorMessage = "Retry cancelled", .timestamp = last.timestamp };
                 };
                 base = self.history.entries.items.len;
-                restarted = true;
+                restart = .refusal;
                 continue;
             };
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
@@ -784,6 +851,9 @@ pub const Session = struct {
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
         try self.finishRetry(attempt, if (self.cancel.stopped()) "Retry cancelled" else last.errorMessage orelse "Retry failed");
+        return self.settleAnswer(last);
+    }
+    fn settleAnswer(self: *Session, last: msg.Message) !msg.Message {
         try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
         return last;
     }

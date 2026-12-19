@@ -43,6 +43,7 @@ fn estimate(m: msg.Message) !u64 {
 fn usage(m: msg.Message, model: Model) u64 {
     if (m.role != .assistant or m.stopReason == .@"error" or m.stopReason == .aborted) return 0;
     if (!std.mem.eql(u8, m.model orelse "", model.id) or !std.mem.eql(u8, m.provider orelse "", model.provider)) return 0;
+    if (m.api != null and !model.same(m)) return 0;
     const info = m.usage orelse return 0;
     if (info.overflowed orelse false) return 0;
     if (info.totalTokens != 0) return info.totalTokens;

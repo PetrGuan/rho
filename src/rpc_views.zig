@@ -234,6 +234,7 @@ pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
         .isPreflighting = if (preflight) true else null,
         .isRetrying = if (waiting) true else null,
         .autoRetryEnabled = if (s.retry_policy.enabled) true else null,
+        .autoCompactionEnabled = s.autoEnabled(),
         .messageCount = s.history.count(),
         .pendingMessageCount = pending,
         .thinkingLevel = s.model.thinking,

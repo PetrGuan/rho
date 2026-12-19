@@ -605,8 +605,7 @@
           "type": "response",
           "id": "sample-set_auto_compaction",
           "command": "set_auto_compaction",
-          "success": false,
-          "error": "Unsupported RPC command"
+          "success": true
         }
       ]
     },

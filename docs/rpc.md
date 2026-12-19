@@ -17,7 +17,7 @@
 {"id":"e","type":"get_entries"}
 ```
 
-控制命令与事件共用一个输出者。单个运行线程同步交付一个借用事件，命令线程读完事件后才释放；慢消费者不会积压整段输出。RPC 管道写入连续约 5 秒没有进展会失败。在单个大响应的短写间仍读取控制输入，`abort` 或 EOF 可先取消当前工作，命令应答仍按完整帧发送。`turn_end` 写出后最多先派发 256 条已读安全命令再决定是否续轮；越过该上限的按后续派发时状态处理。`agent_end` 后不再给旧 run 排队。切换目标先做字段和路径预检；已持锁文件（包括同一文件的大小写别名）返回 `SessionBusy`，尚未建档的 ID 仍可作唯一前缀查询。切换本身按 FIFO 处理；其后紧接的 `abort` 即使切换失败也可先中止旧 run，但不跨越可能启动下一次运行的提问。普通预读上限 256 条或 8 MiB；另留一条及 8 KiB 控制容量，背压期间连预留也耗尽时取消当前运行并发出诊断，不丢弃队列或重发请求。输入记录上限 8 MiB；坏 JSON、坏 UTF-8 或超长记录单独返回 `command:"parse"` 失败。未知/不支持的命令保留原 `id` 与 `command`。`extension_ui_response` 是按 UI 请求 ID 关联的回执，不再答复；确认框接口只供宿主接入，正式程序目前不加载扩展，**不会从 RPC 获取副作用授权**。
+控制命令与事件共用一个输出者。单个运行线程同步交付一个借用事件，命令线程读完事件后才释放；慢消费者不会积压整段输出。RPC 管道写入连续约 5 秒没有进展会失败。在单个大响应的短写间仍读取控制输入，`abort` 或 EOF 可先取消当前工作，命令应答仍按完整帧发送。`turn_end` 写出后最多先派发 256 条已读安全命令再决定是否续轮；越过该上限的按后续派发时状态处理。普通 `agent_end` 后不再给旧 run 排队；自动压缩期间仍可显式排队。切换目标先做字段和路径预检；已持锁文件（包括同一文件的大小写别名）返回 `SessionBusy`，尚未建档的 ID 仍可作唯一前缀查询。切换本身按 FIFO 处理；其后紧接的 `abort` 即使切换失败也可先中止旧 run，但不跨越可能启动下一次运行的提问。普通预读上限 256 条或 8 MiB；另留一条及 8 KiB 控制容量，背压期间连预留也耗尽时取消当前运行并发出诊断，不丢弃队列或重发请求。输入记录上限 8 MiB；坏 JSON、坏 UTF-8 或超长记录单独返回 `command:"parse"` 失败。未知/不支持的命令保留原 `id` 与 `command`。`extension_ui_response` 是按 UI 请求 ID 关联的回执，不再答复；确认框接口只供宿主接入，正式程序目前不加载扩展，**不会从 RPC 获取副作用授权**。
 
 ## Zig 客户端
 
@@ -47,7 +47,7 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 命令矩阵
 
-[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 25 项支持或部分支持、8 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 26 项支持或部分支持、7 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
 
 ```sh
 python3 -B tests/check_rpc.py /path/to/pinned-pi
@@ -76,7 +76,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `set_steering_mode` | 是 | mode | all / one-at-a-time，当前进程 |
 | `set_follow_up_mode` | 是 | mode | all / one-at-a-time，当前进程 |
 | `compact` | 部分 | customInstructions? | 有日志且空闲时手动生成摘要；返回 summary、firstKeptEntryId、tokensBefore、estimatedTokensAfter、usage、details |
-| `set_auto_compaction` | 否 | enabled | — |
+| `set_auto_compaction` | 部分 | enabled | 空闲时切换本进程的自动压缩；需持久化会话，不修改设置 |
 | `set_auto_retry` | 部分 | enabled | 空闲时启用或关闭本进程的安全重试，不修改用户设置 |
 | `abort_retry` | 是 | — | 仅中止正在等待的重试，不取消已经启动的请求 |
 | `bash` | 否 | command, excludeFromContext? | — |
@@ -96,7 +96,9 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 
 ### 手动摘要
 
-`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage` 和已知的 `usage`（如有），请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 请求中止，等待实际结果期间仍可查询状态；开始落盘后可能已确认提交，以 `compaction_end` 为准。已有待处理的 abort 时再次请求会返回 `AlreadyAborting`。有排队输入时不启动压缩，不丢弃队列。自动阈值尚未开启。
+`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage` 和已知的 `usage`（如有），请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 请求中止，等待实际结果期间仍可查询状态；开始落盘后可能已确认提交，以 `compaction_end` 为准。已有待处理的 abort 时再次请求会返回 `AlreadyAborting`。有排队输入时不启动压缩，不丢弃队列。
+
+[自动压缩与超窗恢复](m2-sessions.md#自动压缩与超窗恢复)默认关闭。`set_auto_compaction` 只修改本进程的策略，接受布尔值 `enabled`。`get_state` 返回 `autoCompactionEnabled` 和 `isCompacting`。自动压缩使用 `reason:"threshold"` 或 `"overflow"`，`compaction_end.willRetry:true` 才表示继续中断的轮次；`false` 不排除另有已排队输入。仍以 `agent_settled` 结算。
 
 ### 在当前日志内切换分支
 

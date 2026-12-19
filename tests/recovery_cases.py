@@ -1,0 +1,247 @@
+"""Explicit opt-in: pressure, omission, fresh projection and bounded continuation."""
+import json
+import socket
+import subprocess as sp
+from compaction_cases import summary,answer
+from context_cases import compact,edit,message
+from contract import batch,pack
+from rpc_cases import Client
+from session_cases import file_rows
+from transport_cases import endpoint
+
+
+def completion(text,used=8,output=4,finish='stop',cached=0):
+    usage=dict(prompt_tokens=used,prompt_tokens_details=dict(cached_tokens=cached))
+    if output is not None:usage['completion_tokens']=output
+    return 'data: '+pack(dict(choices=[dict(delta=dict(content=text),finish_reason=finish)],usage=usage))+'\n\ndata: [DONE]\n\n'
+
+
+REFUSED=pack(dict(error=dict(code='context_length_exceeded',message='private refusal body')))
+
+
+def events(c,kind):return [e for e in c.seen if e['type']==kind]
+
+
+class RecoveryCases:
+    def auto_settings(self,**options):
+        policy=dict(enabled=True,contextWindow=10000,keepRecentTokens=8,reserveTokens=1000)
+        self.manage('--set-settings',pack(dict(compaction={**policy,**options})))
+
+    def recovery_log(self,name='context',tail=()):
+        return self.context_log([message('old',None,'user','old material'),answer('a','old','prior reply'),
+                                 message('tail','a','user','retained text '*6),*tail],name)
+
+    def test_auto_settings_scoped_off_by_default_and_rpc_switch_does_not_persist(self):
+        self.manage('--approve','--set-project-settings',pack(dict(compaction=dict(enabled=True,contextWindow=10,maxTokens=1))))
+        self.recovery_log()
+        with self.rpc('--session','context','--model','m','--approve',script=dict(responses=[completion('done',200000)])) as c:
+            self.assertFalse(c.call('get_state')['autoCompactionEnabled'])
+            c.call('prompt',message='new');c.until('agent_settled')
+            self.assertFalse(events(c,'compaction_start'))
+            self.assertEqual(c.call('set_auto_compaction',enabled='yes',ok=False),'InvalidCompactionSettings')
+            c.call('set_auto_compaction',enabled=True);self.assertTrue(c.call('get_state')['autoCompactionEnabled'])
+        request,=[r['body'] for r in c.trace if r['type']=='request'];self.assertNotIn('max_tokens',request)
+        with self.rpc('--session','context') as c:self.assertFalse(c.call('get_state')['autoCompactionEnabled'])
+        self.auto_settings()
+        for bad in (dict(enabled=1),dict(keepRecentTokens=9000),dict(reserveTokens=10000),dict(maxTokens=0),dict(contextWindow=1<<32)):
+            self.assertIn('settings',self.manage('--set-settings',pack(dict(compaction=bad)),fail=True))
+        self.manage('--set-settings',pack(dict(compaction=dict(reserveTokens=12))))
+        with self.rpc('--no-session') as c:
+            self.assertFalse(c.call('get_state')['autoCompactionEnabled'])
+            self.assertEqual(c.call('set_auto_compaction',enabled=True,ok=False),'InMemorySession')
+
+    def test_auto_threshold_and_silent_overflow_keep_success_without_ever_resubmitting_it(self):
+        self.auto_settings()
+        for used,reason in ((9000,None),(9001,'threshold'),(10000,'threshold'),(10001,'overflow')):
+            key='usage'+str(used);log=self.recovery_log(key)
+            with self.rpc('--session',key,'--model','m',script=dict(responses=[completion('yes',used,0,cached=100),summary('memo')])) as c:
+                c.call('prompt',message='new');self.assertFalse(c.until('agent_settled')['aborted'])
+                self.assertEqual(len(events(c,'agent_start')),1)
+                self.assertFalse(events(c,'entry_appended'))
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],[reason] if reason else [])
+                if reason:
+                    end,=events(c,'compaction_end');self.assertFalse(end['aborted'] or end['willRetry'])
+                    self.assertEqual(end['result']['tokensBefore'],used)
+                    self.assertEqual(file_rows(log)[-1]['type'],'compaction')
+                    self.assertEqual(c.call('get_last_assistant_text'),dict(text='yes'))
+            calls=[r['body'] for r in c.trace if r['type']=='request']
+            self.assertEqual(len(calls),1+int(reason is not None))
+            if reason:self.assertNotIn('tools',calls[1])
+
+    def test_auto_print_preserves_answer_after_compaction_replaces_history(self):
+        self.auto_settings();self.recovery_log()
+        with endpoint(lambda p,i:p.reply(summary('memo') if i else completion('real answer',11000))) as srv:
+            result=self.transport('--session','context','--model','m','--base-url',srv.url,'-p','question')
+            self.assertEqual((result.returncode,result.stdout,result.stderr),(0,b'real answer\n',b''))
+            self.assertEqual(len(srv.requests),2)
+
+    def test_auto_typed_rejection_recovers_once_and_never_sends_the_hidden_attempt(self):
+        self.auto_settings();self.retry_settings();log=self.recovery_log()
+        def respond(peer,i):
+            if i==1:peer.reply(summary('checkpoint'));return
+            peer.reply(REFUSED,400)
+        with endpoint(respond) as srv,self.rpc('--session','context','--model','m','--base-url',srv.url) as c:
+            c.call('prompt',message='ask');c.until('agent_settled')
+            self.assertEqual(len(srv.requests),3)
+            before,short,after=srv.requests
+            self.assertEqual(before['tools'],after['tools']);self.assertEqual(before['messages'][0],after['messages'][0])
+            self.assertNotIn('tools',short);self.assertIn('old material',pack(short));self.assertNotIn('ask',pack(short))
+            self.assertNotIn('old material',pack(after));self.assertIn('checkpoint',pack(after));self.assertNotIn('ContextLengthExceeded',pack(after))
+            self.assertEqual(after['messages'][-1]['content'][0]['text'],'ask')
+            self.assertEqual(len(events(c,'auto_retry_start')),0)
+            self.assertEqual(len(events(c,'compaction_start')),1)
+            one,two=events(c,'compaction_end');self.assertTrue(one['willRetry']);self.assertFalse(two['willRetry']);self.assertIn('one compact',two['errorMessage'])
+            self.assertEqual(len(events(c,'agent_settled')),1);self.assertEqual(len(events(c,'agent_start')),2)
+            raw=c.call('get_entries')['entries'];self.assertEqual(raw,file_rows(log)[1:])
+            failures=[r for r in raw if r.get('message',{}).get('errorMessage')=='ContextLengthExceeded']
+            self.assertEqual(len(failures),2)
+            self.assertEqual([r['targetId'] for r in raw if r['type']=='context_edit'],[failures[0]['id']])
+            self.assertEqual(sum(m.get('errorMessage')=='ContextLengthExceeded' for m in c.call('get_messages')['messages']),1)
+        self.assertNotIn('private refusal body',pack(c.seen)+log.read_text()+pack(srv.requests))
+
+    def test_auto_rejects_text_ambiguous_status_partial_and_oversized_error_bodies(self):
+        self.auto_settings()
+        wrong=pack(dict(error=dict(message='context_length_exceeded')))
+        for n,(code,body) in enumerate([(400,wrong),(400,REFUSED+'!'),(400,' '*8192+REFUSED),(503,REFUSED),
+                (400,pack(dict(error=dict(code='context_length_exceeded'),choices=[]))),
+                (200,'data: '+REFUSED+'\n\n'),(400,None)]):
+            key='wrong'+str(n);log=self.recovery_log(key)
+            def respond(peer,i):
+                if body is not None:peer.reply(body,code);return
+                peer.headers_for(code,len(REFUSED)+1);peer.wfile.write(REFUSED.encode())
+            with endpoint(respond) as srv,self.rpc('--session',key,'--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='ask');c.until('agent_settled')
+                self.assertFalse(events(c,'compaction_start') or events(c,'entry_appended'))
+            self.assertEqual(len(srv.requests),1);self.assertNotIn('private refusal body',log.read_text()+pack(c.seen))
+
+    def test_auto_recoverable_length_uses_original_limit_and_tool_batch_is_never_executed(self):
+        self.auto_settings(maxTokens=8000);log=self.recovery_log()
+        def respond(peer,i):
+            if i==0:
+                cap=peer.server.requests[i]['max_tokens'];self.assertGreater(cap,0);self.assertLess(cap,8000)
+                truncated=batch(('bash',dict(command='touch never')),finish='length').replace('"completion_tokens":4','"completion_tokens":'+str(cap))
+                peer.reply(truncated)
+            else:peer.reply(summary('memo' if i==1 else 'ok'))
+        with endpoint(respond) as srv,self.rpc('--session','context','--model','m','--base-url',srv.url,'--allow-effects','shell') as c:
+            c.call('prompt',message='ask');c.until('agent_settled')
+            self.assertEqual(c.call('get_last_assistant_text'),dict(text='ok'))
+            self.assertFalse((self.wd/'never').exists());self.assertEqual(len(srv.requests),3)
+            self.assertNotIn('touch never',pack(srv.requests[1:]));self.assertNotIn('op-0',pack(srv.requests[1:]))
+            raw=file_rows(log);failed,result=[r for r in raw if r.get('message',{}).get('role')=='toolResult' or r.get('message',{}).get('stopReason')=='length']
+            self.assertEqual(failed['message']['rawStopReason'],'length');self.assertTrue(result['message']['isError'])
+            self.assertEqual([r['targetId'] for r in raw if r['type']=='context_edit'],[failed['id'],result['id']])
+            self.assertEqual(len(events(c,'compaction_start')),1)
+        with self.rpc('--session','context') as c:
+            self.assertNotIn('op-0',pack(c.call('get_messages')))
+            self.assertEqual(c.call('get_last_assistant_text'),dict(text='ok'))
+
+    def test_auto_length_exact_limit_missing_usage_and_ninety_nine_percent(self):
+        for n,(used,output,limit,expected) in enumerate(((9899,0,None,False),(9900,0,None,True),(10000,None,1000,False),(8,1000,1000,False),(8,999,1000,True))):
+            self.auto_settings(**(dict(maxTokens=limit) if limit else {}))
+            key='length'+str(n);self.recovery_log(key)
+            with self.rpc('--session',key,'--model','m',script=dict(responses=[completion('part',used,output,'length',100 if used>100 else 0),summary('memo'),summary('ok')])) as c:
+                c.call('prompt',message='ask');c.until('agent_settled')
+                self.assertEqual([e['willRetry'] for e in events(c,'compaction_end')],[True] if expected else [False] if n==0 else [])
+            self.assertEqual(sum(r['type']=='request' for r in c.trace),3 if expected else 2 if n==0 else 1)
+
+    def test_auto_tool_results_survive_once_and_recovery_does_not_start_a_refusal_loop(self):
+        self.auto_settings();self.retry_settings()
+        for i,code in enumerate((200,429)):
+            key=f'command-{i}';self.recovery_log(key)
+            def respond(p,n):
+                if n==0:p.reply(batch(('bash',dict(command='echo once >> marks;echo previous-result'))))
+                elif n==1:p.reply(REFUSED,400)
+                elif n==2:p.reply(summary('checkpoint'))
+                elif n==3:p.reply(summary('prefix'))
+                elif n==4:p.reply(summary('done'),code)
+                else:self.fail('extra request')
+            with endpoint(respond) as srv,self.rpc('--session',key,'--model','m','--allow-effects','shell','--base-url',srv.url) as c:
+                c.call('prompt',message='act');c.until('agent_settled')
+                self.assertFalse(events(c,'auto_retry_start'))
+                self.assertEqual(len(events(c,'tool_execution_end')),1)
+            self.assertEqual(len(srv.requests),5);self.assertEqual((self.wd/'marks').read_text(),'once\n'*(i+1))
+            self.assertTrue(all('tools' not in r for r in srv.requests[2:4]))
+            for r in (srv.requests[1],srv.requests[4]):
+                result,=[m for m in r['messages'] if m['role']=='tool']
+                self.assertEqual((result['tool_call_id'],result['content']),('op-0','previous-result\n'))
+
+    def test_auto_threshold_queued_steer_and_followup_are_new_inputs_not_retries(self):
+        self.auto_settings();self.recovery_log()
+        def respond(peer,i):
+            if i==1:self.assertTrue(peer.server.release.wait(5))
+            peer.reply([completion('answer',9500),summary('memo'),summary('steered'),summary('done')][i])
+        with endpoint(respond) as srv,self.rpc('--session','context','--model','m','--base-url',srv.url) as c:
+            c.call('prompt',message='first');c.until('compaction_start')
+            state=c.call('get_state');self.assertTrue(state['isCompacting'] and state['autoCompactionEnabled'])
+            self.assertEqual(c.call('set_auto_compaction',enabled=False,ok=False),'Busy')
+            self.assertEqual(c.call('prompt',message='oops',ok=False),'Busy')
+            for behavior in ('steer','followUp'):
+                self.assertEqual(c.call('prompt',message=behavior,streamingBehavior=behavior),dict(disposition='queued'))
+            srv.release.set();c.until('agent_settled')
+            self.assertEqual([e['willRetry'] for e in events(c,'compaction_end')],[False])
+            self.assertEqual(c.call('get_state')['pendingMessageCount'],0)
+        self.assertEqual(len(srv.requests),4)
+        self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in srv.requests[2:]],['steer','followUp'])
+        self.assertNotIn('oops',pack(srv.requests))
+
+    def test_auto_failed_or_cancelled_recovery_retains_omission_and_pending_input(self):
+        self.auto_settings();self.retry_settings()
+        for n,mode in enumerate(('abort','incomplete','refused','tool')):
+            key='fail'+str(n);log=self.recovery_log(key)
+            def respond(peer,i):
+                if not i:peer.reply(REFUSED,400);return
+                if mode=='abort':peer.server.release.wait(5);return
+                self.assertTrue(peer.server.release.wait(5))
+                if mode=='refused':peer.reply(REFUSED,429)
+                elif mode=='tool':peer.reply(batch(('bash',dict(command='touch never'))))
+                else:peer.reply(completion('bad',8,1,'length'))
+            with endpoint(respond) as srv,self.rpc('--session',key,'--model','m','--allow-effects','shell','--base-url',srv.url) as c:
+                c.call('prompt',message='ask');c.until('compaction_start')
+                c.call('follow_up',message='pending')
+                if mode=='abort':c.call('abort');srv.release.set()
+                else:srv.release.set();c.until('agent_settled')
+                end,=events(c,'compaction_end');self.assertFalse(end['willRetry']);self.assertEqual(end['aborted'],mode=='abort')
+                self.assertEqual(len(events(c,'agent_settled')),1)
+                self.assertEqual(c.call('clear_queue'),dict(steering=[],followUp=['pending']))
+                self.assertNotIn('ContextLengthExceeded',pack(c.call('get_messages')))
+                self.assertEqual(file_rows(log)[-1]['type'],'context_edit')
+                self.assertFalse((self.wd/'never').exists());self.assertFalse(events(c,'auto_retry_start'))
+            self.assertLessEqual(len(srv.requests),2)
+
+    def test_auto_stale_usage_not_recovered_and_valid_pre_prompt_threshold_excludes_new_input(self):
+        self.auto_settings()
+        old=answer('history','tail','old answer',usage=dict(input=20000,totalTokens=20000))
+        for n,tail in enumerate(([old,edit('e','history','old','replacement')],
+                [old,compact('cp','history','tail','prior'),message('keep','cp','user','recent')],
+                [dict(old,message=dict(old['message'],model='other'))],
+                [dict(old,message=dict(old['message'],stopReason='length',usage=dict(input=2,output=1)))],
+                [old])):
+            key='stale'+str(n);self.recovery_log(key,tail)
+            with self.rpc('--session',key,'--model','m',script=dict(responses=[summary('H'),summary('P'),summary('final')])) as c:
+                c.call('prompt',message='pending original');c.until('agent_settled')
+                self.assertFalse(events(c,'entry_appended'))
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'] if n==4 else [])
+            requests=[r['body'] for r in c.trace if r['type']=='request']
+            self.assertIn('pending original',pack(requests[-1]));self.assertNotIn('pending original',pack(requests[:-1]))
+            self.assertEqual(len(requests),2 if n==4 else 1)
+
+    def test_auto_abort_after_sync_publishes_checkpoint_but_never_retries(self):
+        self.auto_settings();log=self.recovery_log()
+        self.script.write_text(pack(dict(responses=[completion('part',9900,0,'length'),summary('memo')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session','context','--model','m'],cwd=self.wd,
+                 env=dict(self.env,RHO_TEST_CHECKPOINT_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                 stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                c.call('prompt',message='ask');c.until('compaction_start');self.assertEqual(parent.recv(1),b'!')
+                self.assertEqual(file_rows(log)[-1]['type'],'compaction')
+                stop=c.send('abort');self.assertTrue(c.call('get_state')['isCompacting'])
+                self.assertEqual(c.call('abort',ok=False),'AlreadyAborting')
+                parent.sendall(b'!');end=c.until('compaction_end')
+                self.assertFalse(end['willRetry'] or end['aborted']);self.assertEqual(end['result']['summary'],'memo')
+                self.assertTrue(c.until('agent_settled')['aborted']);self.assertTrue(c.until('response',stop)['success'])
+                self.assertEqual(len(events(c,'agent_start')),1);self.assertEqual(c.call('get_messages')['messages'][0]['summary'],'memo')
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()

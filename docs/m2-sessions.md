@@ -13,7 +13,7 @@
 
 `rho --import-session 路径` 只读打开一个显式指定的普通文件，打印副本 ID。不运行 Pi 的根目录搬迁脚本，不扫描原目录。先检查 cwd；缺失时可显式加 `--use-current-cwd` 将副本绑定当前项目，已存在的其他项目不可借此覆盖。重名加 `-1`、`-2` 等，发布仍要求目标不存在；已经在本项目正确位置的原生文件不复制。
 
-参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，可手动压缩，并在切换分支时明确请求摘要；尚未自动压缩。
+参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。支持已记录的 `context_edit`、`compaction` 和 `branch_summary`，可手动压缩，并在切换分支时明确请求摘要。自动压缩默认关闭。
 
 扫描按 LF 分行，最后一条完整记录可无 LF；忽略语法损坏行，恢复时报告行号。只在下次成功写入时隔开旧末行，不截断它。拒绝重复 ID、缺失/前向/循环父项和没有配齐结果的可执行工具调用。单记录 32 MiB、最多 131072 个条目、ID 合计 8 MiB、内存历史与导入各限 64 MiB；显式打开通过偏移索引选取父链，不整文件读入内存。
 
@@ -37,7 +37,21 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 - 从投影尾部按 UTF-16 长度除以四估算，图片按 1200 token；保留边界指向原条目，不是替换记录。只在同一模型且用量晚于最后的模型变更、编辑和压缩时采用已知用量，否则按当前系统与工具声明、可见消息重新估算。不会只因为尾部有标签或元数据就丢掉未发送的输入。与固定 Pi 有意不同：保留范围从标签等元数据开始而第一条可见消息是新输入时，保留该元数据 ID，但不把已结束的上一轮当作半轮再计费一次。
 - 历史和半轮前缀需要时分两次生成；已存在的摘要只交给历史更新，没有新历史时直接沿用。摘要请求不带工具声明、推理块、图片数据或失败/取消的助手正文。以编辑后的调用 ID 和名称核对每个工具结果，即使同批结果逆序也保留对应的 ID 和错误标记；不发已失去配对的结果。工具结果仅取前约 2000 个 UTF-16 单位，保留完整码点；文件清单按可见调用、结果中的嵌套调用和已有非扩展摘要的记录合并。清单描述的是调用参数，不证明每项写入都成功。
 - 只接受非空且正常结束的文本。若返回工具调用、截断、中止或失败，不执行工具也不提交检查点。正式写入前先重建并检查压缩后的投影；工作线程在保持文件独占锁的情况下完成写入与同步，不占用会话状态锁，核对文件后由所有者安装。已确认的追加不因稍后到达的取消而丢弃。原始日志不缩短。取消不能撤销已发出的请求或已开始的持久化，不自动重试。
-- `python3 -B tests/compare_compaction.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 核对保留 ID、估算、文件清单、实际分段和请求次数。提示措辞与 Pi 不完全相同，当前 system 从本次启动重建；用量按已返回的两段汇总。尚不自动处理超窗，不支持内存历史压缩。
+- `python3 -B tests/compare_compaction.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 核对保留 ID、估算、文件清单、实际分段和请求次数。提示措辞与 Pi 不完全相同，当前 system 从本次启动重建；用量按已返回的两段汇总。不支持内存历史压缩。
+
+## 自动压缩与超窗恢复
+
+**默认关闭。** 有会话日志时，可在用户设置中显式启用或通过空闲 RPC `set_auto_compaction` 临时切换。项目设置不能开启。摘要和恢复都会额外调用当前模型，可能计费。请按实际模型核对窗口和输出限制；以下是进程级配置，不是已核实的模型目录：
+
+```sh
+rho --set-settings '{"compaction":{"enabled":true,"contextWindow":128000,"reserveTokens":16384,"keepRecentTokens":20000,"maxTokens":8192}}'
+```
+
+- 窗口、预留和近期保留量的默认值同上，必须是正整数。启用时窗口必须大于两项保留量之和。`maxTokens` 默认不指定；显式设置后，普通请求按估算的输入长度和安全余量收窄输出上限（本地 `max_tokens`、OpenAI `max_completion_tokens`）。恢复判定仍用原始目标，不把裁剪后的限额当成用户目标。
+- 新提示前检查旧投影，模型完成后复查。上下文**大于**窗口减预留时才按阈值压缩。最近一次编辑、换模型或压缩之前的用量不作为锚点；没有可信实际用量就重估。旧记录不触发重发。`stop` 即使输入加读缓存超过窗口也只压缩，不重新提问。
+- 仅处理当前轮明确拒绝的 HTTP 400/413/422（完整 ≤8 KiB JSON 中 `error.code` 为 `context_length_exceeded`），或已确认 `length` 且报告的输出小于原始目标，或输出为零且输入加读缓存达到窗口的 99%。不从文本猜测错误，不把缺失输出当零，不保存 HTTP 错误正文。一次运行最多一次压缩后恢复；不对恢复失败再做普通退避重试。
+- 恢复前追加 `context_edit(null)`，一并隐藏该助手消息和配对的工具结果。原始记录、终止原因及用量保留。被截断的工具不执行。摘要失败、取消、没有可压缩内容均不自动重发，也不撤销已确认的隐藏记录。没有可总结内容时不发 `compaction_start`。写入开始后取消可能晚于提交，以[结束事件](rpc.md)和日志为准。压缩期间可显式排队，`willRetry:false` 不代表没有其他输入。
+- `python3 -B tests/compare_recovery.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 对照 80 组输入、缓存、截断、阈值和实际发送的请求上限。估算沿用会话投影规则，不假设与供应商分词完全一致。
 
 ### 离开分支的摘要
 

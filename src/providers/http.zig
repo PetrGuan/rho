@@ -5,6 +5,7 @@ const c = @import("system");
 const os = @import("../platform.zig");
 const chat = @import("chat.zig");
 const msg = @import("../protocol/message.zig");
+const wire = @import("../protocol/wire.zig");
 const Request = @import("../session.zig").Request;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -168,6 +169,7 @@ const State = struct {
     clock: Clock,
     failure: ?anyerror = null,
     retry_after_ms: ?u32 = 0,
+    refusal: ?std.ArrayList(u8) = null,
 
     fn status(self: *State) !c_long {
         var code: c_long = 0;
@@ -205,7 +207,13 @@ const State = struct {
         const record = c.curl_multi_info_read(multi, &remaining);
         if (record == null or record.*.msg != c.CURLMSG_DONE or record.*.easy_handle != self.handle) return error.HttpTransport;
         switch (record.*.data.result) {
-            c.CURLE_OK => try success(try self.status()),
+            c.CURLE_OK => {
+                const code = try self.status();
+                if (self.refusal) |body| {
+                    if (overflowCode(self.decoder.arena, body.items)) return error.ContextLengthExceeded;
+                }
+                try success(code);
+            },
             c.CURLE_COULDNT_CONNECT => {
                 self.decoder.retry_after_ms = 0;
                 return error.HttpTransport;
@@ -221,6 +229,16 @@ const State = struct {
         return 0;
     }
 };
+
+// Only a complete, bounded HTTP rejection is evidence. Never surface or log the body.
+const max_refusal = 8192;
+fn overflowCode(a: Allocator, body: Bytes) bool {
+    const packet = wire.parseLimited(a, body, max_refusal) catch return false;
+    if (wire.field(packet, "choices") != null) return false;
+    const detail = wire.field(packet, "error") orelse return false;
+    const code = wire.str(detail, "code") catch return false;
+    return std.mem.eql(u8, code orelse "", "context_length_exceeded");
+}
 
 fn success(status: c_long) !void {
     switch (status) {
@@ -266,7 +284,9 @@ fn header(ptr: [*c]u8, size: usize, count: usize, p: ?*anyopaque) callconv(.c) u
         const code = s.status() catch |err| return s.stop(err);
         if (code >= 200) {
             if (code == 429) s.decoder.retry_after_ms = s.retry_after_ms;
-            success(code) catch |err| return s.stop(err);
+            if (s.decoder.check_overflow and (code == 400 or code == 413 or code == 422)) {
+                s.refusal = .empty;
+            } else success(code) catch |err| return s.stop(err);
             s.clock.last = os.nowMs(.MONOTONIC);
         }
     }
@@ -276,8 +296,13 @@ fn receive(ptr: [*c]u8, size: usize, count: usize, p: ?*anyopaque) callconv(.c) 
     const s: *State = @ptrCast(@alignCast(p.?));
     const len = std.math.mul(usize, size, count) catch return s.stop(error.HttpTransport);
     _ = s.check() catch |err| return s.stop(err);
-    success(s.status() catch |err| return s.stop(err)) catch |err| return s.stop(err);
-    s.decoder.feed(ptr[0..len]) catch |err| return s.stop(err);
+    if (s.refusal) |*body| {
+        if (len > max_refusal - body.items.len) return s.stop(error.HttpStatus);
+        body.appendSlice(s.decoder.arena, ptr[0..len]) catch |err| return s.stop(err);
+    } else {
+        success(s.status() catch |err| return s.stop(err)) catch |err| return s.stop(err);
+        s.decoder.feed(ptr[0..len]) catch |err| return s.stop(err);
+    }
     if (len != 0) s.clock.last = os.nowMs(.MONOTONIC);
     return len;
 }

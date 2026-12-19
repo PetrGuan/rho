@@ -88,7 +88,8 @@ def capture(app):
                 assert command('clear_queue')==dict(steering=['interrupt'],followUp=['next'])
                 command('abort')
                 command('set_auto_retry',enabled=False);command('abort_retry')
-                unsupported={'set_model':dict(provider='local',modelId='other'),'set_auto_compaction':dict(enabled=True),
+                command('set_auto_compaction',enabled=True)
+                unsupported={'set_model':dict(provider='local',modelId='other'),
                              'bash':dict(command='touch never',excludeFromContext=True),
                              'export_html':dict(outputPath='never')}
                 before=log.read_bytes()

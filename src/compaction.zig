@@ -174,16 +174,19 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
     try result.add(trimmed);
 }
 
-/// Prepare both inputs before the first paid call. A split is not two history summaries.
-pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
-    const j = s.journal orelse return error.InMemorySession;
-    if (j.file == null) return error.NothingToCompact;
+pub fn systemTokens(s: *Session, a: Allocator) !u64 {
     const tools = try a.alloc(msg.Declaration, s.registry.len);
     for (s.registry, tools) |tool, *dest| dest.* = tool.declaration;
-    const system = try planning.systemTokens(a, s.system, tools);
-    const plan = try planning.prepare(a, j, try s.history.visible(a), s.model, system, s.keep_recent_tokens, &s.cancel);
-    try limits.check(j.index.nodes.items.len, 1, limits.max.tokens);
-    try limits.check(j.index.id_bytes, 32, limits.max.frame);
+    return planning.systemTokens(a, s.system, tools);
+}
+
+/// Prepare both inputs before the first paid call. A split is not two history summaries.
+pub fn prepare(s: *Session, a: Allocator, focus: Bytes) !Inputs {
+    const j = s.journal orelse return error.InMemorySession;
+    if (j.file == null) return error.NothingToCompact;
+    const system = try systemTokens(s, a);
+    const plan = try planning.prepare(a, j, try s.history.visible(a), s.model, system, s.compaction.keepRecentTokens, &s.cancel);
+    try j.requireRows(1);
     var previous = plan.previous;
     if (previous) |value| {
         var suffix: Text = .{ .a = a };
@@ -193,19 +196,32 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History,
     const history = try summaryRequest(s, a, plan.history, previous, focus, history_focus);
     const prefix = try summaryRequest(s, a, plan.prefix, null, focus, prefix_focus);
     if (history == null and prefix == null) return error.NothingToCompact;
-    if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
-    try j.check();
-    var result: Text = .{ .a = a };
-    if (history) |input| try generate(s, input, &result, usage) else try result.add(previous orelse "No prior history.");
-    if (prefix) |input| {
-        try result.add(split_marker);
-        try j.check();
-        try generate(s, input, &result, usage);
-    }
-    try result.files(plan.details);
-    try s.cancel.check();
-    return j.previewCheckpoint(a, plan, result.bytes.items, usage.*, system, projected, &s.cancel);
+    return .{ .plan = plan, .system = system, .previous = previous, .history = history, .prefix = prefix };
 }
+
+pub const Inputs = struct {
+    plan: planning.Plan,
+    system: u64,
+    previous: ?Bytes,
+    history: ?Bytes,
+    prefix: ?Bytes,
+
+    pub fn finish(self: Inputs, s: *Session, a: Allocator, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
+        const j = s.journal.?;
+        if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
+        try j.check();
+        var result: Text = .{ .a = a };
+        if (self.history) |input| try generate(s, input, &result, usage) else try result.add(self.previous orelse "No prior history.");
+        if (self.prefix) |input| {
+            try result.add(split_marker);
+            try j.check();
+            try generate(s, input, &result, usage);
+        }
+        try result.files(self.plan.details);
+        try s.cancel.check();
+        return j.previewCheckpoint(a, self.plan, result.bytes.items, usage.*, self.system, projected, &s.cancel);
+    }
+};
 
 /// Summarize the old side only, then put the result after the resolved destination.
 // Pi core/compaction/branch-summarization.ts (MIT, Earendil Inc.).

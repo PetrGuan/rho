@@ -101,7 +101,7 @@ const View = struct {
     base_url: ?Bytes = null,
     thinking: cli.Thinking = .off,
     block_images: bool = false,
-    keep_recent_tokens: u32 = 20000,
+    compaction: @import("recovery.zig").Policy = .{},
     retry: @import("retry.zig").Policy = .{},
     tools: cli.Tools = cli.defaults,
     steering: cli.QueueMode = .@"one-at-a-time",
@@ -136,10 +136,19 @@ const View = struct {
             // A project may restrict image transmission, never relax the user's restriction.
             self.block_images = self.block_images or value.bool;
         }
-        if (!project) if (wire.field(try child(data, "compaction"), "keepRecentTokens")) |v| {
-            if (v != .integer or v.integer < 1 or v.integer > std.math.maxInt(u32)) return error.InvalidSetting;
-            self.keep_recent_tokens = @intCast(v.integer);
-        };
+        if (!project and data.object.contains("compaction")) {
+            const policy = try child(data, "compaction");
+            if (wire.field(policy, "enabled")) |v| {
+                if (v != .bool) return error.InvalidSetting;
+                self.compaction.enabled = v.bool;
+            }
+            inline for (.{ "keepRecentTokens", "reserveTokens", "contextWindow", "maxTokens" }) |key| {
+                if (wire.field(policy, key)) |v| {
+                    if (v != .integer or v.integer < 1 or v.integer > std.math.maxInt(u32)) return error.InvalidSetting;
+                    @field(self.compaction, key) = @as(u32, @intCast(v.integer));
+                }
+            }
+        }
         if (data.object.get("defaultTools")) |values| {
             if (values != .array or values.array.items.len > 256) return error.InvalidSetting;
             var names: std.ArrayList(Bytes) = .empty;
@@ -183,6 +192,7 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
     try merge(a, &transaction.data, patch);
     check = .{};
     try check.apply(a, transaction.data, location.project);
+    if (check.compaction.enabled) try check.compaction.validate();
     try transaction.save(a);
 }
 
@@ -253,7 +263,8 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     };
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
-    options.keep_recent_tokens = view.keep_recent_tokens;
+    options.compaction = user_view.compaction;
+    if (options.compaction.enabled) options.compaction.validate() catch return error.InvalidUserSettings;
     options.retry = user_view.retry;
     try options.selectTools(view.tools);
     if ((options.allow_write or options.confirm_effects) and (options.tools.contains(.edit) or options.tools.contains(.write))) {

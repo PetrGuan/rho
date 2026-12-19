@@ -495,7 +495,7 @@ pub const Runner = struct {
                         .isError = result.is_error,
                         .durationMs = result.duration,
                         .usage = result.usage,
-                        .result = .{ .content = &.{.{ .text = text }}, .structuredContent = structured, .details = result.details },
+                        .result = .{ .tool = .{ .content = &.{.{ .text = text }}, .structuredContent = structured, .details = result.details } },
                     });
                 },
             }
