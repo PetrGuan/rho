@@ -112,6 +112,9 @@ fn canonical(a: Allocator, dir: Bytes) !Bytes {
     for (0..16) |_| {
         var prefix = name;
         while (prefix.len > 1) {
+            // A final slash forces even AT_SYMLINK_NOFOLLOW to dereference a directory link.
+            prefix = std.mem.trimEnd(u8, prefix, "/");
+            if (prefix.len == 0) return "/";
             const z = try std.posix.toPosixPath(prefix);
             if (c.realpath(&z, &buf)) |resolved| {
                 const joined = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), name[prefix.len..] });
@@ -126,7 +129,9 @@ fn canonical(a: Allocator, dir: Bytes) !Bytes {
                 const dest = buf[0..@intCast(n)];
                 if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidAgentDir;
                 const redirected = if (std.fs.path.isAbsolute(dest)) dest else try std.fs.path.join(a, &.{ parent, dest });
-                name = try std.mem.concat(a, u8, &.{ redirected, name[prefix.len..] });
+                const stem = std.mem.trimEnd(u8, redirected, "/");
+                name = try std.mem.concat(a, u8, &.{ stem, name[prefix.len..] });
+                if (name.len == 0) return "/";
                 break;
             }
             prefix = parent;

@@ -202,6 +202,15 @@ class ConfigCases:
         err=self.manage('--agent-dir',str(future),'--set-settings','{}',fail=True)
         self.assertIn('PiStateIsReadOnly',err)
         self.assertFalse(future.parent.exists())
+        current = alias.parent/'current'
+        current.symlink_to('future')
+        for suffix in ('/','//','/.'):
+            alias.unlink()
+            alias.symlink_to(str(current)+suffix)
+            target = alias.parent/'future'
+            err = self.manage('--agent-dir',str(target),'--set-settings','{}',fail=True)
+            self.assertIn('PiStateIsReadOnly',err)
+            self.assertFalse(target.exists())
 
     def test_rpc_reports_configured_independent_queue_modes(self):
         self.user_home()
