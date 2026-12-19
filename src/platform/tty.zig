@@ -85,6 +85,7 @@ pub const Terminal = struct {
     keyboard: bool = false,
     modify_keys: bool = false,
     status_supported: bool = false,
+    status_disabled: bool = false,
     pending_attributes: bool = false,
 
     pub fn open() !Terminal {
@@ -135,7 +136,10 @@ pub const Terminal = struct {
             self.modify_keys = false;
             self.pending_attributes = true;
             try self.cursor(false);
-            try self.write("\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c");
+            const override = if (c.getenv("RHO_PROGRAM_STATUS")) |raw| std.mem.span(raw) else "";
+            self.status_supported = std.mem.eql(u8, override, "1");
+            self.status_disabled = std.mem.eql(u8, override, "0");
+            try self.write(if (self.status_supported or self.status_disabled) "\x1b[?2004h\x1b[>7u\x1b[?u\x1b[c" else "\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c");
         }
     }
     pub fn stop(self: *Terminal) !void {

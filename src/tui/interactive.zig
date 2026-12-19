@@ -12,6 +12,7 @@ const Run = @import("../run_channel.zig").Run;
 const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
 const approval = @import("../tools/approval.zig");
+const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
@@ -35,6 +36,7 @@ const Dialog = struct {
 const Ui = struct {
     out: *modes.Output,
     term: *tty.Terminal,
+    reporter: reports.Reports,
     run: Run,
     parser: input.Parser,
     editor: Editor,
@@ -130,6 +132,7 @@ const Ui = struct {
         self.warned = false;
         self.started = false;
         self.held = false;
+        try self.reporter.set(.working);
         try self.run.start(.{ .role = .user, .content = blocks });
     }
     fn submit(self: *Ui) !void {
@@ -149,6 +152,8 @@ const Ui = struct {
             try self.term.write(guide);
         } else if (std.mem.eql(u8, command, "/new")) {
             try self.out.session.reset();
+            try self.reporter.clear();
+            try self.reporter.set(.idle);
             try self.out.bind();
             try self.newline();
             try self.term.write("New session\r\n");
@@ -187,6 +192,7 @@ const Ui = struct {
         c.arc4random_buf(&nonce, nonce.len);
         const code = std.fmt.bytesToHex(nonce, .lower);
         self.dialog = .{ .question = q, .code = code };
+        try self.reporter.set(.blocked);
         try self.term.write(if (q.shell) "\r\n[Rho permission: unrestricted Bash as you, NOT confined to the project]\r\n" else "\r\n[Rho permission: change file at this path, including overwrite]\r\n");
         try self.term.display(q.operation, false);
         try self.term.write("\r\nCheck the full request. Marked pastes rejected; raw input cannot prove typing.\r\nAllow once: type ");
@@ -197,6 +203,7 @@ const Ui = struct {
         const dialog = self.dialog orelse return;
         const yes = allow and live(self) and !self.out.session.cancel.stopped();
         try self.term.write(if (yes) "\r\n[Allowed once]\r\n" else "\r\n[Denied]\r\n");
+        try self.reporter.set(.working);
         dialog.question.allow = yes;
         self.dialog = null;
         self.run.release();
@@ -225,7 +232,7 @@ const Ui = struct {
                 try self.term.write("\x08 \x08");
             },
             .attributes, .kitty => try self.term.negotiate(k == .kitty),
-            .status => self.term.status_supported = self.term.ansi,
+            .status => try self.reporter.negotiated(),
             else => d.invalid = true,
         }
     }
@@ -252,10 +259,7 @@ const Ui = struct {
                 return;
             },
             .kitty, .attributes => return self.term.negotiate(k == .kitty),
-            .status => {
-                self.term.status_supported = self.term.ansi;
-                return;
-            },
+            .status => return self.reporter.negotiated(),
             .bad_paste => return self.rejectEdit(),
             .enter => {
                 if (self.rejected) {
@@ -300,6 +304,7 @@ const Ui = struct {
                 self.streamed = true;
             },
             .message_end => {
+                try self.reporter.sync(false);
                 const m = e.message.?;
                 if (m.role != .assistant) return;
                 if (self.streamed) try self.newline();
@@ -329,9 +334,13 @@ const Ui = struct {
                 const effect = std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "bash");
                 if (e.type == .tool_execution_start) try t.write(if (effect) " requested]\r\n" else " running]\r\n") else try t.write(if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
             },
-            .agent_settled => if (e.aborted orelse false) {
-                self.completed = false;
-                try t.write("[Cancelled]\r\n");
+            .agent_settled => {
+                const aborted = e.aborted orelse false;
+                if (aborted) {
+                    self.completed = false;
+                    try t.write("[Cancelled]\r\n");
+                }
+                try self.reporter.set(if (aborted) .idle else if (self.completed) .done else .@"error");
             },
             else => {},
         }
@@ -340,6 +349,7 @@ const Ui = struct {
         const e = self.run.next() catch |err| blk: {
             if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
             self.completed = false;
+            try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
             try self.term.write(if (err == error.Aborted) "[Cancelled]" else @errorName(err));
             try self.newline();
             break :blk null;
@@ -373,6 +383,7 @@ const Ui = struct {
             scope.policy.host = .{ .ctx = self, .ask = ask, .alive = live };
         };
         try self.out.bind();
+        try self.reporter.refresh();
         try self.banner();
         if (initial.len > 0 or images.len > 0) {
             try self.launch(initial, images);
@@ -395,6 +406,7 @@ const Ui = struct {
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;
                 self.pause = false;
+                try self.reporter.refresh();
                 self.redraw = true;
             }
             if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
@@ -417,15 +429,17 @@ const Ui = struct {
             } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
             if (fds[1].revents != 0) try self.event();
         }
+        if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
         try self.newline();
     }
 };
 
-pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
+pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes, options: *const cli.Options) !u8 {
     var term = try tty.Terminal.open();
     defer term.close();
     const gpa = out.session.gpa;
-    var self: Ui = .{ .out = out, .term = &term, .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .rest = rest };
+    var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .rest = rest };
+    defer self.reporter.deinit();
     defer self.editor.deinit();
     defer self.parser.deinit();
     const result = self.loop(initial, images);
@@ -447,4 +461,5 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
 test {
     _ = input;
     _ = Editor;
+    _ = reports;
 }

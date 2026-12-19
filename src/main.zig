@@ -251,7 +251,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     const messages = options.messages.items;
     const initial = try cli.initial(a, stdin, files.text, messages);
     const rest = messages[@min(messages.len, 1)..];
-    if (!headless and mode == .interactive) return @import("tui/interactive.zig").serve(&out, initial, files.images, rest);
+    if (!headless and mode == .interactive) return @import("tui/interactive.zig").serve(&out, initial, files.images, rest, &options);
     try out.bind();
     return out.print(initial, files.images, rest);
 }

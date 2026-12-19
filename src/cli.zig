@@ -219,6 +219,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             o.base_url = try take(argv, &i);
         } else if (eql(arg, "--block-images")) {
             o.block_images = true;
+            remember = true;
         } else if (eql(arg, "--thinking")) {
             const level = try take(argv, &i);
             if (std.meta.stringToEnum(Thinking, level)) |t| {
@@ -253,6 +254,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (o.trust == null) o.trust = true;
         } else if (eql(arg, "--no-approve") or eql(arg, "-na")) {
             o.trust = false;
+            remember = true;
         } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
@@ -369,7 +371,8 @@ test "tool selection cannot grant writes, exclusions win, resume cannot inherit 
     try t.expectEqual(0, (try parse(a, &.{ "--no-tools", "-t", "*", "--allow-effects", "write" })).tools.count());
     try t.expectError(error.UnsupportedToolList, parse(a, &.{ "-t", "read,+write" }));
     const approval = try parse(a, &.{ "--approve", "--no-approve", "--approve", "--agent-dir", "other" });
-    try t.expect(!approval.trust.? and approval.resume_flags.items.len == 0);
+    try t.expect(!approval.trust.?);
+    try t.expectEqualDeep(@as([]const Bytes, &.{"--no-approve"}), approval.resume_flags.items);
     const both = try parse(a, &.{ "--allow-effects", "shell,write", "-t", "bash" });
     try t.expect(both.allow_shell and both.allow_write and both.tools.count() == 1);
     try t.expect(!(try parse(a, both.resume_flags.items)).allow_shell);

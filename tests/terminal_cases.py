@@ -1,5 +1,7 @@
 """Black-box macOS PTYs. The parent's terminal is never changed."""
+import base64
 import contextlib
+import hashlib
 import fcntl
 import json
 import os
@@ -134,7 +136,108 @@ class HeadlessCases:
         self.assertEqual(term.data,'done:月\r\n'.encode())
 
 
+def statuses(t):
+    values=re.findall(rb'\x1b\]7501;([^\x1b]+)\x1b\\',t.data)
+    return [dict(pair.split('=',1) for pair in body.decode().split(':')) for body in values if body!=b'?']
+
+
+def commands(t,token):
+    result=[]
+    for body,mac in re.findall(rb'\x1b\]7577;([^\x1b]+):mac=([0-9a-f]{64})\x1b\\',t.data):
+        assert len(body)+len(mac)+len(b'\x1b]7577;:mac=\x1b\\')<=2048
+        assert hashlib.sha256(body+b':'+token.encode()).hexdigest()==mac.decode()
+        fields=dict(part.split('=',1) for part in body.decode().split(':'))
+        assert int(fields['pid'])==t.proc.pid and abs(time.time()-int(fields['time']))<60
+        if 'clear' in fields:
+            assert fields['clear']=='1'
+            result.append(None)
+        else:
+            result.append((base64.b64decode(fields['cwd']).decode(),[base64.b64decode(s).decode() for s in fields['argv'].split(',')]))
+    return result
+
+
 class TerminalCases:
+    def test_pty_status_capability_blocking_and_safe_labels(self):
+        title='a\x1b\n'+'月'*1000
+        op=batch(('write',dict(path='never',content='not-for-status')))
+        with terminal(self,'--no-session','--name',title,script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
+            t.until(READY)
+            self.assertEqual(statuses(t),[])
+            t.send(b'\x1b]7501;?\x1b\\\x1b[?1;2c')
+            t.until(b'state=idle:app=rho');t.send(b'private prompt\r');t.challenge();t.send(b'\r')
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        rows=statuses(t)
+        self.assertEqual([r['state'] for r in rows],['idle','working','blocked','working','done','clear'])
+        self.assertEqual([r['kind'] for r in rows if 'kind' in r],['permission'])
+        for row in rows:
+            self.assertEqual(row['app'],'rho')
+            text=base64.b64decode(row.get('msg',''))
+            self.assertLessEqual(len(text),2048)
+            if row['state'] in ('working','done'): self.assertEqual(text.decode(),'a  '+'月'*681)
+            for private in (b'private prompt',b'not-for-status',b'\x1b',b'\n',b'never',b'done:'): self.assertNotIn(private,text)
+        self.assertFalse((self.wd/'never').exists())
+
+    def test_pty_resume_is_authenticated_and_excludes_effect_grants_and_prompts(self):
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        self.env['RHO_PROGRAM_STATUS']='1'
+        flags=['-t','read,bash','-xt','bash','--block-images','-na','-nc']
+        with terminal(self,'--session-id','work','--allow-effects','write,shell','--approve',*flags,script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);self.assertNotIn(b'7577;',t.data)
+            t.send(b'private prompt\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertNotIn(token.encode(),t.data)
+        report,clear=commands(t,token)
+        self.assertIsNone(clear)
+        cwd,argv=report
+        self.assertEqual(cwd,str(self.wd))
+        self.assertEqual(argv[0],str(self.replay_app))
+        self.assertEqual(argv[argv.index('--session')+1],str(self.logs()[0]))
+        self.assertEqual(argv[-len(flags):],flags)
+        self.assertNotIn('--allow-effects',argv);self.assertNotIn('--approve',argv)
+        self.assertNotIn('private prompt',argv)
+        check=sp.run([*argv,'--mode','rpc'],cwd=cwd,env=self.env,capture_output=True,input=b'{"type":"get_state"}\n',timeout=5)
+        self.assertEqual(check.returncode,0,check.stderr)
+        self.assertEqual(json.loads(check.stdout)['data']['sessionId'],'work')
+        self.assertNotIn(b'\x1b]',check.stdout)
+        self.assertEqual([r['state'] for r in statuses(t)],['idle','working','done','clear'])
+
+    def test_pty_resume_clear_when_constraints_cannot_be_reported(self):
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        for flags in (['--system-prompt','sensitive instructions'],['--no-tools']*65):
+            with terminal(self,*flags,script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'test\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(commands(t,token),[None])
+        self.env['RHO_PROGRAM_STATUS']='1'
+        for flags in (['--mode','rpc'],['--mode','json','-p','test'],['-p','test']):
+            p,_,_=self.replay([CASES['read'][1]],flags,stdin=b'{"type":"get_state"}\n' if 'rpc' in flags else b'')
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertNotIn(b'\x1b]',p.stdout+p.stderr)
+            self.assertNotIn(token.encode(),p.stdout+p.stderr)
+
+    def test_pty_custom_directory_resume_and_exit_policy(self):
+        token='synthetic-resume-key'
+        self.env['OSC7577_TOKEN']=token
+        custom=self.wd.parent/'custom agent'
+        self.saved('--agent-dir',str(custom),'--session-id','other')
+        log,=custom.glob('sessions/*/*.jsonl')
+        for sig in [signal.SIGTERM,signal.SIGHUP]:
+            with terminal(self,'--agent-dir',str(custom),'--session',str(log),status=128+sig) as t:
+                t.until(READY);t.proc.send_signal(sig)
+            report,=commands(t,token)
+            cwd,argv=report
+            self.assertEqual(argv[argv.index('--agent-dir')+1],str(custom))
+            self.assertEqual(argv[argv.index('--session')+1],str(log))
+            check=sp.run([*argv,'--mode','rpc'],cwd=cwd,env=self.env,capture_output=True,input=b'{"type":"get_state"}\n',timeout=5)
+            self.assertEqual(json.loads(check.stdout)['data']['sessionFile'],str(log))
+        with terminal(self,'--agent-dir',str(custom),'--session',str(log)) as t:
+            t.until(READY);t.send(b'/new\r');t.until(b'New session');t.until(READY);t.send(b'\x04')
+        self.assertEqual(commands(t,token),[report,None])
+        self.env['RHO_PROGRAM_STATUS']='0'
+        with terminal(self,'--no-session') as t:
+            t.until(READY);t.send(b'\x1b]7501;?\x1b\\\x04')
+        self.assertFalse(commands(t,token));self.assertNotIn(b'\x1b]7501;',t.data)
+
     def test_pty_effect_consent_is_one_call_not_one_path_or_one_load(self):
         first=('write',dict(path='中文.md',content='one'))
         second=('write',dict(path='中文.md',content='two'))
