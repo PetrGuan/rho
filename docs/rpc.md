@@ -19,6 +19,32 @@
 
 控制命令与事件共用一个输出者。单个运行线程同步交付一个借用事件，命令线程读完事件后才释放；慢消费者不会积压整段输出。RPC 管道写入连续约 5 秒没有进展会失败。在单个大响应的短写间仍读取控制输入，`abort` 或 EOF 可先取消当前工作，命令应答仍按完整帧发送。`turn_end` 写出后最多先派发 256 条已读安全命令再决定是否续轮；越过该上限的按后续派发时状态处理。`agent_end` 后不再给旧 run 排队。切换目标先做字段和路径预检；已持锁文件（包括同一文件的大小写别名）返回 `SessionBusy`，尚未建档的 ID 仍可作唯一前缀查询。切换本身按 FIFO 处理；其后紧接的 `abort` 即使切换失败也可先中止旧 run，但不跨越可能启动下一次运行的提问。普通预读上限 256 条或 8 MiB；另留一条及 8 KiB 控制容量，背压期间连预留也耗尽时取消当前运行并发出诊断，不丢弃队列或重发请求。输入记录上限 8 MiB；坏 JSON、坏 UTF-8 或超长记录单独返回 `command:"parse"` 失败。未知/不支持的命令保留原 `id` 与 `command`。`extension_ui_response` 是按 UI 请求 ID 关联的回执，不再答复；确认框接口只供宿主接入，正式程序目前不加载扩展，**不会从 RPC 获取副作用授权**。
 
+## Zig 客户端
+
+`build.zig` 导出 `rho_rpc` 源模块（macOS，Zig 0.17.1，链接 libc）。也可在宿主构建里直接以 `src/rpc_client.zig` 为模块根。它和 [独立测试驱动](../tests/client_probe.zig) 不装入 CLI。没有额外后台线程或 JavaScript 运行时。示例中的 `executable` 和 `cwd` 都是可信绝对路径；`environment` 是显式 `NAME=value` 列表，默认空，不把宿主的凭据或终端令牌隐式传给子进程。启动前按 CLI 语法检查参数，拒绝切换到非 RPC 模式、管理操作和位置提示。默认丢弃子进程 stderr，可传调用方拥有并排空的独立 `stderr` 文件描述符。不要在别处回收这个子进程或忽略 SIGCHLD。
+
+```zig
+const rpc = @import("rho_rpc");
+var client = try rpc.Client.spawn(gpa, .{
+    .executable = executable, .cwd = cwd,
+    .args = &.{ "--no-session", "--model", "m", "--base-url", "http://127.0.0.1:8080/v1" },
+});
+errdefer _ = client.close() catch {};
+const disposition = try client.promptAndWait("inspect", listener, rpc.prompt_timeout_ms);
+_ = disposition; // started 已收到 agent_settled；操作结果仍要看事件
+_ = try client.send(.{ .type = .get_state }, handler, rpc.command_timeout_ms);
+while (client.pendingCount() != 0) if (!try client.step(100)) break;
+const status = try client.close();
+_ = status; // 真实 code 或 signal，不从管道 EOF 推断
+```
+
+- 单一宿主线程拥有客户端。`send` 返回自动生成的数字票号，`Handler.complete` 回调同一票号和 `Outcome`（成功或失败应答、等待超时、通道错误、进程退出等）。返回错误表示尚未登记。最多 256 个普通未决请求，命令单条 8 MiB、总待写 8 MiB 加一个 LF；为 `abort` 和 UI 回执分别预留一帧及 8 KiB，仍按 FIFO 写出。响应单行上限 64 MiB，深度 128、JSON token 数最多 131072。长树请改用扁平 `get_entries`。宿主持续调用 `step` 推进读、写、事件和单调时钟截止。`false` 表示通道已终止；已接受的等待项只完成一次。退出码可用 `exitStatus` 查询；`close` 结束剩余等待、释放内存并有界回收，无法核实时返回错误。
+- `subscribe` 返回订阅 ID，`unsubscribe` 在下一次事件生效。每次对快照分派，回调上下文至少存活至本次分派结束。`Listener.notify` 得到 `Event`，`ui_id` 非空表示独立 UI 请求；确认请求可用 `answer(id, true/false/null)` 回答或取消。所有应答和事件切片只借用到回调结束，若需保留请复制。回调不得阻塞或重入 `send`、`step`、`promptAndWait`、`close`。
+- `promptAndWait` 先订阅再发出 prompt，流式交付事件，不累计整个历史。默认建议命令超时 30 秒、整次等待 60 秒。`handled` 和 `queued` 不等待运行事件。拒绝时 `Listener.rejected` 可在回调中取得服务端返回的原因。只有已收到 `agent_start` 和 `agent_settled` 才结束 `started` 的等待；`agent_end` 不算。手动发出 prompt/steer/follow_up 或一次运行状态不明后，后续事件归属不能确定，请自行跟踪事件，不能继续混用 `promptAndWait`。
+- **超时只表示等不到结果**，不是取消或未执行的证据。不重发，迟到或重复的应答不当作事件。已发完整帧的单次超时不影响其他等待项；半帧超时必须关闭命令流，不能把下一条命令拼到半条 JSON 后面。子进程 stdin 断开，未发送完整的请求报写失败；仍按原截止时间等待已完整发送的应答。写方向关闭后继续 `step` 才能接收收尾事件；没有应答在等待时，保留到 EOF、确认退出或断写后约 1 秒。仅忽略半帧 EOF 对应的一条无 ID `parse` 失败。坏协议终止连接，不靠重新发送恢复。`close` 先送 EOF，之后才逐级请求结束，不能撤销外部操作。
+
+`zig build client-probe -Doptimize=ReleaseSmall -p zig-out/ClientOnly` 构建独立测试驱动；指定 `--client-probe zig-out/ClientOnly/test/rho-client-test` 可用 `tests/e2e.py` 的 `-k test_client_` 单独验证。`c3837dc` 上 `otool -L` 只列 libSystem，驱动含测试代码共 260,208 B，不是库的增量体积。[同期 CLI 样本](measurements/m3-client-macos-arm64.json) ReleaseSmall 684,096 B，启动至首次 RPC 状态响应 P50/P95 3.5300/4.2921 ms。该测量来自 Python 宿主，非 Zig 客户端吞吐测量。
+
 ## 命令矩阵
 
 参照 [Pi RpcCommand](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-types.ts#L20)、[派发](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L401)、[客户端](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-client.ts#L203)。表中字段不含公用的 `type`、`id?`；“否”统一返回 `success:false`，无对应副作用。
