@@ -346,9 +346,9 @@ class RpcCases:
               dict(type='message',id='big',parentId=None,message=dict(role='user',content='x'*(2*1024*1024)))]
         source.write_text('\n'.join(map(pack,rows)))
         command='echo $$ > pid; echo ready; sleep 30'
-        for case in ('abort','eof','queued','full','overloaded'):
+        for case in ('abort','eof','queued','full','overloaded','after'):
             ident=self.manage('--import-session',str(source)).strip()
-            with Server([batch(('bash',dict(command=command)))]) as peer, sp.Popen([self.app,'--mode','rpc','--model','m',
+            with Server([batch(('bash',dict(command=command))),stream([dict(content='next')])]) as peer, sp.Popen([self.app,'--mode','rpc','--model','m',
                      '--base-url',peer.url,'--session',ident,'--allow-effects','shell'],cwd=self.wd,env=self.env,
                      stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
                 try:
@@ -377,6 +377,7 @@ class RpcCases:
                         proc.stdin=None
                     else:
                         if case!='overloaded': proc.stdin.write(b'{"type":"abort","id":"a"}\n')
+                        if case=='after': proc.stdin.write(b'{"type":"prompt","message":"new","id":"after"}\n')
                         proc.stdin.flush()
                     # Wait for real process termination before letting the response finish.
                     deadline=time.monotonic()+3
@@ -396,14 +397,47 @@ class RpcCases:
                     if case=='queued':
                         answer,=[r for r in events if r.get('id')=='q']
                         self.assertEqual(answer['data'],{'disposition':'queued'})
-                    self.assertEqual(len(peer.requests),1)
+                    if case=='after':
+                        after,=[r for r in events if r.get('id')=='after']
+                        self.assertEqual(after['data'],dict(disposition='started'))
+                    else: self.assertEqual(len(peer.requests),1)
                     if case in ('full','overloaded'):
                         self.assertEqual(sum(r.get('command')=='get_state' for r in events),256 if case=='full' else 257)
-                    self.assertEqual(sum(r['type']=='agent_settled' and r['aborted'] for r in events),1)
+                    settled=[r for r in events if r['type']=='agent_settled']
+                    self.assertTrue(settled[0]['aborted'])
+                    self.assertEqual(len(settled),2 if case=='after' else 1)
                 finally:
                     if proc.poll() is None:
                         proc.terminate()
                         proc.communicate(timeout=6)
+
+    def test_rpc_follow_up_arriving_during_slow_agent_end_starts_after_settlement(self):
+        replies=[stream([dict(content='x'*(512*1024))]),stream([dict(content='after')])]
+        with Server(replies) as peer, sp.Popen([self.app,'--mode','rpc','--no-session','--model','m','--base-url',peer.url],
+                cwd=self.wd,env=self.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            try:
+                proc.stdin.write(b'{"type":"prompt","message":"start"}\n')
+                proc.stdin.flush()
+                seen=bytearray()
+                def until(marker,times):
+                    while seen.count(marker)<times:
+                        self.assertTrue(select.select([proc.stdout],[],[],5)[0])
+                        piece=os.read(proc.stdout.fileno(),65536)
+                        self.assertTrue(piece)
+                        seen.extend(piece)
+                until(b'"type":"agent_end"',1)
+                self.assertNotIn(b'"type":"agent_settled"',seen)
+                proc.stdin.write(b'{"type":"prompt","streamingBehavior":"followUp","id":"next","message":"continue"}\n')
+                proc.stdin.flush()
+                until(b'"type":"agent_settled"',2)
+                tail,err=proc.communicate(timeout=4)
+                self.assertEqual((proc.returncode,err),(0,b''))
+                events=list(map(json.loads,(seen+tail).splitlines()))
+                second,=[r for r in events if r.get('id')=='next']
+                self.assertEqual(second['data'],dict(disposition='started'))
+                self.assertEqual(len(peer.requests),2)
+            finally:
+                if proc.poll() is None: proc.kill()
 
     def test_rpc_switch_uses_launch_defaults_and_reports_skipped_records(self):
         self.manage('--set-settings',pack(dict(defaultModel='configured',defaultThinkingLevel='low')))

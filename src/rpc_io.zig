@@ -22,6 +22,8 @@ pub const Stream = struct {
     first: usize = 0,
     count: usize = 0,
     checked: usize = 0,
+    draining: bool = false,
+    fence: bool = false,
     bytes: usize = 0,
     eof: bool = false,
 
@@ -44,6 +46,7 @@ pub const Stream = struct {
         const payload = self.frames[self.first];
         self.first = (self.first + 1) % self.frames.len;
         self.count -= 1;
+        if (self.checked == 0) self.fence = false;
         self.checked -|= 1;
         self.bytes -= payload.payload.len;
         return payload;
@@ -73,17 +76,24 @@ pub const Stream = struct {
             self.rest = self.rest[n..];
         }
     }
+    pub fn started(self: *Stream) void {
+        self.draining = false;
+        self.checked = 0;
+        self.fence = false;
+    }
+    fn preempt(self: *Stream) void {
+        // Only commands overtaken by this cancellation belong to the old busy run.
+        for (0..self.checked) |i| self.frames[(self.first + i) % self.frames.len].busy_generation = self.session.generation;
+        self.draining = true;
+        self.session.abort();
+    }
     fn controls(self: *Stream) !void {
-        if (self.eof or os.signalStatus() != 0) {
-            self.session.abort();
-            return;
-        }
-        defer if (!self.room() and !self.session.cancel.stopped()) {
-            self.overloaded = true;
-            self.session.abort();
+        if (self.draining) return;
+        defer if (!self.draining and (!self.room() or os.signalStatus() != 0)) {
+            self.overloaded = !self.eof and os.signalStatus() == 0;
+            self.preempt();
         };
-        // During backpressure an observed prompt belongs to this busy run. It cannot
-        // start a fresh run if an urgent abort settles the worker before FIFO dispatch.
+        if (self.fence) return;
         while (self.checked < self.count) {
             const frame = &self.frames[(self.first + self.checked) % self.frames.len];
             const raw = frame.payload;
@@ -96,14 +106,17 @@ pub const Stream = struct {
             };
             const kind = wire.str(v, "type") catch null;
             if (kind) |k| {
-                if (std.mem.eql(u8, k, "switch_session") or std.mem.eql(u8, k, "new_session")) return;
-                if (std.mem.eql(u8, k, "prompt")) frame.busy_generation = self.session.generation;
+                if (std.mem.eql(u8, k, "switch_session") or std.mem.eql(u8, k, "new_session")) {
+                    self.fence = true;
+                    return;
+                }
                 if (std.mem.eql(u8, k, "abort")) {
                     _ = wire.str(v, "id") catch {
                         self.checked += 1;
                         continue;
                     };
-                    self.session.abort();
+                    self.preempt();
+                    return;
                 }
             }
             self.checked += 1;
@@ -118,7 +131,7 @@ pub const Stream = struct {
             }
             const left = 5000 - (os.nowMs(.MONOTONIC) -| last);
             if (left <= 0) return error.OutputStalled;
-            const read_input = running and self.room() and os.signalStatus() == 0;
+            const read_input = running and !self.draining and self.room() and os.signalStatus() == 0;
             var fds = [_]c.pollfd{ .{ .fd = 1, .events = c.POLL.OUT, .revents = 0 }, .{ .fd = if (read_input) 0 else -1, .events = c.POLL.IN, .revents = 0 } };
             const n = c.poll(&fds, fds.len, @intCast(@min(left, 5000)));
             if (n < 0) {

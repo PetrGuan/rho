@@ -131,6 +131,7 @@ const Controller = struct {
     }
     fn deliver(self: *Controller, event: events.Event) !void {
         errdefer self.fatal = true;
+        if (event.type == .agent_end or event.type == .agent_settled) self.out.stream.?.draining = true;
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
@@ -151,6 +152,7 @@ const Controller = struct {
         while (self.job.active()) try self.pump();
     }
     fn abort(self: *Controller) !void {
+        self.out.stream.?.draining = true;
         self.s.abort();
         try self.cancelQuestion();
         try self.drain();
@@ -164,6 +166,7 @@ const Controller = struct {
             self.fatal = true;
             return error.MissingStart;
         }
+        self.out.stream.?.started();
         try r.disposition(.started);
         self.settled = false;
         try self.deliver(first);
