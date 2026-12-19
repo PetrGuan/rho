@@ -14,6 +14,7 @@ const tools = @import("tools/runner.zig");
 const events = @import("protocol/events.zig");
 const http = @import("providers/http.zig");
 const Bytes = []const u8;
+const headless = @import("features").headless;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     return start(init, false);
@@ -44,7 +45,7 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.ExplicitModelRequired => "saved session and launch provider/model differ; explicitly choose --model to send this history",
             error.RipgrepUnavailable => "grep requires a trusted rg executable outside the project on PATH",
             error.FdUnavailable => "find requires a trusted fd executable outside the project on PATH",
-            error.InteractiveNotAvailableUsePrint => "no interactive interface yet; use -p (see --help)",
+            error.HeadlessRequiresMode => "headless build: pass -p, --mode json or --mode rpc",
             error.MissingPrompt => "provide a prompt, @file or piped input",
             error.UnsupportedEffect => "use --allow-effects write,shell or either category alone; shell is unrestricted",
             error.ProcessOutcomeUnknown => "command outcome unknown; inspect running processes and files before retrying",
@@ -86,12 +87,14 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var options = try cli.parse(a, args);
     if (options.show_version or options.show_help) {
         try os.write(1, if (options.show_version) cli.version else cli.help);
+        if (!options.show_version) try os.write(1, if (headless) "Headless build: pass -p, --mode json or --mode rpc on a terminal.\n" else @import("tui/interactive.zig").help);
         return 0;
     }
     try options.resolveFlags(&.{});
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
+    if (headless and mode == .interactive) return error.HeadlessRequiresMode;
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
@@ -155,10 +158,9 @@ fn sessionError(err: anyerror, line: usize) anyerror {
 }
 
 fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults) !u8 {
-    if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     const model = options.model orelse if (replay) "mock" else "";
     const provider_id = options.provider.?;
-    if (mode != .rpc and !replay and ((provider_id == .local and options.base_url == null) or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
+    if (mode != .interactive and mode != .rpc and !replay and ((provider_id == .local and options.base_url == null) or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
     var provider = if (replay) try @import("replay.zig").Replay.init(a) else try http.Http.init(a, provider_id, options.base_url, options.timeouts);
     defer if (replay) provider.dispose();
     const Transport = @TypeOf(provider);
@@ -236,11 +238,14 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     const files = try attachments.collect(a, cwd, options.files.items);
     const messages = options.messages.items;
     const initial = try cli.initial(a, stdin, files.text, messages);
+    const rest = messages[@min(messages.len, 1)..];
+    if (!headless and mode == .interactive) return @import("tui/interactive.zig").serve(&out, initial, files.images, rest);
     try out.bind();
-    return out.print(initial, files.images, messages[@min(messages.len, 1)..]);
+    return out.print(initial, files.images, rest);
 }
 
 test {
+    if (!headless) _ = @import("tui/interactive.zig");
     _ = cli;
     _ = config;
     _ = @import("store/trust.zig");

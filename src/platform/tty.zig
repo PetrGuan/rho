@@ -1,0 +1,206 @@
+//! One foreground owner. Recoverable errors, signals, suspension and normal exit
+//! all leave through the same idempotent termios restore.
+// Pi tui/src/terminal.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const c = std.c;
+const sys = @import("system");
+const os = @import("../platform.zig");
+const Bytes = []const u8;
+extern "c" fn atexit(handler: *const fn () callconv(.c) void) c_int;
+var active: ?*Terminal = null;
+var registered = false;
+fn onExit() callconv(.c) void {
+    if (active) |term| term.stop() catch {};
+}
+
+const signals = [_]c.SIG{ .INT, .TSTP, .WINCH };
+pub var interrupted: std.atomic.Value(bool) = .init(false);
+pub var pause_requested: std.atomic.Value(bool) = .init(false);
+pub var resized: std.atomic.Value(bool) = .init(false);
+fn flag(sig: c.SIG) callconv(.c) void {
+    switch (sig) {
+        .INT => interrupted.store(true, .release),
+        .TSTP => pause_requested.store(true, .release),
+        .WINCH => resized.store(true, .release),
+        else => {},
+    }
+}
+
+fn sameDevice(a: c_int, b: c_int) bool {
+    var left: c.Stat = undefined;
+    var right: c.Stat = undefined;
+    return c.fstat(a, &left) == 0 and c.fstat(b, &right) == 0 and c.S.ISCHR(left.mode) and c.S.ISCHR(right.mode) and left.rdev == right.rdev;
+}
+fn foreground(fd: c_int) bool {
+    const group = sys.tcgetpgrp(fd);
+    return group == sys.getpgrp() or (group < 0 and c.errno(-1) == .NOTTY and c.isatty(fd) != 0);
+}
+fn apply(fd: c_int, attr: *const sys.struct_termios) !void {
+    while (sys.tcsetattr(fd, sys.TCSANOW, attr) != 0) if (c.errno(-1) != .INTR) return error.TerminalModeFailed;
+}
+
+pub const Terminal = struct {
+    fd: c_int,
+    ansi: bool,
+    color: bool,
+    saved: sys.struct_termios = undefined,
+    handlers: [signals.len]c.Sigaction = undefined,
+    raw: bool = false,
+    negotiated: bool = false,
+    cursor_hidden: bool = false,
+    keyboard: bool = false,
+    modify_keys: bool = false,
+    status_supported: bool = false,
+    pending_attributes: bool = false,
+
+    pub fn open() !Terminal {
+        if (!sameDevice(0, 1)) return error.TerminalMismatch;
+        var name: [std.posix.PATH_MAX]u8 = undefined;
+        if (sys.ttyname_r(1, &name, name.len) != 0) return error.MissingTerminal;
+        // A separate file description keeps O_NONBLOCK off the shell's descriptors.
+        const fd = try std.posix.openatZ(c.AT.FDCWD, @ptrCast(&name), .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true, .NOCTTY = true }, 0);
+        errdefer _ = c.close(fd);
+        if (!sameDevice(0, fd) or !foreground(fd)) return error.BackgroundTerminal;
+        const term = if (c.getenv("TERM")) |s| std.mem.span(s) else "";
+        const ansi = term.len != 0 and !std.mem.eql(u8, term, "dumb");
+        var tty: Terminal = .{ .fd = fd, .ansi = ansi, .color = ansi and c.getenv("NO_COLOR") == null };
+        const action: c.Sigaction = .{ .handler = .{ .handler = flag }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        for (signals, &tty.handlers) |sig, *prior| std.posix.sigaction(sig, &action, prior);
+        return tty;
+    }
+    pub fn close(self: *Terminal) void {
+        self.stop() catch {};
+        if (active == self) active = null;
+        for (signals, &self.handlers) |sig, *prior| std.posix.sigaction(sig, prior, null);
+        _ = c.close(self.fd);
+    }
+    pub fn start(self: *Terminal) !void {
+        if (self.raw) return;
+        if (active != null) return error.TerminalBusy;
+        if (!registered) {
+            if (atexit(onExit) != 0) return error.TerminalModeFailed;
+            registered = true;
+        }
+        if (!foreground(self.fd)) return error.BackgroundTerminal;
+        if (sys.tcgetattr(self.fd, &self.saved) != 0) return error.TerminalModeFailed;
+        var attr = self.saved;
+        sys.cfmakeraw(&attr);
+        os.terminal_owned.store(true, .seq_cst);
+        errdefer os.terminal_owned.store(false, .seq_cst);
+        try apply(self.fd, &attr);
+        self.raw = true;
+        active = self;
+        errdefer self.stop() catch {};
+        if (self.ansi) {
+            self.negotiated = true;
+            self.keyboard = false;
+            self.modify_keys = false;
+            self.pending_attributes = true;
+            try self.cursor(false);
+            try self.write("\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c");
+        }
+    }
+    pub fn stop(self: *Terminal) !void {
+        if (!self.raw) return;
+        if (self.negotiated) {
+            self.negotiated = false;
+            if (self.status_supported) self.write("\x1b]7501;state=clear:app=rho\x1b\\") catch {};
+            self.status_supported = false;
+            self.pending_attributes = false;
+            self.cursor(true) catch {};
+            self.write(if (self.modify_keys) "\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[0m" else "\x1b[<u\x1b[?2004l\x1b[0m") catch {};
+        }
+        try apply(self.fd, &self.saved);
+        // Darwin sets PENDIN on raw -> canonical. Do not pass queued terminal replies to the shell.
+        if (foreground(self.fd)) _ = sys.tcflush(self.fd, sys.TCIFLUSH);
+        self.raw = false;
+        active = null;
+        os.terminal_owned.store(false, .seq_cst);
+    }
+    pub fn pause(self: *Terminal) !void {
+        try self.stop();
+        if (os.signalStatus() != 0) return;
+        if (c.kill(sys.getpid(), .STOP) != 0) return error.SuspendFailed;
+        const start_ms = os.nowMs(.MONOTONIC);
+        while (!foreground(self.fd)) {
+            if (os.signalStatus() != 0 or os.nowMs(.MONOTONIC) - start_ms >= 2000) return error.BackgroundTerminal;
+            var none: [0]c.pollfd = .{};
+            _ = c.poll(&none, 0, 20);
+        }
+        if (os.signalStatus() == 0) try self.start();
+    }
+    pub fn cursor(self: *Terminal, show: bool) !void {
+        if (!self.ansi or self.cursor_hidden != show) return;
+        try self.write(if (show) "\x1b[?25h" else "\x1b[?25l");
+        self.cursor_hidden = !show;
+    }
+    pub fn columns(self: *const Terminal) usize {
+        var w: sys.struct_winsize = undefined;
+        if (sys.ioctl(self.fd, sys.TIOCGWINSZ, &w) != 0 or w.ws_col == 0) return 80;
+        return @min(4096, w.ws_col);
+    }
+    pub fn negotiate(self: *Terminal, kitty: bool) !void {
+        if (!self.ansi) return;
+        if (kitty) {
+            self.keyboard = true;
+            if (self.modify_keys) {
+                try self.write("\x1b[>4;0m");
+                self.modify_keys = false;
+            }
+        } else if (self.pending_attributes) {
+            self.pending_attributes = false;
+            if (!self.keyboard) {
+                self.modify_keys = true;
+                try self.write("\x1b[>4;2m");
+            }
+        }
+    }
+    pub fn write(self: *const Terminal, bytes: Bytes) !void {
+        var rest = bytes;
+        var deadline: ?i64 = null;
+        while (rest.len > 0) {
+            const n = c.write(self.fd, rest.ptr, rest.len);
+            if (n > 0) {
+                rest = rest[@intCast(n)..];
+                continue;
+            }
+            if (n == 0) return error.TerminalLost;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {
+                    if (deadline == null) deadline = os.nowMs(.MONOTONIC) + 1000;
+                    if (os.nowMs(.MONOTONIC) >= deadline.?) return error.TerminalStalled;
+                    var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.OUT, .revents = 0 }};
+                    const ready = c.poll(&fds, 1, 50);
+                    if (ready < 0 and c.errno(ready) != .INTR) return error.TerminalLost;
+                },
+                else => return error.TerminalLost,
+            }
+        }
+    }
+    /// Untrusted text never enters the terminal control path. Keep actual model
+    /// newlines only outside the editor; CR and bidi overrides cannot repaint a label.
+    pub fn display(self: *const Terminal, bytes: Bytes, multiline: bool) !void {
+        const view = try std.unicode.Utf8View.init(bytes);
+        var it = view.iterator();
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (it.i < bytes.len) {
+            const start_byte = it.i;
+            const ch = it.nextCodepoint().?;
+            const text: Bytes = switch (ch) {
+                '\n' => if (multiline) "\r\n" else "↵",
+                '\t' => " ",
+                0...8, 11...31, 0x7f...0x9f, 0x2028...0x202e, 0x2066...0x2069 => "?",
+                else => bytes[start_byte..it.i],
+            };
+            if (len + text.len > buf.len) {
+                try self.write(buf[0..len]);
+                len = 0;
+            }
+            @memcpy(buf[len..][0..text.len], text);
+            len += text.len;
+        }
+        try self.write(buf[0..len]);
+    }
+};

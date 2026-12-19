@@ -21,6 +21,7 @@ const Script = struct {
     rpc_hooks: bool = false,
     shutdown_on_bind: bool = false,
     fail_on_bind: ?usize = null,
+    exit_on_bind: bool = false,
     history_room: ?usize = null,
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
@@ -88,6 +89,7 @@ pub const Replay = struct {
         self.bound = s;
         self.binds += 1;
         try self.trace(.{ .type = .bound });
+        if (self.script.exit_on_bind) std.c.exit(73);
         if (self.script.fail_on_bind == self.binds) return error.ScriptedBindFailure;
         if (self.script.append_on_bind) try s.appendStartup(&.{.{ .text = "bound" }});
         if (self.binds == 1) if (self.script.history_room) |room| {

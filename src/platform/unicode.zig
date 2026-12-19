@@ -41,6 +41,30 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
     return out;
 }
 
+pub const Cluster = struct { start: usize, end: usize };
+
+/// Map CoreFoundation's UTF-16 composed-character range back to byte offsets. `index`
+/// must point to the first byte of a scalar in validated editor input.
+pub fn cluster(text: []const u8, index: usize) !Cluster {
+    if (index >= text.len) return error.InvalidCursor;
+    if (text[index] < 128 and (index + 1 == text.len or text[index + 1] < 128)) return .{ .start = index, .end = index + 1 };
+    var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+    defer cf.close();
+    const release = try symbol(&cf, *const fn (Ref) callconv(.c) void, "CFRelease");
+    const create = try symbol(&cf, *const fn (?Ref, [*]const u8, isize, u32, u8) callconv(.c) ?Ref, "CFStringCreateWithBytes");
+    const bounds = try symbol(&cf, *const fn (Ref, isize) callconv(.c) Range, "CFStringGetRangeOfComposedCharactersAtIndex");
+    const get = try symbol(&cf, *const fn (Ref, Range, u32, u8, u8, ?[*]u8, isize, *isize) callconv(.c) isize, "CFStringGetBytes");
+    const value = create(null, text.ptr, @intCast(text.len), utf8, 0) orelse return error.InvalidUtf8;
+    defer release(value);
+    const range = bounds(value, @intCast(try std.unicode.calcUtf16LeLen(text[0..index])));
+    if (range.start < 0 or range.len <= 0) return error.InvalidCursor;
+    var start: isize = 0;
+    var length: isize = 0;
+    if (get(value, .{ .start = 0, .len = range.start }, utf8, 0, 0, null, 0, &start) != range.start or start < 0 or start > index) return error.InvalidCursor;
+    if (get(value, range, utf8, 0, 0, null, 0, &length) != range.len or length <= 0 or start + length > text.len or start + length <= index) return error.InvalidCursor;
+    return .{ .start = @intCast(start), .end = @intCast(start + length) };
+}
+
 test "normalization preserves supplementary characters, path folding is not NFKC" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();

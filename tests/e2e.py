@@ -24,6 +24,7 @@ from config_cases import ConfigCases
 from session_cases import SessionCases
 from rpc_cases import RpcCases
 from transport_cases import TransportCases
+from terminal_cases import TerminalCases,HeadlessCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -31,6 +32,8 @@ TLS_PROBE = None
 if sys.argv[1:2] == ['--tls-probe']:
     TLS_PROBE = Path(sys.argv[2]).resolve()
     del sys.argv[1:3]
+HEADLESS='--headless' in sys.argv[1:]
+if HEADLESS: sys.argv.remove('--headless')
 PROMPT = ['--no-session', '--system-prompt', SYSTEM, '-p', 'inspect']
 READ = dict(name='read', description='Read a text file within the working directory. Returns at most 2000 lines or 50KB. Use offset (1-based) and limit to continue.',
             parameters=dict(type='object', required=['path'], properties=dict(path=dict(type='string'),
@@ -86,10 +89,11 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, SearchCases, SessionCases, RpcCases, TransportCases, unittest.TestCase):
+class Case(ConfigCases, SearchCases, SessionCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE
+    headless = HEADLESS
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

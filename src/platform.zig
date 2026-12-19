@@ -6,11 +6,13 @@ const sys = @import("system");
 var signal_status: std.atomic.Value(u8) = .init(0);
 pub var live_children: std.atomic.Value(u32) = .init(0);
 var forced: std.atomic.Value(u8) = .init(0);
+// Repeated termination must leave the owner a chance to restore raw mode before _exit.
+pub var terminal_owned: std.atomic.Value(bool) = .init(false);
 
 pub fn childFinished() void {
     if (live_children.fetchSub(1, .seq_cst) != 1) return;
     const status = forced.load(.seq_cst);
-    if (status != 0) c._exit(status);
+    if (status != 0 and !terminal_owned.load(.seq_cst)) c._exit(status);
 }
 
 fn interrupt(sig: c.SIG) callconv(.c) void {
@@ -26,7 +28,7 @@ fn interrupt(sig: c.SIG) callconv(.c) void {
     // A repeated signal must not strand a detached child in the middle of group cleanup.
     if (signal_status.swap(status, .acq_rel) != 0) {
         if (forced.swap(status, .seq_cst) == 0) _ = sys.alarm(3);
-        if (live_children.load(.seq_cst) == 0) c._exit(status);
+        if (live_children.load(.seq_cst) == 0 and !terminal_owned.load(.seq_cst)) c._exit(status);
     }
 }
 

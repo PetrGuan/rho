@@ -1,0 +1,335 @@
+//! Main-screen interactive mode. Only the owner reads the terminal or renders events.
+// Pi modes/interactive/interactive-mode.ts and tui/src/terminal.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const c = std.c;
+const os = @import("../platform.zig");
+const tty = @import("../platform/tty.zig");
+const modes = @import("../modes.zig");
+const events = @import("../protocol/events.zig");
+const msg = @import("../protocol/message.zig");
+const cli = @import("../cli.zig");
+const Run = @import("../run_channel.zig").Run;
+const input = @import("input.zig");
+const Editor = @import("editor.zig").Editor;
+const Bytes = []const u8;
+
+pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /quit\r\n";
+
+fn visible(text: Bytes, max: usize) Bytes {
+    if (text.len <= max) return text;
+    var end = max;
+    while (end != 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
+const Ui = struct {
+    out: *modes.Output,
+    term: *tty.Terminal,
+    run: Run,
+    parser: input.Parser,
+    editor: Editor,
+    rest: []const Bytes,
+    redraw: bool = true,
+    stopping: bool = false,
+    pause: bool = false,
+    streamed: bool = false,
+    completed: bool = false,
+    started: bool = false,
+    held: bool = false,
+
+    fn banner(self: *Ui) !void {
+        const t = self.term;
+        const model = self.out.session.model;
+        if (t.color) try t.write("\x1b[1;36m");
+        try t.write("ρ Rho");
+        if (t.color) try t.write("\x1b[0m");
+        try t.write("  ·  ");
+        if (model.id.len == 0) try t.write("no model; see rho --help") else {
+            try t.display(model.provider, false);
+            try t.write("/");
+            try t.display(model.id, false);
+        }
+        try t.write(if (self.out.session.journal == null) "  ·  memory" else "  ·  session log");
+        if (self.out.session.writes) |scope| {
+            if (scope.allowed.count() != 0) try t.write("  ·  file writes allowed");
+            if (scope.shell) try t.write("  ·  unrestricted shell allowed");
+        }
+        try t.write("\r\n");
+        try t.display(self.out.session.cwd, false);
+        try t.write("  ·  /help\r\n");
+    }
+    fn draw(self: *Ui) !void {
+        if (!self.redraw or self.run.active() or self.stopping) return;
+        self.redraw = false;
+        const t = self.term;
+        const text = self.editor.text.items;
+        if (!t.ansi) {
+            if (text.len > 0) try t.write("\r\n");
+            try t.write("> ");
+            return t.display(visible(text, 4096), false);
+        }
+        try t.write("\r\x1b[2K");
+        const cols = t.columns();
+        if (cols < 4) return t.write(">");
+        try t.write("> ");
+        const cursor = self.editor.cursor;
+        // Bound the viewport conservatively; DEC save/restore lets the terminal
+        // position the cursor at the actual display width of the left half.
+        var room = cols - 3;
+        var start = cursor;
+        while (start > 0) {
+            var i = start - 1;
+            while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
+            const cells: usize = if (text[i] < 128 and text[i] != '\n') 1 else 2;
+            if (cells > room) break;
+            start = i;
+            room -= cells;
+        }
+        try t.display(text[start..cursor], false);
+        if (cursor < text.len and room > 0) {
+            var end = cursor;
+            while (end < text.len) {
+                const cells: usize = if (text[end] < 128 and text[end] != '\n') 1 else 2;
+                if (cells > room) break;
+                room -= cells;
+                end += try std.unicode.utf8ByteSequenceLength(text[end]);
+            }
+            try t.write("\x1b7");
+            try t.display(text[cursor..end], false);
+            try t.write("\x1b8");
+        }
+    }
+    fn newline(self: *Ui) !void {
+        try self.term.write("\r\n");
+    }
+    fn launch(self: *Ui, text: Bytes, images: []const msg.Block) !void {
+        const a = self.out.session.gpa;
+        const blocks = try a.alloc(msg.Block, images.len + 1);
+        defer a.free(blocks);
+        blocks[0] = .{ .text = text };
+        @memcpy(blocks[1..], images);
+        if (self.term.ansi) try self.term.write("\r\x1b[2K");
+        try self.term.write("> ");
+        try self.term.display(visible(text, 4096), true);
+        if (text.len > 4096) try self.term.write(" …");
+        try self.newline();
+        self.completed = false;
+        self.started = false;
+        self.held = false;
+        try self.run.start(.{ .role = .user, .content = blocks });
+    }
+    fn submit(self: *Ui) !void {
+        const text = self.editor.text.items;
+        const command = try cli.trimPipe(text);
+        self.redraw = true;
+        if (command.len == 0) {
+            self.editor.reset();
+            return self.newline();
+        }
+        if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
+            self.stopping = true;
+            return;
+        }
+        if (std.mem.eql(u8, command, "/help")) {
+            try self.newline();
+            try self.term.write(guide);
+        } else if (std.mem.eql(u8, command, "/new")) {
+            try self.out.session.reset();
+            try self.out.bind();
+            try self.newline();
+            try self.term.write("New session\r\n");
+        } else try self.launch(text, &.{});
+        try self.editor.remember();
+    }
+    fn cancel(self: *Ui) !void {
+        self.rest = &.{};
+        if (self.run.active()) {
+            self.out.session.abort();
+        } else {
+            self.editor.reset();
+            self.redraw = true;
+            try self.newline();
+        }
+    }
+    pub fn key(self: *Ui, k: input.Key) !void {
+        if (self.stopping or self.pause) return;
+        switch (k) {
+            .interrupt, .escape => return self.cancel(),
+            .pause => {
+                self.pause = true;
+                self.rest = &.{};
+                self.out.session.abort();
+                return;
+            },
+            .eof => {
+                if (self.run.active() or self.editor.text.items.len == 0) {
+                    self.stopping = true;
+                    self.rest = &.{};
+                    self.out.session.abort();
+                } else {
+                    try self.editor.edit(.delete);
+                    self.redraw = true;
+                }
+                return;
+            },
+            .kitty, .attributes => return self.term.negotiate(k == .kitty),
+            .status => {
+                self.term.status_supported = self.term.ansi;
+                return;
+            },
+            .enter => {
+                if (self.run.active()) {
+                    self.held = true;
+                    return;
+                }
+                return self.submit();
+            },
+            else => {},
+        }
+        try self.editor.edit(k);
+        self.redraw = true;
+    }
+    fn render(self: *Ui, e: events.Event) !void {
+        const t = self.term;
+        switch (e.type) {
+            .agent_start => {
+                self.started = true;
+                try t.write("[working · Ctrl+C to cancel]\r\n");
+            },
+            .message_start => if (e.message.?.role == .assistant) {
+                self.streamed = false;
+            },
+            .message_update => {
+                const delta = e.assistantMessageEvent.?;
+                if (delta.type != .text_delta) return;
+                if (!self.streamed) try t.write("ρ ");
+                try t.display(delta.delta.?, true);
+                self.streamed = true;
+            },
+            .message_end => {
+                const m = e.message.?;
+                if (m.role != .assistant) return;
+                if (self.streamed) try self.newline() else for (m.content) |part| {
+                    if (part != .text) continue;
+                    try t.write("ρ ");
+                    try t.display(part.text, true);
+                    try self.newline();
+                }
+                if (m.stopReason == .@"error") {
+                    try t.write("Error: ");
+                    try t.display(visible(m.errorMessage orelse "model request failed", 512), false);
+                    try self.newline();
+                }
+                if (m.stopReason == .length) try t.write("[Output truncated]\r\n");
+                if (m.requestOutcomeUnknown orelse false) try t.display(modes.request_warning, true);
+                self.completed = m.stopReason == .stop;
+            },
+            .tool_execution_start, .tool_execution_end => {
+                try t.write("[tool ");
+                try t.display(visible(e.toolName.?, 120), false);
+                try t.write(if (e.type == .tool_execution_start) " running]\r\n" else if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
+            },
+            .agent_settled => if (e.aborted orelse false) {
+                self.completed = false;
+                try t.write("[Cancelled]\r\n");
+            },
+            else => {},
+        }
+    }
+    fn event(self: *Ui) !void {
+        const e = self.run.take() catch |err| blk: {
+            if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
+            self.completed = false;
+            try self.term.write(if (err == error.Aborted) "[Cancelled]" else @errorName(err));
+            try self.newline();
+            break :blk null;
+        };
+        if (e) |item| {
+            try self.render(item);
+            const sink: events.Sink = .{ .listeners = self.out.listeners };
+            try sink.emit(item);
+            self.run.release();
+            return;
+        }
+        self.out.session.request_sent = false;
+        if (!self.completed) self.rest = &.{};
+        if (self.rest.len > 0 and !self.stopping and !self.pause) {
+            const next = self.rest[0];
+            self.rest = self.rest[1..];
+            return self.launch(next, &.{});
+        }
+        if (self.held and self.editor.text.items.len > 0) try self.term.write("[Draft kept · Enter to send]\r\n");
+        self.redraw = true;
+    }
+    fn loop(self: *Ui, initial: Bytes, images: []const msg.Block) !void {
+        try self.term.start();
+        try self.out.bind();
+        try self.banner();
+        if (initial.len > 0 or images.len > 0) {
+            try self.launch(initial, images);
+        } else if (self.rest.len > 0) {
+            const text = self.rest[0];
+            self.rest = self.rest[1..];
+            try self.launch(text, &.{});
+        }
+        var buf: [16384]u8 = undefined;
+        while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
+            if (tty.interrupted.swap(false, .acq_rel)) {
+                self.parser.reset();
+                try self.cancel();
+            }
+            if (tty.pause_requested.swap(false, .acq_rel)) try self.key(.pause);
+            if (self.pause and !self.run.active()) {
+                self.parser.reset();
+                try self.newline();
+                try self.term.pause();
+                if (os.signalStatus() != 0) break;
+                self.pause = false;
+                self.redraw = true;
+            }
+            if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
+            try self.term.cursor(!self.run.active());
+            try self.draw();
+            var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
+            const n = c.poll(&fds, fds.len, 50);
+            if (n < 0) {
+                if (c.errno(n) == .INTR) continue;
+                return error.TerminalLost;
+            }
+            if (os.signalStatus() != 0) break;
+            if (fds[0].revents != 0) {
+                const got = c.read(self.term.fd, &buf, buf.len);
+                if (got == 0) return error.TerminalLost;
+                if (got < 0) {
+                    if (c.errno(got) != .AGAIN and c.errno(got) != .INTR) return error.TerminalLost;
+                } else try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
+            } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
+            if (fds[1].revents != 0) try self.event();
+        }
+        try self.newline();
+    }
+};
+
+pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
+    var term = try tty.Terminal.open();
+    defer term.close();
+    const gpa = out.session.gpa;
+    var self: Ui = .{ .out = out, .term = &term, .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .rest = rest };
+    defer self.editor.deinit();
+    defer self.parser.deinit();
+    const result = self.loop(initial, images);
+    const stopped = term.stop();
+    if (self.run.deinit()) |err| switch (err) {
+        error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed => return err,
+        else => {},
+    };
+    try stopped;
+    try result;
+    return 0;
+}
+
+test {
+    _ = input;
+    _ = Editor;
+}

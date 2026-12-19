@@ -1,0 +1,289 @@
+//! Incremental terminal input, independent of the read size and clock source.
+// Pi tui/src/{stdin-buffer,keys}.ts. Copyright (c) 2026 Earendil Inc. (MIT).
+const std = @import("std");
+const limits = @import("../limits.zig");
+const Bytes = []const u8;
+pub const Key = union(enum) {
+    text: Bytes,
+    paste: Bytes,
+    enter,
+    newline,
+    backspace,
+    delete,
+    left,
+    right,
+    home,
+    end,
+    up,
+    down,
+    clear,
+    kill,
+    interrupt,
+    eof,
+    pause,
+    escape,
+    tab,
+    undo,
+    kitty,
+    attributes,
+    status,
+};
+const paste_end = "\x1b[201~";
+const State = enum { normal, esc, csi, ss3, control, control_esc, pasting };
+
+pub const Parser = struct {
+    gpa: std.mem.Allocator,
+    state: State = .normal,
+    sequence: [128]u8 = undefined,
+    len: usize = 0,
+    full: bool = false,
+    osc: bool = false,
+    paste: std.ArrayList(u8) = .empty,
+    utf: [4]u8 = undefined,
+    used: usize = 0,
+    need: usize = 0,
+    last: i64 = 0,
+
+    pub fn deinit(self: *Parser) void {
+        self.paste.deinit(self.gpa);
+    }
+    pub fn reset(self: *Parser) void {
+        self.state = .normal;
+        self.used = 0;
+        self.paste.clearRetainingCapacity();
+    }
+    fn begin(self: *Parser, state: State) void {
+        self.state = state;
+        self.len = 0;
+        self.full = false;
+    }
+    fn add(self: *Parser, b: u8) void {
+        if (self.len < self.sequence.len) {
+            self.sequence[self.len] = b;
+            self.len += 1;
+        } else self.full = true;
+    }
+    /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
+    pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
+        if (self.state == .esc and now - self.last >= 35) {
+            self.state = .normal;
+            try sink.key(.escape);
+        }
+    }
+    pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
+        self.last = now;
+        for (input) |byte| {
+            if (self.state == .pasting) {
+                try limits.check(self.paste.items.len, 1, limits.max.frame + paste_end.len);
+                try self.paste.append(self.gpa, byte);
+                if (byte == '~' and std.mem.endsWith(u8, self.paste.items, paste_end)) {
+                    self.state = .normal;
+                    const data = self.paste.items[0 .. self.paste.items.len - paste_end.len];
+                    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
+                    try sink.key(.{ .paste = data });
+                    self.paste.clearRetainingCapacity();
+                }
+                continue;
+            }
+            if (self.used > 0) {
+                if (byte & 0xc0 == 0x80) {
+                    self.utf[self.used] = byte;
+                    self.used += 1;
+                    if (self.used == self.need) {
+                        const bytes = self.utf[0..self.used];
+                        self.used = 0;
+                        if (std.unicode.utf8ValidateSlice(bytes)) try sink.key(.{ .text = bytes });
+                    }
+                    continue;
+                }
+                self.used = 0;
+            }
+            if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
+                self.state = .normal;
+                continue;
+            }
+            if (self.state == .control_esc) {
+                if (byte == '\\') {
+                    try self.endControl(sink);
+                    continue;
+                }
+                self.begin(.esc);
+            }
+            if (self.state == .control) {
+                switch (byte) {
+                    0x07 => try self.endControl(sink),
+                    0x1b => self.state = .control_esc,
+                    else => self.add(byte),
+                }
+                continue;
+            }
+            if (byte == 0x1b) {
+                if (self.state == .esc) try sink.key(.escape);
+                self.begin(.esc);
+                continue;
+            }
+            switch (self.state) {
+                .esc => switch (byte) {
+                    '[' => self.begin(.csi),
+                    'O' => self.begin(.ss3),
+                    ']', 'P', '_', '^', 'X' => {
+                        self.osc = byte == ']';
+                        self.begin(.control);
+                    },
+                    '\r', '\n' => {
+                        self.state = .normal;
+                        try sink.key(.newline);
+                    },
+                    else => self.state = .normal,
+                },
+                .csi, .ss3 => {
+                    if (byte >= 0x40 and byte <= 0x7e) {
+                        self.state = .normal;
+                        if (!self.full) try self.dispatch(self.sequence[0..self.len], byte, sink);
+                    } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;
+                },
+                .normal => {
+                    if (byte >= 128) {
+                        self.need = std.unicode.utf8ByteSequenceLength(byte) catch continue;
+                        self.utf[0] = byte;
+                        self.used = 1;
+                    } else if (byte >= 32 and byte != 127) {
+                        try sink.key(.{ .text = &.{byte} });
+                    } else if (control(byte)) |action| try sink.key(action);
+                },
+                else => unreachable,
+            }
+        }
+    }
+    fn endControl(self: *Parser, sink: anytype) !void {
+        self.state = .normal;
+        if (self.osc and std.mem.startsWith(u8, self.sequence[0..self.len], "7501;?")) try sink.key(.status);
+    }
+    fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
+        if (final == 'c' and std.mem.startsWith(u8, params, "?")) return sink.key(.attributes);
+        if (final == 'u' and std.mem.startsWith(u8, params, "?")) return sink.key(.kitty);
+        if (final == '~' and std.mem.eql(u8, params, "200")) {
+            self.state = .pasting;
+            self.paste.clearRetainingCapacity();
+            return;
+        }
+        if (final == 'u') return kitty(params, sink);
+        if (final == '~') {
+            if (std.mem.eql(u8, params, "27;2;13")) return sink.key(.newline);
+            const number = decimal(params) orelse return;
+            return switch (number) {
+                1, 7 => sink.key(.home),
+                3 => sink.key(.delete),
+                4, 8 => sink.key(.end),
+                else => {},
+            };
+        }
+        if (params.len != 0 and !std.mem.eql(u8, params, "1")) return;
+        return switch (final) {
+            'A' => sink.key(.up),
+            'B' => sink.key(.down),
+            'C' => sink.key(.right),
+            'D' => sink.key(.left),
+            'H' => sink.key(.home),
+            'F' => sink.key(.end),
+            else => {},
+        };
+    }
+};
+
+fn control(b: u8) ?Key {
+    return switch (b) {
+        1 => .home,
+        3 => .interrupt,
+        4 => .eof,
+        5 => .end,
+        8, 127 => .backspace,
+        9 => .tab,
+        10 => .newline,
+        11 => .kill,
+        13 => .enter,
+        14 => .down,
+        16 => .up,
+        21 => .clear,
+        26 => .pause,
+        27 => .escape,
+        31 => .undo,
+        else => null,
+    };
+}
+fn decimal(s: Bytes) ?u21 {
+    if (s.len == 0) return null;
+    for (s) |b| if (!std.ascii.isDigit(b)) return null;
+    return std.fmt.parseInt(u21, s, 10) catch null;
+}
+fn kitty(params: Bytes, sink: anytype) !void {
+    var groups = std.mem.splitScalar(u8, params, ';');
+    var codes = std.mem.splitScalar(u8, groups.next().?, ':');
+    const cp = decimal(codes.next().?) orelse return;
+    const shifted = decimal(codes.next() orelse "");
+    const base = decimal(codes.next() orelse "");
+    var mods = std.mem.splitScalar(u8, groups.next() orelse "1", ':');
+    const encoded = decimal(mods.next().?) orelse return;
+    const event = decimal(mods.next() orelse "1") orelse return;
+    if (encoded == 0 or (event != 1 and event != 2)) return;
+    const flags = (encoded - 1) & ~@as(u21, 192);
+    if (flags == 4) {
+        const ch = if (cp > 127) base orelse cp else cp;
+        if (ch >= 'a' and ch <= 'z') if (control(@intCast(ch - 'a' + 1))) |key| try sink.key(key);
+        return;
+    }
+    if (flags > 1) return;
+    if (cp == 13 or cp == 57414) return sink.key(if (flags == 1) .newline else .enter);
+    if (cp < 32 or cp == 127) {
+        if (control(@intCast(cp))) |k| try sink.key(k);
+        return;
+    }
+    if (cp >= 57344 and cp <= 63743) return;
+    const ch = if (flags == 1) shifted orelse cp else cp;
+    if (ch < 32 or ch == 127) return;
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(ch, &buf) catch return;
+    try sink.key(.{ .text = buf[0..n] });
+}
+
+const Probe = struct {
+    index: usize = 0,
+    wanted: []const Key,
+    pub fn key(self: *Probe, v: Key) !void {
+        try std.testing.expect(self.index < self.wanted.len);
+        try std.testing.expectEqualDeep(self.wanted[self.index], v);
+        self.index += 1;
+    }
+};
+
+test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layout survive any cut" {
+    const raw = "\x1b]7501;?\x1b\\\x1b[?7u\x1b[?1;2c\x1b]11;blah\x18A\x1bPxyz\x1a月\x1b[200~x\r\ny🍎\x1b[201~\x1b[1089::99;5u\x1b[99;5:3u\x1b[13;2u\x1b[D\r";
+    const keys = [_]Key{ .status, .kitty, .attributes, .{ .text = "A" }, .{ .text = "月" }, .{ .paste = "x\r\ny🍎" }, .interrupt, .newline, .left, .enter };
+    for (0..raw.len + 2) |cut| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &keys };
+        if (cut <= raw.len) {
+            try p.feed(raw[0..cut], 0, &q);
+            try p.feed(raw[cut..], 1, &q);
+        } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
+        try p.expire(500, &q);
+        try std.testing.expectEqual(keys.len, q.index);
+    }
+}
+
+test "a lone escape expires once; resetting cancels the pending key and unterminated paste" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var q: Probe = .{ .wanted = &.{ .escape, .{ .text = "a" } } };
+    try p.feed("\x1b", 10, &q);
+    try p.expire(44, &q);
+    try std.testing.expectEqual(0, q.index);
+    try p.expire(45, &q);
+    try p.feed("\x1b[200~\na", 100, &q);
+    p.reset();
+    try p.feed("a\x1b", 120, &q);
+    p.reset();
+    try p.expire(300, &q);
+    try std.testing.expectEqual(2, q.index);
+}
