@@ -143,6 +143,11 @@ test "an oversized same-model signature fails the request, not the restored hist
         _ = try history.append(t.allocator, .{ .role = .assistant, .model = "m", .provider = "local", .api = "openai-completions", .stopReason = if (legacy) .toolUse else .stop, .content = &parts });
         try t.expectError(error.ReasoningSignatureTooLarge, chat.request(a, .{ .id = "m" }, history.entries.items));
         _ = try chat.request(a, .{ .id = "other" }, history.entries.items);
+        var truncated = history.entries.items[0];
+        truncated.message.stopReason = .length;
+        truncated.message.content = truncated.message.content[0..1];
+        const packet = try wire.parse(a, try chat.request(a, .{ .id = "m" }, &.{truncated}));
+        try t.expectEqual(0, wire.field(packet, "messages").?.array.items.len);
     }
 }
 

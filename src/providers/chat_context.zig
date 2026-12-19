@@ -181,17 +181,11 @@ const Projection = struct {
         const same = self.model.same(m);
         var text: std.ArrayList(u8) = .empty;
         var reasoning: Reasoning = .{};
-        if (same) for (m.content) |part| {
-            if (part == .call and part.call.thoughtSignature != null) {
-                reasoning.has_legacy = true;
-                break;
-            }
-        };
         var calls: std.ArrayList(RequestCall) = .empty;
         var legacy: std.ArrayList(signatures.Legacy) = .empty;
         for (m.content) |part| switch (part) {
             .text => |t| try text.appendSlice(self.a, t),
-            .thinking => |t| if (same) try reasoning.add(self.a, t),
+            .thinking => {},
             .call => |c| if (m.stopReason == .toolUse) {
                 try calls.append(self.a, try self.addCall(c, same));
                 if (same) if (c.thoughtSignature) |signature| {
@@ -203,7 +197,13 @@ const Projection = struct {
         // Chat Completions requires assistant content or calls, even with reasoning metadata.
         if (text.items.len == 0 and calls.items.len == 0) return;
         var out: RequestMessage = .{ .role = .assistant, .content = .{ .bytes = if (text.items.len == 0) "null" else try wire.encode(self.a, text.items) }, .tool_calls = if (calls.items.len != 0) calls.items else null };
-        try reasoning.apply(self.a, &out, legacy.items);
+        if (same) {
+            reasoning.has_legacy = legacy.items.len != 0;
+            for (m.content) |part| if (part == .thinking) {
+                try reasoning.add(self.a, part.thinking);
+            };
+            try reasoning.apply(self.a, &out, legacy.items);
+        }
         try self.messages.append(self.a, out);
     }
     fn user(self: *Projection, m: msg.Message) !void {
