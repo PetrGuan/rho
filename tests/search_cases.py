@@ -82,6 +82,34 @@ class SearchCases:
         self.assertFalse(err or details)
         self.assertEqual(sorted(text.splitlines()),['.hidden.txt:1: --help','ignore.txt:1: --help'])
 
+    def test_grep_maps_multiple_batches_of_checked_descriptors_to_names(self):
+        d = self.wd/'tree'
+        d.mkdir()
+        self.assertTrue(self.search('grep',pattern='[')[2])
+        self.assertEqual(self.search('grep',pattern='needle'), ('No matches found',{},False))
+        expected = set()
+        for i in range(73):
+            (d/f'f {i}').write_text(f'needle {i}月')
+            expected.add(f'f {i}:1: needle {i}月')
+        text, details, failed = self.search('grep',pattern='needle',limit=73)
+        self.assertFalse(failed or details, text[:100])
+        self.assertEqual(set(text.splitlines()),expected)
+        text, details, failed = self.search('grep',pattern='needle',limit=32)
+        self.assertFalse(failed)
+        self.assertEqual(len(text.split('\n\n')[0].splitlines()),32)
+        self.assertEqual(details['matchLimitReached'],32)
+
+    def test_limit_notice_is_inside_the_byte_budget(self):
+        d = self.wd/'tree'
+        d.mkdir()
+        for i in range(257): (d/(f'{i:03}'+('x'*196))).touch()
+        text, details, failed = self.search('ls',limit=256)
+        self.assertFalse(failed)
+        self.assertLessEqual(len(text.encode()),50*1024)
+        self.assertEqual(details['entryLimitReached'],256)
+        self.assertEqual(details['truncation']['outputLines'],255)
+        self.assertEqual(details['truncation']['outputBytes'],len(text.split('\n\n')[0].encode()))
+
     def test_search_byte_and_match_limits_are_independent(self):
         d = self.wd/'tree'
         d.mkdir()
@@ -129,6 +157,10 @@ class SearchCases:
                 self.assertEqual((p.returncode,req),(1,[]))
                 self.assertIn(b'outside the project',p.stderr)
                 self.assertFalse((self.wd/'marker').exists())
+            fake.unlink()
+            fake.symlink_to('/usr/bin/true')
+            p, req, _ = self.replay([CASES['read'][1]], ['-t',kind,'-p','inspect'])
+            self.assertEqual((p.returncode,req),(1,[]))
         self.env['PATH'] = ''
         p, req, _ = self.replay([CASES['read'][1]], ['--no-tools','-t','grep,find,ls','-p','inspect'])
         self.assertEqual(p.returncode,0,p.stderr)

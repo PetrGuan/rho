@@ -8,6 +8,8 @@ const wire = @import("../protocol/wire.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const cap = 50 * 1024;
+pub const max_limit = 10000;
+pub const Input = struct { label: Bytes, path: Bytes };
 pub const Kind = enum { ls, find, grep };
 
 pub const Rows = struct {
@@ -23,6 +25,7 @@ pub const Rows = struct {
 
     pub fn add(self: *Rows, line: Bytes) !void {
         if (!std.unicode.utf8ValidateSlice(line)) return error.InvalidUtf8;
+        if (std.mem.findScalar(u8, line, '\n') != null) return error.AmbiguousSearchLine;
         self.bytes = try std.math.add(usize, self.bytes, line.len + @as(usize, @intFromBool(self.lines != 0)));
         self.lines += 1;
         if (self.bytes > cap) return;
@@ -32,7 +35,7 @@ pub const Rows = struct {
     }
 
     pub fn finish(self: *Rows) !rt.Result {
-        const text = self.buffer.items;
+        var text = self.buffer.items;
         if (self.lines == 0) return .{ .text = switch (self.kind) {
             .ls => "(empty directory)",
             .find => "No files found matching pattern",
@@ -47,23 +50,48 @@ pub const Rows = struct {
                 .grep => "matches",
             };
             const extra: Bytes = if (self.kind == .ls) "" else ", or refine pattern";
-            try notes.append(self.a, try self.a.print("{d} {s} limit reached. Use limit={d} for more{s}", .{ self.limit, noun, self.limit * 2, extra }));
+            const notice = if (self.limit == max_limit)
+                try self.a.print("{d} {s} limit reached. Narrow the search", .{ self.limit, noun })
+            else
+                try self.a.print("{d} {s} limit reached. Use limit={d} for more{s}", .{ self.limit, noun, @min(max_limit, self.limit * 2), extra });
+            try notes.append(self.a, notice);
         }
-        if (self.bytes > cap) try notes.append(self.a, "50.0KB limit reached");
         if (self.long) try notes.append(self.a, "Some lines truncated to 500 chars. Use read tool to see full lines");
+        var notice = try std.mem.join(self.a, ". ", notes.items);
+        const clipped = self.bytes > cap or text.len + notice.len + 4 > cap;
+        if (clipped) {
+            try notes.append(self.a, "50.0KB limit reached");
+            notice = try std.mem.join(self.a, ". ", notes.items);
+            while (text.len + notice.len + 4 > cap) {
+                text = text[0 .. std.mem.findScalarLast(u8, text, '\n') orelse 0];
+                self.kept -= 1;
+            }
+        }
         const truncation = .{ .truncated = true, .truncatedBy = "bytes", .content = text, .totalBytes = self.bytes, .totalLines = self.lines, .outputLines = self.kept, .outputBytes = text.len, .maxBytes = cap };
         return .{
-            .text = try self.a.print("{s}\n\n[{s}]", .{ text, try std.mem.join(self.a, ". ", notes.items) }),
+            .text = try self.a.print("{s}\n\n[{s}]", .{ text, notice }),
             .details = .{ .bytes = try wire.encode(self.a, .{
                 .entryLimitReached = if (self.more and self.kind == .ls) self.limit else null,
                 .resultLimitReached = if (self.more and self.kind == .find) self.limit else null,
                 .matchLimitReached = if (self.more and self.kind == .grep) self.limit else null,
                 .linesTruncated = if (self.long) @as(?bool, true) else null,
-                .truncation = if (self.bytes > cap) @as(?@TypeOf(truncation), truncation) else null,
+                .truncation = if (clipped) @as(?@TypeOf(truncation), truncation) else null,
             }) },
         };
     }
 };
+
+test "the suggested search limit is always a valid next request" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    for ([_]usize{ 7000, max_limit }) |n| {
+        var rows: Rows = .{ .kind = .find, .limit = n, .more = true, .a = pool.allocator() };
+        try rows.add("one");
+        const text = (try rows.finish()).text;
+        if (n == max_limit) try t.expect(std.mem.find(u8, text, "limit=") == null) else try t.expect(std.mem.find(u8, text, "limit=10000") != null);
+    }
+}
 
 fn rgText(a: Allocator, obj: std.json.Value) !Bytes {
     if (try wire.str(obj, "text")) |text| return text;
@@ -103,6 +131,7 @@ pub const Stream = struct {
     gpa: Allocator,
     cancel: *const os.Cancel,
     single_file: ?Bytes = null,
+    inputs: []const Input = &.{},
     context: usize = 0,
     frame: std.ArrayList(u8) = .empty,
     matches: usize = 0,
@@ -139,8 +168,13 @@ pub const Stream = struct {
         const hit = std.mem.eql(u8, kind, "match");
         if (!hit and !std.mem.eql(u8, kind, "context")) return;
         const data = wire.field(record, "data") orelse return error.InvalidSearchRecord;
-        const raw_path = self.single_file orelse try rgText(a, wire.field(data, "path") orelse return error.InvalidSearchRecord);
-        const path = std.mem.cutPrefix(u8, raw_path, "./") orelse raw_path;
+        const path = self.single_file orelse blk: {
+            const label = try rgText(a, wire.field(data, "path") orelse return error.InvalidSearchRecord);
+            for (self.inputs) |input| {
+                if (std.mem.eql(u8, input.label, label)) break :blk input.path;
+            }
+            return error.InvalidSearchRecord;
+        };
         const number = try wire.number(data, "line_number") orelse return error.InvalidSearchRecord;
         const before_limit = self.matches < self.rows.limit;
         const in_window = std.mem.eql(u8, self.last, path) and number <= self.through;

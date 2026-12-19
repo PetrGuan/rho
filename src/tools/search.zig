@@ -9,6 +9,7 @@ const msg = @import("../protocol/message.zig");
 const wire = @import("../protocol/wire.zig");
 const tree = @import("path.zig");
 const output = @import("search_output.zig");
+const limits = @import("../limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -35,7 +36,7 @@ fn count(args: Value, key: Bytes, default: usize, min: usize) !usize {
         .integer => @floatFromInt(raw.integer),
         else => return error.InvalidLimit,
     };
-    if (!std.math.isFinite(n) or n > 10000) return error.InvalidLimit;
+    if (!std.math.isFinite(n) or n > output.max_limit) return error.InvalidLimit;
     return if (n < 1) min else @intFromFloat(n);
 }
 
@@ -79,6 +80,28 @@ const Query = struct {
     }
 };
 
+fn checkedInput(dir: c_int, leaf: [*:0]const u8, entry: c.Stat) !c_int {
+    if (!c.S.ISREG(entry.mode)) return error.NotRegularFile;
+    const fd = try std.posix.openatZ(dir, leaf, .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
+    errdefer _ = c.close(fd);
+    if (!tree.sameFile(entry, try tree.stat(fd))) return error.FileChanged;
+    return fd;
+}
+
+test "a candidate replaced after listing cannot redirect grep through a symlink" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "found", .data = "old" });
+    const listed = (try tree.lookup(tmp.dir.handle, "found")).?;
+    try tmp.dir.rename("found", tmp.dir, "other", t.io);
+    try tmp.dir.symLink(t.io, "other", "found", .{});
+    try t.expectError(error.SymLinkLoop, checkedInput(tmp.dir.handle, "found", listed));
+    try tmp.dir.deleteFile(t.io, "found");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "found", .data = "new" });
+    try t.expectError(error.FileChanged, checkedInput(tmp.dir.handle, "found", listed));
+}
+
 const Target = struct {
     dir: c_int,
     input: ?c_int = null,
@@ -116,9 +139,8 @@ const Target = struct {
                 return .{ .dir = fd };
             }
             if (kind != .grep or !c.S.ISREG(entry.mode) or std.mem.endsWith(u8, raw, "/")) return error.NotDir;
-            const input = try std.posix.openatZ(parent.dir, &z, .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
+            const input = try checkedInput(parent.dir, &z, entry);
             errdefer _ = c.close(input);
-            if (!tree.sameFile(entry, try tree.stat(input))) return error.FileChanged;
             return .{ .dir = try std.posix.openat(parent.dir, ".", os.search_dir, 0), .input = input, .file = parent.leaf };
         }
         return error.FileNotFound;
@@ -179,10 +201,16 @@ fn list(gpa: Allocator, fd: c_int, rows: *output.Rows, cancel: *const os.Cancel)
 const Binary = struct {
     path: [:0]const u8,
     info: c.Stat,
+    ripgrep: bool = false,
 
     fn inspect(path: [:0]const u8, root: c.Stat) !c.Stat {
         const file = try tree.lookup(c.AT.FDCWD, path.ptr) orelse return error.MissingExecutable;
         if (!c.S.ISREG(file.mode) or file.nlink != 1 or file.mode & 0o022 != 0 or (file.uid != 0 and file.uid != c.geteuid()) or c.access(path.ptr, c.X_OK) != 0) return error.UntrustedExecutable;
+        try checkParents(path, root);
+        return file;
+    }
+
+    fn checkParents(path: Bytes, root: c.Stat) !void {
         var current: Bytes = path;
         while (std.fs.path.dirname(current)) |parent| {
             const z = try std.posix.toPosixPath(parent);
@@ -190,7 +218,6 @@ const Binary = struct {
             if (!c.S.ISDIR(dir.mode) or tree.sameFile(root, dir) or dir.mode & 0o002 != 0 or (dir.uid != 0 and dir.uid != c.geteuid())) return error.UntrustedExecutable;
             current = parent;
         }
-        return file;
     }
 
     fn locate(a: Allocator, root: c.Stat, name: Bytes) !Binary {
@@ -200,9 +227,11 @@ const Binary = struct {
         while (dirs.next()) |dir| {
             if (!std.fs.path.isAbsolute(dir)) continue;
             const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
+            // Check the PATH entry as written before a project symlink can erase its origin.
+            checkParents(path, root) catch continue;
             const canonical = std.mem.span(c.realpath(path.ptr, &resolved) orelse continue);
             const info = inspect(canonical, root) catch continue;
-            return .{ .info = info, .path = try a.dupeSentinel(u8, canonical, 0) };
+            return .{ .info = info, .path = try a.dupeSentinel(u8, canonical, 0), .ripgrep = std.mem.eql(u8, name, "rg") };
         }
         return error.MissingExecutable;
     }
@@ -216,15 +245,17 @@ fn arguments(a: Allocator, kind: Kind, binary: Binary, target: Target, query: Qu
     if (try tree.lookup(target.dir, ".git") == null) try args.append(a, "--no-require-git");
     try cancel.check();
     if (kind == .grep) {
-        try args.appendSlice(a, &.{ "--json", "--no-config", "--no-ignore-global", "--no-follow", "--no-mmap", "--line-number" });
-        if (query.ignore_case) try args.append(a, "--ignore-case");
-        if (query.literal) try args.append(a, "--fixed-strings");
+        if (target.input != null) {
+            try grepArgs(a, &args, query);
+            try args.append(a, "-");
+            return args.toOwnedSliceSentinel(a, null);
+        }
+        try args.appendSlice(a, &.{ "--files", "--null", "--no-config", "--no-ignore-global", "--no-follow" });
         if (query.glob) |glob| {
             const pattern = if (std.mem.cutPrefix(u8, glob, "!")) |tail| try a.print("!{s}", .{stripDot(tail)}) else stripDot(glob);
             try args.append(a, (try a.printSentinel("--glob={s}", .{pattern}, 0)).ptr);
         }
-        if (query.context != 0) try args.append(a, (try a.printSentinel("--context={d}", .{query.context}, 0)).ptr);
-        try args.appendSlice(a, &.{ "--", (try a.dupeSentinel(u8, query.pattern, 0)).ptr, if (target.input != null) "-" else "." });
+        try args.appendSlice(a, &.{ "--", "." });
     } else {
         try args.appendSlice(a, &.{ "--print0", "--type=f", "--type=d", "--glob", "--max-results", (try a.printSentinel("{d}", .{query.limit + 1}, 0)).ptr });
         var pattern = stripDot(query.pattern);
@@ -250,6 +281,94 @@ fn arguments(a: Allocator, kind: Kind, binary: Binary, target: Target, query: Qu
         try args.appendSlice(a, &.{ "--", (try a.dupeSentinel(u8, pattern, 0)).ptr, "." });
     }
     return args.toOwnedSliceSentinel(a, null);
+}
+
+fn grepArgs(a: Allocator, args: *Args, query: Query) !void {
+    try args.appendSlice(a, &.{ "--json", "--no-config", "--no-ignore-global", "--no-follow", "--no-mmap", "--line-number" });
+    if (query.ignore_case) try args.append(a, "--ignore-case");
+    if (query.literal) try args.append(a, "--fixed-strings");
+    if (query.context != 0) try args.append(a, (try a.printSentinel("--context={d}", .{query.context}, 0)).ptr);
+    try args.appendSlice(a, &.{ "--", (try a.dupeSentinel(u8, query.pattern, 0)).ptr });
+}
+
+const Candidates = struct {
+    arena: Allocator,
+    names: std.ArrayList(u8) = .empty,
+
+    pub fn push(self: *Candidates, bytes: Bytes) !void {
+        try limits.append(self.arena, &self.names, bytes, limits.max.frame);
+    }
+};
+
+fn runChild(a: Allocator, root: tree.Root, binary: Binary, spec: child.Spec, deadline: i64, cancel: *const os.Cancel, sink: anytype) !void {
+    const now = try Binary.inspect(binary.path, try tree.stat(root.fd));
+    if (!tree.sameFile(binary.info, now) or !std.meta.eql(binary.info.ctime(), now.ctime())) return error.ExecutableChanged;
+    try root.verify();
+    try cancel.check();
+    var launch = spec;
+    const left = deadline - os.nowMs(.MONOTONIC);
+    if (left <= 0) return error.SearchTimedOut;
+    launch.timeout_ms = left;
+    const result = try child.run(a, launch, cancel, sink);
+    if (result.cleanup_unknown) return error.ProcessOutcomeUnknown;
+    try cancel.check();
+    if (result.reason != .exited) return error.SearchTimedOut;
+    if (result.exit_code != 0 and !(result.exit_code == 1 and binary.ripgrep)) return error.SearchFailed;
+}
+
+/// Never give rg a tree to open for content. Its --files pass supplies names only;
+/// re-open each beneath the pinned search root and pass the checked FD, not its name.
+fn directoryGrep(gpa: Allocator, root: tree.Root, binary: Binary, target: Target, query: Query, listing: child.Spec, deadline: i64, stream: *output.Stream) !void {
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var candidates: Candidates = .{ .arena = a };
+    try runChild(a, root, binary, listing, deadline, stream.cancel, &candidates);
+    if (candidates.names.getLastOrNull()) |last| if (last != 0) return error.IncompleteSearchRecord;
+    var names = std.mem.tokenizeScalar(u8, candidates.names.items, 0);
+    // Even an empty tree must distinguish a bad regex from a valid search with no matches.
+    if (names.peek() == null) {
+        var empty_args: Args = .empty;
+        try empty_args.append(a, binary.path.ptr);
+        try grepArgs(a, &empty_args, query);
+        try empty_args.append(a, "-");
+        return runChild(a, root, binary, .{ .dir = target.dir, .search = true, .argv = (try empty_args.toOwnedSliceSentinel(a, null)).ptr }, deadline, stream.cancel, stream);
+    }
+    while (names.peek() != null) {
+        var batch = std.heap.ArenaAllocator.init(gpa);
+        defer batch.deinit();
+        const scratch = batch.allocator();
+        var descriptors: [32]c_int = undefined;
+        var inputs: [descriptors.len]output.Input = undefined;
+        var n: usize = 0;
+        defer for (descriptors[0..n]) |fd| {
+            _ = c.close(fd);
+        };
+        var args: Args = .empty;
+        try args.appendSlice(scratch, &.{ binary.path.ptr, "--threads=1", "--color=never" });
+        try grepArgs(scratch, &args, query);
+        while (n < descriptors.len) {
+            try stream.cancel.check();
+            const raw = names.next() orelse break;
+            const path = std.mem.cutPrefix(u8, raw, "./") orelse raw;
+            if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidUtf8;
+            const parent = try tree.Parent.open(target.dir, path, false, stream.cancel);
+            defer parent.close();
+            const z = try std.posix.toPosixPath(parent.leaf);
+            const item = try tree.lookup(parent.dir, &z) orelse return error.FileChanged;
+            const fd = try checkedInput(parent.dir, &z, item);
+            descriptors[n] = fd;
+            n += 1;
+            const label = try scratch.printSentinel("/dev/fd/{d}", .{fd}, 0);
+            inputs[n - 1] = .{ .path = path, .label = label };
+            try args.append(scratch, label.ptr);
+        }
+        stream.inputs = inputs[0..n];
+        defer stream.inputs = &.{};
+        try runChild(scratch, root, binary, .{ .dir = target.dir, .search = true, .inherit = descriptors[0..n], .argv = (try args.toOwnedSliceSentinel(scratch, null)).ptr }, deadline, stream.cancel, stream);
+        if (stream.frame.items.len != 0) return error.IncompleteSearchRecord;
+        if (stream.rows.more) break;
+    }
 }
 
 test "cancellation before lookup and immediately after building search argv never spawns" {
@@ -315,23 +434,22 @@ pub const Program = struct {
         } else {
             const binary = self.binary orelse return error.MissingExecutable;
             const argv = try arguments(a, self.kind, binary, target, query, cancel);
-            const now = try Binary.inspect(binary.path, try tree.stat(root.fd));
-            if (!tree.sameFile(binary.info, now) or !std.meta.eql(binary.info.ctime(), now.ctime())) return error.ExecutableChanged;
-            try root.verify();
-            try cancel.check();
+            const deadline = os.nowMs(.MONOTONIC) + 60000;
             _ = os.live_children.fetchAdd(1, .seq_cst);
             defer os.childFinished();
             var stream: output.Stream = .{ .rows = &rows, .gpa = gpa, .cancel = cancel, .single_file = target.file, .context = query.context };
             defer stream.deinit();
-            const result = child.run(a, .{ .dir = target.dir, .argv = argv.ptr, .input = target.input, .search = true, .timeout_ms = 60000 }, cancel, &stream) catch |err| {
+            const spec: child.Spec = .{ .dir = target.dir, .argv = argv.ptr, .input = target.input, .search = true };
+            const result = if (self.kind == .grep and target.input == null)
+                directoryGrep(gpa, root, binary, target, query, spec, deadline, &stream)
+            else
+                runChild(a, root, binary, spec, deadline, cancel, &stream);
+            result catch |err| {
                 if (err != error.SearchComplete) return err;
                 try cancel.check();
                 return rows.finish();
             };
-            if (result.cleanup_unknown) return error.ProcessOutcomeUnknown;
             try cancel.check();
-            if (result.reason != .exited) return error.SearchTimedOut;
-            if (result.exit_code != 0 and !(self.kind == .grep and result.exit_code == 1 and stream.matches == 0)) return error.SearchFailed;
             if (stream.frame.items.len != 0) return error.IncompleteSearchRecord;
         }
         return rows.finish();

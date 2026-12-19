@@ -23,6 +23,7 @@ pub const Spec = struct {
     timeout_ms: ?i64 = null,
     search: bool = false,
     input: ?c_int = null,
+    inherit: []const c_int = &.{},
 };
 
 fn spawn(a: Allocator, spec: Spec, writer: c_int, cancel: *const os.Cancel) !c.pid_t {
@@ -49,6 +50,9 @@ fn spawn(a: Allocator, spec: Spec, writer: c_int, cancel: *const os.Cancel) !c.p
     // Shell streams share one pipe. Diagnostics must never become search protocol records.
     if (spec.search) {
         if (c.posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", sys.O_WRONLY, 0) != 0) return error.SpawnSetupFailed;
+        for (spec.inherit) |fd| {
+            if (fd < 3 or c.posix_spawn_file_actions_addinherit_np(&actions, fd) != 0) return error.SpawnSetupFailed;
+        }
     } else if (c.posix_spawn_file_actions_adddup2(&actions, writer, 2) != 0) return error.SpawnSetupFailed;
     var attr: c.posix_spawnattr_t = undefined;
     if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnSetupFailed;
@@ -95,7 +99,7 @@ const Child = struct {
         if (info.si_pid == self.pid) self.exited = try now();
     }
 
-    fn drain(self: *Child, capture: anytype) !bool {
+    fn drain(self: *Child, capture: anytype, discard: bool) !bool {
         var buf: [16384]u8 = undefined;
         const n = c.read(self.pipe, &buf, buf.len);
         if (n < 0) return switch (c.errno(n)) {
@@ -106,7 +110,7 @@ const Child = struct {
             self.closed = true;
             return false;
         }
-        try capture.push(buf[0..@intCast(n)]);
+        if (!discard) try capture.push(buf[0..@intCast(n)]);
         return true;
     }
 
@@ -137,7 +141,7 @@ const Child = struct {
             const n = c.poll(&p, 1, @intCast(delay));
             if (n < 0 and c.errno(n) != .INTR) return error.CommandPollFailed;
             if (n > 0) {
-                if (try self.drain(capture)) activity = try now();
+                if (try self.drain(capture, false)) activity = try now();
                 fresh_eof = self.closed;
             }
         }
@@ -183,7 +187,7 @@ pub fn run(a: Allocator, spec: Spec, cancel: *const os.Cancel, capture: anytype)
     var child: Child = .{ .pid = pid, .pipe = fds[0], .start = start };
     const outcome = child.watch(spec.timeout_ms, cancel, capture);
     const code = try child.reap();
-    const reason = try outcome;
+    const reason = outcome catch |err| if (@as(anyerror, err) == error.Aborted) @as(@FieldType(Result, "reason"), .aborted) else return err;
     // Drain what was already in the pipe, but do not wait forever on a detached process.
     const cleanup = try now();
     while (!child.closed) {
@@ -193,7 +197,10 @@ pub fn run(a: Allocator, spec: Spec, cancel: *const os.Cancel, capture: anytype)
         const n = c.poll(&p, 1, @intCast(left));
         if (n < 0 and c.errno(n) == .INTR) continue;
         if (n <= 0) break;
-        _ = child.drain(capture) catch break;
+        _ = child.drain(capture, spec.search and cancel.stopped()) catch |err| {
+            if (@as(anyerror, err) == error.Aborted and spec.search) continue;
+            break;
+        };
     }
     return .{
         .reason = reason,
@@ -201,8 +208,32 @@ pub fn run(a: Allocator, spec: Spec, cancel: *const os.Cancel, capture: anytype)
         .elapsed_ms = (try now()) - start,
         .exited_after_ms = if (child.exited) |end| end - start else null,
         .output_closed = child.closed,
-        .cleanup_unknown = !child.closed or child.signal_failed,
+        // Search workers are a single executable, not a shell with descendant groups.
+        .cleanup_unknown = !child.closed or (child.signal_failed and !spec.search),
     };
+}
+
+test "cancelling a busy search drains leftover pipe bytes without parsing them" {
+    const t = std.testing;
+    const Sink = struct {
+        cancel: os.Cancel = .{},
+        chunks: usize = 0,
+        pub fn push(self: *@This(), _: []const u8) !void {
+            self.chunks += 1;
+            self.cancel.stop();
+            return error.Aborted;
+        }
+    };
+    var root = t.tmpDir(.{});
+    defer root.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var sink: Sink = .{};
+    const argv = [_:null]?[*:0]const u8{"/usr/bin/yes"};
+    const result = try run(pool.allocator(), .{ .dir = root.dir.handle, .argv = &argv, .search = true, .timeout_ms = 1000 }, &sink.cancel, &sink);
+    try t.expectEqual(1, sink.chunks);
+    try t.expectEqual(.aborted, result.reason);
+    try t.expect(result.output_closed and !result.cleanup_unknown);
 }
 
 test "pre-cancel and spawn failure never masquerade as an exit code" {
