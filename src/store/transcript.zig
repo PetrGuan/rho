@@ -111,6 +111,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
             if (flag != .bool) return error.InvalidUsage;
             totals.contextIncomplete = flag.bool;
         }
+        if (try wire.str(usage, "imageProjection")) |mode| totals.imageProjection = std.meta.stringToEnum(msg.ImageProjection, mode);
         // Older logs sometimes promoted one-sided reports to an apparent total.
         if (totals.totalTokens == 0 and (try wire.number(usage, "input") == null or try wire.number(usage, "output") == null)) totals.contextIncomplete = true;
         if (totals.contextIncomplete == null and totals.ambiguousTotal()) totals.contextIncomplete = true;

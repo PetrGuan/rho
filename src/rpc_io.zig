@@ -38,6 +38,7 @@ pub const Stream = struct {
     count: usize = 0,
     checked: usize = 0,
     draining: bool = false,
+    applied_abort: ?usize = null,
     fence: ?usize = null,
     future_prompt: bool = false,
     bytes: usize = 0,
@@ -60,6 +61,7 @@ pub const Stream = struct {
     pub fn pop(self: *Stream) ?Frame {
         if (self.count == 0) return null;
         const payload = self.frames[self.first];
+        if (self.applied_abort == self.first) self.applied_abort = null;
         self.first = (self.first + 1) % self.frames.len;
         self.count -= 1;
         if (self.fence) |i| {
@@ -72,6 +74,12 @@ pub const Stream = struct {
         self.checked -|= 1;
         self.bytes -= payload.payload.len;
         return payload;
+    }
+    /// A fatal worker failure can prevent normal dispatch of a cancellation already applied.
+    pub fn takeAbort(self: *Stream) ?Bytes {
+        const slot = self.applied_abort orelse return null;
+        self.applied_abort = null;
+        return self.frames[slot].payload;
     }
     pub fn buffered(self: *const Stream) bool {
         return self.eof or self.count != 0 or self.rest.len != 0;
@@ -158,10 +166,12 @@ pub const Stream = struct {
                 }
                 if (std.mem.eql(u8, k, "abort_retry") and self.fence == null and !frame.retry_cancelled and self.session.abortRetry()) {
                     self.markOvertaken();
+                    self.applied_abort = (self.first + self.checked) % self.frames.len;
                     frame.retry_cancelled = true;
                     return;
                 }
                 if (std.mem.eql(u8, k, "abort")) {
+                    self.applied_abort = (self.first + self.checked) % self.frames.len;
                     self.preempt();
                     return;
                 }

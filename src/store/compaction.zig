@@ -32,21 +32,22 @@ pub fn includesCall(reason: ?msg.Stop, part: msg.Block) bool {
 }
 
 fn estimate(a: Allocator, model: Model, m: msg.Message) !u64 {
+    if (m.role == .assistant) return (try context.assistantChars(a, model, m) + 3) / 4;
     var count: u64 = if (m.summary) |s| try chars(s) else 0;
     for (try context.blocks(a, model, m)) |part| count += switch (part) {
         .text => |s| try chars(s),
-        .thinking => |t| try chars(t.thinking),
         .image => 4800,
-        .call => |call| if (includesCall(m.stopReason, part)) try chars(call.name) + try chars(call.arguments.bytes) else 0,
+        .thinking, .call => return error.InvalidSummaryInput,
     };
     return (count + 3) / 4;
 }
 
-fn usage(m: msg.Message, model: Model) u64 {
+fn usage(m: msg.Message, model: Model, images: bool) u64 {
     if (m.role != .assistant or m.stopReason == .@"error" or m.stopReason == .aborted) return 0;
     if (!std.mem.eql(u8, m.model orelse "", model.id) or !std.mem.eql(u8, m.provider orelse "", model.provider)) return 0;
     if (m.api != null and !model.same(m)) return 0;
     const info = m.usage orelse return 0;
+    if (images and info.imageProjection != model.images) return 0;
     if ((info.overflowed orelse false) or (info.contextIncomplete orelse false)) return 0;
     if (info.totalTokens != 0) return info.totalTokens;
     return info.input +| info.output +| info.cacheRead +| info.cacheWrite;
@@ -74,9 +75,11 @@ const Visible = struct {
 pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system_tokens: u64, last_change: ?usize) !u64 {
     var total: u64 = system_tokens;
     var visible: Visible = .{};
+    var images = false;
     for (items) |*item| {
         if (!visible.accept(item)) continue;
-        const measured = usage(item.message, model);
+        images = images or item.message.hasImages();
+        const measured = usage(item.message, model, images);
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
             total = measured;
         } else total +|= try estimate(a, model, item.message);

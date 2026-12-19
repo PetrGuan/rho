@@ -19,7 +19,7 @@ pub const Model = struct {
     thinking: Bytes = "off",
     require_finish: bool = true,
     output_limit: ?u32 = null,
-    images: enum { enabled, text_only, blocked } = .enabled,
+    images: msg.ImageProjection = .enabled,
 
     pub fn same(self: Model, m: msg.Message) bool {
         return eq(api, m.api orelse "") and eq(self.id, m.model orelse "") and eq(self.provider, m.provider orelse "");
@@ -152,9 +152,7 @@ fn image(a: Allocator, item: msg.Image) !Input {
 pub fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
     if (model.images == .enabled) return m.content;
     const note: Bytes = if (model.images == .blocked) "Image reading is disabled." else if (m.role == .toolResult) "(tool image omitted: model does not support images)" else "(image omitted: model does not support images)";
-    for (m.content) |part| {
-        if (part == .image) break;
-    } else return m.content;
+    if (!m.hasImages()) return m.content;
     var out: std.ArrayList(msg.Block) = .empty;
     var previous = false;
     for (m.content) |part| {
@@ -163,6 +161,45 @@ pub fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
         previous = placeholder;
     }
     return out.items;
+}
+
+fn projectReasoning(a: Allocator, m: msg.Message, out: *RequestMessage) !void {
+    var legacy: std.ArrayList(signatures.Legacy) = .empty;
+    if (m.stopReason == .toolUse) for (m.content) |part| {
+        if (part != .call) continue;
+        if (part.call.thoughtSignature) |signature| {
+            if (try signatures.legacy(a, signature)) |detail| try legacy.append(a, detail);
+        }
+    };
+    var reasoning: Reasoning = .{ .has_legacy = legacy.items.len != 0 };
+    for (m.content) |part| if (part == .thinking) {
+        try reasoning.add(a, part.thinking);
+    };
+    try reasoning.apply(a, out, legacy.items);
+}
+
+/// Count the outgoing fields, not discarded signatures, foreign thinking or truncated calls.
+pub fn assistantChars(a: Allocator, model: Model, m: msg.Message) !u64 {
+    const chars = std.unicode.calcUtf16LeLen;
+    var units: u64 = 0;
+    var metadata = false;
+    for (m.content) |part| switch (part) {
+        .text => |text| units += try chars(text),
+        .thinking => metadata = true,
+        .call => |call| if (m.stopReason == .toolUse) {
+            units += try chars(call.name) + try chars(call.arguments.bytes);
+            metadata = metadata or call.thoughtSignature != null;
+        },
+        .image => return error.InvalidAssistantBlock,
+    };
+    if (units == 0 or !metadata or !model.same(m)) return units;
+    var out = RequestMessage{ .role = .assistant, .content = .{ .bytes = "null" } };
+    try projectReasoning(a, m, &out);
+    inline for (.{ "reasoning_content", "reasoning", "reasoning_text", "reasoning_opaque" }) |field| {
+        if (@field(out, field)) |text| units += try chars(text);
+    }
+    if (out.reasoning_details) |details| units += try chars(details.bytes);
+    return units;
 }
 
 const Projection = struct {
@@ -184,30 +221,19 @@ const Projection = struct {
         if (m.stopReason == .@"error" or m.stopReason == .aborted) return;
         const same = self.model.same(m);
         var text: std.ArrayList(u8) = .empty;
-        var reasoning: Reasoning = .{};
         var calls: std.ArrayList(RequestCall) = .empty;
-        var legacy: std.ArrayList(signatures.Legacy) = .empty;
         for (m.content) |part| switch (part) {
             .text => |t| try text.appendSlice(self.a, t),
             .thinking => {},
             .call => |c| if (m.stopReason == .toolUse) {
                 try calls.append(self.a, try self.addCall(c, same));
-                if (same) if (c.thoughtSignature) |signature| {
-                    if (try signatures.legacy(self.a, signature)) |detail| try legacy.append(self.a, detail);
-                };
             },
             .image => return error.InvalidAssistantBlock,
         };
         // Chat Completions requires assistant content or calls, even with reasoning metadata.
         if (text.items.len == 0 and calls.items.len == 0) return;
         var out: RequestMessage = .{ .role = .assistant, .content = .{ .bytes = if (text.items.len == 0) "null" else try wire.encode(self.a, text.items) }, .tool_calls = if (calls.items.len != 0) calls.items else null };
-        if (same) {
-            reasoning.has_legacy = legacy.items.len != 0;
-            for (m.content) |part| if (part == .thinking) {
-                try reasoning.add(self.a, part.thinking);
-            };
-            try reasoning.apply(self.a, &out, legacy.items);
-        }
+        if (same) try projectReasoning(self.a, m, &out);
         try self.messages.append(self.a, out);
     }
     fn user(self: *Projection, m: msg.Message) !void {

@@ -230,7 +230,18 @@ const Controller = struct {
         if (previous != index.leaf()) try self.out.line(.{ .type = .session_tree, .previousLeafId = index.parentValue(previous), .leafId = index.parentValue(index.leaf()) });
         try reply.success(result.treeData());
     }
+    fn failAppliedAbort(self: *Controller, err: anyerror) !void {
+        const raw = self.out.stream.?.takeAbort() orelse return;
+        var pool = std.heap.ArenaAllocator.init(self.s.gpa);
+        defer pool.deinit();
+        const command_data = try wire.parse(pool.allocator(), raw);
+        var reply: Reply = .{ .out = self.out, .command = try required(command_data, "type"), .id = try wire.str(command_data, "id") };
+        try reply.fail(@errorName(err));
+    }
     fn finishAbort(self: *Controller, outcome: anyerror!void) !void {
+        if (outcome) |_| {} else |err| {
+            if (!self.out.broken) self.failAppliedAbort(err) catch {};
+        }
         var reply = self.change_abort orelse return outcome;
         self.change_abort = null;
         defer reply.release();

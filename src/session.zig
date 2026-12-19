@@ -575,6 +575,10 @@ pub const Session = struct {
         const history = try self.history.visible(arena);
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
         var model = self.model;
+        for (transformed) |entry| if (entry.message.hasImages()) {
+            decoder.usage.imageProjection = model.images;
+            break;
+        };
         if (self.autoEnabled() and self.compaction.maxTokens != null) model.output_limit = self.compaction.limit(try recovery.estimate(self, arena, transformed));
         const answer = try self.sendRequest(arena, decoder, try chat.request(arena, model, transformed));
         try self.cancel.check();

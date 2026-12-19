@@ -1,5 +1,7 @@
 """Explicit opt-in: pressure, omission, fresh projection and bounded continuation."""
 import json
+import os
+import select
 import socket
 import subprocess as sp
 from compaction_cases import summary,answer
@@ -314,6 +316,31 @@ class RecoveryCases:
         self.assertEqual(first['max_tokens'],1024);self.assertEqual(first['messages'][-1],after['messages'][-1]);self.assertNotIn(image['data'],pack([first,short,after]))
         self.assertEqual(pack(first).count('Image reading is disabled.'),1)
 
+    def test_auto_old_image_usage_cannot_erase_newly_visible_attachments(self):
+        self.auto_settings(contextWindow=4096,reserveTokens=512,keepRecentTokens=8,maxTokens=1024);log=self.recovery_log()
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        with self.rpc('--session','context','--model','m','--block-images',script=dict(responses=[completion('answer',100)])) as c:
+            c.call('prompt',message='photo',images=[image]*4);c.until('agent_settled')
+            self.assertFalse(events(c,'compaction_start'))
+        saved=file_rows(log)[-1]['message']['usage']
+        with self.rpc('--session','context','--model','m',script=dict(responses=[summary('memo'),summary('done')])) as c:
+            c.call('prompt',message='more');c.until('agent_settled')
+            self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+            self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],4800)
+        self.assertEqual(saved['imageProjection'],'blocked')
+        self.assertEqual([r['body'] for r in c.trace if r['type']=='request'][-1]['max_tokens'],1)
+
+    def test_auto_dropped_foreign_thinking_cannot_fund_a_larger_retry(self):
+        self.auto_settings(keepRecentTokens=1,maxTokens=1024)
+        for key,model,signature in (('foreign','other','reasoning_content'),('invalid','m','not-a-field')):
+            old=message('a','u','assistant',[dict(type='thinking',thinking='x'*4000,thinkingSignature=signature),dict(type='text',text='OK')],
+                        provider='local',api='openai-completions',model=model,stopReason='stop')
+            self.context_log([message('u',None,'user','go'),old],key)
+            with self.rpc('--session',key,'--model','m',script=dict(responses=[completion('part',100,10,'length'),summary('larger than OK'),summary('extra')])) as c:
+                c.call('prompt',message='question');c.until('agent_settled')
+                end,=events(c,'compaction_end');self.assertFalse(end['willRetry']);self.assertEqual(end['errorMessage'],'ContextNotReduced')
+            calls=[r['body'] for r in c.trace if r['type']=='request'];self.assertEqual(len(calls),2);self.assertNotIn('x'*100,pack(calls))
+
     def test_auto_pre_prompt_checkpoint_reserves_queued_inputs_metadata_and_answer(self):
         self.auto_settings()
         for i,(n,steer,meta,ok) in enumerate(((3,False,False,False),(4,False,False,True),(4,True,False,False),(5,True,True,False),(6,True,True,True))):
@@ -371,6 +398,36 @@ class RecoveryCases:
             c.call('prompt',message='other');c.until('agent_settled')
             self.assertEqual(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
             self.assertEqual(c.call('get_last_assistant_text')['text'],'ok')
+
+    def test_auto_preempted_abort_gets_one_failure_reply_even_if_sync_fails_behind_output(self):
+        self.auto_settings()
+        self.recovery_log(tail=[message('big','tail','user','x'*(2*1048576)),answer('last','big','answer',usage=dict(totalTokens=9500))])
+        self.script.write_text(pack(dict(responses=[summary('memo')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session','context','--model','m'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_FAIL_CHECKPOINT_SYNC='1',RHO_TEST_CHECKPOINT_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            seen=bytearray();parent.settimeout(4)
+            def send(data):proc.stdin.write(data);proc.stdin.flush()
+            try:
+                send(b'{"id":"ask","type":"prompt","message":"do not send"}\n')
+                self.assertEqual(parent.recv(1),b'!')
+                send(b'{"id":"big","type":"get_messages"}\n')
+                def drain_to(size):
+                    while len(seen)<size:
+                        self.assertTrue(select.select([proc.stdout],[],[],4)[0]);data=os.read(proc.stdout.fileno(),32768);self.assertTrue(data);seen.extend(data)
+                drain_to(512*1024)
+                self.assertIn(b'"id":"big"',seen)
+                send(b'{"type":"get_state"}\n'*12+b'{"id":"pending","type":"prompt","message":"never"}\n'+b'{"id":"stop","type":"abort"}\n')
+                drain_to(1048576)
+                parent.sendall(b'!');rest,err=proc.communicate(timeout=7)
+                self.assertEqual(proc.returncode,1);self.assertIn(b'sync failed',err)
+                rows=list(map(json.loads,(seen+rest).splitlines()))
+                self.assertEqual([r.get('error') for r in rows if r.get('id')=='stop'],['SessionSyncFailed'])
+                self.assertEqual([r.get('error') for r in rows if r['type']=='agent_settled'],['SessionSyncFailed'])
+                self.assertFalse(any(r.get('id')=='pending' for r in rows))
+            finally:
+                if proc.poll() is None:proc.kill()
 
     def test_auto_pre_prompt_sync_failure_responds_to_a_held_abort(self):
         self.auto_settings();self.recovery_log(tail=[answer('last','tail','answer',usage=dict(totalTokens=9500))])
