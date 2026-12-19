@@ -36,6 +36,7 @@ const File = struct {
         const fd = try std.posix.openatZ(self.fd, self.target.ptr, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
         defer _ = c.close(fd);
         try self.verify(fd);
+        try os.requireOwnedVolume(fd);
         try os.requireNoAcl(fd);
         const bytes = try a.alloc(u8, @intCast(info.size));
         var pos: usize = 0;
@@ -55,11 +56,18 @@ const File = struct {
     }
 };
 
+fn trustedDirectory(fd: c_int, info: c.Stat) bool {
+    if ((info.uid != c.geteuid() and info.uid != 0) or info.mode & 0o022 != 0) return false;
+    os.requireOwnedVolume(fd) catch return false;
+    os.requireNoAcl(fd) catch return false;
+    return true;
+}
+
 fn addDirectory(a: Allocator, list: *std.ArrayList(Directory), root: tree.Root, markdown: bool) !bool {
     errdefer root.close();
     const info = try tree.stat(root.fd);
     // A shared scratch directory is not an authority over projects below it.
-    if ((info.uid != c.geteuid() and info.uid != 0) or info.mode & 0o022 != 0) {
+    if (!trustedDirectory(root.fd, info)) {
         root.close();
         return false;
     }
@@ -70,8 +78,6 @@ fn addDirectory(a: Allocator, list: *std.ArrayList(Directory), root: tree.Root, 
 }
 
 fn ancestors(a: Allocator, list: *std.ArrayList(Directory), cwd: Bytes, bound: Bytes) !void {
-    try tree.checkModelWrite(cwd);
-    _ = try dirs.protectPi(a, cwd, cwd);
     var root = try tree.Root.launch(cwd);
     while (try addDirectory(a, list, root, bound.len > 1 or eq(root.cwd, cwd))) {
         if (eq(root.cwd, bound)) break;
@@ -123,6 +129,12 @@ fn metadata(a: Allocator, fd: c_int, name: [:0]const u8) !?Bytes {
     return std.mem.trim(u8, try file.read(a, 4096), " \t\r\n");
 }
 
+fn gitPath(a: Allocator, base: Bytes, raw: Bytes) !Bytes {
+    const full = try std.fs.path.resolveAlloc(a, &.{ base, raw });
+    if (std.mem.startsWith(u8, full, "/tmp/") or std.mem.startsWith(u8, full, "/var/")) return std.mem.concat(a, u8, &.{ "/private", full });
+    return full;
+}
+
 /// Only a nested worktree's own selected filename shadows the main checkout.
 /// The two logical parents must not be confused with a shared real file target.
 fn shadow(a: Allocator, chain: []const Directory) !?usize {
@@ -132,12 +144,16 @@ fn shadow(a: Allocator, chain: []const Directory) !?usize {
         if (!c.S.ISREG(info.mode)) return null;
         const pointer = (try metadata(a, scope.root.fd, ".git")) orelse return null;
         const raw = std.mem.cutPrefix(u8, pointer, "gitdir: ") orelse return null;
-        const gitdir = try std.fs.path.resolveAlloc(a, &.{ scope.root.cwd, std.mem.trim(u8, raw, " \t") });
+        const gitdir = try gitPath(a, scope.root.cwd, std.mem.trim(u8, raw, " \t"));
         const containers = std.fs.path.dirname(gitdir) orelse return null;
         const common = std.fs.path.dirname(containers) orelse return null;
         if (!eq(std.fs.path.basename(containers), "worktrees") or !eq(std.fs.path.basename(common), ".git")) return null;
-        const main = try directoryAt(std.fs.path.dirname(common) orelse return null, chain) orelse return null;
-        if (main <= i or !eq((chain[main].selected orelse return null).name, own.name)) return null;
+        const base = std.fs.path.dirname(common) orelse return null;
+        // Never stat an arbitrary gitdir or commondir supplied by a checkout.
+        const main = for (chain[i + 1 ..], i + 1..) |ancestor, n| {
+            if (eq(ancestor.root.cwd, base)) break n;
+        } else return null;
+        if (!eq((chain[main].selected orelse return null).name, own.name)) return null;
         const repo = chain[main].root.fd;
         const expected = try tree.lookup(repo, ".git") orelse return null;
         if (!c.S.ISDIR(expected.mode)) return null;
@@ -145,8 +161,7 @@ fn shadow(a: Allocator, chain: []const Directory) !?usize {
         defer head.close();
         if (!c.S.ISREG((try tree.lookup(head.dir, "HEAD") orelse return null).mode)) return null;
         const back = try metadata(a, head.dir, "commondir") orelse return null;
-        const back_z = try std.posix.toPosixPath(try std.fs.path.resolveAlloc(a, &.{ gitdir, back }));
-        if (!tree.sameFile(expected, try tree.lookup(c.AT.FDCWD, &back_z) orelse return null)) return null;
+        if (!eq(common, try gitPath(a, gitdir, back))) return null;
         return main;
     }
     return null;
@@ -155,7 +170,7 @@ fn shadow(a: Allocator, chain: []const Directory) !?usize {
 fn render(a: Allocator, out: *std.ArrayList(u8), scope: Directory, source: File, left: *usize) !void {
     const path = try std.fs.path.join(a, &.{ scope.root.cwd, source.name });
     const body = try source.read(a, left.*);
-    left.* -= body.len;
+    left.* -= @intCast(source.info.size);
     var selected: c.Stat = undefined;
     if (c.fstatat(scope.root.fd, source.name.ptr, &selected, 0) != 0 or !tree.sameFile(source.info, selected)) return error.FileChanged;
     try limits.append(a, out, "\n\n<project_instructions path=\"", limits.max.frame);

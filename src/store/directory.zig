@@ -99,7 +99,7 @@ fn under(a: Allocator, name: Bytes, directory: Bytes) !bool {
     return tail.len == 0 or tail[0] == '/' or base.len == 1;
 }
 
-pub fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
+fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
     var parts = std.mem.tokenizeScalar(u8, name, '/');
     while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
     const raw = c.getenv("PI_CODING_AGENT_DIR") orelse return null;
@@ -153,6 +153,17 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
     if (try under(a, dir, cwd) or try under(a, cwd, dir)) return true;
     const actual = try canonical(a, dir);
     return try under(a, actual, cwd) or try under(a, cwd, actual);
+}
+
+/// Private state and its descendants never act as a project resource layer.
+pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool {
+    path.checkModelWrite(cwd) catch return false;
+    if (user) |location| if (try under(a, cwd, location.name)) return false;
+    if (c.getenv("RHO_CODING_AGENT_DIR")) |value| if (value[0] != 0) {
+        if (try under(a, cwd, try canonical(a, try resolve(a, cwd, std.mem.span(value))))) return false;
+    };
+    _ = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) false else err;
+    return true;
 }
 
 /// Even an ignored or overridden default store can become authoritative next run.

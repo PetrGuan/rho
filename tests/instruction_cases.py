@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 import subprocess as sp
+import tempfile
+import unittest
 from contract import Server,batch,pack,stream
 
 
@@ -97,6 +99,34 @@ class InstructionCases:
         name.unlink();os.mkfifo(name);lower=put(self.wd/'CLAUDE.md','fallback')
         self.assertEqual(self.instructions(self.wd,'-a'),[(str(lower),'fallback')])
         self.assertFalse(self.logs())
+
+    def test_instructions_acl_stops_ancestor_discovery_before_reading_its_files(self):
+        self.user_home();parent=self.wd/'shared';cwd=parent/'child';cwd.mkdir(parents=True)
+        put(self.wd/'AGENTS.md','above');put(parent/'shared.md','not public');(parent/'AGENTS.md').symlink_to('shared.md')
+        local=put(cwd/'AGENTS.md','local');self.manage('--trust-project','yes')
+        sp.run(['/bin/chmod','+a','user:nobody allow search,add_file,delete_child',parent],check=True,timeout=4)
+        self.assertEqual(self.instructions(cwd),[(str(local),'local')])
+        self.assertEqual(self.instructions(parent),[])
+
+    def test_instructions_inside_user_state_never_enables_a_project_layer(self):
+        agent=self.wd.parent/'state';agent.mkdir(mode=0o700);work=agent/'exports';work.mkdir()
+        global_file=put(agent/'AGENTS.md','user');put(work/'notes.md','not public');(work/'AGENTS.md').symlink_to('notes.md')
+        self.assertEqual(self.instructions(work,'--agent-dir',str(agent),'--approve'),[(str(global_file),'user')])
+        self.env['RHO_CODING_AGENT_DIR']=str(agent)
+        self.assertEqual(self.instructions(work,'--approve'),[(str(global_file),'user')])
+
+    @unittest.skipUnless(os.getenv('RHO_TEST_NOOWNERS_APFS'),'requires a disposable APFS image mounted with -owners off')
+    def test_instructions_noowners_volume_never_lends_ownership_to_project_files(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['RHO_TEST_NOOWNERS_APFS']) as tmp:
+            work=Path(tmp);put(work/'AGENTS.md','not public')
+            self.assertEqual(self.instructions(work,'--approve'),[])
+
+    def test_instructions_combined_limit_counts_bom_bytes(self):
+        agent=self.user_home();agent.mkdir(parents=True,mode=0o700)
+        put(agent/'AGENTS.md',b'\xef\xbb\xbf'+b'x'*(1048576-3))
+        put(self.wd/'AGENTS.md','abc')
+        self.instructions(self.wd,'--approve',fail=True)
+        (self.wd/'AGENTS.md').unlink();self.assertEqual(len(self.instructions(self.wd,'--approve')[0][1]),1048576-3)
 
     def test_instructions_real_file_dedup_retains_nearest_or_global_spelling(self):
         agent=self.user_home();agent.mkdir(parents=True,mode=0o700);self.manage('--trust-project','yes')

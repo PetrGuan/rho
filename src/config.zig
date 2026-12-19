@@ -245,7 +245,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
     // Context files may be present without .rho. Decide trust before probing their names.
     const project_root = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs or !options.no_context_files, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
-    const trusted = project_root != null;
+    const trusted = project_root != null and (needs or !options.no_context_files) and try @import("store/directory.zig").projectResourcesAllowed(a, cwd, user);
     if (options.management) |cmd| {
         if (!trusted) return error.ProjectNotTrusted;
         save(a, try Location.local(a, cwd), cmd.project) catch |err| return source(err, error.InvalidProjectSettings);
@@ -279,7 +279,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     options.steering = view.steering;
     options.follow_up = view.follow_up;
-    return .{ .user = user, .project_root = if (needs or !options.no_context_files) project_root else null };
+    return .{ .user = user, .project_root = if (trusted) project_root else null };
 }
 
 test "migration is idempotent; nested patches retain unknown, unrelated and explicitly set keys" {
