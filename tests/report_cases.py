@@ -76,6 +76,30 @@ class ReportCases:
         self.assertTrue(result['requestOutcomeUnknown']);self.assertEqual(result['diagnostics'],[
             group('runtime','SessionSyncFailed'),group('compaction','HttpServerError'),group('rpc','other')])
 
+    def test_report_matches_only_complete_recovery_instructions(self):
+        reason=b'session bytes written but sync failed; inspect the log before retrying'
+        raw=b''.join(b'rho: '+v+b'\n' for v in (reason,b'prefix: '+reason,reason+b' extra',b'SessionSyncFailed'))
+        report=json.loads(self.transport('--bug-report',stdin=raw).stdout)
+        self.assertEqual(report['diagnostics'],[group('runtime','other',2),group('runtime','SessionSyncFailed',2)])
+
+    def test_report_summary_cancellation_is_a_warning_but_fatal_settlement_stays_an_error(self):
+        raw=rows(dict(type='branch_summary_end',aborted=True,errorMessage='Aborted',requestOutcomeUnknown=True),
+                 dict(type='compaction_end',aborted=True,errorMessage='Aborted'),dict(type='compaction_end',aborted=True),
+                 dict(type='agent_settled',aborted=True,error='SessionSyncFailed'),dict(type='response',success=False,error='Aborted'))
+        report=json.loads(self.transport('--bug-report',stdin=raw).stdout)
+        self.assertTrue(report['requestOutcomeUnknown']);self.assertEqual(report['diagnostics'],[
+            group('runtime','SessionSyncFailed'),group('compaction','aborted',2,'warning'),
+            group('branch_summary','aborted',1,'warning'),group('rpc','aborted',1,'warning')])
+
+    def test_report_exact_record_boundary_excludes_the_line_terminator(self):
+        for ending in [b'\n',b'\r\n']:
+            with self.subTest(ending=ending):
+                raw=b'{}'+b' '*((32<<20)-2)
+                good=self.transport('--bug-report',stdin=raw+ending)
+                self.assertEqual((good.returncode,good.stderr),(0,b''));self.assertFalse(json.loads(good.stdout)['diagnostics'])
+                bad=self.transport('--bug-report',stdin=raw+b' '+ending)
+                self.assertEqual((bad.returncode,bad.stdout),(1,b''));self.assertIn(b'LimitExceeded',bad.stderr)
+
     def test_report_user_confirmation_covers_receiver_and_exact_preview_bytes(self):
         raw=sample();received=[]
         def accept(peer,_):

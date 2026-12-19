@@ -543,6 +543,8 @@ class SessionCases:
                          capture_output=True,timeout=6,preexec_fn=restrict)
         self.assertEqual(p.returncode,1,p.stderr)
         self.assertIn(b'session save not confirmed',p.stderr)
+        report=self.transport('--bug-report',stdin=p.stderr)
+        self.assertEqual(json.loads(report.stdout)['diagnostics'],[dict(source='runtime',severity='error',code='SessionWriteOutcomeUnknown',count=1)])
         self.assertFalse((self.wd/'forbidden').exists())
         log, = self.logs()
         self.assertLessEqual(log.stat().st_size,256)

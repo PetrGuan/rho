@@ -25,9 +25,9 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
     const status = run(init, replay) catch |err| blk: {
         const message: Bytes = switch (err) {
             error.SessionBusy => "another process holds the session; no changes made",
-            error.SessionWriteOutcomeUnknown => "session save not confirmed; inspect the log before retrying",
-            error.SessionSyncFailed => "session bytes written but sync failed; inspect the log before retrying",
-            error.SessionCloseFailed => "session close failed; inspect the log before retrying",
+            error.SessionWriteOutcomeUnknown => cli.outcome_text.SessionWriteOutcomeUnknown,
+            error.SessionSyncFailed => cli.outcome_text.SessionSyncFailed,
+            error.SessionCloseFailed => cli.outcome_text.SessionCloseFailed,
             error.MissingSessionCwd => "MissingSessionCwd: stored directory is missing; use --use-current-cwd to import a copy here",
             error.SessionProjectMismatch => "the saved working directory differs; open the session from its original project",
             error.IncompleteSessionTurn => "session has unfinished tool calls; inspect the previous run before continuing",
@@ -53,10 +53,10 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.HeadlessRequiresMode => "headless build: pass -p, --mode json or --mode rpc",
             error.MissingPrompt => "provide a prompt, @file or piped input",
             error.UnsupportedEffect => "use --allow-effects write,shell or either category alone; shell is unrestricted",
-            error.ProcessOutcomeUnknown => "command outcome unknown; inspect running processes and files before retrying",
-            error.WriteOutcomeUnknown => "write outcome unknown; inspect the target and sibling .rho-* directories before retrying",
-            error.AppliedButCleanupFailed => "write applied but cleanup failed; inspect sibling .rho-* directories before continuing",
-            error.StagingCleanupFailed => "write not published but staging cleanup failed; inspect sibling .rho-* directories",
+            error.ProcessOutcomeUnknown => cli.outcome_text.ProcessOutcomeUnknown,
+            error.WriteOutcomeUnknown => cli.outcome_text.WriteOutcomeUnknown,
+            error.AppliedButCleanupFailed => cli.outcome_text.AppliedButCleanupFailed,
+            error.StagingCleanupFailed => cli.outcome_text.StagingCleanupFailed,
             else => @errorName(err),
         };
         var buf: [512]u8 = undefined;

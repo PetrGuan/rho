@@ -40,6 +40,9 @@ const Code = enum {
     ResourceRootsChanged,
     ResourceCollision,
     SessionSyncFailed,
+    SessionCloseFailed,
+    AppliedButCleanupFailed,
+    StagingCleanupFailed,
     SessionWriteOutcomeUnknown,
     WriteOutcomeUnknown,
     ProcessOutcomeUnknown,
@@ -75,6 +78,9 @@ fn flag(row: Value, key: Bytes) bool {
     return field == .bool and field.bool;
 }
 fn classify(reason: Bytes) Code {
+    inline for (comptime std.meta.fieldNames(@TypeOf(cli.outcome_text))) |name| {
+        if (eq(reason, @field(cli.outcome_text, name))) return @field(Code, name);
+    }
     if (eq(reason, "Stream ended without finish_reason")) return .IncompleteStream;
     if (eq(reason, "Request aborted")) return .aborted;
     return std.meta.stringToEnum(Code, reason) orelse .other;
@@ -154,12 +160,18 @@ pub const Report = struct {
         } else if (eq(kind, "diagnostic") or std.meta.stringToEnum(Severity, kind) != null) {
             self.diagnostic(row, .runtime);
         } else if (eq(kind, "response") and wire.field(row, "success") != null and !flag(row, "success")) {
-            self.diagnostics.add(.rpc, .@"error", classify(text(row, "error")));
+            const failure = text(row, "error");
+            if (eq(failure, "Aborted")) {
+                self.diagnostics.add(.rpc, .warning, .aborted);
+            } else self.diagnostics.add(.rpc, .@"error", classify(failure));
         } else if (eq(kind, "agent_settled") or eq(kind, "compaction_end") or eq(kind, "branch_summary_end")) {
             const reason = text(row, "errorMessage");
             const failure = if (reason.len != 0) reason else text(row, "error");
             const source: Source = if (eq(kind, "agent_settled")) .runtime else if (eq(kind, "compaction_end")) .compaction else .branch_summary;
-            if (failure.len != 0) self.diagnostics.add(source, .@"error", classify(failure));
+            // A fatal settlement can also set aborted; never hide a session write failure.
+            if (source != .runtime and flag(row, "aborted")) {
+                self.diagnostics.add(source, .warning, .aborted);
+            } else if (failure.len != 0) self.diagnostics.add(source, .@"error", classify(failure));
         }
     }
 };
@@ -171,6 +183,7 @@ const Input = struct {
 
     pub fn onFrame(self: *Input, _: Bytes, line: Bytes) !void {
         if (line.len == 0) return;
+        try limits.check(0, line.len, limits.max.record);
         try limits.check(self.rows, 1, limits.max.tokens);
         self.rows += 1;
         if (std.mem.cutPrefix(u8, line, "rho: ")) |reason| {
@@ -182,9 +195,9 @@ const Input = struct {
             } else if (std.mem.cutScalar(u8, reason, ':')) |pair| {
                 if (eq(pair[0], "ResourceCollision")) {
                     d.add(.resources, .warning, .ResourceCollision);
-                } else {
-                    d.add(Report.origin(pair[0]) orelse .runtime, .@"error", classify(std.mem.trimStart(u8, pair[1], " ")));
-                }
+                } else if (Report.origin(pair[0])) |source| {
+                    d.add(source, .@"error", classify(std.mem.trimStart(u8, pair[1], " ")));
+                } else d.add(.runtime, .@"error", .other);
             } else {
                 d.add(.runtime, .@"error", classify(reason));
             }
@@ -196,7 +209,8 @@ const Input = struct {
         try self.report.record(row);
     }
     fn read(self: *Input) !void {
-        var stream = wire.Framer{ .kind = .jsonl, .allocator = self.gpa, .jsonl_limit = limits.max.record };
+        // Framer strips the optional CR only when dispatching a complete line.
+        var stream = wire.Framer{ .kind = .jsonl, .allocator = self.gpa, .jsonl_limit = limits.max.record + 1 };
         defer stream.deinit();
         var buf: [16384]u8 = undefined;
         var total: usize = 0;

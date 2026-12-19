@@ -221,9 +221,9 @@ const Ui = struct {
         }
         if (std.mem.cutPrefix(u8, command, "/bug")) |tail| {
             if (tail.len == 0 or (try cli.trimPipe(tail)).len != tail.len) {
-                self.editor.reset();
                 try self.newline();
-                if (tail.len != 0) return self.term.write("[Use /bug without arguments · nothing sent]\r\n");
+                if (tail.len != 0) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
+                self.editor.reset();
                 const s = self.out.session;
                 const report = try @import("../bug_report.zig").Report.preview(s.gpa, &s.history);
                 defer s.gpa.free(report);

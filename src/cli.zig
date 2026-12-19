@@ -61,6 +61,17 @@ pub const help =
     \\
 ;
 
+// Keep the offline classifier in sync with the fixed CLI recovery instructions.
+pub const outcome_text = .{
+    .SessionWriteOutcomeUnknown = "session save not confirmed; inspect the log before retrying",
+    .SessionSyncFailed = "session bytes written but sync failed; inspect the log before retrying",
+    .SessionCloseFailed = "session close failed; inspect the log before retrying",
+    .ProcessOutcomeUnknown = "command outcome unknown; inspect running processes and files before retrying",
+    .WriteOutcomeUnknown = "write outcome unknown; inspect the target and sibling .rho-* directories before retrying",
+    .AppliedButCleanupFailed = "write applied but cleanup failed; inspect sibling .rho-* directories before continuing",
+    .StagingCleanupFailed = "write not published but staging cleanup failed; inspect sibling .rho-* directories",
+};
+
 pub const Mode = enum { interactive, text, json, rpc };
 pub const Thinking = @import("protocol/message.zig").Thinking;
 pub const Tool = enum { read, bash, edit, write, ls, find, grep };
