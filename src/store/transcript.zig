@@ -116,16 +116,67 @@ fn latestTitle(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
     return null;
 }
 
+// Check pairing independently of projection. A bad image or model setting must not hide
+// a later unresolved tool call and silently redirect --continue to another session.
+const Turns = struct {
+    pending: [limits.max.blocks]struct { id: Bytes, name: Bytes } = undefined,
+    count: usize = 0,
+    truncated: bool = false,
+    line: usize = 0,
+    pool: std.heap.ArenaAllocator,
+
+    fn observe(self: *Turns, node: records.Node, value: Value) !bool {
+        if (node.kind != .message and node.kind != .custom_message) return true;
+        const v = wire.field(value, "message") orelse Value.null;
+        const role = if (node.kind == .custom_message) msg.Role.custom else std.meta.stringToEnum(msg.Role, (wire.str(v, "role") catch null) orelse "") orelse return true;
+        if (role == .system) return true;
+        if (role == .toolResult) {
+            const id = try string(v, "toolCallId");
+            const name = try string(v, "toolName");
+            for (self.pending[0..self.count], 0..) |call, pos| {
+                if (!std.mem.eql(u8, call.id, id)) continue;
+                if (!std.mem.eql(u8, call.name, name)) return error.InvalidToolResult;
+                self.count -= 1;
+                self.pending[pos] = self.pending[self.count];
+                return !self.truncated;
+            }
+            return error.OrphanToolResult;
+        }
+        if (self.count != 0 and !self.truncated) return error.IncompleteSessionTurn;
+        self.count = 0;
+        if (role != .assistant) return true;
+        const reason = std.meta.stringToEnum(msg.Stop, try string(v, "stopReason")) orelse return error.InvalidFinishReason;
+        if (reason == .pending) return error.IncompleteSessionTurn;
+        if (reason == .aborted or reason == .@"error") return true;
+        self.truncated = reason == .length;
+        const body = wire.field(v, "content") orelse Value.null;
+        if (body == .array) for (body.array.items) |part| {
+            if (!std.mem.eql(u8, (wire.str(part, "type") catch null) orelse "", "toolCall")) continue;
+            if (!self.truncated and reason != .toolUse) return error.InvalidToolResult;
+            if (self.count == 0) _ = self.pool.reset(.free_all);
+            try limits.check(self.count, 1, self.pending.len);
+            const id = try string(part, "id");
+            const name = try string(part, "name");
+            for (self.pending[0..self.count]) |prior| if (std.mem.eql(u8, prior.id, id)) return error.DuplicateToolId;
+            self.pending[self.count] = .{ .id = try self.pool.allocator().dupe(u8, id), .name = try self.pool.allocator().dupe(u8, name) };
+            self.count += 1;
+        };
+        self.line = node.line;
+        if (reason == .toolUse and self.count == 0) return error.IncompleteSessionTurn;
+        return true;
+    }
+};
+
 /// A torn assistant/tool pair is not a request to finish previously issued side effects.
 pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, version: u64, history: *msg.History, problem: *usize) !Saved {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
-    var selected: Saved = .{ .title = try latestTitle(gpa, owned, index, fd, problem) };
+    var selected: Saved = .{};
     var model_buf: [4096]u8 = undefined;
-    var first_call_line: usize = 0;
-    var pending: [limits.max.blocks]msg.Call = undefined;
-    var count: usize = 0;
-    var truncated = false;
+    var turns: Turns = .{ .pool = std.heap.ArenaAllocator.init(gpa) };
+    defer turns.pool.deinit();
+    var rejected: ?anyerror = null;
+    var bad_line: usize = 0;
     for (try index.branch(pool.allocator())) |i| {
         const node = index.nodes.items[i];
         problem.* = node.line;
@@ -134,65 +185,60 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         const a = row.allocator();
         const raw = try node.raw(a, fd);
         const value = try wire.parseLimited(a, raw, limits.max.record);
-        const m = switch (node.kind) {
-            .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw, wire.field(value, "argumentText")) orelse continue,
-            .custom_message => blk: {
-                var v = value;
-                try v.object.put(a, "role", .{ .string = "custom" });
-                _ = v.object.orderedRemove("timestamp");
-                break :blk (try message(a, v, version, raw, null)).?;
-            },
-            .model_change => {
-                const id = try string(value, "modelId");
-                if (!msg.validModel(id)) return error.InvalidSavedModel;
-                @memcpy(model_buf[0..id.len], id);
-                selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) model_buf[0..id.len] else null;
-                continue;
-            },
-            .thinking_level_change => {
-                selected.thinking = std.meta.stringToEnum(msg.Thinking, try string(value, "thinkingLevel")) orelse return error.InvalidSavedThinking;
-                continue;
-            },
-            .session_info, .usage, .custom, .label => continue,
+        const keep = turns.observe(node, value) catch |err| {
+            if (turns.count != 0 and !turns.truncated and err != error.OutOfMemory) return error.IncompleteSessionTurn;
+            return err;
         };
-        if (m.role == .toolResult) {
-            for (pending[0..count], 0..) |call, pos| {
-                if (!std.mem.eql(u8, call.id, m.toolCallId.?)) continue;
-                if (!std.mem.eql(u8, call.name, m.toolName.?)) return error.InvalidToolResult;
-                count -= 1;
-                pending[pos] = pending[count];
-                break;
-            } else return error.OrphanToolResult;
-            if (truncated) continue;
-        } else if (count != 0) {
-            if (!truncated) return error.IncompleteSessionTurn;
-            count = 0; // A length-truncated call was never executable.
-        }
-        const saved = try history.append(gpa, m);
-        if (m.role != .assistant) continue;
-        if (std.mem.eql(u8, m.provider orelse "", "local")) {
-            if (saved.model) |model| {
-                if (!msg.validModel(model)) return error.InvalidSavedModel;
-                selected.model = model;
-            }
-            if (saved.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
-        }
-        first_call_line = node.line;
-        truncated = m.stopReason == .length;
-        if (m.stopReason == .@"error" or m.stopReason == .aborted) continue;
-        for (saved.content) |part| if (part == .call) {
-            if (!truncated and m.stopReason != .toolUse) return error.InvalidToolResult;
-            for (pending[0..count]) |prior| if (std.mem.eql(u8, prior.id, part.call.id)) return error.DuplicateToolId;
-            pending[count] = part.call;
-            count += 1;
+        if (!keep or rejected != null) continue;
+        project(a, gpa, history, &selected, &model_buf, node.kind, value, raw, version) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            rejected = err;
+            bad_line = node.line;
         };
-        if (m.stopReason == .toolUse and count == 0) return error.InvalidToolResult;
     }
-    if (count != 0 and !truncated) {
-        problem.* = first_call_line;
+    if (turns.count != 0 and !turns.truncated) {
+        problem.* = turns.line;
         return error.IncompleteSessionTurn;
     }
+    if (rejected) |err| {
+        problem.* = bad_line;
+        return err;
+    }
+    selected.title = try latestTitle(gpa, owned, index, fd, problem);
     if (selected.model) |id| selected.model = try owned.dupe(u8, id);
     problem.* = 0;
     return selected;
+}
+
+fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved, model_buf: *[4096]u8, kind: records.Kind, value: Value, raw: Bytes, version: u64) !void {
+    const m = switch (kind) {
+        .message => try message(a, wire.field(value, "message") orelse return error.InvalidSessionRecord, version, raw, wire.field(value, "argumentText")) orelse return,
+        .custom_message => blk: {
+            var v = value;
+            try v.object.put(a, "role", .{ .string = "custom" });
+            _ = v.object.orderedRemove("timestamp");
+            break :blk (try message(a, v, version, raw, null)).?;
+        },
+        .model_change => {
+            const id = try string(value, "modelId");
+            if (!msg.validModel(id)) return error.InvalidSavedModel;
+            @memcpy(model_buf[0..id.len], id);
+            selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) model_buf[0..id.len] else null;
+            return;
+        },
+        .thinking_level_change => {
+            selected.thinking = std.meta.stringToEnum(msg.Thinking, try string(value, "thinkingLevel")) orelse return error.InvalidSavedThinking;
+            return;
+        },
+        .session_info, .usage, .custom, .label => return,
+    };
+    const saved = try history.append(gpa, m);
+    if (m.role != .assistant) return;
+    if (std.mem.eql(u8, m.provider orelse "", "local")) {
+        if (saved.model) |model| {
+            if (!msg.validModel(model)) return error.InvalidSavedModel;
+            selected.model = model;
+        }
+        if (saved.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
+    }
 }

@@ -170,6 +170,30 @@ class SessionCases:
             proc.communicate(timeout=4)
         self.assertEqual(previous.stat().st_mode & 0o777,0o600)
 
+    def test_jsonl_pending_effect_takes_precedence_over_bad_projection_metadata(self):
+        self.saved('--session-id','older')
+        older,=self.logs()
+        original=older.read_bytes()
+        self.saved('--session-id','newer')
+        newer=older.with_name('newer.jsonl')
+        rows=file_rows(newer)
+        call=dict(type='toolCall',id='call',name='bash',arguments={'command':'touch never'})
+        rows[-1]['message'].update(stopReason='toolUse',content=[call],thinkingLevel='bogus')
+        for earlier in [False,True]:
+            if earlier: rows[1]['modelId']='bad\nmodel'
+            data='\n'.join(map(pack,rows)).encode()
+            newer.write_bytes(data)
+            self.assertIn('unfinished tool calls',self.manage('-c','--mode','rpc',fail=True))
+            self.assertEqual(older.read_bytes(),original)
+            self.assertEqual(newer.read_bytes(),data)
+        rows.append(dict(type='message',id='answer',parentId=rows[-1]['id'],message=dict(role='toolResult',toolCallId='call',toolName='bash',content='done')))
+        newer.write_text('\n'.join(map(pack,rows)))
+        p,req,_=self.saved('-c')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(len(req),1)
+        self.assertIn(b'InvalidSavedModel',p.stderr)
+        self.assertFalse((self.wd/'never').exists())
+
     def test_jsonl_inline_images_use_the_attachment_limits_on_import_and_restore(self):
         def png(w,h):
             def chunk(tag,data):
