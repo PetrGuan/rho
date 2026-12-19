@@ -1,5 +1,6 @@
 """Manual checkpoints: source identity, split turns, failure boundaries and actual summary requests."""
 import sys
+import socket
 import subprocess as sp
 from rpc_cases import Client
 from contract import CASES,Server,batch,pack,stream
@@ -91,7 +92,7 @@ class CompactionCases:
 
     def test_compact_rechecks_edited_batch_identity_and_omits_failed_prose(self):
         def op(key):return dict(type='toolCall',id=key,name='read',arguments=dict(path=key))
-        def result(key,parent):return message(key,parent,'toolResult',key+' output',toolName='read',toolCallId=key,isError=key=='b')
+        def result(key,parent):return message(key,parent,'toolResult',key+' output'+('X'*51200 if key=='secret' else ''),toolName='read',toolCallId=key,isError=key=='b')
         rows=[message('user',None,'user','test'),message('call','user','assistant',[op('a'),op('b'),op('secret')],stopReason='toolUse'),
               result('b','call'),result('secret','b'),result('a','secret'),edit('partial','a','call',[op('a'),op('b')]),
               message('failed','partial','assistant','failed text',stopReason='error'),
@@ -101,6 +102,7 @@ class CompactionCases:
         with self.rpc('--session','context',script=dict(responses=[summary('safe')])) as c:
             result=c.call('compact')
             self.assertEqual(result['details']['readFiles'],['a','b'])
+            self.assertLess(result['tokensBefore'],1000)
         req,=[r['body'] for r in c.trace if r['type']=='request']
         text=req['messages'][1]['content'][0]['text']
         for hidden in ('secret','failed text','aborted text'):self.assertNotIn(hidden,text)
@@ -167,11 +169,58 @@ class CompactionCases:
                 self.assertEqual(c.call('compact',ok=False),reason)
                 self.assertEqual([e['type'] for e in c.seen],['compaction_start','compaction_end','response'])
                 self.assertEqual(c.seen[1]['errorMessage'],reason)
-                self.assertEqual(c.seen[1]['usage']['totalTokens'],12 if reason=='IncompleteStream' else 24)
+                self.assertEqual(c.seen[1]['usage']['totalTokens'],24)
                 self.assertEqual(c.call('get_entries')['leafId'],'a')
                 self.assertEqual(c.call('get_last_assistant_text')['text'],'tail only')
             self.assertEqual(len([r for r in c.trace if r['type']=='request']),2)
             self.assertEqual(src.read_bytes(),before);self.assertFalse((self.wd/'never').exists())
+
+    def test_compact_metadata_before_a_new_turn_does_not_bill_a_prefix(self):
+        rows=split()+[dict(type='session_info',id='name',parentId='a',name='title'),message('u3','name','user','next')]
+        self.prepare_summary(rows)
+        with self.rpc('--session','context',script=dict(responses=[summary('all history')])) as c:
+            result=c.call('compact')
+            self.assertEqual((result['firstKeptEntryId'],result['summary']),('name','all history'))
+            self.assertEqual(result['usage']['totalTokens'],12)
+        request,=[r['body'] for r in c.trace if r['type']=='request']
+        for text in ('history only','prefix only','tail only'):self.assertIn(text,pack(request))
+        self.assertNotIn('[User]: next',pack(request))
+
+    def test_compact_filtered_terminal_counts_final_usage_and_does_not_claim_transport_loss(self):
+        src=self.prepare_summary(split());before=src.read_bytes()
+        filtered=stream([dict(content='filtered')],'content_filter').replace('data: [DONE]',
+              'data: '+pack(dict(choices=[],usage=dict(prompt_tokens=20,completion_tokens=10,total_tokens=30)))+'\r\n\r\ndata: [DONE]')
+        with Server([summary('first'),filtered]) as peer,self.rpc('--session','context','--model','m','--base-url',peer.url) as c:
+            self.assertEqual(c.call('compact',ok=False),'InvalidFinishReason')
+            end=c.seen[-2]
+            self.assertEqual((end['type'],end['usage']['totalTokens']),('compaction_end',42))
+            self.assertNotIn('requestOutcomeUnknown',end)
+        self.assertEqual(len(peer.requests),2);self.assertEqual(src.read_bytes(),before)
+
+    def test_compact_late_abort_waits_for_commit_while_state_remains_readable(self):
+        src=self.prepare_summary(split())
+        self.script.write_text(pack(dict(responses=[summary('H'),summary('P')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session','context'],cwd=self.wd,
+                 env=dict(self.env,RHO_TEST_CHECKPOINT_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                 stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            client=Client(proc);parent.settimeout(4)
+            try:
+                key=client.send('compact');client.until('compaction_start')
+                self.assertEqual(parent.recv(1),b'!')
+                self.assertEqual(file_rows(src)[-1]['type'],'compaction')
+                stop=client.send('abort')
+                state=client.call('get_state')
+                self.assertTrue(state['isCompacting']);self.assertEqual(state['messageCount'],4)
+                self.assertFalse(any(r.get('id')==stop for r in client.seen))
+                parent.sendall(b'!')
+                self.assertFalse(client.until('compaction_end')['aborted'])
+                self.assertTrue(client.until('response',key)['success'])
+                self.assertTrue(client.until('response',stop)['success'])
+                self.assertEqual(client.call('get_state')['messageCount'],2)
+                client.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
 
     def test_compact_write_failure_keeps_raw_prefix_and_reports_usage(self):
         log=self.prepare_summary(split());before=log.read_bytes()

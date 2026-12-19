@@ -96,7 +96,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 
 ### 手动摘要
 
-`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage` 和已知的 `usage`（如有），请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 中止；有排队输入时不启动压缩，不丢弃队列。自动阈值尚未开启。
+`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage` 和已知的 `usage`（如有），请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 请求中止，等待实际结果期间仍可查询状态；开始落盘后可能已确认提交，以 `compaction_end` 为准。已有待处理的 abort 时再次请求会返回 `AlreadyAborting`。有排队输入时不启动压缩，不丢弃队列。自动阈值尚未开启。
 
 ### 在当前日志内切换分支
 

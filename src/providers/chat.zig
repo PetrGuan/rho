@@ -31,6 +31,7 @@ pub const Decoder = struct {
     started: bool = false,
     closed: bool = false,
     usage: msg.Usage = .{},
+    has_usage: bool = false,
     raw: ?Bytes = null,
     response_id: ?Bytes = null,
     response_model: ?Bytes = null,
@@ -159,7 +160,7 @@ pub const Decoder = struct {
             const reads = (try wire.number(details, "cached_tokens")) orelse (try wire.number(u, "prompt_cache_hit_tokens")) orelse (try wire.number(u, "cached_tokens")) orelse 0;
             const writes = (try wire.number(details, "cache_write_tokens")) orelse (try wire.number(u, "cache_write_tokens")) orelse 0;
             const out = (try wire.number(u, "completion_tokens")) orelse 0;
-            self.usage = .{
+            const measured: msg.Usage = .{
                 .input = prompt -| reads -| writes,
                 .output = out,
                 .cacheRead = reads,
@@ -167,6 +168,10 @@ pub const Decoder = struct {
                 .totalTokens = (try wire.number(u, "total_tokens")) orelse prompt +| out,
                 .reasoning = (try wire.number(wire.field(u, "completion_tokens_details") orelse Value.null, "reasoning_tokens")) orelse 0,
             };
+            if (try wire.number(u, "total_tokens") != null or try wire.number(u, "prompt_tokens") != null or try wire.number(u, "completion_tokens") != null or reads != 0 or writes != 0) {
+                self.usage = measured;
+                self.has_usage = true;
+            }
         };
         const choices = wire.field(packet, "choices") orelse return error.MissingChoices;
         if (choices != .array or choices.array.items.len > 1) return error.InvalidChoices;
@@ -199,6 +204,12 @@ pub const Decoder = struct {
         if (try wire.str(choice, "finish_reason")) |reason| self.raw = try self.arena.dupe(u8, reason);
     }
 
+    /// A complete provider termination is independent of accepting its content.
+    pub fn terminated(self: *const Decoder) bool {
+        if (!self.closed) return false;
+        const reason = self.raw orelse return false;
+        return std.meta.stringToEnum(enum { stop, length, tool_calls, function_call, content_filter }, reason) != null;
+    }
     pub fn finish(self: *Decoder) !msg.Message {
         try self.framer.end(self);
         if (!self.started) return error.EmptyResponse;

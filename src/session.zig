@@ -256,6 +256,7 @@ pub const Session = struct {
                         self.publication = try (try self.current()).reserveCheckpoint(cp);
                     }
                     try self.publication.?.write(cp.line, &s.cancel);
+                    if (@hasDecl(@import("root"), "checkpointSynced")) @import("root").checkpointSynced();
                 },
             }
         }

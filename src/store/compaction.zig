@@ -45,21 +45,35 @@ fn usage(m: msg.Message, model: Model) u64 {
     return info.input +| info.output +| info.cacheRead +| info.cacheWrite;
 }
 
+const Visible = struct {
+    calls: []const msg.Block = &.{},
+    fn accept(self: *Visible, item: *const msg.Entry) bool {
+        const m = item.message;
+        if (m.role == .system) return false;
+        if (m.role != .toolResult) {
+            self.calls = if (m.stopReason == .toolUse) m.content else &.{};
+            return m.stopReason != .@"error" and m.stopReason != .aborted;
+        }
+        if (item.detached_result) return false;
+        for (self.calls) |part| {
+            if (part == .call and std.mem.eql(u8, part.call.id, m.toolCallId orelse "") and std.mem.eql(u8, part.call.name, m.toolName orelse "")) return true;
+        }
+        return false;
+    }
+};
+
 /// Only a same-model assistant recorded after the last invalidation is an anchor.
 pub fn tokens(items: []const msg.Entry, model: ?Model, system_tokens: u64, last_change: ?usize) !u64 {
-    var total: u64 = 0;
-    var cursor = std.mem.reverseIterator(items);
-    while (cursor.next()) |item| {
-        const m = item.message;
-        if (m.role == .system) continue;
-        const measured = if (model) |route| usage(m, route) else 0;
+    var total: u64 = system_tokens;
+    var visible: Visible = .{};
+    for (items) |*item| {
+        if (!visible.accept(item)) continue;
+        const measured = if (model) |route| usage(item.message, route) else 0;
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
-            total +|= measured;
-            return @min(total, std.math.maxInt(i64));
-        }
-        total +|= try estimate(m);
+            total = measured;
+        } else total +|= try estimate(item.message);
     }
-    return @min(total +| system_tokens, std.math.maxInt(i64));
+    return @min(total, std.math.maxInt(i64));
 }
 
 pub fn systemTokens(a: Allocator, system: Bytes, tools: []const msg.Declaration) !u64 {
@@ -168,7 +182,8 @@ fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *con
     return omitted_assistant;
 }
 
-fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.Cancel) !usize {
+const Cut = struct { physical: usize, starts_turn: bool };
+fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.Cancel) !Cut {
     var accumulated: u64 = 0;
     var candidate: ?usize = null;
     var pos = rows.len;
@@ -183,6 +198,8 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
     var cut = candidate orelse return error.NothingToCompact;
     const reason = rows[cut].item.?.message.stopReason;
     if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
+    // Rewinding over labels must not turn a full history cut into a second paid request.
+    const starts_turn = rows[cut].starts();
     // Retain intervening metadata, but never back up into hidden tool results.
     while (cut > 0) {
         const prior = rows[cut - 1];
@@ -195,7 +212,7 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
         if (node.role == .toolResult) return error.IncompleteSessionTurn;
         if (node.kind == .custom_message or (node.kind == .message and node.role != .system)) break;
     }
-    return cut;
+    return .{ .physical = cut, .starts_turn = starts_turn };
 }
 
 /// All slices borrow the caller's arena and the pinned history through summary generation.
@@ -209,21 +226,12 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     const chain = try index.branch(a, leaf);
     const by_source = try a.alloc(?Entry, nodes.len);
     @memset(by_source, null);
-    var calls: []const msg.Block = &.{};
+    var visible: Visible = .{};
     for (items) |*item| {
         const i = item.source orelse return error.MissingSource;
         if (i >= nodes.len or by_source[i] != null) return error.MissingSource;
-        const m = item.message;
-        if (m.role == .system) continue;
-        if (m.role == .toolResult) {
-            if (item.detached_result) continue;
-            for (calls) |part| {
-                if (part == .call and std.mem.eql(u8, part.call.id, m.toolCallId orelse "") and std.mem.eql(u8, part.call.name, m.toolName orelse "")) break;
-            } else continue;
-        } else {
-            calls = if (m.stopReason == .toolUse) m.content else &.{};
-        }
-        by_source[i] = item;
+        // Failed messages are barriers, not omission edits or summary input.
+        if (visible.accept(item) or item.message.role == .assistant) by_source[i] = item;
     }
     var previous: ?Bytes = null;
     var checkpoint: ?usize = null;
@@ -257,11 +265,14 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
-    const cut = try boundary(j, rows, keep, cancel);
+    const point = try boundary(j, rows, keep, cancel);
+    const cut = point.physical;
     if (cut == 0 or cut >= rows.len) return error.NothingToCompact;
     var split = cut;
-    while (split > 0 and !rows[split].starts()) split -= 1;
-    if (!rows[split].starts()) split = cut;
+    if (!point.starts_turn) {
+        while (split > 0 and !rows[split].starts()) split -= 1;
+        if (!rows[split].starts()) split = cut;
+    }
     var history: std.ArrayList(Entry) = .empty;
     var prefix: std.ArrayList(Entry) = .empty;
     for (rows[0..cut], 0..) |row, i| {

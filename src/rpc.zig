@@ -101,6 +101,7 @@ const Controller = struct {
     question: ?Question = null,
     preflight: ?Reply = null,
     change: ?Reply = null,
+    change_abort: ?Reply = null,
     reported: std.ArrayList(Diagnostic) = .empty,
 
     fn bind(self: *Controller) !void {
@@ -212,7 +213,20 @@ const Controller = struct {
         try reply.success(.{ .cancelled = false, .editorText = result });
     }
     fn pump(self: *Controller) !void {
-        if (self.change != null) return self.finishChange();
+        if (self.change != null) {
+            const outcome = self.finishChange();
+            if (self.change_abort) |held| {
+                self.change_abort = null;
+                var reply = held;
+                defer reply.release();
+                outcome catch |err| {
+                    if (err != error.WriteFailed) try reply.fail(@errorName(err));
+                    return err;
+                };
+                return reply.success(@as(?bool, null));
+            }
+            return outcome;
+        }
         // Do not admit another prompt between the last continuation decision and settlement.
         while (try self.take()) |e| {
             try self.deliver(e);
@@ -374,6 +388,14 @@ const Controller = struct {
         switch (kind) {
             .prompt, .steer, .follow_up => try self.submit(a, r, kind, v),
             .abort => {
+                // A checkpoint can already be in fsync. Do not block state queries
+                // or claim a cancellation outcome before that worker has joined.
+                if (self.change != null) {
+                    if (self.change_abort != null) return error.AlreadyAborting;
+                    self.change_abort = try r.hold();
+                    self.s.abort();
+                    return;
+                }
                 try self.abort();
                 try r.success(@as(?bool, null));
             },
@@ -476,6 +498,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
     defer self.reported.deinit(s.gpa);
     defer if (self.preflight) |r| r.release();
     defer if (self.change) |r| r.release();
+    defer if (self.change_abort) |r| r.release();
     defer self.finishQuestion(null, false) catch {};
     const outcome = drive(&self);
     if (self.job.deinit()) |err| switch (err) {

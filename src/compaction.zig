@@ -131,12 +131,14 @@ fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !voi
     var decoder = chat.Decoder.init(a, s.gpa, .{}, s.model);
     defer decoder.deinit();
     try s.cancel.check();
+    // Usage frames are cumulative per request, including a filtered or invalid answer.
+    var direct: ?msg.Usage = null;
+    defer usage.* = msg.Usage.combine(usage.*, if (decoder.has_usage) decoder.usage else direct);
     const answer = s.sendRequest(a, &decoder, request) catch |err| {
-        s.request_uncertain = decoder.request_sent;
+        s.request_uncertain = decoder.request_sent and !decoder.terminated();
         return err;
     };
-    // An unusable completion can still have been billed.
-    usage.* = msg.Usage.combine(usage.*, answer.usage);
+    if (!decoder.started) direct = answer.usage;
     switch (answer.stopReason orelse return error.InvalidSummary) {
         .length => return error.IncompleteSummary,
         .toolUse => return error.SummaryToolCall,

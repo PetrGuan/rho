@@ -142,6 +142,7 @@ class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, Tree
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'rho 0.1.0-dev\n', b''))
         self.assertFalse(list(self.wd.iterdir()))
         self.assertNotIn(b'RHO_TEST_SCRIPT', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
         self.assertNotIn(b'ScriptExhausted', APP.read_bytes())
         for args in (['--mode', 'bad'], ['-x'], ['--mode', 'rpc', '@a'], ['--unknown=x'], ['-p', 'inspect']):
             p = subprocess.run([APP, *args], cwd=self.wd, env=self.env, capture_output=True, timeout=4)
