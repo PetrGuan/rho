@@ -370,6 +370,7 @@ class RpcCases:
                         seen+=piece
                     if case=='bad-switch':
                         proc.stdin.write(b'{"type":"new_session","parentSession":"x","id":"bad"}\n{"type":"switch_session","id":"missing"}\n')
+                        proc.stdin.write(b'{"type":"switch_session","sessionPath":"/other/log.jsonl","id":"outside"}\n')
                     if case=='queued':
                         proc.stdin.write(b'{"type":"prompt","message":"later","streamingBehavior":"followUp","id":"q"}\n')
                     if case in ('full','overloaded'):
@@ -397,7 +398,7 @@ class RpcCases:
                     self.assertEqual(len(big['data']['messages'][0]['content'][0]['text']),2*1024*1024)
                     self.assertEqual(sum(r.get('id')=='a' for r in events),int(case not in ('eof','overloaded')))
                     if case=='bad-switch':
-                        self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing')],['ParentSessionUnsupported','MissingField'])
+                        self.assertEqual([r['error'] for r in events if r.get('id') in ('bad','missing','outside')],['ParentSessionUnsupported','MissingField','UseImportSession'])
                     if case=='queued':
                         answer,=[r for r in events if r.get('id')=='q']
                         self.assertEqual(answer['data'],{'disposition':'queued'})
@@ -416,9 +417,9 @@ class RpcCases:
                         proc.communicate(timeout=6)
 
     def test_rpc_pre_read_prompt_respects_turn_and_agent_end_boundaries(self):
-        for terminal in (False,True): self.slow_rpc_end(terminal)
+        for terminal,nested in [(False,False),(False,True),(True,False)]: self.slow_rpc_end(terminal,nested)
 
-    def slow_rpc_end(self,terminal):
+    def slow_rpc_end(self,terminal,nested):
         replies=[stream([dict(content='x'*(512*1024))]),stream([dict(content='after')])]
         with Server(replies) as peer, sp.Popen([self.app,'--mode','rpc','--no-session','--model','m','--base-url',peer.url],
                 cwd=self.wd,env=self.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
@@ -434,6 +435,10 @@ class RpcCases:
                         seen.extend(piece)
                 until(b'"type":"agent_end"' if terminal else b'"type":"turn_end"',1)
                 self.assertNotIn(b'"type":"agent_settled"',seen)
+                if nested:
+                    proc.stdin.write(b'{"id":"nested","type":"get_messages"}\n')
+                    proc.stdin.flush()
+                    until(b'"id":"nested"',1)
                 if not terminal: proc.stdin.write(b'{"type":"prompt","id":"busy","message":"no policy"}\n')
                 proc.stdin.write(b'{"type":"prompt","streamingBehavior":"followUp","id":"next","message":"continue"}\n')
                 proc.stdin.flush()

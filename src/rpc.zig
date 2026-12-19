@@ -137,7 +137,12 @@ const Controller = struct {
         if (event.type == .message_start) try self.queueEvent(false);
         if (event.type == .turn_end) {
             const io = self.out.stream.?;
-            for (0..try io.beforeContinuation()) |_| try self.dispatchBuffered();
+            // Include commands prefetched while answering queries at the boundary,
+            // but do not let a continuously writing client hold the worker forever.
+            for (0..limits.max.events) |_| {
+                if (!try io.beforeContinuation()) break;
+                try self.dispatchBuffered();
+            }
         }
         if (event.type == .agent_settled) self.settled = true;
         self.job.release();
@@ -297,7 +302,7 @@ const Controller = struct {
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
             .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
-            .new_session, .switch_session => try self.replace(r, try @import("rpc_io.zig").target(v, kind == .new_session, self.s.journal == null)),
+            .new_session, .switch_session => try self.replace(r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s.journal)),
             .set_steering_mode, .set_follow_up_mode => {
                 const mode = std.meta.stringToEnum(cli.QueueMode, try required(v, "mode")) orelse return error.InvalidQueueMode;
                 self.s.setQueueMode(if (kind == .set_steering_mode) .steer else .follow_up, mode == .all);

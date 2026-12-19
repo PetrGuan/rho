@@ -12,15 +12,14 @@ const Frame = struct { payload: []u8, busy_generation: ?u64 = null };
 const backlog = limits.max.queued_bytes + 8192;
 
 /// Shared non-I/O preflight. An invalid replacement is never a barrier to cancellation.
-pub fn target(v: std.json.Value, new: bool, memory: bool) !?Bytes {
+pub fn target(a: std.mem.Allocator, v: std.json.Value, new: bool, journal: ?*const @import("store/journal.zig").Journal) !?Bytes {
     if (new) {
         if (wire.field(v, "parentSession") != null) return error.ParentSessionUnsupported;
         return null;
     }
     const path = try wire.str(v, "sessionPath") orelse return error.MissingField;
-    if (memory) return error.InMemorySession;
-    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.InvalidSessionId;
-    if (std.mem.findScalar(u8, path, '/') == null and !@import("store/records.zig").prefixValid(path)) return error.InvalidSessionId;
+    const j = journal orelse return error.InMemorySession;
+    _ = try j.checkChoice(a, path);
     return path;
 }
 
@@ -100,11 +99,10 @@ pub const Stream = struct {
         self.draining = true;
         self.session.abort();
     }
-    /// Fixed snapshot so a client continually writing queries cannot starve the worker.
-    pub fn beforeContinuation(self: *Stream) !usize {
-        if (self.draining) return 0;
+    pub fn beforeContinuation(self: *Stream) !bool {
+        if (self.draining) return false;
         try self.controls();
-        return self.checked;
+        return self.checked != 0;
     }
     fn controls(self: *Stream) !void {
         if (self.draining) return;
@@ -131,7 +129,8 @@ pub const Stream = struct {
             if (kind) |k| {
                 const new = std.mem.eql(u8, k, "new_session");
                 if (new or std.mem.eql(u8, k, "switch_session")) {
-                    _ = target(v, new, self.session.journal == null) catch {
+                    _ = target(pool.allocator(), v, new, self.session.journal) catch |err| {
+                        if (err == error.OutOfMemory) return err;
                         self.checked += 1;
                         continue;
                     };

@@ -208,24 +208,28 @@ pub const Journal = struct {
         if (try tree.lookup(dir.root.fd, self.name.ptr) != null) return error.SessionAlreadyExists;
     }
 
-    fn select(self: *Journal, a: Allocator, s: Bytes) !Bytes {
-        {
-            if (std.mem.findScalar(u8, s, '/') != null) {
-                const full = try std.fs.path.resolveAlloc(a, &.{ self.cwd, s });
-                if (!std.mem.eql(u8, std.fs.path.dirname(full) orelse return error.SessionNotFound, self.location.name)) return error.UseImportSession;
-                return std.mem.cutSuffix(u8, std.fs.path.basename(full), ".jsonl") orelse return error.NotSession;
-            }
-            // Do not fall through to a different prefix match when the exact file is unreadable.
+    /// A path names exactly one log; an ID may need a directory lookup to disambiguate.
+    pub fn checkChoice(self: *const Journal, a: Allocator, s: Bytes) !?Bytes {
+        if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return error.InvalidSessionId;
+        if (std.mem.findScalar(u8, s, '/') == null) {
             if (!records.prefixValid(s)) return error.InvalidSessionId;
-            if (records.idValid(s)) {
-                const name = try fileName(a, s);
-                const dir = try self.location.open(false) orelse return error.SessionNotFound;
-                defer dir.close();
-                if (try tree.lookup(dir.root.fd, name.ptr) != null) return s;
-            }
+            return null;
         }
+        const full = try std.fs.path.resolveAlloc(a, &.{ self.cwd, s });
+        if (!std.mem.eql(u8, std.fs.path.dirname(full) orelse return error.SessionNotFound, self.location.name)) return error.UseImportSession;
+        const id = std.mem.cutSuffix(u8, std.fs.path.basename(full), ".jsonl") orelse return error.NotSession;
+        if (!records.idValid(id)) return error.InvalidSessionId;
+        return id;
+    }
+    fn select(self: *Journal, a: Allocator, s: Bytes) !Bytes {
+        if (try self.checkChoice(a, s)) |id| return id;
         const root = try self.location.open(false) orelse return error.SessionNotFound;
         defer root.close();
+        // An unreadable exact match must not redirect to a different prefix match.
+        if (records.idValid(s)) {
+            const name = try fileName(a, s);
+            if (try tree.lookup(root.root.fd, name.ptr) != null) return s;
+        }
         var hit: ?Bytes = null;
         for (try candidates(a, root, s)) |row| {
             if (!try inspect(root, row, self.cwd, self.gpa, true)) continue;
