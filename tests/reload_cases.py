@@ -298,6 +298,29 @@ class ReloadCases:
                     if proc.poll() is None:proc.kill()
                     if target.is_symlink():target.unlink()
 
+    def test_reload_private_case_pair_by_actual_volume(self):
+        agent=self.resource_home();upper=agent/'skills/Demo';lower=agent/'skills/demo'
+        skill(upper,'not public',name='Demo');self.env['PI_CODING_AGENT_DIR']=str(upper)
+        if lower.exists():
+            self.assertTrue(os.path.samefile(upper,lower));expected=[]
+        else:
+            skill(lower,'ordinary');self.assertFalse(os.path.samefile(upper,lower));expected=['skill:demo']
+        with self.rpc('--no-session','-na',script={}) as c:
+            self.assertEqual(names(c),expected);c.call('rho_reload');self.assertEqual(names(c),expected)
+
+    def test_reload_linked_alternate_store_cannot_be_an_ancestor_skill_source(self):
+        active=self.resource_home();backup=self.wd/'backup';backup.mkdir(mode=0o700)
+        alias=self.wd/'link';alias.symlink_to(backup,target_is_directory=True)
+        self.env['RHO_CODING_AGENT_DIR']=str(alias)
+        work=backup/'exports';work.mkdir();put(backup/'.git/HEAD','ref: refs/heads/main');skill(backup/'.agents/skills/private','private skill')
+        self.wd=work
+        with self.rpc('--agent-dir',str(active),'--no-session','-a',script=dict(responses=[answer('ok')])) as c:
+            self.assertEqual(names(c),[]);c.call('rho_reload');self.assertEqual(names(c),[]);ask(c,'test')
+        self.assertNotIn('skills/private',pack(c.trace))
+        backup.chmod(0o755)
+        with self.rpc('--agent-dir',str(active),'--no-session','-a',script={}) as c:
+            self.assertEqual(names(c),['skill:private'])
+
     def test_reload_subtree_suffix_works_for_all_three_prefixes(self):
         agent=self.resource_home();skill(agent/'skills/archive','no');skill(agent/'skills/live','yes')
         self.manage('--set-settings',pack(dict(skills=['!skills/*','+skills/live/**','-skills/archive/**'])))

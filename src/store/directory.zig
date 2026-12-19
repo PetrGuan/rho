@@ -173,7 +173,8 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location, reserved: *Reserved
     };
     reserved.keys[1] = name;
     if (!std.mem.eql(u8, name, absolute)) reserved.keys[2] = absolute;
-    const location = Location{ .name = name };
+    // The alias is never a load path. Pin its real directory only if it qualifies as private state.
+    const location = Location{ .name = absolute };
     const dir = (location.openFor(.compare) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
         else => return err,
