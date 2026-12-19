@@ -17,6 +17,7 @@ pub const Delta = struct {
 pub const ToolView = struct {
     content: []const msg.Block,
     structuredContent: ?Bytes = null,
+    details: ?wire.Raw = null,
 };
 
 pub const Event = struct {

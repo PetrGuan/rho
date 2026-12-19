@@ -1,0 +1,100 @@
+//! File capabilities are held by the launching process, never by a model declaration.
+// Pi core/tools/{write,edit}.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const wire = @import("../protocol/wire.zig");
+const rt = @import("../runtime.zig");
+const os = @import("../platform.zig");
+const limits = @import("../limits.zig");
+const tree = @import("path.zig");
+const replace = @import("replace.zig");
+const editor = @import("edit.zig");
+const queue = @import("mutation_queue.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+pub const Kind = enum { edit, write };
+pub const Scope = struct {
+    root: replace.Root,
+    allowed: std.EnumSet(Kind),
+    queue: queue.Queue = .{},
+
+    pub fn open(cwd: Bytes, allow_edit: bool, allow_write: bool) !Scope {
+        return .{ .root = try replace.Root.launch(cwd), .allowed = .init(.{ .edit = allow_edit, .write = allow_write }) };
+    }
+    pub fn close(self: *Scope) void {
+        self.queue.gate.deinit();
+        self.root.close();
+    }
+};
+
+pub const Request = struct {
+    scope: *Scope,
+    entry: queue.Entry = .{},
+    path: tree.Path,
+    action: union(Kind) { edit: []const editor.Edit, write: Bytes },
+
+    pub fn init(a: Allocator, scope: *Scope, cwd: Bytes, kind: Kind, args: std.json.Value) !Request {
+        if (!scope.allowed.contains(kind) or !std.mem.eql(u8, cwd, scope.root.cwd)) return error.WriteNotAuthorized;
+        const spelling = try wire.str(args, "path") orelse return error.MissingPath;
+        return .{
+            .scope = scope,
+            .path = try tree.Path.parse(a, cwd, spelling),
+            .action = switch (kind) {
+                .write => blk: {
+                    const data = try wire.str(args, "content") orelse return error.MissingContent;
+                    try editor.checkText(data);
+                    break :blk .{ .write = data };
+                },
+                .edit => .{ .edit = try editor.replacements(a, args) },
+            },
+        };
+    }
+
+    pub fn reserve(self: *Request) !void {
+        try self.scope.queue.reserve(&self.entry);
+    }
+    pub fn release(self: *Request) void {
+        self.scope.queue.release(&self.entry);
+    }
+
+    pub fn run(self: *Request, arena: Allocator, gpa: Allocator, cancel: *const os.Cancel) !rt.Result {
+        const root = self.scope.root;
+        const candidates: []const Bytes = if (self.action == .edit) try self.path.candidates(arena) else &.{self.path.name};
+        const names = try queue.keys(arena, root.cwd, candidates);
+        try self.scope.queue.wait(&self.entry, names, cancel);
+        try root.verify();
+        const target = for (candidates) |name| {
+            try cancel.check();
+            break replace.Target.open(root, name, self.action == .write, cancel) catch |err| {
+                if (err == error.FileNotFound and self.action == .edit) continue;
+                return err;
+            };
+        } else return error.FileNotFound;
+        defer target.close();
+        try cancel.check();
+        // Original and normalized buffers live only through this worker's commit, not the batch.
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const shown = try self.path.display(a, root.cwd, target.name);
+        var result: rt.Result = undefined;
+        const data = switch (self.action) {
+            .write => |content| blk: {
+                result = .{ .text = try std.fmt.allocPrint(arena, "Successfully wrote to {s}", .{shown}) };
+                break :blk content;
+            },
+            .edit => |edits| blk: {
+                const plan = try editor.plan(a, shown, try target.read(a, cancel), edits, cancel);
+                const details = try wire.encode(arena, plan.details);
+                if (details.len > limits.max.diff) return error.DiffTooLarge;
+                result = .{
+                    .text = try std.fmt.allocPrint(arena, "Successfully replaced {d} block(s) in {s}.", .{ edits.len, shown }),
+                    .details = .{ .bytes = details },
+                };
+                break :blk plan.bytes;
+            },
+        };
+        try target.commit(data, cancel);
+        return result;
+    }
+};

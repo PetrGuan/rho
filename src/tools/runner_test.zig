@@ -189,6 +189,58 @@ test "one sequential tool serializes the entire group, including hooks" {
     try t.expect(!out[0].is_error and !out[1].is_error);
 }
 
+test "write authorization is scoped, rechecked after hooks and required for nested calls" {
+    const Rewrite = struct {
+        mode: enum { escape, project, identity, revoke, valid, cancel },
+        runner: *tools.Runner,
+
+        fn before(ptr: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            switch (self.mode) {
+                .escape => inv.args.object.getPtr("path").?.* = .{ .string = "../escape" },
+                .project => self.runner.cwd = "/another/project",
+                .identity => self.runner.tools = &.{},
+                .revoke => self.runner.writes = null,
+                .valid => inv.args.object.getPtr("path").?.* = .{ .string = "actual" },
+                .cancel => inv.cancel.stop(),
+            }
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    const call: msg.Call = .{ .id = "w", .name = "write", .arguments = .{ .bytes = "{\"path\":\"proposed\",\"content\":\"ok\"}" } };
+    const edit: msg.Call = .{ .id = "e", .name = "edit", .arguments = .{ .bytes = "{\"path\":\"actual\",\"oldText\":\"ok\",\"newText\":\"bad\"}" } };
+    for ([_]?[]const u8{ null, "parent" }) |parent| {
+        var cancel: os.Cancel = .{};
+        var r = runner(&cancel, &.{ tools.write, tools.edit });
+        r.cwd = cwd;
+        try t.expectEqualStrings("WriteNotAuthorized", (try r.dispatch(a, &.{call}, parent))[0].text);
+        r.writes = &scope;
+        try t.expectEqualStrings("WriteNotAuthorized", (try r.dispatch(a, &.{edit}, parent))[0].text);
+        for ([_]@FieldType(Rewrite, "mode"){ .escape, .project, .identity, .revoke, .cancel, .valid }) |mode| {
+            var rewrite: Rewrite = .{ .mode = mode, .runner = &r };
+            cancel = .{};
+            r.writes = &scope;
+            r.tools = &.{tools.write};
+            r.cwd = cwd;
+            r.hooks = .{ .ctx = &rewrite, .before = Rewrite.before };
+            const result = (try r.dispatch(a, &.{call}, parent))[0];
+            try t.expectEqual(mode != .valid, result.is_error);
+            if (mode != .valid) try t.expect(result.duration == null);
+            try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "proposed", .{}));
+        }
+        try t.expectEqualStrings("ok", try tmp.dir.readFileAlloc(t.io, "actual", a, .limited(32)));
+        try tmp.dir.deleteFile(t.io, "actual");
+    }
+}
+
 test "out-of-order completion keeps ordered records, rejects late updates, drains accepted ones" {
     const Barrier = struct {
         gate: rt.Gate = .{},

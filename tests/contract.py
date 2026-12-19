@@ -40,6 +40,12 @@ def stream(deltas, finish='stop', turn=1):
     return ''.join(frames)
 
 
+def batch(*operations, finish='tool_calls'):
+    calls = [dict(index=i, id=f'op-{i}', type='function', function=dict(name=name, arguments=pack(args)))
+             for i, (name, args) in enumerate(operations)]
+    return stream([dict(tool_calls=calls)], finish)
+
+
 def read_call(path, reason='tool_calls', extra=None):
     args = pack(dict(path=path, **(extra or {})))
     return stream([

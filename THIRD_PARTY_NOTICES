@@ -4,7 +4,8 @@ https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d6
 Copyright (c) 2026 Earendil Inc.
 MIT License — see LICENSE for the complete permission and warranty notice.
 
-Rho adapts behavior and portions of Pi's argument and file handling, event and
+Rho adapts behavior and portions of Pi's argument and file handling (including
+path candidates, write queues, edit matching and diff formatting), event and
 message streams, agent loop, tool and validation pipelines, Chat Completions
 adapter and output modes. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md

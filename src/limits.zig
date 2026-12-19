@@ -12,6 +12,7 @@ pub const max = struct {
     pub const queued_bytes = frame;
     pub const image_pixels = 32 * 1024 * 1024;
     pub const blocks = 256;
+    pub const diff = 256 * 1024;
     pub const turns = 64;
 };
 

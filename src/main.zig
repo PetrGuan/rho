@@ -22,6 +22,9 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and --base-url http://127.0.0.1:PORT/v1 (see --help)",
             error.InteractiveNotAvailableUsePrint => "no interactive interface yet; use -p (see --help)",
             error.MissingPrompt => "provide a prompt, @file or piped input",
+            error.UnsupportedEffect => "only --allow-effects write is supported; shell access is unavailable",
+            error.WriteOutcomeUnknown => "write outcome unknown; inspect the target and any sibling .rho-* files before retrying",
+            error.AppliedButCleanupFailed => "write applied but the prior file remains; inspect sibling .rho-* files before continuing",
             else => @errorName(err),
         }) catch {};
         os.write(2, "\n") catch {};
@@ -72,9 +75,21 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var provider = if (replay) try @import("replay.zig").Replay.init(a) else try Local.init(a, options.base_url);
     defer if (replay) provider.dispose();
     const Transport = @TypeOf(provider);
-    const enabled: []const tools.Tool = if (options.tools) &.{tools.read} else &.{};
-    const instructions = options.system orelse if (enabled.len == 0)
+    var registry: [3]tools.Tool = undefined;
+    var count: usize = 0;
+    const can_edit = options.allow_write and options.tools.contains(.edit);
+    const can_write = options.allow_write and options.tools.contains(.write);
+    var scope = if (can_edit or can_write) try tools.WriteScope.open(cwd, can_edit, can_write) else null;
+    defer if (scope) |*s| s.close();
+    for ([_]bool{ options.tools.contains(.read), can_edit, can_write }, [_]tools.Tool{ tools.read, tools.edit, tools.write }) |allowed, tool| {
+        if (!allowed) continue;
+        registry[count] = tool;
+        count += 1;
+    }
+    const instructions = options.system orelse if (count == 0)
         "You are a coding assistant. No tools are available."
+    else if (scope != null)
+        "You are a coding assistant. Use only the declared tools in the current directory. Prefer targeted edits to overwrites. Report changes only after successful tool results. No shell is available."
     else
         "You are a coding assistant. Use read to inspect text files in the current directory. Do not claim to have executed commands or made changes.";
     var system: std.ArrayList(u8) = .empty;
@@ -90,7 +105,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         .system = system.items,
         .model = .{ .id = model, .thinking = @tagName(options.thinking), .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send },
-        .registry = enabled,
+        .registry = registry[0..count],
+        .writes = if (scope) |*s| s else null,
     };
     defer agent.deinit();
     var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
@@ -121,6 +137,9 @@ test {
     _ = @import("protocol/wire.zig");
     _ = @import("providers/chat_test.zig");
     _ = @import("tools/read.zig");
+    _ = @import("tools/edit_test.zig");
+    _ = @import("tools/replace_test.zig");
+    _ = @import("tools/mutation_queue.zig");
     _ = @import("runtime.zig");
     _ = @import("tools/schema.zig");
     _ = @import("tools/runner_test.zig");

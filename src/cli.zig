@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 
 pub const version = "rho 0.1.0-dev\n";
 pub const help =
-    \\rho — native read-only coding agent
+    \\rho — native coding agent (read-only by default)
     \\Usage: rho -p [@file ...] [prompt ...] --model ID --base-url http://127.0.0.1:PORT/v1
     \\       rho --mode json --model ID --base-url URL prompt
     \\       rho --mode rpc       (preview: get_state and new_session only)
@@ -14,19 +14,25 @@ pub const help =
     \\      --mode MODE        text (default), json events or RPC preview
     \\      --model ID         Local Chat Completions model ID
     \\      --base-url URL     Explicit loopback HTTP API base (no credentials)
-    \\  -t, --tools read       Allow read of regular files inside the working directory
-    \\  -nt, --no-tools        Disable model tool calls
+    \\  -t, --tools LIST       Select read,edit,write or +/- names; selection never authorizes writes
+    \\ -xt, --exclude-tools L  Exclude named tools, even when authorized
+    \\  -nt, --no-tools        Disable all model tools
+    \\      --allow-effects write  Allow edit/write under the launch directory for this process
+    \\                         (including hidden files). Only a direct CLI flag can grant this.
     \\      --no-session       In-memory only (currently always enabled)
     \\      --thinking LEVEL   off, minimal, low, medium, high, xhigh, max
     \\      --system-prompt S  Replace the default instructions
     \\  -h, --help             Show this help
     \\  -v, --version          Show version
-    \\No TUI, writes or shell. @file attaches that file explicitly, even outside the working directory.
+    \\No TUI or shell. Not a sandbox. @file attaches that file even outside the working directory.
+    \\--no-session does not prevent file changes. Project settings cannot authorize tools.
     \\
 ;
 
 pub const Mode = enum { interactive, text, json, rpc };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
+const Tool = enum { read, edit, write };
+const Tools = std.EnumSet(Tool);
 const Option = struct { name: Bytes, value: ?Bytes };
 pub const Flag = struct { name: Bytes, boolean: bool };
 
@@ -40,7 +46,8 @@ pub const Options = struct {
     thinking: Thinking = .off,
     invalid_thinking: bool = false,
     needs_resources: bool = false,
-    tools: bool = true,
+    tools: Tools = .full,
+    allow_write: bool = false,
     system: ?Bytes = null,
     append: Args = .empty,
     files: Args = .empty,
@@ -92,10 +99,31 @@ fn take(argv: []const Bytes, i: *usize) !Bytes {
     return argv[i.*];
 }
 
+fn toolList(list: Bytes, exclude: bool) !Tools {
+    var result: Tools = .empty;
+    var modifiers: ?bool = null;
+    var it = std.mem.tokenizeScalar(u8, list, ',');
+    while (it.next()) |part| {
+        const entry = std.mem.trim(u8, part, " \t");
+        if (entry.len == 0) continue;
+        const signed = entry[0] == '+' or entry[0] == '-';
+        if ((exclude and signed) or (modifiers != null and modifiers.? != signed)) return error.UnsupportedToolList;
+        if (modifiers == null and signed) result = .full;
+        modifiers = signed;
+        if (eql(entry, "*")) {
+            result = .full;
+            continue;
+        }
+        const name = std.meta.stringToEnum(Tool, if (signed) entry[1..] else entry) orelse return error.UnsupportedToolList;
+        if (entry[0] == '-') result.remove(name) else result.insert(name);
+    }
+    return result;
+}
+
 /// Lists live in arena, individual arguments borrow argv.
 pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     var o: Options = .{};
-    var no_tools = false;
+    var excluded: Tools = .empty;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const start = i;
@@ -142,16 +170,19 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else if (member(arg, &.{ "--approve", "-a", "--no-approve", "-na", "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
             if (eql(arg, "--approve") or eql(arg, "-a")) o.needs_resources = true;
             remember = true;
+        } else if (eql(arg, "--allow-effects")) {
+            // Never persist this in resume_flags or accept it through extension options.
+            const effects = try take(argv, &i);
+            if (!eql(effects, "write")) return error.UnsupportedEffect;
+            o.allow_write = true;
         } else if (member(arg, &.{ "-nt", "--no-tools", "--no-builtin-tools", "-nbt" })) {
-            no_tools = true;
+            excluded = .full;
             remember = true;
         } else if (member(arg, &.{ "--tools", "-t", "--exclude-tools", "-xt" })) {
             const tools = try take(argv, &i);
             const exclude = eql(arg, "--exclude-tools") or eql(arg, "-xt");
-            if (!eql(tools, "read") and !eql(tools, "*") and tools.len > 0) return error.UnsupportedToolList;
-            if (exclude) {
-                if (tools.len > 0) no_tools = true;
-            } else o.tools = tools.len > 0;
+            const list = try toolList(tools, exclude);
+            if (exclude) excluded = excluded.unionWith(list) else o.tools = list;
             remember = true;
         } else if (starts(arg, "--")) {
             const kv = std.mem.cutScalar(u8, arg[2..], '=');
@@ -166,7 +197,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else try o.positional(arena, arg);
         if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
     }
-    if (no_tools) o.tools = false;
+    o.tools = o.tools.intersectWith(excluded.complement());
     if (o.selected == .rpc and (o.files.items.len != 0 or o.messages.items.len != 0)) return error.RpcTakesStdin;
     return o;
 }
@@ -204,7 +235,7 @@ test "Pi option boundaries, exact resume flags and mode precedence" {
     try t.expectEqualStrings("---\na: b\n---", o.messages.items[0]);
     try t.expectEqualStrings("--model", o.messages.items[1]);
     try t.expectEqualStrings("m", o.model.?);
-    try t.expect(o.invalid_thinking and !o.tools);
+    try t.expect(o.invalid_thinking and o.tools.count() == 0);
     try t.expectEqualDeep(@as([]const Bytes, &.{ "first", "second" }), o.files.items);
     try t.expectEqualDeep(@as([]const Bytes, &.{ "-t", "read", "--no-tools" }), o.resume_flags.items);
     try t.expectEqual(.json, (try parse(a, &.{ "-p", "--mode", "json" })).mode(true, true));
@@ -215,6 +246,21 @@ test "Pi option boundaries, exact resume flags and mode precedence" {
     try t.expectError(error.InvalidMode, parse(a, &.{ "--mode", "x" }));
     try t.expectError(error.UnknownOption, parse(a, &.{"-z"}));
     try t.expectError(error.RpcTakesStdin, parse(a, &.{ "--mode", "rpc", "@file" }));
+}
+
+test "tool selection cannot grant writes, exclusions win, resume cannot inherit authorization" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const o = try parse(a, &.{ "--exclude-tools", "write", "--allow-effects", "write", "-t", "-read,+write" });
+    try t.expect(o.allow_write and o.tools.count() == 1 and o.tools.contains(.edit));
+    try t.expectEqualDeep(@as([]const Bytes, &.{ "--exclude-tools", "write", "-t", "-read,+write" }), o.resume_flags.items);
+    try t.expect(!(try parse(a, o.resume_flags.items)).allow_write);
+    try t.expect(!(try parse(a, &.{ "-t", "write,edit", "--", "--allow-effects", "write" })).allow_write);
+    try t.expectEqual(0, (try parse(a, &.{ "--no-tools", "-t", "*", "--allow-effects", "write" })).tools.count());
+    try t.expectError(error.UnsupportedToolList, parse(a, &.{ "-t", "read,+write" }));
+    for ([_]Bytes{ "", "shell", "write,shell", "*", "write,", "other" }) |arg| try t.expectError(error.UnsupportedEffect, parse(a, &.{ "--allow-effects", arg }));
 }
 
 test "extension flag registration and literal first message" {

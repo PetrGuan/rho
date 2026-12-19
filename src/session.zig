@@ -64,6 +64,7 @@ pub const Session = struct {
     model: chat.Model,
     provider: Provider,
     registry: []const tools.Tool = &.{tools.read},
+    writes: ?*tools.WriteScope = null,
     hooks: Hooks = .{},
     tool_hooks: tools.Hooks = .{},
     sink: events.Sink = .{},
@@ -258,6 +259,7 @@ pub const Session = struct {
             m.toolCallId = call.id;
             m.toolName = call.name;
             m.isError = result.is_error;
+            m.details = result.details;
             m.durationMs = result.duration;
             _ = try self.commit(m);
         }
@@ -273,6 +275,7 @@ pub const Session = struct {
             .gpa = self.gpa,
             .cwd = self.cwd,
             .tools = self.registry,
+            .writes = self.writes,
             .cancel = &self.cancel,
             .ticket = .{ .generation = self.generation, .run = self.run_id, .operation = 0 },
             .sink = self.sink,
@@ -301,6 +304,7 @@ pub const Session = struct {
             }
             const first_result = self.history.entries.items.len;
             runner.tools = self.registry;
+            runner.cwd = self.cwd;
             const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, &runner, last) else false;
             const results = self.history.entries.items[first_result..];
             const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
@@ -311,6 +315,7 @@ pub const Session = struct {
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
         try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
+        if (runner.write_error) |err| return err;
         return last;
     }
 };

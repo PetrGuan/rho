@@ -2,6 +2,7 @@
 const std = @import("std");
 const os = @import("../platform.zig");
 const limits = @import("../limits.zig");
+const tree = @import("path.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const max_bytes = 50 * 1024;
@@ -29,31 +30,29 @@ pub const File = struct {
         return regular(try std.posix.openat(std.c.AT.FDCWD, path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0));
     }
 
-    /// Resolve one component at a time from a directory handle. No check-then-reopen by pathname.
     pub fn inTree(root: c_int, cwd: Bytes, path: Bytes) !File {
-        if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
-        var relative = path;
-        if (path[0] == '/') {
-            const tail = std.mem.cutPrefix(u8, path, cwd) orelse return error.OutsideWorktree;
-            relative = if (cwd.len == 1) tail else std.mem.cutPrefix(u8, tail, "/") orelse return error.OutsideWorktree;
-        }
-        var dir = root;
-        defer if (dir != root) {
-            _ = std.c.close(dir);
-        };
-        var it = std.mem.splitScalar(u8, relative, '/');
-        while (it.next()) |part| {
-            if (std.mem.eql(u8, part, "..")) return error.OutsideWorktree;
-            if (it.index == null) {
-                if (part.len == 0) return error.NotRegularFile;
-                return regular(try std.posix.openat(dir, part, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0));
+        return openRelative(root, try tree.relative(cwd, path), &.{});
+    }
+
+    fn openRelative(root: c_int, name: Bytes, cancel: *const os.Cancel) !File {
+        const parent = try tree.Parent.open(root, name, false, cancel);
+        defer parent.close();
+        return regular(try std.posix.openat(parent.dir, parent.leaf, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0));
+    }
+
+    fn find(a: Allocator, cwd: Bytes, path: Bytes, cancel: *const os.Cancel) !File {
+        const target = try tree.Path.parse(a, cwd, path);
+        return openRelative(std.c.AT.FDCWD, target.name, cancel) catch |err| {
+            if (err != error.FileNotFound) return err;
+            const variants = try target.candidates(a);
+            for (variants[1..]) |name| {
+                return openRelative(std.c.AT.FDCWD, name, cancel) catch |e| {
+                    if (e != error.FileNotFound) return e;
+                    continue;
+                };
             }
-            if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-            const child_dir = try std.posix.openat(dir, part, .{ .NOFOLLOW = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-            if (dir != root) _ = std.c.close(dir);
-            dir = child_dir;
-        }
-        return error.BadPathName;
+            return err;
+        };
     }
 
     pub fn next(self: *File, buffer: []u8) !Bytes {
@@ -196,7 +195,7 @@ const Selection = struct {
 /// Returned text is owned by arena. The descriptor never escapes the call, even on cancellation.
 pub fn read(arena: Allocator, cwd: Bytes, path: Bytes, range: Range, cancel: *const os.Cancel) !Result {
     try cancel.check();
-    var file = try File.inTree(std.c.AT.FDCWD, cwd, path);
+    var file = try File.find(arena, cwd, path, cancel);
     defer file.close();
     return select(arena, &file, range, cancel);
 }

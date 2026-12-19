@@ -1,0 +1,172 @@
+//! Model paths, not user-supplied @attachments. Pi core/tools/path-utils.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const c = std.c;
+const unicode = @import("../platform/unicode.zig");
+const os = @import("../platform.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+fn fileUrl(a: Allocator, url: Bytes) !Bytes {
+    const slash = std.mem.findScalar(u8, url, '/') orelse return error.BadPathName;
+    if (slash != 0 and !std.ascii.eqlIgnoreCase(url[0..slash], "localhost")) return error.OutsideWorktree;
+    if (std.mem.findAny(u8, url, "?#") != null) return error.BadPathName;
+    const out = try a.alloc(u8, url.len - slash);
+    var n: usize = 0;
+    var i = slash;
+    while (i < url.len) : (i += 1) {
+        if (url[i] == '%') {
+            if (i + 2 >= url.len or !std.ascii.isHex(url[i + 1]) or !std.ascii.isHex(url[i + 2])) return error.BadPathName;
+            out[n] = try std.fmt.parseInt(u8, url[i + 1 .. i + 3], 16);
+            if (out[n] == '/') return error.BadPathName;
+            i += 2;
+        } else out[n] = url[i];
+        n += 1;
+    }
+    if (!std.unicode.utf8ValidateSlice(out[0..n])) return error.InvalidUtf8;
+    return out[0..n];
+}
+
+/// Validate *all* components before write is allowed to create even the first directory.
+pub fn relative(cwd: Bytes, path: Bytes) !Bytes {
+    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
+    const name = if (path[0] != '/') path else blk: {
+        const tail = std.mem.cutPrefix(u8, path, cwd) orelse return error.OutsideWorktree;
+        if (cwd.len != 1 and !std.mem.startsWith(u8, tail, "/")) return error.OutsideWorktree;
+        break :blk std.mem.trimStart(u8, tail, "/");
+    };
+    try validate(name);
+    return name;
+}
+
+fn validate(name: Bytes) !void {
+    if (name.len == 0 or name[0] == '/' or std.mem.findScalar(u8, name, 0) != null) return error.BadPathName;
+    if (name.len >= std.posix.PATH_MAX) return error.NameTooLong;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return error.OutsideWorktree;
+        if (part.len > std.posix.NAME_MAX) return error.NameTooLong;
+        if (it.index == null and (part.len == 0 or std.mem.eql(u8, part, "."))) return error.NotRegularFile;
+    }
+}
+
+pub const Path = struct {
+    input: Bytes,
+    name: Bytes,
+    fixed: usize = 0,
+
+    pub fn parse(a: Allocator, cwd: Bytes, input: Bytes) !Path {
+        if (input.len > 3 * std.posix.PATH_MAX + 16) return error.NameTooLong;
+        if (std.mem.cutPrefix(u8, input, "file://")) |url| return .{ .input = input, .name = try relative(cwd, try fileUrl(a, url)) };
+        if (std.mem.cutPrefix(u8, input, "~/")) |suffix| {
+            const home = std.mem.span(c.getenv("HOME") orelse return error.NoHome);
+            if (!std.mem.startsWith(u8, home, "/") or !std.unicode.utf8ValidateSlice(home)) return error.BadPathName;
+            const name = try relative(cwd, try std.mem.concat(a, u8, &.{ home, "/", suffix }));
+            return .{ .input = input, .name = name, .fixed = name.len -| suffix.len };
+        }
+        if (std.mem.eql(u8, input, "~")) return error.NotRegularFile;
+        return .{ .input = input, .name = try relative(cwd, input) };
+    }
+
+    pub fn display(self: Path, a: Allocator, cwd: Bytes, found: Bytes) !Bytes {
+        if (std.mem.eql(u8, self.name, found)) return self.input;
+        if (std.mem.cutPrefix(u8, self.input, "file://")) |url| {
+            const host = url[0..std.mem.findScalar(u8, url, '/').?];
+            const part: std.Uri.Component = .{ .raw = try std.fs.path.join(a, &.{ cwd, found }) };
+            return std.fmt.allocPrint(a, "file://{s}{f}", .{ host, std.fmt.alt(part, .formatPath) });
+        }
+        const prefix = self.input[0 .. self.input.len - (self.name.len - self.fixed)];
+        return std.mem.concat(a, u8, &.{ prefix, found[self.fixed..] });
+    }
+
+    pub fn candidates(self: Path, a: Allocator) ![]const Bytes {
+        var list: std.ArrayList(Bytes) = .empty;
+        const given = self.name[self.fixed..];
+        const plain = try vary(a, given, .space);
+        for ([_]Bytes{ given, plain }, 0..) |s, pass| {
+            if (pass == 1 and std.mem.eql(u8, given, plain)) break;
+            const nfd = try unicode.normalize(a, s, .nfd);
+            for ([_]Bytes{ s, try vary(a, s, .clock), nfd, try vary(a, s, .quote), try vary(a, nfd, .quote) }) |form| {
+                for (list.items) |old| {
+                    if (std.mem.eql(u8, old[self.fixed..], form)) break;
+                } else try list.append(a, if (self.fixed == 0) form else try std.mem.concat(a, u8, &.{ self.name[0..self.fixed], form }));
+            }
+        }
+        return list.items;
+    }
+};
+
+fn vary(a: Allocator, input: Bytes, kind: enum { space, clock, quote }) !Bytes {
+    var it = (try std.unicode.Utf8View.init(input)).iterator();
+    var out: std.ArrayList(u8) = .empty;
+    var from: usize = 0;
+    while (it.i < input.len) {
+        const start = it.i;
+        const ch = it.nextCodepoint().?;
+        const to: Bytes = switch (kind) {
+            .space => switch (ch) {
+                0xa0, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => " ",
+                else => continue,
+            },
+            .clock => if (ch == ' ' and it.i + 3 <= input.len and (std.ascii.eqlIgnoreCase(input[it.i..][0..3], "AM.") or std.ascii.eqlIgnoreCase(input[it.i..][0..3], "PM."))) "\u{202f}" else continue,
+            .quote => if (ch == '\'') "’" else continue,
+        };
+        try out.appendSlice(a, input[from..start]);
+        try out.appendSlice(a, to);
+        from = it.i;
+    }
+    if (from == 0) return input;
+    try out.appendSlice(a, input[from..]);
+    return out.items;
+}
+
+/// Holds the parent directory open across stat, open and rename. Never follows a symlink.
+pub const Parent = struct {
+    dir: c_int,
+    owned: bool,
+    leaf: Bytes,
+
+    pub fn open(root: c_int, name: Bytes, create: bool, cancel: ?*const os.Cancel) !Parent {
+        try validate(name);
+        var dir = root;
+        errdefer if (dir != root) {
+            _ = c.close(dir);
+        };
+        var it = std.mem.splitScalar(u8, name, '/');
+        while (it.next()) |part| {
+            if (cancel) |token| try token.check();
+            if (it.index == null) return .{ .dir = dir, .owned = dir != root, .leaf = part };
+            if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+            const flags: c.O = .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
+            const child = std.posix.openat(dir, part, flags, 0) catch |err| blk: {
+                if (!create or err != error.FileNotFound) return err;
+                const z = try std.posix.toPosixPath(part);
+                if (cancel) |token| try token.check();
+                if (c.mkdirat(dir, &z, 0o700) != 0 and c.errno(-1) != .EXIST) return error.CreateDirectoryFailed;
+                break :blk try std.posix.openatZ(dir, &z, flags, 0);
+            };
+            if (dir != root) _ = c.close(dir);
+            dir = child;
+        }
+        return error.BadPathName;
+    }
+
+    pub fn close(self: Parent) void {
+        if (self.owned) _ = c.close(self.dir);
+    }
+};
+
+test "candidate order, deduplication and file URL component boundaries" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const target = try Path.parse(a, "/tmp/a’b", "file:///tmp/a%E2%80%99b/caf%C3%A9%2010%20AM.%23%25");
+    const set = try target.candidates(a);
+    try t.expectEqualDeep(@as([]const Bytes, &.{ "café 10 AM.#%", "café 10\u{202f}AM.#%", "cafe\u{301} 10 AM.#%" }), set);
+    try t.expectEqualStrings("file:///tmp/a%E2%80%99b/caf%C3%A9%2010%E2%80%AFAM.%23%25", try target.display(a, "/tmp/a’b", set[1]));
+    const quoted = try Path.parse(a, "/tmp/a'b", "a'b\u{3000}x");
+    try t.expectEqualDeep(@as([]const Bytes, &.{ "a'b\u{3000}x", "a’b\u{3000}x", "a'b x", "a’b x" }), try quoted.candidates(a));
+    try t.expectError(error.OutsideWorktree, Path.parse(a, "/tmp", "file:///tmp/%2e%2e/file"));
+    try t.expectError(error.OutsideWorktree, Path.parse(a, "/tmp", "file://host/tmp/file"));
+    for ([_]Bytes{ "a%2fb", "a%", "%00file", "a%gg" }) |bad| try t.expectError(error.BadPathName, Path.parse(a, "/tmp", try std.mem.concat(a, u8, &.{ "file:///tmp/", bad })));
+}
