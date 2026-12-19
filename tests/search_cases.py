@@ -153,10 +153,13 @@ class SearchCases:
             p, req, _ = self.replay([batch(('grep',dict(path='x',pattern='needle'))),CASES['read'][1]],['-t','grep','-p','find'])
             self.assertEqual(p.returncode,0,p.stderr)
             self.assertEqual(req[1]['messages'][-1]['content'],'x:1: needle')
+
+    def test_linked_path_directory_cannot_source_a_project_selected_binary(self):
+        with tempfile.TemporaryDirectory() as install:
+            link = Path(install).resolve()/'opt'
             tools = self.wd/'tools'
             tools.mkdir()
             (tools/'rg').symlink_to('/usr/bin/true')
-            link.unlink()
             link.symlink_to(tools)
             for suffix in ('/', '//', '/.'):
                 self.env['PATH'] = str(link)+suffix
