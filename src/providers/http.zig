@@ -141,6 +141,7 @@ fn set(handle: *c.CURL, option: c.CURLoption, value: anytype) !void {
 
 fn post(handle: *c.CURL, url: [:0]const u8, headers: [*c]c.struct_curl_slist, body: Bytes, timeouts: Timeouts) !void {
     try set(handle, c.CURLOPT_URL, url.ptr);
+    try set(handle, c.CURLOPT_USERAGENT, @as([*:0]const u8, @import("../identity.zig").user_agent));
     try set(handle, c.CURLOPT_PROXY, @as([*:0]const u8, ""));
     try set(handle, c.CURLOPT_NETRC, @as(c_long, c.CURL_NETRC_IGNORED));
     try set(handle, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 0));

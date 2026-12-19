@@ -2,7 +2,7 @@
 
 **A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server or explicitly select OpenAI to inspect a project and, with permission, change files. No Node.js or Bun runtime required.
 
-**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；已有基础交互终端和可选 headless 构建，不含 OAuth 登录或完整 RPC。
+**0.1.0-dev · macOS arm64 开发版** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；已有基础交互终端和可选 headless 构建，不含 OAuth 登录或完整 RPC。
 
 ## 构建与使用
 
@@ -131,6 +131,7 @@ zig build replay -Doptimize=ReleaseSmall
 
 ## 项目文档
 
+- [Rho 身份和上游服务边界](docs/m4-brand.md) — 独立标识，不接入 Radius 或 Pi 的账号、更新与分享服务
 - [M2 文件工具](docs/m2-files.md) — 授权、并发与故障边界、Pi 编辑差分
 - [M1 实现与验证](docs/m1.md) — 25 个工作单、差分样本、兼容边界和[实测数据](docs/measurements/m1-macos-arm64.json)
 - [Design Spec](docs/design-spec.md) — 目标架构、内存所有权、执行语义、性能预算和验收门禁

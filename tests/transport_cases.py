@@ -174,9 +174,12 @@ class TransportCases:
             self.assertEqual(len(srv.requests),1)
 
     def test_transport_tls_authenticated_stream_tool_roundtrip_and_cert_rejection(self):
-        cert=self.cert()
+        cert=self.cert();agent=self.manage('--version').strip().replace(' ','/')
         (self.wd/'example.txt').write_text('sample-123\n')
-        with endpoint(lambda peer,i:peer.reply(CASES['read'][i]),cert) as srv:
+        def reply(peer,i):
+            self.assertEqual(peer.headers.get_all('User-Agent'),[agent])
+            peer.reply(CASES['read'][i])
+        with endpoint(reply,cert) as srv:
             env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]),
                      OPENAI_BASE_URL='http://127.0.0.1:9/v1',HTTPS_PROXY='http://127.0.0.1:9')
             p=self.transport('--base-url',srv.url,'--model','local/test','--no-session','-p','untrusted',env=env)

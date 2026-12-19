@@ -4,7 +4,7 @@ const Bytes = []const u8;
 const Args = std.ArrayList(Bytes);
 const Allocator = std.mem.Allocator;
 
-pub const version = "rho 0.1.0-dev\n";
+pub const version = @import("identity.zig").version;
 pub const help =
     \\rho — native coding agent (read-only by default)
     \\Usage: rho -p [@file ...] [prompt ...] --model ID --base-url http://127.0.0.1:PORT/v1
