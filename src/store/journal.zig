@@ -319,7 +319,7 @@ pub const Journal = struct {
         };
         var projected: msg.History = .{};
         errdefer projected.deinit(self.gpa);
-        const saved = transcript.restore(self.gpa, self.pool.allocator(), &self.index, .{ .file = file.fd }, 3, &projected, &self.problem, null) catch |err| {
+        const saved = transcript.restore(self.gpa, self.pool.allocator(), &self.index, .{ .file = file.fd }, 3, &projected, &self.problem, .{}) catch |err| {
             try file.check();
             self.can_fallback = transcript.malformed(err);
             // Projection planning can reject an edit before all of its raw tool pairs were read.
@@ -497,7 +497,7 @@ pub const Journal = struct {
         const draft = batch.bytes.items[node.offset - batch.start ..][0..node.len];
         var projected: msg.History = .{};
         defer projected.deinit(self.gpa);
-        const saved = try transcript.restore(self.gpa, owned, &self.index, .{ .file = file.fd }, 3, &projected, &self.problem, draft);
+        const saved = try transcript.restore(self.gpa, owned, &self.index, .{ .file = file.fd }, 3, &projected, &self.problem, .{ .draft = draft });
         try cancel.check();
         try self.flush(batch);
         self.saved = saved;

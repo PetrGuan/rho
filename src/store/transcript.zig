@@ -219,8 +219,49 @@ fn applyEdit(a: Allocator, m: *msg.Message, raw: Bytes) !bool {
     return true;
 }
 
+const Cut = struct {
+    index: *const records.Index,
+    source: records.Source,
+    leaf: usize,
+
+    fn metadata(node: records.Node) bool {
+        return node.kind != .custom_message and (node.kind != .message or node.role == .system);
+    }
+
+    // A truncated batch may have no results, but a fork must not split off
+    // actual matches. Labels and system rows on either side do not end a batch.
+    fn check(self: Cut, gpa: Allocator, turns: *const Turns) !void {
+        var leaf = self.leaf;
+        while (metadata(self.index.nodes.items[leaf])) leaf = self.index.nodes.items[leaf].parent orelse return;
+        const nodes = self.index.nodes.items[leaf..];
+        if (nodes.len == 1) return;
+        const connected = try gpa.alloc(bool, nodes.len);
+        defer gpa.free(connected);
+        connected[0] = true;
+        for (nodes[1..], 1..) |node, i| {
+            connected[i] = false;
+            const parent = node.parent orelse continue;
+            if (parent < leaf or !connected[parent - leaf]) continue;
+            connected[i] = metadata(node);
+            if (node.role != .toolResult) continue;
+            var row = std.heap.ArenaAllocator.init(gpa);
+            defer row.deinit();
+            const value = try node.read(row.allocator(), self.source);
+            const m = wire.field(value, "message") orelse continue;
+            const id = string(m, "toolCallId") catch continue;
+            const name = string(m, "toolName") catch continue;
+            for (turns.pending[0..turns.count]) |call| {
+                if (std.mem.eql(u8, id, call.id) and std.mem.eql(u8, name, call.name)) return error.IncompleteSessionTurn;
+            }
+        }
+    }
+};
+
+pub const Options = struct { draft: ?Bytes = null, cut: ?Cut = null };
+
 /// A torn assistant/tool pair is not a request to finish previously issued side effects.
-pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, source: records.Source, version: u64, history: *msg.History, problem: *usize, draft: ?Bytes) !Saved {
+pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, source: records.Source, version: u64, history: *msg.History, problem: *usize, options: Options) !Saved {
+    const draft = options.draft;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     var selected: Saved = .{};
@@ -296,6 +337,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
         problem.* = bad_line;
         return err;
     }
+    if (turns.count != 0) if (options.cut) |cut| try cut.check(gpa, &turns);
     selected.title = try latestTitle(gpa, owned, index, source, problem);
     if (selected.model) |id| selected.model = try owned.dupe(u8, id);
     problem.* = 0;

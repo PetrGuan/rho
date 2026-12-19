@@ -99,29 +99,6 @@ const Copy = struct {
     }
 };
 
-fn metadata(node: records.Node) bool {
-    return node.kind != .custom_message and (node.kind != .message or node.role == .system);
-}
-
-// Metadata on either side of a cut cannot separate a truncated batch from
-// recorded results. Use the actual path, including labels, for the copy itself.
-fn checkCut(a: Allocator, index: *const records.Index, selected: usize) !void {
-    var leaf = selected;
-    while (metadata(index.nodes.items[leaf])) leaf = index.nodes.items[leaf].parent orelse return;
-    const nodes = index.nodes.items[leaf..];
-    if (nodes[0].role != .assistant and nodes[0].role != .toolResult) return;
-    if (nodes.len == 1) return;
-    const connected = try a.alloc(bool, nodes.len);
-    connected[0] = true;
-    for (nodes[1..], 1..) |node, i| {
-        connected[i] = false;
-        const parent = node.parent orelse continue;
-        if (parent < leaf or !connected[parent - leaf]) continue;
-        if (node.role == .toolResult) return error.IncompleteSessionTurn;
-        connected[i] = metadata(node);
-    }
-}
-
 /// Only called when idle. The caller owns dest and history even on failure.
 /// Result.text belongs to the command arena and outlives the old session.
 pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection: Selection, history: *msg.History) !Result {
@@ -139,7 +116,6 @@ pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection:
         result.text = try userText(arena, try user.read(row.allocator(), source)) orelse return error.ExpectedUserMessage;
         leaf = user.parent;
     }
-    if (leaf) |cut| try checkCut(arena, index, cut);
     const path = try index.branch(arena, leaf);
     // A compaction cut on a removed label means the next retained entry, possibly itself.
     var redirects: std.AutoHashMapUnmanaged(usize, usize) = .empty;
@@ -177,6 +153,7 @@ pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection:
     try copy.labels(arena, src);
     try src.check();
     dest.staged = try copy.bytes.toOwnedSlice(dest.gpa);
-    dest.saved = try @import("transcript.zig").restore(dest.gpa, dest.pool.allocator(), &dest.index, dest.source(), 3, history, &dest.problem, null);
+    dest.saved = try @import("transcript.zig").restore(dest.gpa, dest.pool.allocator(), &dest.index, dest.source(), 3, history, &dest.problem, .{ .cut = if (leaf) |selected| .{ .index = index, .source = source, .leaf = selected } else null });
+    try src.check();
     return result;
 }

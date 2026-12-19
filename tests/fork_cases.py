@@ -108,6 +108,18 @@ class ForkCases:
             only,=c.call('get_messages')['messages']
             self.assertEqual(only['stopReason'],'length')
 
+    def test_rpc_fork_ignores_unrelated_orphan_siblings(self):
+        for reason in ('stop','length'):
+            content='ok' if reason=='stop' else [dict(type='toolCall',id='x',name='read',arguments={})]
+            rows=[message('a',None,'assistant',content,stopReason=reason),
+                  message('orphan','a','toolResult','bad sibling',toolCallId='other',toolName='read'),
+                  label('marker','a','a','keep')]
+            self.context_log(rows,name=reason)
+            with self.rpc('--session',reason) as c:
+                self.assertEqual(c.call('clone'),dict(cancelled=False))
+                self.assertNotIn('bad sibling',pack(c.call('get_entries')))
+                self.assertEqual(c.call('get_messages')['messages'][0]['stopReason'],reason)
+
     def test_rpc_fork_picker_large_scan_is_idle_only(self):
         rows=[message('a',None,'user','other',padding='x'*1048576),message('b',None,'user','visible')]
         self.context_log(rows)

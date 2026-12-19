@@ -46,7 +46,7 @@ pub fn copy(a: Allocator, gpa: Allocator, location: Location, cwd: Bytes, input:
     {
         var projected: msg.History = .{};
         defer projected.deinit(gpa);
-        _ = try transcript.restore(gpa, a, &index, .{ .file = fd }, header.version, &projected, problem, null);
+        _ = try transcript.restore(gpa, a, &index, .{ .file = fd }, header.version, &projected, problem, .{});
     }
     try cancel.check();
     const dir = try location.open(true) orelse return error.MissingStateDirectory;
