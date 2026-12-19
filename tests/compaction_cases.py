@@ -88,6 +88,25 @@ class CompactionCases:
         self.assertEqual(requests[3]['messages'][-1],requests[1]['messages'][-1]);self.assertEqual(requests[4]['messages'][-1]['content'],'from example\n')
         self.assertFalse((self.wd/'never').exists());self.assertFalse(self.logs())
 
+    def test_compact_memory_republishes_a_released_claim_before_settlement(self):
+        self.auto_settings();a='A'*65536
+        self.script.write_text(pack(dict(history_room=20000,wait_input=a,responses=[summary('good')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_HOLD_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(5)
+            try:
+                c.call('follow_up',message=a);c.call('follow_up',message='B');c.call('prompt',message='start')
+                self.assertEqual(parent.recv(1),b'!');self.assertEqual(c.call('clear_queue')['followUp'],['B'])
+                parent.sendall(b'!');end=c.until('agent_settled');self.assertFalse(end['aborted'])
+                self.assertIn('HistoryLimitExceeded',end['errorMessage'])
+                self.assertEqual(c.seen[-2]['type'],'queue_update');self.assertEqual(c.seen[-2]['followUp'],[a])
+                self.assertEqual(c.call('get_state')['pendingMessageCount'],1)
+                self.assertEqual(c.call('clear_queue')['followUp'],[a]);c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
     def test_compact_memory_post_checkpoint_queue_preflight_remains_cancellable(self):
         from recovery_cases import completion,events
         self.auto_settings(keepRecentTokens=1)
