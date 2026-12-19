@@ -136,7 +136,7 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 
 ### 运行和轮次边界
 
-[技能与模板](m3-resources.md)在输入处理后、提问或入队前展开一次。`prompt`、`steer`、`follow_up` 还接受 Rho 扩展字段 `expandPromptTemplates:false` 同时禁用两种展开。`queue_update` 与 `clear_queue` 处理的是准备好的文本，恢复时不要作为新命令再次展开。`get_commands` 不返回文件正文。提交前校验含附件、时间戳在内的用户消息事件。入队前检查两条队列（含正在预检、可能归还的条目）编码后的整个 `queue_update`；清除前检查包含请求 ID 的完整应答。若超过 8 MiB 或解析额度，返回 `LimitExceeded`，不改变队列。
+[技能与模板](m3-resources.md)在输入处理后、提问或入队前展开一次。`prompt`、`steer`、`follow_up` 还接受 Rho 扩展字段 `expandPromptTemplates:false` 同时禁用两种展开。`queue_update` 与 `clear_queue` 处理的是准备好的文本，恢复时不要作为新命令再次展开。`get_commands` 不返回文件正文。提交前校验含附件、时间戳在内的用户消息事件。入队前为两条队列（含正在预检、可能归还的条目）留足整个 `queue_update` 和原生客户端最长 `req_<u64>` ID 的 `clear_queue` 应答空间；清除前再按实际请求 ID 检查完整应答。若超过 8 MiB 或解析额度，返回 `LimitExceeded`，不改变队列。
 
 [安全重试策略](m2-http.md#会话级重试)默认关闭。`set_auto_retry` 修改本进程的策略，不保存。重试时 `agent_end.willRetry:true` 后有 `auto_retry_start`（attempt、maxAttempts、delayMs、errorMessage）和失败隐藏记录的 `entry_appended`。等待期可用 `get_state` 的 `isRetrying:true` 或 `abort_retry`。下一次尝试重新发 `agent_start`，没有新的 prompt 应答；`auto_retry_end` 报告最终 success、attempt 和可选 finalError。恢复轮可以继续工具调用，必须仍以 `agent_settled` 为准。
 

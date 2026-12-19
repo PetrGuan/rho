@@ -399,7 +399,9 @@ pub const Session = struct {
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         // Count every entry, including claims that may return. Never re-encode old text under the lock.
         const empty = Queued{ .steering = &.{}, .followUp = &.{} };
-        var total = try wire.frameCost(self.gpa, empty.event());
+        // clear_queue wraps the same arrays in a larger envelope than queue_update.
+        // Even the native client's longest req_<u64> ticket must fit after admission.
+        var total = try wire.frameCost(self.gpa, .{ .type = .response, .id = "req_18446744073709551615", .command = .clear_queue, .success = true, .data = empty });
         for ([_]*Queue{ &self.steering, &self.follow_up }) |q| {
             const after = q.items.items.len + @as(usize, @intFromBool(q == target));
             const commas = after -| 1;

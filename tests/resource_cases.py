@@ -169,6 +169,15 @@ class ResourceCases:
             self.assertEqual(c.call('clear_queue'),dict(steering=[],followUp=[text]))
             self.assertEqual(c.call('get_state')['pendingMessageCount'],0)
 
+    def test_resource_queue_always_fits_a_native_clear_reply_at_byte_and_token_edges(self):
+        for text in ('a'*(4194304-32),'\n'*65528):
+            with self.rpc('--no-session',script={}) as c:
+                c.call('steer',message=text)
+                self.assertEqual(c.call('follow_up',message=text,ok=False),'LimitExceeded')
+                data=c.call('clear_queue',id='req_18446744073709551615')
+                self.assertTrue(data==dict(steering=[text],followUp=[]))
+                self.assertEqual(c.call('get_state')['pendingMessageCount'],0)
+
     def test_resource_rpc_limits_encoded_queue_and_clear_reply_before_mutation(self):
         agent=self.resource_home();put(agent/'prompts'/'repeat.md','$1'*50)
         with self.rpc('--no-session',script={}) as c:
