@@ -172,7 +172,13 @@ const Ui = struct {
         const draft = self.run.finishChange() catch |err| {
             if (compact) if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
-                try self.term.write(try std.fmt.bufPrint(&buf, "[Summary usage reported: {d} tokens]\r\n", .{usage.totalTokens}));
+                const reasoning = usage.reasoning orelse 0;
+                try self.term.write(if (usage.overflowed orelse false) "[Summary usage exceeds counter range]\r\n" else if (usage.totalTokens != 0)
+                    try std.fmt.bufPrint(&buf, "[Summary usage reported: {d} tokens]\r\n", .{usage.totalTokens})
+                else if (reasoning > 0)
+                    try std.fmt.bufPrint(&buf, "[Summary usage: {d} reasoning tokens; total unknown]\r\n", .{reasoning})
+                else
+                    "[Summary usage: total unknown]\r\n");
             };
             if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             if (self.out.session.request_uncertain) {

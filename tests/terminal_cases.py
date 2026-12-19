@@ -269,6 +269,15 @@ class TerminalCases:
                 self.assertEqual(log.read_bytes(),before);t.send(b'\x04')
             self.assertFalse([e for e in t.trace if e['type']=='request'])
 
+    def test_pty_compact_does_not_present_missing_totals_as_zero(self):
+        from compaction_cases import split
+        src=self.prepare_summary(split()[:3]);prior=src.read_bytes()
+        partial='data: '+pack(dict(choices=[dict(delta=dict(content='partial'),finish_reason='length')],
+                                  usage=dict(completion_tokens_details=dict(reasoning_tokens=7))))+'\n\n'
+        with terminal(self,'--session','context',script=dict(responses=[partial])) as t:
+            t.until(READY);t.send(b'/compact\r');t.until(b'7 reasoning tokens; total unknown');t.until(b'IncompleteSummary');t.until(READY);t.send(b'\x04')
+        self.assertNotIn(b'0 tokens',t.data);self.assertEqual(src.read_bytes(),prior)
+
     def test_pty_compact_returns_to_editor_and_updates_resume_only_after_commit(self):
         from compaction_cases import split,summary
         token='synthetic-terminal-key';self.env['OSC7577_TOKEN']=token
