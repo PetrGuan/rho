@@ -194,6 +194,11 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     var view: View = .{};
     load(a, user, &view) catch |err| return source(err, error.InvalidUserSettings);
     const user_view = view;
+    if (options.openai_shorthand and user_view.base_url != null) return error.AmbiguousProvider;
+    if (user_view.provider != .local) {
+        view.model = null;
+        view.thinking = .off;
+    }
     const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
     const trusted = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
     if (options.management) |cmd| {
@@ -207,7 +212,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     options.provider = provider;
     // An endpoint and model for a paid provider must both originate outside the project.
     const chosen = if (provider == .openai) user_view else view;
-    if (options.model == null and provider == user_view.provider) if (chosen.model) |value| {
+    if (options.model == null and (provider == .local or provider == user_view.provider)) if (chosen.model) |value| {
         options.model = try owned.dupe(u8, value);
     };
     if (provider == .local and options.base_url == null) if (view.base_url) |value| {

@@ -70,6 +70,7 @@ pub const Options = struct {
     selected: ?Mode = null,
     model: ?Bytes = null,
     provider: ?@import("protocol/message.zig").ProviderId = null,
+    openai_shorthand: bool = false,
     timeouts: @import("providers/http.zig").Timeouts = .{},
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
@@ -285,6 +286,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         if (o.provider == null) {
             if (std.mem.cutPrefix(u8, name, "openai/")) |model| {
                 o.provider = .openai;
+                o.openai_shorthand = true;
                 o.model = model;
             } else {
                 o.provider = .local;

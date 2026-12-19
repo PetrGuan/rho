@@ -86,6 +86,10 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
         inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel" }) |key| @field(m, key) = try wire.str(v, key);
         m.stopReason = std.meta.stringToEnum(msg.Stop, try string(v, "stopReason")) orelse return error.InvalidFinishReason;
         if (m.stopReason == .pending) return error.IncompleteSessionTurn;
+        if (wire.field(v, "requestOutcomeUnknown")) |unknown| {
+            if (unknown != .bool) return error.InvalidSessionRecord;
+            m.requestOutcomeUnknown = unknown.bool;
+        }
     } else if (role == .toolResult) {
         m.toolCallId = try string(v, "toolCallId");
         m.toolName = try string(v, "toolName");
@@ -267,7 +271,9 @@ fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved
             const id = try string(value, "modelId");
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
-            selected.provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            const provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            if (provider != selected.provider) selected.thinking = null;
+            selected.provider = provider;
             selected.model = if (selected.provider != null) model_buf[0..id.len] else null;
             return;
         },
@@ -281,7 +287,10 @@ fn project(a: Allocator, gpa: Allocator, history: *msg.History, selected: *Saved
     if (m.role != .assistant) return;
     if (m.provider) |name| {
         const provider = std.meta.stringToEnum(msg.ProviderId, name);
-        if (provider == null or provider != selected.provider) selected.model = null;
+        if (provider == null or provider != selected.provider) {
+            selected.model = null;
+            selected.thinking = null;
+        }
         selected.provider = provider;
         if (provider == null) return;
         if (saved.model) |model| {

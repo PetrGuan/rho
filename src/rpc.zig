@@ -276,7 +276,7 @@ const Controller = struct {
             const saved = try j.restore(target, &history);
             try j.warnDamaged();
             if (!defaults.explicit_model) model = try saved.resumeModel(self.s.model.provider, defaults.model);
-            if (!defaults.explicit_thinking) if (saved.thinking) |level| {
+            if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
                 thinking = @tagName(level);
             };
             if (!eq(model, defaults.model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, self.s.model.provider, model, self.s.cwd);

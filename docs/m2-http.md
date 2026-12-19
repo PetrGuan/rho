@@ -5,13 +5,13 @@
 ## 选择与费用边界
 
 - 直接 `--model openai/ID` 或 `--provider openai --model ID` 选择 OpenAI，只使用 `https://api.openai.com/v1/chat/completions`。ID 由使用者选择，不根据可用密钥猜测。也可在用户设置指定 `{"defaultProvider":"openai","defaultModel":"ID"}`，这会让之后未指定其他模型的请求默认发送到远程。**远程服务会收到提示、系统信息、历史、允许发送的附件和工具结果，可能产生费用。**
-- 普通 `--model ID`、`--model local/ID` 和 `--base-url` 均指向 `local`，不附加任何账号凭据。显式 `--provider` 后模型名按原样使用。只允许 `http://` 或 `https://`、`127.0.0.1` 或 `localhost`、明确端口和简单路径；始终规范为 `127.0.0.1`，证书也须匹配此 IP。禁止重定向、自动代理、URL 里的账号/参数和跨提供方回退。OpenAI 与 `--base-url` 互斥，忽略 `OPENAI_BASE_URL`。
-- 项目即使受信任，也不能选择网络目的地、开启远程提供方、覆盖远程型号或修改其默认思考等级。用户设置是独立的，日志不授予联网或工具权限。恢复跨本地/OpenAI 或改用不同远程型号时要求直接给出 `--model`；明确指定会向本次目标发送既有历史，务必先核对来源。RPC 从启动到退出使用同一提供方。
+- 如果用户已保存 `localBaseUrl`，`openai/ID` 可能是旧脚本使用的本地名称，简写会报歧义，必须用 `--provider local --model openai/ID` 或 `--provider openai --model ID` 消歧。普通 `--model ID`、`--model local/ID` 和 `--base-url` 均指向 `local`，不附加任何账号凭据。显式 `--provider` 后模型名按原样使用。只允许 `http://` 或 `https://`、`127.0.0.1` 或 `localhost`、明确端口和简单路径；始终规范为 `127.0.0.1`，证书也须匹配此 IP。禁止重定向、自动代理、URL 里的账号/参数和跨提供方回退。OpenAI 与 `--base-url` 互斥，忽略 `OPENAI_BASE_URL`。
+- 项目即使受信任，也不能选择网络目的地、开启远程提供方、覆盖远程型号或修改其默认思考等级。用户设置是独立的，日志不授予联网或工具权限。仅同一提供方继承已存思考等级。恢复跨本地/OpenAI 或改用不同远程型号时要求直接给出 `--model`；明确指定会向本次目标发送既有历史，务必先核对来源。RPC 从启动到退出使用同一提供方。
 - OpenAI 只从 `OPENAI_API_KEY` 获取 Bearer 值，在预检时查可用性，每次请求前再次解析。环境值不能含控制字符或空格。键不写日志、请求 JSON、错误回显或子进程环境；用户明确授予的 Shell 拥有用户权限，并非防止读取其他进程或文件的沙箱。不要把秘密直接放进提示、附件或工具参数。目前没有 OAuth、密钥写回或自动登录。
 
 ## 时限和恢复
 
-系统 libcurl，HTTP/1.1，每次使用独立的传输句柄，TLS 最低 1.2，系统信任与主机名校验均启用。没有新增打包动态库。关闭 `Expect: 100-continue` 的自动协商和跳转，不申请重发；HTTP 错误只按状态分类，不把错误正文当成 SSE。连接上限 5 秒；从开始到最终响应头、到达响应头后的读空闲、整个请求分别默认 60 / 60 / 300 秒。可用 `--header-timeout-ms`、`--idle-timeout-ms`、`--request-timeout-ms` 传入 1–3600000 毫秒。总期限包括同步回调耗时，回调受下游背压时不能强行抢占，系统等待每次最多 50 ms。完成须满足传输完整与协议终态，取消或断流不代表远程服务未处理请求，**不会自动重试**。
+系统 libcurl，HTTP/1.1，每次使用独立的传输句柄，TLS 最低 1.2，系统信任与主机名校验均启用。没有新增打包动态库。关闭 `Expect: 100-continue` 的自动协商和跳转，不申请重发；HTTP 错误只按状态分类，不把错误正文当成 SSE。连接上限 5 秒；从开始到最终响应头、到达响应头后的读空闲、整个请求分别默认 60 / 60 / 300 秒。可用 `--header-timeout-ms`、`--idle-timeout-ms`、`--request-timeout-ms` 传入 1–3600000 毫秒。总期限包括同步回调耗时，回调受下游背压时不能强行抢占，系统等待每次最多 50 ms。完成须满足传输完整与协议终态，取消或断流不代表远程服务未处理请求，**不会自动重试**。请求已发出却未取得完整模型终态时，文本模式保留错误原因并提醒核查；事件和历史在相应助手消息标记 `requestOutcomeUnknown:true`。
 
 `curl_multi_perform` 只在当前请求工作线程同步回调，解码器和取消状态不逃逸，移除句柄与 join 完成后才允许交接。SSE 分片与工具批次在 [chat.zig](../src/providers/chat.zig) 解码，HTTP/TLS 在 [http.zig](../src/providers/http.zig)，历史投影见[会话说明](m2-sessions.md)。
 

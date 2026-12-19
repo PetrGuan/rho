@@ -142,6 +142,33 @@ class TransportCases:
         with self.rpc('--model','m','--session','private') as c:
             self.assertEqual(c.call('get_state')['model']['provider'],'local')
 
+    def test_transport_legacy_local_model_shorthand_needs_explicit_route(self):
+        with endpoint(lambda p,i:p.reply(stream([dict(content='local')]))) as srv:
+            self.manage('--set-settings',pack(dict(localBaseUrl=srv.url,defaultModel='openai/model')))
+            self.assertIn('--provider local',self.manage('--model','openai/model','--mode','rpc',fail=True))
+            with self.rpc('--provider','openai','--model','model') as c:
+                self.assertEqual(c.call('get_state')['model']['provider'],'openai')
+            self.assertFalse(srv.requests)
+            self.assertEqual(self.manage('--provider','local','--model','openai/model','-p','inspect'),'local\n')
+            self.assertEqual(srv.requests[0]['model'],'openai/model')
+            self.assertEqual(srv.auth,[[]])
+
+    def test_transport_cross_provider_restore_does_not_import_thinking_or_cloud_model(self):
+        self.saved('--session-id','prior','--model','local/source','--thinking','high')
+        self.manage('--set-settings',pack(dict(defaultProvider='openai',defaultModel='cloud',defaultThinkingLevel='low')))
+        self.manage('--approve','--set-project-settings',pack(dict(defaultModel='project-local',defaultThinkingLevel='max')))
+        with self.rpc('--approve','--model','openai/chat','--session','prior') as c:
+            self.assertEqual(c.call('get_state')['thinkingLevel'],'low')
+            c.call('new_session')
+            c.call('switch_session',sessionPath='prior')
+            self.assertEqual(c.call('get_state')['thinkingLevel'],'low')
+        with endpoint(lambda p,i:p.reply(stream([dict(content='ok')]))) as srv:
+            self.assertEqual(self.manage('--approve','--base-url',srv.url,'-p','inspect'),'ok\n')
+            self.assertEqual(srv.requests[0]['model'],'project-local')
+            self.assertEqual(srv.requests[0]['reasoning_effort'],'max')
+            self.manage('--no-approve','--base-url',srv.url,'-p','no model',fail=True)
+            self.assertEqual(len(srv.requests),1)
+
     def test_transport_tls_authenticated_stream_tool_roundtrip_and_cert_rejection(self):
         cert=self.cert()
         (self.wd/'example.txt').write_text('sample-123\n')
@@ -207,6 +234,7 @@ class TransportCases:
                 self.assertLess(time.monotonic()-start,3)
                 events=list(map(json.loads,p.stdout.splitlines()))
                 self.assertEqual(events[-3]['message']['errorMessage'],reason)
+                self.assertTrue(events[-3]['message']['requestOutcomeUnknown'])
                 self.assertEqual(sum(e['type']=='agent_settled' for e in events),1)
                 self.assertEqual(len(srv.requests),1)
 
@@ -277,5 +305,10 @@ class TransportCases:
             p=self.transport('--model','m','--base-url',srv.url,'--allow-effects','shell','-p','inspect')
             self.assertEqual((p.returncode,p.stdout),(1,b''))
             self.assertIn(b'HttpTransport',p.stderr)
+            self.assertIn(b'Check before retrying',p.stderr)
+            log,=self.logs()
+            self.assertTrue(file_rows(log)[-1]['message']['requestOutcomeUnknown'])
+            with self.rpc('--session',log.stem) as c:
+                self.assertTrue(c.call('get_messages')['messages'][-1]['requestOutcomeUnknown'])
             self.assertFalse((self.wd/'never').exists())
             self.assertEqual(len(srv.requests),1)

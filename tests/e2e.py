@@ -160,7 +160,13 @@ class Case(ConfigCases, SearchCases, SessionCases, RpcCases, TransportCases, uni
                                        input=b'', cwd=self.wd, env=self.env, capture_output=True, timeout=10)
                 self.assertEqual((p.returncode, p.stderr.decode()), (data['json']['exit'], data['json']['stderr']))
                 self.assertEqual(normalized(server.requests, self.wd), expected_requests(data))
-                self.assertEqual(normalized(lines(p.stdout), self.wd), expected_events(data))
+                expected=expected_events(data)
+                if name=='eof':
+                    # Only a real POST can have an unknown remote outcome, not offline replay.
+                    for e in expected:
+                        for m in [e.get('message',{}),*e.get('messages',[])]:
+                            if m.get('role')=='assistant' and m.get('stopReason')=='error': m['requestOutcomeUnknown']=True
+                self.assertEqual(normalized(lines(p.stdout), self.wd), expected)
 
     def test_comparator_rejects_sequence_and_payload_changes(self):
         data = load('read')

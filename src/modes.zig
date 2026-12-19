@@ -105,6 +105,7 @@ pub const Output = struct {
         if (m.stopReason == .@"error" or m.stopReason == .aborted or self.session.cancel.stopped()) {
             try os.write(2, m.errorMessage orelse "Operation aborted");
             try os.write(2, "\n");
+            if (m.requestOutcomeUnknown orelse false) try os.write(2, "The service may already have processed this request. Check before retrying.\n");
             return 1;
         }
         for (m.content) |b| {

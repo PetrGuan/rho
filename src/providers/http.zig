@@ -121,6 +121,13 @@ pub const Http = struct {
         try set(handle, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
         try set(handle, c.CURLOPT_XFERINFOFUNCTION, @as(c.curl_xferinfo_callback, progress));
         try set(handle, c.CURLOPT_XFERINFODATA, &state);
+        defer {
+            // Sending bytes and observing a completed protocol response are separate facts.
+            var sent: c_long = 0;
+            const measured = c.curl_easy_getinfo(handle, c.CURLINFO_REQUEST_SIZE, &sent) == c.CURLE_OK;
+            const code = state.status() catch 0;
+            decoder.request_sent = (!measured or sent > 0 or code != 0) and !(code >= 300 and code < 500 and code != 408);
+        }
         try state.perform();
         return null;
     }

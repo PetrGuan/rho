@@ -405,6 +405,7 @@ pub const Journal = struct {
         if (last.role == .user or last.role == .assistant) {
             const provider = std.meta.stringToEnum(msg.ProviderId, model.provider) orelse return error.UnsupportedProvider;
             if (next.provider != provider or !std.mem.eql(u8, next.model orelse "", model.id)) {
+                if (next.provider != provider) next.thinking = null;
                 next.provider = provider;
                 next.model = try owned.dupe(u8, model.id);
                 try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });

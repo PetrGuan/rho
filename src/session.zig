@@ -391,6 +391,7 @@ pub const Session = struct {
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
+            if (decoder.request_sent) failed.requestOutcomeUnknown = true;
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
                 error.IncompleteStream => "Stream ended without finish_reason",
                 else => @errorName(err),

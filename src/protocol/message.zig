@@ -108,6 +108,7 @@ pub const Message = struct {
     api: ?Bytes = null,
     responseId: ?Bytes = null,
     responseModel: ?Bytes = null,
+    requestOutcomeUnknown: ?bool = null,
     thinkingLevel: ?Bytes = null,
     errorMessage: ?Bytes = null,
 
