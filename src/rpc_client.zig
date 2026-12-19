@@ -313,6 +313,12 @@ pub const Client = struct {
     fn write(self: *Client) !void {
         if (self.frames.items.len == 0 or self.ended != null) return;
         const f = &self.frames.items[0];
+        // Readiness may predate a slow callback. Never write a first byte or
+        // finish a prefix on the strength of the pre-callback clock sample.
+        if (f.id) |id| {
+            const now = try process.now();
+            if (now >= self.pending.items[self.find(id).?].deadline) return self.expire(now);
+        }
         const rest = f.bytes[f.pos..];
         const n = c.write(self.child.input, rest.ptr, rest.len);
         if (n < 0 and (c.errno(n) == .INTR or c.errno(n) == .AGAIN)) return;
@@ -560,6 +566,41 @@ test "a sent waiter earlier in the table sees a simultaneous partial failure bef
     client.expire(std.math.maxInt(i64));
     try t.expectEqual(2, check.disconnected);
     try t.expectEqual(0, client.pendingCount());
+}
+
+test "a callback crossing the write deadline invalidates earlier pipe readiness" {
+    const t = std.testing;
+    const Check = struct {
+        owner: *Client,
+        count: usize = 0,
+        fn complete(ctx: *anyopaque, _: u64, result: Outcome) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (result != .failed or result.failed != .timeout) unreachable;
+            self.count += 1;
+            // The first sample is t=1; B expires at t=2, before the real clock read.
+            if (self.count == 1) self.owner.pending.items[0].deadline = 2;
+        }
+    };
+    var pair: [2]c_int = undefined;
+    try t.expect(c.pipe(&pair) == 0);
+    defer _ = c.close(pair[0]);
+    var client: Client = .{ .gpa = t.allocator, .child = .{ .pid = -1, .input = pair[1], .output = -1 }, .reader = .{ .allocator = t.allocator, .kind = .jsonl } };
+    var check: Check = .{ .owner = &client };
+    defer {
+        client.child.status = .{ .code = 0 };
+        _ = client.close() catch unreachable;
+    }
+    for (0..2) |_| _ = try client.send(.{ .type = .get_state }, .{ .ctx = &check, .complete = Check.complete }, command_timeout_ms);
+    client.pending.items[0].sent = true;
+    client.drop(0);
+    client.pending.items[0].deadline = 0;
+    client.frames.items[0].pos = 1;
+    client.expire(1);
+    try client.write();
+    try t.expect(client.partial_eof);
+    try t.expectEqual(2, check.count);
+    var byte: [1]u8 = undefined;
+    try t.expectEqual(0, c.read(pair[0], &byte, 1));
 }
 
 test "registration and frame allocation succeed or leave no pending callback" {
