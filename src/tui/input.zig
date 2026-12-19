@@ -114,6 +114,12 @@ pub const Parser = struct {
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
+            // Editing controls can clear the draft even while an old OSC is
+            // incomplete. Its text, CR and LF remain quarantined until ST/BEL or a new key.
+            if (self.state == .control) if (control(byte)) |key| switch (key) {
+                .clear, .interrupt, .home, .end, .backspace, .kill => try sink.key(key),
+                else => {},
+            };
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
             if (self.state == .control_esc and byte != '\\') {
@@ -414,13 +420,13 @@ test "a fresh ESC after a stale OSC expires unless it completes ST" {
 test "a new clear is not the terminator of a stale key" {
     for ([_]Bytes{ "\x1b", "\x1b[117;", "\x1bO", "\xe6\x9c", "\x1b]7501;?" }) |prefix| {
         for ([_]Bytes{ "\x1b[117;5u", "\x1b[27;5;117~", "\x15" }) |clear| {
-            if (std.mem.startsWith(u8, prefix, "\x1b]") and clear.len == 1) continue; // OSC still owns raw text until its terminator or ESC.
             var p: Parser = .{ .gpa = std.testing.allocator };
             defer p.deinit();
             var q: Probe = .{ .wanted = &.{ .clear, .enter } };
             try p.feed(prefix, 0, &q);
             p.discardPartial();
             for (clear) |byte| try p.feed(&.{byte}, 100, &q);
+            if (std.mem.startsWith(u8, prefix, "\x1b]") and clear.len == 1) try p.feed("old payload\r\x07", 100, &q);
             try p.feed("\r", 101, &q);
             try std.testing.expectEqual(q.wanted.len, q.index);
         }

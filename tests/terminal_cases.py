@@ -231,6 +231,17 @@ class TerminalCases:
             req,=[e['body'] for e in t.trace if e['type']=='request']
             self.assertEqual(req['messages'][-1]['content'][0]['text'],'x')
 
+    def test_pty_tree_edit_controls_do_not_expose_an_old_osc_body(self):
+        from context_cases import message
+        self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
+        for clear in (b'\x15',b'\x03',b'\x01\x0b'):
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(clear+b'old body\r\x1b[200~x\x1b[201~\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            req,=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual(req['messages'][-1]['content'][0]['text'],'x')
+
     def test_pty_tree_stale_sequence_cannot_swallow_a_new_clear(self):
         from context_cases import message
         rows=[message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')]
