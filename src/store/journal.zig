@@ -30,6 +30,7 @@ const File = struct {
     fd: c_int,
     info: c.Stat,
     poisoned: bool = false,
+    fold_case: bool = false,
 
     fn open(location: dirs.Location, name: [:0]const u8, create: bool) !File {
         const dir = try location.open(create) orelse return error.SessionNotFound;
@@ -41,7 +42,8 @@ const File = struct {
             else => return err,
         };
         errdefer _ = c.close(fd);
-        const file: File = .{ .dir = dir, .name = name, .fd = fd, .info = try tree.stat(fd) };
+        const sys = @import("system");
+        const file: File = .{ .dir = dir, .name = name, .fd = fd, .info = try tree.stat(fd), .fold_case = sys.fpathconf(dir.root.fd, sys._PC_CASE_SENSITIVE) == 0 };
         try file.check();
         return file;
     }
@@ -193,13 +195,12 @@ pub const Journal = struct {
         self.finish() catch {};
         self.pool.deinit();
     }
-    pub fn reset(self: *Journal) !void {
-        var fresh = try init(self.gpa, self.location, self.cwd, null);
-        errdefer fresh.deinit();
-        try self.finish();
-        self.pool.deinit();
-        self.* = fresh;
+    pub fn warnDamaged(self: *const Journal) !void {
+        if (self.index.damaged == 0) return;
+        var buf: [160]u8 = undefined;
+        try os.write(2, try std.fmt.bufPrint(&buf, "rho: warning: ignored malformed session rows ({d}, last at line {d}); original bytes retained\n", .{ self.index.damaged, self.index.last_damaged }));
     }
+
     pub fn filePath(self: *const Journal, a: Allocator) !Bytes {
         return std.fs.path.join(a, &.{ self.location.name, self.name });
     }
@@ -209,24 +210,33 @@ pub const Journal = struct {
         if (try tree.lookup(dir.root.fd, self.name.ptr) != null) return error.SessionAlreadyExists;
     }
 
-    fn select(self: *Journal, a: Allocator, s: Bytes) !Bytes {
-        {
-            if (std.mem.findScalar(u8, s, '/') != null) {
-                const full = try std.fs.path.resolveAlloc(a, &.{ self.cwd, s });
-                if (!std.mem.eql(u8, std.fs.path.dirname(full) orelse return error.SessionNotFound, self.location.name)) return error.UseImportSession;
-                return std.mem.cutSuffix(u8, std.fs.path.basename(full), ".jsonl") orelse return error.NotSession;
-            }
-            // Do not fall through to a different prefix match when the exact file is unreadable.
+    pub fn owns(self: *const Journal, id: Bytes) bool {
+        const file = self.file orelse return false;
+        return if (file.fold_case) std.ascii.eqlIgnoreCase(self.id, id) else std.mem.eql(u8, self.id, id);
+    }
+
+    /// A path names exactly one log; an ID may need a directory lookup to disambiguate.
+    pub fn checkChoice(self: *const Journal, a: Allocator, s: Bytes) !?Bytes {
+        if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return error.InvalidSessionId;
+        if (std.mem.findScalar(u8, s, '/') == null) {
             if (!records.prefixValid(s)) return error.InvalidSessionId;
-            if (records.idValid(s)) {
-                const name = try fileName(a, s);
-                const dir = try self.location.open(false) orelse return error.SessionNotFound;
-                defer dir.close();
-                if (try tree.lookup(dir.root.fd, name.ptr) != null) return s;
-            }
+            return null;
         }
+        const full = try std.fs.path.resolveAlloc(a, &.{ self.cwd, s });
+        if (!std.mem.eql(u8, std.fs.path.dirname(full) orelse return error.SessionNotFound, self.location.name)) return error.UseImportSession;
+        const id = std.mem.cutSuffix(u8, std.fs.path.basename(full), ".jsonl") orelse return error.NotSession;
+        if (!records.idValid(id)) return error.InvalidSessionId;
+        return id;
+    }
+    fn select(self: *Journal, a: Allocator, s: Bytes) !Bytes {
+        if (try self.checkChoice(a, s)) |id| return id;
         const root = try self.location.open(false) orelse return error.SessionNotFound;
         defer root.close();
+        // An unreadable exact match must not redirect to a different prefix match.
+        if (records.idValid(s)) {
+            const name = try fileName(a, s);
+            if (try tree.lookup(root.root.fd, name.ptr) != null) return s;
+        }
         var hit: ?Bytes = null;
         for (try candidates(a, root, s)) |row| {
             if (!try inspect(root, row, self.cwd, self.gpa, true)) continue;
@@ -304,6 +314,23 @@ pub const Journal = struct {
         if (header.timestamp) |stamp| self.timestamp = stamp;
         self.saved = saved;
         return saved;
+    }
+
+    pub const Snapshot = struct { entries: []const wire.Raw, leafId: std.json.Value };
+    /// Snapshot the physical log, including inactive branches. Rows borrow only the command arena.
+    pub fn entriesSince(self: *const Journal, a: Allocator, since: ?Bytes) !Snapshot {
+        try self.check();
+        const start = if (since) |id| (self.index.ids.get(id) orelse return error.EntryNotFound) + 1 else 0;
+        const nodes = self.index.nodes.items[start..];
+        const raw = try a.alloc(wire.Raw, nodes.len);
+        var total: usize = 0;
+        for (nodes, raw) |node, *item| {
+            try limits.check(total, node.len, limits.max.history);
+            total += node.len;
+            item.* = .{ .bytes = try node.raw(a, self.file.?.fd) };
+        }
+        try self.check();
+        return .{ .entries = raw, .leafId = self.index.parentValue(self.index.leaf()) };
     }
 
     pub fn encodeHeader(self: *const Journal, a: Allocator) !Bytes {

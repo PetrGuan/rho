@@ -4,7 +4,9 @@ const config = @import("config.zig");
 const os = @import("platform.zig");
 const limits = @import("limits.zig");
 const attachments = @import("attachments.zig");
-const Output = @import("modes.zig").Output;
+const modes = @import("modes.zig");
+const Output = modes.Output;
+const rpc = @import("rpc.zig");
 const session = @import("session.zig");
 const store = @import("store/journal.zig");
 const msg = @import("protocol/message.zig");
@@ -91,6 +93,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     const explicit_model = options.model != null;
     const startup = try config.start(a, gpa, cwd, &options, null);
     if (startup.handled) return 0;
+    const defaults: rpc.Defaults = .{ .model = options.model orelse if (replay) "mock" else "", .thinking = @tagName(options.thinking), .explicit_model = explicit_model, .explicit_thinking = options.explicit_thinking };
     var history: msg.History = .{};
     defer history.deinit(gpa);
     var journal: ?store.Journal = null;
@@ -121,7 +124,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             if (choice != null and (choice.? == .recent or choice.? == .open)) {
                 const book = &journal.?;
                 const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
-                if (book.index.damaged != 0) try os.write(2, try a.print("rho: warning: ignored malformed session rows ({d}, last at line {d}); original bytes retained\n", .{ book.index.damaged, book.index.last_damaged }));
+                try book.warnDamaged();
                 if (options.session_name == null) options.session_name = prior.title;
                 if (!explicit_model) if (prior.model) |name| {
                     options.model = try a.dupe(u8, name);
@@ -132,7 +135,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             }
         } else if (choice != null) return error.NoUserState;
     }
-    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null);
+    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults);
     if (journal) |*book| try book.finish();
     return outcome;
 }
@@ -145,7 +148,7 @@ fn sessionError(err: anyerror, line: usize) anyerror {
     return err;
 }
 
-fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal) !u8 {
+fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults) !u8 {
     if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     const model = options.model orelse if (replay) "mock" else "";
     if (mode != .rpc and !replay and (options.base_url == null or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
@@ -188,14 +191,14 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         try system.appendSlice(a, "\n\n");
         try system.appendSlice(a, part);
     }
-    try system.appendSlice(a, try std.fmt.allocPrint(a, "\n\n<model>\nYou are powered by the model {s} (provider: local).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ model, cwd }));
+
     var agent: session.Session = .{
         .gpa = gpa,
         .cwd = cwd,
         .history = history.*,
         .journal = journal,
         .title = options.session_name,
-        .system = system.items,
+        .system = try modes.instructions(a, system.items, model, cwd),
         .model = .{ .id = model, .thinking = @tagName(options.thinking), .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send },
         .registry = registry[0..count],
@@ -214,8 +217,8 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     }
     out.listeners = listeners[0..if (replay) 2 else 1];
     if (mode == .rpc) {
-        try out.bind();
-        try out.rpc();
+        const base_system = if (std.mem.eql(u8, model, defaults.model)) agent.system else try modes.instructions(a, system.items, defaults.model, cwd);
+        try rpc.serve(&out, .{ .can_send = replay or options.base_url != null, .defaults = defaults, .base_system = base_system, .prefix = system.items, .hooks = if (replay) provider.rpcHooks() else .{} });
         return 0;
     }
     const stdin = try piped(a, tty);
@@ -231,6 +234,7 @@ test {
     _ = config;
     _ = @import("store/trust.zig");
     _ = store;
+    _ = rpc;
     _ = Local;
     _ = @import("replay.zig");
     _ = @import("protocol/wire.zig");

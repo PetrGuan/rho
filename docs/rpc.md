@@ -1,0 +1,66 @@
+# Rho RPC · JSONL
+
+`rho --mode rpc [--no-session] --model MODEL --base-url http://127.0.0.1:PORT/v1`。调用方必须保持 stdin 开放；每次写入一条 UTF-8 JSON 和 LF 并刷新。stdout 只发逐行协议，stderr 是诊断。先启动读取者再发命令；持续排空输出，不能等命令结束再读。EOF 处理未终止的最后一行，然后取消 UI 等待和活动请求，清理工具并退出。
+
+```json
+{"id":"p","type":"prompt","message":"inspect example.txt"}
+{"id":"p","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+```
+
+第一行为输入，余下是返回起点。`started` 是启动确认，不表示模型或工具成功。跟踪到 `agent_settled`，再查询原始记录或发下一条命令。`queued` 表示输入已排队；`handled` 表示输入钩子接管，不启动新的 run。以独立字符串 `id` 关联响应，不把无 ID 的事件自动归入最后发出的请求。`agent_end` 不是结算。若进程异常退出或未得到预期响应，结果可能未知，不能自动重发。
+
+```json
+{"id":"s","type":"get_state"}
+{"id":"later","type":"prompt","streamingBehavior":"followUp","message":"summarize"}
+{"id":"a","type":"abort"}
+{"id":"e","type":"get_entries"}
+```
+
+控制命令与事件共用一个输出者。单个运行线程同步交付一个借用事件，命令线程读完事件后才释放；慢消费者不会积压整段输出。RPC 管道写入连续约 5 秒没有进展会失败。在单个大响应的短写间仍读取控制输入，`abort` 或 EOF 可先取消当前工作，命令应答仍按完整帧发送。`turn_end` 写出后最多先派发 256 条已读安全命令再决定是否续轮；越过该上限的按后续派发时状态处理。`agent_end` 后不再给旧 run 排队。切换目标先做字段和路径预检；已持锁文件（包括同一文件的大小写别名）返回 `SessionBusy`，尚未建档的 ID 仍可作唯一前缀查询。切换本身按 FIFO 处理；其后紧接的 `abort` 即使切换失败也可先中止旧 run，但不跨越可能启动下一次运行的提问。普通预读上限 256 条或 8 MiB；另留一条及 8 KiB 控制容量，背压期间连预留也耗尽时取消当前运行并发出诊断，不丢弃队列或重发请求。输入记录上限 8 MiB；坏 JSON、坏 UTF-8 或超长记录单独返回 `command:"parse"` 失败。未知/不支持的命令保留原 `id` 与 `command`。`extension_ui_response` 是按 UI 请求 ID 关联的回执，不再答复；确认框接口只供宿主接入，正式程序目前不加载扩展，**不会从 RPC 获取副作用授权**。
+
+## 命令矩阵
+
+参照 [Pi RpcCommand](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-types.ts#L20)、[派发](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L401)、[客户端](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-client.ts#L203)。表中字段不含公用的 `type`、`id?`；“否”统一返回 `success:false`，无对应副作用。
+
+| 名称 | 支持 | 请求字段 | 返回 data 与影响 |
+|---|---|---|---|
+| `prompt` | 是 | message, images?, streamingBehavior? | disposition；忙时须指定 steer / followUp |
+| `steer` | 是 | message, images? | disposition；加入插话队列 |
+| `follow_up` | 是 | message, images? | disposition；工具和插话之后交付 |
+| `abort` | 是 | — | 等待当前操作停止；不撤销已发生的副作用 |
+| `clear_queue` | 是 | — | steering / followUp；清除未取走的文本和图片 |
+| `new_session` | 部分 | parentSession? | cancelled；先结算旧 run 再重绑，不支持 parentSession |
+| `get_state` | 是 | — | sessionId、sessionFile?、sessionName?、本地模型、等级、运行和排队状态 |
+| `set_model` | 否 | provider, modelId | — |
+| `cycle_model` | 否 | — | — |
+| `get_available_models` | 否 | — | — |
+| `set_thinking_level` | 是 | level | 空闲时修改，随下一次提问保存 |
+| `cycle_thinking_level` | 是 | — | level；按 CLI 等级轮换 |
+| `get_available_thinking_levels` | 是 | — | levels；本地协议可传的等级，不证明后端支持 |
+| `set_steering_mode` | 是 | mode | all / one-at-a-time，当前进程 |
+| `set_follow_up_mode` | 是 | mode | all / one-at-a-time，当前进程 |
+| `compact` | 否 | customInstructions? | — |
+| `set_auto_compaction` | 否 | enabled | — |
+| `set_auto_retry` | 否 | enabled | — |
+| `abort_retry` | 否 | — | — |
+| `bash` | 否 | command, excludeFromContext? | — |
+| `abort_bash` | 否 | — | — |
+| `get_session_stats` | 否 | — | — |
+| `export_html` | 否 | outputPath? | — |
+| `switch_session` | 部分 | sessionPath | cancelled；只打开同项目已有 Rho 日志，不从内存模式切换到磁盘 |
+| `fork` | 否 | entryId | — |
+| `clone` | 否 | — | — |
+| `get_fork_messages` | 否 | — | — |
+| `get_entries` | 是 | since? | entries、leafId；按物理日志顺序，含非活动分支，since 不含自身，未知 ID 报错 |
+| `get_tree` | 否 | — | — |
+| `get_last_assistant_text` | 是 | — | text 或 null；跳过没有文本的失败、取消和工具消息 |
+| `set_session_name` | 否 | name | — |
+| `get_messages` | 是 | — | messages；当前会话消息视图，不是原始日志 |
+| `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
+
+`get_entries` 可能包含敏感信息，单次读取的日志正文预算 64 MiB；内存模式按会话 ID 与消息序号生成稳定条目 ID。切换先允许宿主取消并验证新会话及目录，再中止并等旧请求结算、解绑、关闭日志、安装和绑定目标。预检失败不影响原会话；拆除后绑定失败给出错误并退出，不假装旧实例仍然有效。模型服务地址、权限和配置来自本次启动。已回滚的内存历史额度失败通过 `agent_settled.error` 报告，可继续查询或新建会话；工具副作用或日志持久化结果不明时停止。见[会话边界](m2-sessions.md)。
+
+离线验证：`python3 -B tests/e2e.py zig-out/Debug/bin/rho zig-out/Debug/test/rho -k rpc`；`python3 -B tests/check_rpc.py <固定 Pi 检出>` 核对三处命令表。样本只使用隔离目录、脚本化钩子和回环 SSE。
+
+[macOS arm64 实测](measurements/m2-rpc-macos-arm64.json) · Apple M5 / Zig 0.17.1，源码 `3b676a5`。`tests/bench.py` 每项交错预热 5 次、实测 50 次。ReleaseSmall 签名后 552,992 B（比仅有会话日志时新增 36,672 B，含命令分派、快照和事件交接）；首次 `get_state` P50/P95 3.1777/3.3592 ms，恢复 1000 条记录到首次响应 9.1905/9.6599 ms。10 个空闲实例单进程 physical footprint 中位数 1,769,472 B。未测冷启动和真实模型推理。

@@ -9,7 +9,7 @@ pub const help =
     \\rho — native coding agent (read-only by default)
     \\Usage: rho -p [@file ...] [prompt ...] --model ID --base-url http://127.0.0.1:PORT/v1
     \\       rho --mode json --model ID --base-url URL prompt
-    \\       rho --mode rpc       (preview: get_state and new_session only)
+    \\       rho --mode rpc       JSONL commands, responses and live session events
     \\  -p, --print            Print the last answer and exit; also used with pipes
     \\      --mode MODE        text (default), json events or RPC preview
     \\      --agent-dir DIR    User state (overrides RHO_CODING_AGENT_DIR; default ~/.rho/agent)

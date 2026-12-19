@@ -1,13 +1,15 @@
-//! One stdout writer for text, event JSON and the initial RPC session commands.
+//! One stdout writer for text, event JSON and RPC.
 const std = @import("std");
 const cli = @import("cli.zig");
 const os = @import("platform.zig");
 const events = @import("protocol/events.zig");
 const msg = @import("protocol/message.zig");
-const wire = @import("protocol/wire.zig");
+const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
 const Bytes = []const u8;
-const Allocator = std.mem.Allocator;
+pub fn instructions(a: std.mem.Allocator, prefix: Bytes, model: Bytes, cwd: Bytes) !Bytes {
+    return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: local).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, cwd });
+}
 
 fn writeText(text: Bytes) !void {
     if (std.c.isatty(1) == 0) return os.write(1, text);
@@ -29,13 +31,23 @@ fn writeText(text: Bytes) !void {
 
 // Use one fixed buffer, including for agent_end which can contain many complete messages.
 // Only the owner writes stdout. A slow reader blocks this producer, not an unbounded queue.
+const Line = struct {
+    stream: ?*Stream,
+    writer: std.Io.Writer,
+    fn write(self: *Line, data: Bytes) std.Io.Writer.Error!void {
+        if (self.stream) |stream| {
+            stream.write(data) catch return error.WriteFailed;
+        } else os.write(1, data) catch return error.WriteFailed;
+    }
+};
 fn drain(w: *std.Io.Writer, data: []const Bytes, splat: usize) std.Io.Writer.Error!usize {
-    os.write(1, w.buffered()) catch return error.WriteFailed;
+    const dest: *Line = @fieldParentPtr("writer", w);
+    try dest.write(w.buffered());
     w.end = 0;
     var written: usize = 0;
     for (data, 0..) |slice, i| {
         const repeat = if (i + 1 == data.len) splat else 1;
-        for (0..repeat) |_| os.write(1, slice) catch return error.WriteFailed;
+        for (0..repeat) |_| try dest.write(slice);
         written += slice.len * repeat;
     }
     return written;
@@ -47,18 +59,19 @@ pub const Output = struct {
     listeners: []const events.Listener,
     id: [32]u8 = undefined,
 
-    fn line(_: *Output, value: anytype) !void {
+    stream: ?*Stream = null,
+    pub fn line(self: *Output, value: anytype) !void {
         var buffer: [8192]u8 = undefined;
-        var writer: std.Io.Writer = .{ .buffer = &buffer, .vtable = &.{ .drain = drain } };
-        try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &writer);
-        try writer.writeByte('\n');
-        try writer.flush();
+        var dest: Line = .{ .stream = self.stream, .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = drain } } };
+        try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &dest.writer);
+        try dest.writer.writeByte('\n');
+        try dest.writer.flush();
     }
     pub fn notify(ctx: *anyopaque, event: events.Event) !void {
         const self: *Output = @ptrCast(@alignCast(ctx));
         if (self.mode == .json or self.mode == .rpc) try self.line(event);
     }
-    fn sessionId(self: *const Output) Bytes {
+    pub fn sessionId(self: *const Output) Bytes {
         return if (self.session.journal) |j| j.id else &self.id;
     }
     pub fn bind(self: *Output) !void {
@@ -104,52 +117,5 @@ pub const Output = struct {
             return 1;
         }
         return 0;
-    }
-
-    // shortcut: state/lifecycle only until the concurrent command dispatcher in #27.
-    pub fn rpc(self: *Output) !void {
-        var f: wire.Framer = .{ .allocator = self.session.gpa, .kind = .jsonl };
-        defer f.deinit();
-        var buf: [16384]u8 = undefined;
-        while (true) {
-            const count = try os.read(0, &buf);
-            if (count == 0) break;
-            try f.feed(buf[0..count], self);
-        }
-        try f.end(self);
-    }
-
-    pub fn onFrame(self: *Output, _: Bytes, payload: Bytes) !void {
-        var pool = std.heap.ArenaAllocator.init(self.session.gpa);
-        defer pool.deinit();
-        const command = wire.parse(pool.allocator(), payload) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            return self.reject(null, "parse");
-        };
-        const id = wire.str(command, "id") catch return self.reject(null, "parse");
-        const kind = (wire.str(command, "type") catch null) orelse return self.reject(id, "parse");
-        if (std.mem.eql(u8, kind, "get_state")) {
-            try self.line(.{ .type = .response, .id = id, .command = kind, .success = true, .data = .{
-                .sessionId = self.sessionId(),
-                .sessionName = self.session.title,
-                .sessionFile = if (self.session.journal) |j| (if (j.file != null) try j.filePath(pool.allocator()) else null) else null,
-                .isStreaming = self.session.busy(),
-                .isCompacting = false,
-                .autoCompactionEnabled = false,
-                .messageCount = self.session.history.entries.items.len,
-                .pendingMessageCount = 0,
-                .thinkingLevel = self.session.model.thinking,
-                .steeringMode = if (self.session.steering.mode == .all) @as(Bytes, "all") else "one-at-a-time",
-                .followUpMode = if (self.session.follow_up.mode == .all) @as(Bytes, "all") else "one-at-a-time",
-            } });
-        } else if (std.mem.eql(u8, kind, "new_session")) {
-            try self.session.reset();
-            try self.bind();
-            try self.line(.{ .type = .response, .id = id, .command = kind, .success = true, .data = .{ .cancelled = false } });
-        } else try self.reject(id, kind);
-    }
-
-    fn reject(self: *Output, id: ?Bytes, kind: Bytes) !void {
-        try self.line(.{ .type = .response, .id = id, .command = kind, .success = false, .@"error" = "Invalid or unsupported RPC command" });
     }
 };

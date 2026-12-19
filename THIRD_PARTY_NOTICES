@@ -10,6 +10,6 @@ and file search), session JSONL framing, migration and restoration, settings
 migration, project trust decisions, Bash process
 handling, output accumulation and truncation, event and
 message streams, agent loop, tool and validation pipelines, Chat Completions
-adapter and output modes. tests/fixtures contains normalized output from the
+adapter, RPC command and session replacement contracts and output modes. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
 indexes the upstream repository; an index entry does not imply redistribution.

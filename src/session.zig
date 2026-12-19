@@ -7,6 +7,7 @@ const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
 const tools = @import("tools/runner.zig");
+const Journal = @import("store/journal.zig").Journal;
 const limits = @import("limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -31,7 +32,18 @@ pub const Queue = struct {
     mode: enum { one, all } = .one,
     items: std.ArrayList(msg.Entry) = .empty,
     bytes: usize = 0,
+    claimed: usize = 0,
 
+    fn available(self: *const Queue) []const msg.Entry {
+        return self.items.items[self.claimed..];
+    }
+    fn drop(self: *Queue, item: msg.Entry) void {
+        self.bytes -= item.pool.queryCapacity() + @sizeOf(msg.Entry);
+        item.pool.deinit();
+    }
+    fn clearPending(self: *Queue) void {
+        while (self.items.items.len > self.claimed) self.drop(self.items.pop().?);
+    }
     fn clear(self: *Queue, gpa: Allocator) void {
         for (self.items.items) |item| item.pool.deinit();
         self.items.deinit(gpa);
@@ -46,14 +58,21 @@ pub const Queue = struct {
         try self.items.append(gpa, item);
         self.bytes += bytes;
     }
-    fn select(self: *Queue, arena: Allocator, out: *std.ArrayList(msg.Message), consume: bool) !void {
-        const n = if (self.mode == .all) self.items.items.len else @min(1, self.items.items.len);
-        for (self.items.items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
-        if (consume) for (0..n) |_| {
-            const first = self.items.orderedRemove(0);
-            self.bytes -= first.pool.queryCapacity() + @sizeOf(msg.Entry);
-            first.pool.deinit();
-        };
+    fn texts(self: *const Queue, a: Allocator) ![]const Bytes {
+        const items = try a.alloc(Bytes, self.available().len);
+        for (self.available(), items) |item, *dest| {
+            dest.* = "";
+            for (item.message.content) |part| if (part == .text) {
+                dest.* = try a.dupe(u8, part.text);
+                break;
+            };
+        }
+        return items;
+    }
+    fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message)) !void {
+        const items = self.available();
+        const n = if (self.mode == .all) items.len else @min(1, items.len);
+        for (items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
     }
 };
 
@@ -70,13 +89,14 @@ pub const Session = struct {
     sink: events.Sink = .{},
     progress: events.Progress = .{},
     history: msg.History = .{},
-    journal: ?*@import("store/journal.zig").Journal = null,
+    journal: ?*Journal = null,
     title: ?Bytes = null,
     steering: Queue = .{},
     follow_up: Queue = .{},
     generation: u64 = 1,
     run_id: u64 = 0,
     gate: rt.Gate = .{},
+    commits: rt.Gate = .{},
     active: bool = false,
     cancel: os.Cancel = .{},
     clock: rt.Clock = .{},
@@ -88,6 +108,7 @@ pub const Session = struct {
         self.history.deinit(self.gpa);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
+        self.commits.deinit();
         self.gate.deinit();
     }
 
@@ -105,14 +126,27 @@ pub const Session = struct {
     }
 
     pub fn reset(self: *Session) !void {
+        var journal = if (self.journal) |j| try Journal.init(self.gpa, j.location, j.cwd, null) else null;
+        defer if (journal) |*j| j.deinit();
+        var history: msg.History = .{};
+        defer history.deinit(self.gpa);
+        try self.install(&history, if (journal) |*j| j else null);
+    }
+
+    /// Prepared values are exchanged, not copied. Caller disposes the outgoing values.
+    pub fn install(self: *Session, history: *msg.History, journal: ?*Journal) !void {
         self.gate.lock();
         defer self.gate.unlock();
         if (self.active) return error.Busy;
         const generation = try std.math.add(u64, self.generation, 1);
-        if (self.journal) |journal| try journal.reset();
+        if ((self.journal == null) != (journal == null)) return error.SessionModeMismatch;
+        if (self.journal) |old| {
+            try old.finish();
+            std.mem.swap(Journal, old, journal.?);
+        }
         self.generation = generation;
-        self.title = null;
-        self.history.deinit(self.gpa);
+        self.title = if (self.journal) |j| j.saved.title else null;
+        std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
     }
@@ -142,17 +176,34 @@ pub const Session = struct {
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         try target.add(self.gpa, input);
     }
-    fn pending(self: *Session) bool {
+    pub fn pendingCount(self: *Session) usize {
         self.gate.lock();
         defer self.gate.unlock();
-        return self.steering.items.items.len != 0 or self.follow_up.items.items.len != 0;
+        return self.steering.available().len + self.follow_up.available().len;
+    }
+    pub const Queued = struct { steering: []const Bytes, followUp: []const Bytes };
+    pub fn queueSnapshot(self: *Session, a: Allocator, clear: bool) !Queued {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const result: Queued = .{ .steering = try self.steering.texts(a), .followUp = try self.follow_up.texts(a) };
+        if (clear) {
+            self.steering.clearPending();
+            self.follow_up.clearPending();
+        }
+        return result;
+    }
+    pub fn setQueueMode(self: *Session, delivery: Delivery, all: bool) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const target = if (delivery == .steer) &self.steering else &self.follow_up;
+        target.mode = if (all) .all else .one;
     }
     pub fn peek(self: *Session, a: Allocator) ![]const msg.Message {
         self.gate.lock();
         defer self.gate.unlock();
         var list: std.ArrayList(msg.Message) = .empty;
-        const target = if (self.steering.items.items.len != 0) &self.steering else &self.follow_up;
-        try target.select(a, &list, false);
+        const target = if (self.steering.available().len != 0) &self.steering else &self.follow_up;
+        try target.select(a, &list);
         return list.items;
     }
 
@@ -189,7 +240,13 @@ pub const Session = struct {
     }
 
     fn record(self: *Session, m: msg.Message) !msg.Message {
-        const saved = try self.history.append(self.gpa, m);
+        // Snapshot readers never hold this lock across a listener or a stdout write.
+        self.commits.lock();
+        defer self.commits.unlock();
+        const saved = self.history.append(self.gpa, m) catch |err| {
+            if (err == error.LimitExceeded and m.role != .toolResult) return error.HistoryLimitExceeded;
+            return err;
+        };
         errdefer self.history.undoAppend();
         if (m.role == .assistant) try self.history.checkResults(m);
         if (self.journal) |journal| try journal.record(self.history.entries.items, self.model, self.title);
@@ -197,10 +254,19 @@ pub const Session = struct {
     }
 
     fn commit(self: *Session, m: msg.Message) !msg.Message {
+        return self.commitFrom(m, null);
+    }
+    fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue) !msg.Message {
         var value = m;
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
         const saved = try self.record(value);
+        if (source) |q| {
+            self.gate.lock();
+            defer self.gate.unlock();
+            q.drop(q.items.orderedRemove(0));
+            q.claimed -= 1;
+        }
         try self.sink.emit(.{ .type = .message_end, .message = saved });
         return saved;
     }
@@ -211,13 +277,23 @@ pub const Session = struct {
             if (entry.message.role == .system) break;
         } else try batch.append(arena, try msg.Message.text(arena, .system, self.system));
         if (initial) |input| try batch.append(arena, input);
-        {
+        // Keep uncommitted inputs in their original slots. Clear-queue only takes the unclaimed suffix.
+        var claimed: usize = 0;
+        const source: ?*Queue = blk: {
             self.gate.lock();
             defer self.gate.unlock();
-            if (self.steering.items.items.len != 0) {
-                try self.steering.select(arena, &batch, true);
-            } else if (allow_follow_up) try self.follow_up.select(arena, &batch, true);
-        }
+            const q = if (self.steering.items.items.len != 0) &self.steering else if (allow_follow_up) &self.follow_up else break :blk null;
+            const first = batch.items.len;
+            try q.select(arena, &batch);
+            claimed = batch.items.len - first;
+            q.claimed = claimed;
+            break :blk q;
+        };
+        defer if (source) |q| {
+            self.gate.lock();
+            q.claimed = 0;
+            self.gate.unlock();
+        };
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;
         for (self.registry) |tool| {
@@ -226,7 +302,7 @@ pub const Session = struct {
             count += 1;
         }
         try msg.declare(arena, self.history.entries.items, &batch, decls[0..count]);
-        for (batch.items) |m| _ = try self.commit(m);
+        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
     }
 
     fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
@@ -334,7 +410,7 @@ pub const Session = struct {
             const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
             try self.sink.emit(.{ .type = .turn_end, .message = last, .toolResults = results });
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
-            if (!more and !self.pending() and next != .again) break;
+            if (!more and self.pendingCount() == 0 and next != .again) break;
             follow = !more;
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });

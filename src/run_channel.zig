@@ -1,0 +1,191 @@
+//! One prompt worker; the command loop owns stdout. A borrowed event stays pinned
+//! until the owner has finished every listener. There is never a second queued frame.
+const std = @import("std");
+const c = std.c;
+const sys = @import("system");
+const os = @import("platform.zig");
+const Gate = @import("runtime.zig").Gate;
+const Session = @import("session.zig").Session;
+const msg = @import("protocol/message.zig");
+const events = @import("protocol/events.zig");
+
+pub const Run = struct {
+    session: *Session,
+    thread: ?std.Thread = null,
+    fds: [2]c_int = .{ -1, -1 },
+    gate: Gate = .{},
+    input: msg.Entry = undefined,
+    listener: [1]events.Listener = undefined,
+    previous: events.Sink = .{},
+    pending: ?events.Event = null,
+    failed: ?anyerror = null,
+    detached: bool = false,
+    event_first: bool = false,
+
+    pub fn active(self: *const Run) bool {
+        return self.thread != null;
+    }
+    pub fn deinit(self: *Run) ?anyerror {
+        if (self.active()) {
+            self.session.abort();
+            self.gate.lock();
+            self.detached = true;
+            self.gate.wake();
+            self.gate.unlock();
+            self.join();
+        }
+        if (self.fds[0] >= 0) for (self.fds) |fd| {
+            _ = c.close(fd);
+        };
+        self.gate.deinit();
+        return self.failed;
+    }
+    fn initPipe(self: *Run) !void {
+        if (self.fds[0] >= 0) return;
+        var pair: [2]c_int = undefined;
+        if (c.pipe(&pair) != 0) return error.PipeFailed;
+        errdefer for (pair) |fd| {
+            _ = c.close(fd);
+        };
+        for (pair) |fd| if (fd < 3 or c.fcntl(fd, sys.F_SETFD, @as(c_int, sys.FD_CLOEXEC)) < 0) return error.PipeFailed;
+        self.fds = pair;
+    }
+    pub fn start(self: *Run, input: msg.Message) !void {
+        if (self.active()) return error.Busy;
+        try self.initPipe();
+        self.failed = null;
+        self.input = try msg.Entry.init(self.session.gpa, input);
+        errdefer self.input.pool.deinit();
+        self.previous = self.session.sink;
+        self.listener[0] = .{ .ctx = self, .notify = relay };
+        self.session.sink = .{ .listeners = &self.listener };
+        errdefer self.session.sink = self.previous;
+        self.thread = try std.Thread.spawn(.{}, worker, .{self});
+    }
+    fn join(self: *Run) void {
+        self.thread.?.join();
+        self.thread = null;
+        self.session.sink = self.previous;
+        self.input.pool.deinit();
+    }
+    fn worker(self: *Run) void {
+        const result = self.session.prompt(self.input.message);
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (result) |_| {} else |err| self.failed = err;
+        self.signal();
+    }
+    // One-byte blocking writes cannot fill the pipe: the next event needs an acknowledgement.
+    fn signal(self: *Run) void {
+        while (true) {
+            const n = c.write(self.fds[1], "!", 1);
+            if (n == 1) return;
+            if (c.errno(n) != .INTR) {
+                _ = c.close(self.fds[1]);
+                self.fds[1] = -1;
+                self.detached = true;
+                return;
+            }
+        }
+    }
+    fn relay(ptr: *anyopaque, event: events.Event) !void {
+        const self: *Run = @ptrCast(@alignCast(ptr));
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (!self.detached) {
+            self.pending = event;
+            self.signal();
+            while (self.pending != null and !self.detached) self.gate.wait();
+        }
+        if (self.detached) {
+            self.session.cancel.stop();
+            if (event.type == .agent_start) return error.WriteFailed;
+        }
+    }
+    /// Wait even after SIGTERM: the cancelled turn must still commit its terminal results.
+    pub fn take(self: *Run) !?events.Event {
+        var byte: [1]u8 = undefined;
+        while (true) {
+            const n = c.read(self.fds[0], &byte, 1);
+            if (n == 1) break;
+            if (n == 0 or c.errno(n) != .INTR) return error.RunChannelFailed;
+        }
+        self.gate.lock();
+        const pending = self.pending;
+        self.gate.unlock();
+        if (pending) |event| return event;
+        self.join();
+        if (self.failed) |err| return err;
+        return null;
+    }
+    pub fn release(self: *Run) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.pending = null;
+        self.gate.wake();
+    }
+
+    test "detaching a broken writer joins before reading a late effect failure" {
+        const t = std.testing;
+        const Stub = struct {
+            fn send(_: *anyopaque, _: @import("session.zig").Request, _: *@import("providers/chat.zig").Decoder) anyerror!?msg.Message {
+                unreachable;
+            }
+            fn done(r: *Run) void {
+                r.gate.lock();
+                defer r.gate.unlock();
+                while (!r.detached) r.gate.wait();
+                r.failed = error.WriteOutcomeUnknown;
+            }
+        };
+        var ctx: u8 = 0;
+        var s: Session = .{ .gpa = t.allocator, .model = .{ .id = "m" }, .system = "", .cwd = "/", .provider = .{ .ctx = &ctx, .send = Stub.send } };
+        defer s.deinit();
+        var run: Run = .{ .session = &s, .input = try msg.Entry.init(t.allocator, .{ .role = .user }) };
+        run.thread = try std.Thread.spawn(.{}, Stub.done, .{&run});
+        try t.expect(run.deinit().? == error.WriteOutcomeUnknown);
+        try t.expect(!run.active());
+    }
+
+    test "buffered input cannot starve a ready borrowed event" {
+        const t = std.testing;
+        const Stub = struct {
+            fn work() void {}
+        };
+        var r: Run = .{ .session = undefined, .thread = try std.Thread.spawn(.{}, Stub.work, .{}) };
+        defer r.thread.?.join();
+        try r.initPipe();
+        defer for (r.fds) |fd| {
+            _ = c.close(fd);
+        };
+        r.signal();
+        try t.expectEqual(.input, try r.wait(-1, true));
+        try t.expectEqual(.event, try r.wait(-1, true));
+    }
+
+    pub const Ready = enum { input, event, stop };
+    pub fn wait(self: *Run, fd: c_int, buffered: bool) !Ready {
+        var fds = [_]c.pollfd{ .{ .fd = fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.active()) self.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
+        while (os.signalStatus() == 0) {
+            // A signal can be delivered to a different thread; do not sleep past shutdown.
+            if (buffered and (!self.active() or !self.event_first)) {
+                self.event_first = true;
+                return .input;
+            }
+            const n = c.poll(&fds, fds.len, if (buffered) 0 else 200);
+            if (n < 0) {
+                if (c.errno(n) == .INTR) continue;
+                return error.InputFailed;
+            }
+            if (fds[1].revents != 0 and (self.event_first or fds[0].revents == 0)) {
+                self.event_first = false;
+                return .event;
+            }
+            if (buffered or fds[0].revents != 0) {
+                self.event_first = true;
+                return .input;
+            }
+        }
+        return .stop;
+    }
+};
