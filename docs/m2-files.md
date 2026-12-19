@@ -1,0 +1,65 @@
+# M2 · 非交互式文件修改
+
+[返回使用示例](../README.md#允许修改文件) · [需求 #17](https://github.com/PetrGuan/rho/issues/17) · [工具规则](design-spec.md#s9) · [权限边界](design-spec.md#s13)
+
+这是 macOS arm64 开发版的一部分，不是完整 M2。只接通了 `-p` 和 JSON 模式的文件修改。没有交互确认、项目配置加载、Shell、可写的会话存储或外部授权宿主；[授权总单 #153](https://github.com/PetrGuan/rho/issues/153) 仍有前置工作。
+
+## 用户能授权什么
+
+- 默认只声明 `read`。直接启动参数 `--allow-effects write` 才能授权本进程修改启动目录下的普通文件，**含隐藏文件、脚本和项目配置**，也能覆盖已有内容。不是 OS 沙箱。`--tools read,edit` 可再排除整文件写入；`--no-tools` 或 `--exclude-tools` 优先。只支持三个工具的精确名称、独立的 `*` 及 `--tools` 的 `+名称,-名称` 修饰，不支持 `shell` 类别。没有授权时不读 stdin 询问。
+- [CLI](../src/cli.zig) 不把授权放入恢复参数。[Runner](../src/tools/runner.zig) 对直接调用和子调用检查同一份工具身份、启动目录和授权，钩子改写后再检查。模型给出的工具名、输入文本、项目文件和 `@file` 都不是写入许可。
+- 截断请求不执行。一个调用的结构、校验或授权未通过，该批其他修改也不启动。**运行时错误则不同**：一个 `edit` 中所有替换要么一起生效，要么都不生效；不同调用并非跨文件事务。前一项因内容不匹配而失败，不会撤销其他调用或阻止已经排队的后续写入。需要读取修改结果时在下一轮 `read`，同批读取可能并发。
+
+## 与 Pi 的对应和差异
+
+基线：[Pi `fae621042`](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools)（MIT）。
+
+| 工作单 | 上游 → Rho | 边界 |
+|---|---|---|
+| [#67](https://github.com/PetrGuan/rho/issues/67) | [path-utils.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/path-utils.ts#L31-L105) → [path.zig](../src/tools/path.zig) | `read` / `edit` 只有未找到才试 NFD、弯引号、Unicode 空格和 AM/PM 变体。`write` 始终按原拼写。`~/` 和本机 `file://` 仍须在授权树内；不接受远程主机、编码的 `/`、NUL、`..` 或符号链接。显式 `@file` 不做模糊查找。 |
+| [#68](https://github.com/PetrGuan/rho/issues/68) | [file-mutation-queue.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/file-mutation-queue.ts#L17-L89) → [mutation_queue.zig](../src/tools/mutation_queue.zig) | 先按模型调用顺序登记，再由工作线程解析所有候选的词法键和真实路径键，等冲突的前驱结束后才选择目标。别名仅作排队键，绝不按 `realpath` 结果打开。按大小写折叠和 NFD 保守串行，大小写敏感卷上也可能多等。 |
+| [#69](https://github.com/PetrGuan/rho/issues/69) | [edit.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/edit.ts#L102-L227)、[edit-diff.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/edit-diff.ts#L343-L407) → [edit.zig](../src/tools/edit.zig)、[diff.zig](../src/tools/diff.zig) | 对外只声明 `path` 和 `edits` 数组。兼容单对象、对象或数组的 JSON 字符串和顶层 `oldText` / `newText`；并存时追加，坏字段不丢弃。保留原始调用参数，替换数量发回模型，行号、显示 diff 和统一补丁保留在事件及内存消息中。 |
+| [#17](https://github.com/PetrGuan/rho/issues/17) | [write.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/tools/write.ts#L62-L88) → [mutation.zig](../src/tools/mutation.zig)、[replace.zig](../src/tools/replace.zig) | 不原地截断。新建目录、文件的初始模式为 `0700`、`0600`，受 umask 约束。已有目标必须可读写、属当前用户、单硬链接、没有特殊权限或文件标志。替换保留模式位，使用系统 `fcopyfile` 复制 ACL 和扩展属性；文件 inode 会变化。 |
+
+`edit` 在去掉 UTF-8 BOM、统一为 LF 的同一份原文上匹配。任一替换需要模糊匹配时，整批在同一份 NFKC、标点和行尾空白规范化的文本上重新定位，只重建触及的行。**这些行上的其他兼容字符和行尾空白也可能变化**。其余区域按原始字节拼接，保留 BOM 和混合换行。模糊归一化后有歧义也拒绝。Rho 还拒绝自重叠匹配（如 `aaa` 中的 `aa`）。线性前缀匹配避免重复文本上的二次扫描。非 ASCII 规范化按需加载系统 CoreFoundation。
+
+文件编辑输入、输出和工具参数分别受 8 MiB 限制，文本须为有效 UTF-8 且不含 NUL。单次最多 256 项替换；编码后的编辑详情上限 256 KiB，**在写入前**报错，不截断参数或补丁。补丁针对去 BOM 的 LF 视图，不是原始字节的备份。按替换跨度生成带四行上下文的块，不做全文件最短 diff；大段替换内部的相同行、重复行对齐可能不同于 jsdiff。
+
+## 中止和并发
+
+目录逐段 `openat`，不跟随链接。已有文件用非阻塞排他锁；在同目录独占创建临时文件，检查写入、同步和关闭结果，再复查目录、设备、inode、链接数、长度及时间戳。新目标使用 `RENAME_EXCL`，已有目标用 `RENAME_SWAP`，核对交换出的旧文件后才删除。只要底层操作还没结束，就不释放路径队列。
+
+这不是跨进程事务或断电持久性保证。非协作进程仍可能在检查与交换之间改动文件；已打开的旧描述符也不会随路径切换。取消、异常退出或后续输出失败不保证撤销，已建的空目录可能保留。遇到 `WriteOutcomeUnknown` 或 `AppliedButCleanupFailed` 应先核对目标及其同目录的 `.rho-*` 文件，不要直接重放请求。前者不能确认结果，后者已写入但旧文件清理失败。
+
+## 离线验证
+
+```sh
+zig fmt --check build.zig src
+for mode in Debug ReleaseSafe ReleaseSmall ReleaseFast; do
+  zig build install replay test -Doptimize="$mode" -p "zig-out/$mode" --summary all || exit 1
+done
+# 可选：使用固定版本 Pi 的干净检出、锁文件依赖（diff 8.0.4）及能直接加载 TS 的 Node。
+python3 -B tests/compare_edit.py /path/to/pi zig-out/ReleaseSmall/test/rho
+# 干净代码提交上的交错计时，含两个新文件操作样本。
+python3 -B tests/bench.py zig-out/ReleaseSmall zig-out/ReleaseFast > zig-out/m2-files.json
+```
+
+[进程测试](../tests/e2e.py) 用临时 HOME、脚本化模型和本机 HTTP 服务，检查实际磁盘字节、拒绝路径、工具结果回传、原始参数、事件和终态。[编辑差分](../tests/compare_edit.py) 调用上游的匹配、换行恢复和 diff 函数，对照 Rho 真实子进程，不使用用户会话或推理服务。
+
+代码提交 `2557118b600f3093ca7699ee6a4e2072a20e2b8b`，Zig 0.17.1，Apple M5，macOS 27.3 / SDK 27.2。上述命令均退出 0。四档分别 **56 项 Zig 测试、23 项进程测试通过**。Pi 源码采用干净的固定 SHA 检出，依赖取自 Pi 1.10.0 安装，已核对 diff 8.0.4。21 个固定样本加 1,000 组固定种子组合中，1,016 组写入字节、行号、diff、patch 一致，5 组拒绝原因对应。这不是任意输入等价的证明。
+
+## 性能记录
+
+[原始指标](measurements/m2-files-macos-arm64.json) · 下表时间为毫秒 P50 / P95，每档预热 5 次、交错测量 50 次，样本全部符合预期。前两个文件操作场景使用独立重放程序、真实临时文件，计时从创建子进程到退出，包含 JSON 输出；不含模型推理。冷启动未测。
+
+| 指标 | ReleaseSmall | ReleaseFast |
+|---|---:|---:|
+| `write` 新建文件 → 同批 `edit`，校验落盘内容 | 2.6788 / 2.8950 | 2.5705 / 2.8295 |
+| `edit` 在 512 KiB 重复字节中查找仅尾字节不同的 8 KiB 串，预期拒绝 | 4.6788 / 4.8361 | 3.9857 / 4.2307 |
+| `--version` | 3.2378 / 3.5254 | 3.2357 / 3.5412 |
+| RPC `get_state` | 3.0617 / 4.2284 | 3.0345 / 3.8615 |
+| 本机 HTTP 两轮和一次 `read` | 5.3343 / 6.0053 | 5.3208 / 5.6036 |
+| 10 个空闲实例各自 physical footprint 中位数（字节） | 1,703,936 | 1,736,704 |
+| 去签名副本 / 临时签名安装程序（字节） | 366,715 / 367,568 | 503,661 / 504,768 |
+
+与 [M1](m1.md#性能基线与决策) 相比，ReleaseSmall 增加 37,808 字节（11.5%），其中 `__text` 增加 30,896 字节；不增加随包动态库。上表 RPC P95 高于 M1 历史样本，因此另用同机重建的 `fbd77a9` 与候选版本做 [ReleaseSmall 交错对照](measurements/m2-files-ab-macos-arm64.json)，同样预热 5 次、各测 50 次，沿用 [bench.py](../tests/bench.py) 的四个共同场景。RPC P95 为 3.3174 / 3.3700 ms，`--version` P50 为 3.1928 / 3.2111 ms。两轮原始记录都保留，不据一次波动断言性能变化。
