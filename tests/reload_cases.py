@@ -207,6 +207,43 @@ class ReloadCases:
                 finally:
                     if proc.poll() is None:proc.kill()
 
+    def test_reload_transient_trust_file_cannot_lend_a_vote_to_a_snapshot(self):
+        from rpc_cases import Client
+        agent=self.resource_home();skill(self.wd/'.rho/skills/private','not public');self.script.write_text(pack(dict(responses=[])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_PIN_FD=str(child.fileno()),RHO_TEST_SETTINGS_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                self.assertFalse(names(c));key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
+                trust=put(agent/'trust.json',pack({str(self.wd):True}));parent.sendall(b'!')
+                self.assertEqual(parent.recv(1),b'!');trust.unlink();parent.sendall(b'!')
+                result=c.until('response',key)
+                if result['success']:self.assertEqual(result['data']['count'],0);self.assertFalse(names(c))
+                else:self.assertEqual(result['error'],'ResourceRootsChanged')
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
+    def test_reload_user_permissions_are_rechecked_without_project_approval(self):
+        from rpc_cases import Client
+        agent=self.resource_home();skill(agent/'skills/demo','data');self.script.write_text(pack(dict(responses=[])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session','-na'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_SETTINGS_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!');self.assertEqual(names(c),['skill:demo'])
+                key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!');agent.chmod(0o755);parent.sendall(b'!')
+                result=c.until('response',key);self.assertFalse(result['success']);self.assertTrue(c.call('get_state')['resourceReloadRequired'])
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                agent.chmod(0o700)
+                if proc.poll() is None:proc.kill()
+
     def test_reload_shared_loose_files_are_scoped_to_direct_skill_directories(self):
         self.resource_home();base=self.wd/'.agents/skills/demo'
         put(base/'entry.md','---\ndescription: first level\n---\nbody')

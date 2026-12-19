@@ -213,7 +213,7 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
 
 fn source(err: anyerror, layer: anyerror) anyerror {
     return switch (err) {
-        error.OutOfMemory, error.Aborted, error.StateBusy, error.NoUserState, error.AgentDirInProject, error.PiStateIsReadOnly, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => err,
+        error.OutOfMemory, error.Aborted, error.ResourceRootsChanged, error.StateBusy, error.NoUserState, error.AgentDirInProject, error.PiStateIsReadOnly, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => err,
         else => layer,
     };
 }
@@ -269,6 +269,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     errdefer result.close();
     var view: View = .{};
     result.global = document.Pin.open(user, options.trust == null) catch |err| return source(err, error.InvalidUserSettings);
+    if (@hasDecl(@import("root"), "settingsPinned")) @import("root").settingsPinned();
     load(a, &result.global, &view) catch |err| return source(err, error.InvalidUserSettings);
     const user_view = view;
     if (options.openai_shorthand and (user == null or user_view.base_url != null)) return error.AmbiguousProvider;

@@ -274,6 +274,14 @@ pub const Directory = struct {
 
     pub fn read(self: Directory, a: Allocator, name: [:0]const u8) !?Bytes {
         const info = try path.lookup(self.root.fd, name.ptr) orelse return null;
+        return try self.readVersion(a, name, info);
+    }
+
+    pub fn sameVersion(info: c.Stat, actual: c.Stat) bool {
+        return path.sameFile(info, actual) and info.size == actual.size and std.meta.eql(info.mtime(), actual.mtime()) and std.meta.eql(info.ctime(), actual.ctime());
+    }
+
+    pub fn readVersion(self: Directory, a: Allocator, name: [:0]const u8, info: c.Stat) !Bytes {
         try self.validate(info);
         if (info.size < 0 or info.size > limits.max.frame) return error.LimitExceeded;
         const fd = try std.posix.openatZ(self.root.fd, name.ptr, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
@@ -281,7 +289,7 @@ pub const Directory = struct {
         const actual = try path.stat(fd);
         try self.validate(actual);
         if (self.private) try os.requireNoAcl(fd);
-        if (!path.sameFile(info, actual) or actual.size != info.size) return error.FileChanged;
+        if (!sameVersion(info, actual)) return error.FileChanged;
         const data = try a.alloc(u8, @intCast(actual.size));
         var pos: usize = 0;
         while (pos < data.len) {
@@ -290,7 +298,7 @@ pub const Directory = struct {
             pos += n;
         }
         const end = try path.stat(fd);
-        if (end.size != actual.size or !std.meta.eql(end.mtime(), actual.mtime())) return error.FileChanged;
+        if (!sameVersion(info, end)) return error.FileChanged;
         return data;
     }
 };
