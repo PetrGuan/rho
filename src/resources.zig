@@ -259,7 +259,7 @@ const Scan = struct {
 
     fn subdir(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat, depth: usize) !void {
         const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
-        if (!try self.selected(path, true) or (scope != .temporary and try self.reserved.excluded(self.scratch, path, info))) return;
+        if (!try self.selected(path, true) or (scope != .temporary and try self.reserved.excluded(path, info))) return;
         if (!c.S.ISDIR(info.mode)) return error.UnsafeResourceDirectory;
         if (path.len >= std.posix.PATH_MAX) return error.NameTooLong;
         const fd = try std.posix.openatZ(dir.fd, name.ptr, os.search_dir, 0);
@@ -277,7 +277,7 @@ const Scan = struct {
             const name = try self.scratch.dupeSentinel(u8, part, 0);
             const info = try tree.lookup(dir.fd, name) orelse return;
             const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, part });
-            if (try self.reserved.excluded(self.scratch, path, info)) return;
+            if (try self.reserved.excluded(path, info)) return;
             if (it.index == null) {
                 if (c.S.ISDIR(info.mode)) return self.subdir(kind, scope, dir, name, info, 0);
                 if (!std.mem.endsWith(u8, part, ".md")) return error.InvalidResourcePath;
@@ -295,7 +295,7 @@ const Scan = struct {
     }
 
     fn layer(self: *Scan, dir: tree.Root, scope: Scope, kind: Kind, paths: []const Bytes) !void {
-        if (scope == .project and try self.reserved.excluded(self.scratch, dir.cwd, try tree.stat(dir.fd))) return;
+        if (scope == .project and try self.reserved.excluded(dir.cwd, try tree.stat(dir.fd))) return;
         const name: [:0]const u8 = if (kind == .skill) "skills" else "prompts";
         const info = try tree.lookup(dir.fd, name);
         if (info == null and paths.len == 0) return;
@@ -349,7 +349,7 @@ const Scan = struct {
             }
             if (!c.S.ISDIR(info.mode)) continue;
             const path = try std.fs.path.join(self.scratch, &.{ root.cwd, ".agents" });
-            if (try self.reserved.excluded(self.scratch, path, info)) continue;
+            if (try self.reserved.excluded(path, info)) continue;
             const dir = tree.Root{ .cwd = path, .fd = try std.posix.openat(root.fd, ".agents", os.search_dir, 0) };
             defer dir.close();
             if (!tree.sameFile(info, try tree.stat(dir.fd))) return error.FileChanged;

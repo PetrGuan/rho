@@ -1,4 +1,5 @@
 """Refresh may change data, never the active authority or a frozen input."""
+import os
 import socket
 import subprocess as sp
 from contract import Server,pack,stream,batch
@@ -270,23 +271,32 @@ class ReloadCases:
         agent=self.resource_home();(agent/'skills').mkdir();target=agent/'skills/transient'
         put(agent/'settings.json',pack(dict(skills=['skills/transient/SKILL.md'])))
         self.script.write_text(pack(dict(responses=[answer('ok')])))
-        for i,name in enumerate(('PI_CODING_AGENT_DIR','RHO_CODING_AGENT_DIR')):
+        for i,mode in enumerate(('direct','backup','dangling','mixed')):
+            if mode=='dangling':
+                put(agent/'settings.json','{}');target.symlink_to(self.wd/'missing',target_is_directory=True)
+            spelling='/sYsTeM/VoLuMeS/dAtA'+str(agent) if mode=='mixed' else str(agent)
+            if mode=='mixed' and not os.path.isdir(spelling):continue
             source=self.wd/str(i);source.mkdir(mode=0o700);skill(source,'not public',name='transient')
             parent,child=socket.socketpair()
             env=dict(self.env,RHO_TEST_SCAN_FD=str(child.fileno()),RHO_TEST_RESOURCES_FD=str(child.fileno()))
-            env[name]=str(target) if i==0 else '/System/Volumes/Data'+str(target)
-            with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--agent-dir',agent,'--no-session','-na'],cwd=self.wd,
+            if mode=='backup':env['RHO_CODING_AGENT_DIR']='/System/Volumes/Data'+str(target)
+            else:env['PI_CODING_AGENT_DIR']=str(target)
+            with self.subTest(mode=mode),parent,child,sp.Popen([self.replay_app,'--mode','rpc','--agent-dir',spelling,'--no-session','-na'],cwd=self.wd,
                     env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
                 c=Client(proc);parent.settimeout(4)
                 try:
                     for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
                     self.assertFalse(names(c));key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
-                    source.rename(target);parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!');target.rename(source);parent.sendall(b'!')
+                    if mode=='dangling':target.unlink()
+                    source.rename(target);parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!');target.rename(source)
+                    if mode=='dangling':target.symlink_to(self.wd/'missing',target_is_directory=True)
+                    parent.sendall(b'!')
                     self.assertEqual(c.until('response',key)['data']['count'],0)
                     self.assertFalse(names(c));ask(c,'test');self.assertNotIn('transient/SKILL.md',pack(c.seen))
                     c.finish();self.assertFalse(proc.stderr.read())
                 finally:
                     if proc.poll() is None:proc.kill()
+                    if target.is_symlink():target.unlink()
 
     def test_reload_subtree_suffix_works_for_all_three_prefixes(self):
         agent=self.resource_home();skill(agent/'skills/archive','no');skill(agent/'skills/live','yes')
