@@ -39,6 +39,24 @@ fn apply(fd: c_int, attr: *const sys.struct_termios) !void {
     while (sys.tcsetattr(fd, sys.TCSANOW, attr) != 0) if (c.errno(-1) != .INTR) return error.TerminalModeFailed;
 }
 
+fn independent(fd: c_int) !c_int {
+    var name: [std.posix.PATH_MAX]u8 = undefined;
+    if (sys.ttyname_r(fd, &name, name.len) != 0) return error.MissingTerminal;
+    // Keep O_NONBLOCK off the shell's own file descriptions.
+    const output = try std.posix.openatZ(c.AT.FDCWD, @ptrCast(&name), .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true, .NOCTTY = true }, 0);
+    errdefer _ = c.close(output);
+    if (!sameDevice(fd, output)) return error.TerminalMismatch;
+    return output;
+}
+
+pub fn diagnostic(text: Bytes) void {
+    if (c.isatty(2) == 0 or !sameDevice(1, 2)) return os.write(2, text) catch {};
+    const fd = independent(2) catch return;
+    defer _ = c.close(fd);
+    const tty: Terminal = .{ .fd = fd, .ansi = false, .color = false };
+    tty.output(text, 100) catch {};
+}
+
 pub const Terminal = struct {
     fd: c_int,
     ansi: bool,
@@ -55,10 +73,7 @@ pub const Terminal = struct {
 
     pub fn open() !Terminal {
         if (!sameDevice(0, 1)) return error.TerminalMismatch;
-        var name: [std.posix.PATH_MAX]u8 = undefined;
-        if (sys.ttyname_r(1, &name, name.len) != 0) return error.MissingTerminal;
-        // A separate file description keeps O_NONBLOCK off the shell's descriptors.
-        const fd = try std.posix.openatZ(c.AT.FDCWD, @ptrCast(&name), .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true, .NOCTTY = true }, 0);
+        const fd = try independent(1);
         errdefer _ = c.close(fd);
         if (!sameDevice(0, fd) or !foreground(fd)) return error.BackgroundTerminal;
         const term = if (c.getenv("TERM")) |s| std.mem.span(s) else "";

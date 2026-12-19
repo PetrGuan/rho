@@ -12,7 +12,7 @@ import tempfile
 import termios
 import time
 
-from contract import CASES,Server,pack,stream
+from contract import CASES,Server,batch,pack,stream
 
 READY=b'\r\x1b[2K> '
 ENTER=b'\x1b[?2004h'
@@ -80,7 +80,7 @@ def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None):
                     yield screen
                     code=proc.wait(5)
                     while screen.read(): pass
-                    err.seek(0);errors=err.read()
+                    err.seek(0);errors=err.read();screen.errors=errors
                     case.assertEqual(code,status,(errors,screen.data[-500:]))
                     if error: case.assertIn(error,errors)
                     elif status==0: case.assertFalse(errors)
@@ -183,6 +183,41 @@ class TerminalCases:
         requests=[e['body'] for e in t.trace if e['type']=='request']
         self.assertEqual(len(requests),2)
         self.assertEqual([m['content'][0]['text'] for m in requests[1]['messages'] if m['role']=='user'],['first','draft\nok'])
+
+    def test_pty_external_interrupt_discards_the_remainder_of_paste(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'draft\x1b[200~partial');t.until(b'draft')
+            t.proc.send_signal(signal.SIGINT);t.until(READY)
+            t.send(b'do not send\r/quit\r\x1b[201~');t.until(b'edit rejected');t.until(READY)
+            t.send(b'only this\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'only this')
+
+    def test_pty_confirmed_tool_turn_does_not_report_unknown_post_on_exit(self):
+        command='echo $$ > running; sleep 30'
+        with Server([batch(('bash',dict(command=command)))]) as peer,terminal(self,'--no-session','--allow-effects','shell',
+                    '--base-url',peer.url,'--model','m',status=143) as t:
+            t.until(READY);t.send(b'run\r');t.until(b'[tool bash running]')
+            until=time.monotonic()+4
+            while not (self.wd/'running').exists() and time.monotonic()<until: time.sleep(.01)
+            self.assertTrue((self.wd/'running').exists())
+            t.proc.terminate()
+        self.assertNotIn(b'Check before retrying',t.errors)
+
+    def test_pty_full_terminal_with_shared_stderr_has_bounded_exit(self):
+        self.script.write_text(pack(dict(responses=[stream([dict(content='Z'*(1024*1024))])],chunk=8192)))
+        master,slave=pty.openpty()
+        before=termios.tcgetattr(slave)
+        try:
+            with sp.Popen([self.replay_app,'--no-session','large'],stdin=slave,stdout=slave,stderr=slave,
+                           cwd=self.wd,env=dict(self.env,TERM='xterm')) as proc:
+                try:
+                    self.assertEqual(proc.wait(5),1)
+                    self.assertEqual(before,termios.tcgetattr(slave))
+                finally:
+                    if proc.poll() is None: proc.kill()
+        finally:
+            os.close(master);os.close(slave)
 
     def test_pty_reports_uncertain_post_on_termination_and_preserves_visible_replacements(self):
         with Server(['']) as srv, terminal(self,'--base-url',srv.url,'--model','m',status=143,error=b'Check before retrying') as t:

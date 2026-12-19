@@ -274,7 +274,11 @@ const Ui = struct {
             self.run.release();
             return;
         }
-        self.out.session.request_sent = false;
+        if (self.out.session.request_uncertain and !self.warned) {
+            try self.term.display(modes.request_warning, true);
+            self.warned = true;
+        }
+        self.out.session.request_uncertain = false;
         if (!self.completed) self.rest = &.{};
         if (self.rest.len > 0 and !self.stopping and !self.pause) {
             const next = self.rest[0];
@@ -298,12 +302,12 @@ const Ui = struct {
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
             if (tty.interrupted.swap(false, .acq_rel)) {
-                self.parser.reset();
+                self.parser.interrupt();
                 try self.cancel();
             }
             if (tty.pause_requested.swap(false, .acq_rel)) try self.key(.pause);
             if (self.pause and !self.run.active()) {
-                self.parser.reset();
+                self.parser.interrupt();
                 try self.newline();
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;
@@ -320,6 +324,7 @@ const Ui = struct {
                 return error.TerminalLost;
             }
             if (os.signalStatus() != 0) break;
+            if (tty.interrupted.load(.acquire) or tty.pause_requested.load(.acquire)) continue;
             if (fds[0].revents != 0) {
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got == 0) return error.TerminalLost;
@@ -343,8 +348,8 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     const result = self.loop(initial, images);
     const stopped = term.stop();
     const worker_error = self.run.deinit();
-    if (out.session.request_sent and !self.warned) os.write(2, modes.request_warning) catch {};
-    out.session.request_sent = false;
+    if (out.session.request_uncertain and !self.warned) tty.diagnostic(modes.request_warning);
+    out.session.request_uncertain = false;
     if (worker_error) |err| switch (err) {
         error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed => return err,
         else => {},

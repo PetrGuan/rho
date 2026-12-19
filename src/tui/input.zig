@@ -55,6 +55,13 @@ pub const Parser = struct {
         self.used = 0;
         self.paste.clearRetainingCapacity();
     }
+    pub fn interrupt(self: *Parser) void {
+        if (self.state == .pasting) {
+            self.dropped = true;
+            return;
+        }
+        self.reset();
+    }
     fn begin(self: *Parser, state: State) void {
         self.state = state;
         self.len = 0;
@@ -83,8 +90,12 @@ pub const Parser = struct {
                 self.matched = if (byte == paste_end[self.matched]) self.matched + 1 else @intFromBool(byte == paste_end[0]);
                 if (self.matched == paste_end.len) {
                     self.state = .normal;
-                    const data = self.paste.items[0 .. self.paste.items.len - paste_end.len];
-                    if (self.dropped or !std.unicode.utf8ValidateSlice(data)) try sink.key(.bad_paste) else try sink.key(.{ .paste = data });
+                    if (self.dropped) {
+                        try sink.key(.bad_paste);
+                    } else {
+                        const data = self.paste.items[0 .. self.paste.items.len - paste_end.len];
+                        if (!std.unicode.utf8ValidateSlice(data)) try sink.key(.bad_paste) else try sink.key(.{ .paste = data });
+                    }
                     self.paste.clearRetainingCapacity();
                 }
                 continue;
@@ -306,6 +317,21 @@ test "oversized paste discards even control characters through a fragmented term
     try p.feed("x\r\n\x03\x04\x1b[20", 2, &q);
     try p.feed("1~x", 3, &q);
     try std.testing.expectEqual(q.wanted.len, q.index);
+}
+
+test "an interrupt while pasting never turns a pending suffix into commands" {
+    for (0..paste_end.len) |cut| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{ .bad_paste, .{ .text = "y" } } };
+        try p.feed("\x1b[200~", 0, &q);
+        try p.feed(paste_end[0..cut], 1, &q);
+        p.interrupt();
+        if (cut == 0) try p.feed("do not submit\r\n", 2, &q);
+        try p.feed(paste_end[cut..], 3, &q);
+        try p.feed("y", 4, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
 }
 
 test "a lone escape expires once; resetting cancels the pending key and unterminated paste" {

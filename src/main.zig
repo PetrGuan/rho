@@ -23,8 +23,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
     os.installSignals();
     const status = run(init, replay) catch |err| blk: {
-        os.write(2, "rho: ") catch {};
-        os.write(2, switch (err) {
+        const message: Bytes = switch (err) {
             error.SessionBusy => "another process holds the session; no changes made",
             error.SessionWriteOutcomeUnknown => "session save not confirmed; inspect the log before retrying",
             error.SessionSyncFailed => "session bytes written but sync failed; inspect the log before retrying",
@@ -53,12 +52,17 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.AppliedButCleanupFailed => "write applied but cleanup failed; inspect sibling .rho-* directories before continuing",
             error.StagingCleanupFailed => "write not published but staging cleanup failed; inspect sibling .rho-* directories",
             else => @errorName(err),
-        }) catch {};
-        os.write(2, "\n") catch {};
+        };
+        var buf: [512]u8 = undefined;
+        diagnostic(std.fmt.bufPrint(&buf, "rho: {s}\n", .{message}) catch "rho: error\n");
         break :blk @as(u8, 1);
     };
     const sig = os.signalStatus();
     return if (sig != 0) sig else status;
+}
+
+fn diagnostic(text: Bytes) void {
+    if (headless) os.write(2, text) catch {} else @import("platform/tty.zig").diagnostic(text);
 }
 
 fn piped(a: std.mem.Allocator, tty: bool) !Bytes {
@@ -218,8 +222,8 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     history.* = .{};
     defer agent.deinit();
     // RPC has joined its worker here. Never attempt to repair a broken protocol stream.
-    errdefer if (agent.request_sent) {
-        os.write(2, modes.request_warning) catch {};
+    errdefer if (agent.request_uncertain) {
+        diagnostic(modes.request_warning);
     };
     var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
     var listeners: [2]events.Listener = undefined;

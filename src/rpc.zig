@@ -151,7 +151,7 @@ const Controller = struct {
         return self.job.take() catch |err| {
             const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.Aborted);
             if (recoverable) try self.queueEvent(false);
-            if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err) });
+            if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
             self.settled = true;
             if (recoverable) return null;
             self.fatal = true;
@@ -186,7 +186,7 @@ const Controller = struct {
             }
         }
         // A fully delivered settlement and joined worker need no later pipe-loss warning.
-        self.s.request_sent = false;
+        self.s.request_uncertain = false;
     }
     fn drain(self: *Controller) !void {
         while (self.job.active()) try self.pump();
