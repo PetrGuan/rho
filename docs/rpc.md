@@ -47,6 +47,15 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 命令矩阵
 
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 22 项支持或部分支持、11 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+
+```sh
+python3 -B tests/check_rpc.py /path/to/pinned-pi
+python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核对差异
+```
+
+更新任一命令时，同步核对命令联合、成功响应、服务端、客户端、下表和样本。`zig build test` 逐条比较实际输出。`get_entries` 样本含被隐藏或压缩的原文，`get_messages` 则是投影；`clear_queue` 样本分别列出排队的两种输入。`clone` 在生成过程中另核对来源日志字节未变。UI 请求取消、未回答时 EOF、慢读和子进程 exit 43 分别由 [RPC 进程测试](../tests/rpc_cases.py) 和 [客户端测试](../tests/client_cases.py) 注入，不伪装成真实扩展已启用。
+
 参照 [Pi RpcCommand](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-types.ts#L20)、[派发](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L401)、[客户端](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-client.ts#L203)。表中字段不含公用的 `type`、`id?`；“否”统一返回 `success:false`，无对应副作用。
 
 | 名称 | 支持 | 请求字段 | 返回 data 与影响 |
