@@ -7,9 +7,9 @@ import subprocess as sp
 import sys
 import tempfile
 
-from contract import CASES,PI_SHA,Server,isolated,pack,sha256
+from contract import CASES,PI_SHA,Server,isolated,sha256
 from rpc_cases import Client
-from rpc_matrix import canonical,capture,SAMPLES
+from rpc_matrix import canonical,capture,comparable,SAMPLES
 
 
 def inspect(app,headless):
@@ -53,9 +53,11 @@ def exchange(app,mode,name,work,env):
                 if proc.poll() is None:proc.kill()
         code=proc.returncode
         assert len(peer.requests)==len(CASES[name]),(mode,name,peer.requests)
-        if name=='read':
+        tool=name in ('read','missing')
+        if tool:
             result=peer.requests[-1]['messages'][-1]
-            assert result==dict(role='tool',content='sample-123\n',tool_call_id='read-id'),result
+            expected='FileNotFound' if name=='missing' else 'sample-123\n'
+            assert result==dict(role='tool',content=expected,tool_call_id='read-id'),result
         assert b'\x1b]' not in stderr and b'terminal-fixture-key' not in stderr
         if mode=='print':
             assert stdout=={'read':'done:月\n','missing':'missing\n','length':'partial\n','eof':'','cancel':''}[name]
@@ -68,16 +70,24 @@ def exchange(app,mode,name,work,env):
             events=[e for e in stdout if e['type'] not in ('response','session')]
             assert events[0]['type']=='agent_start' and events[-1]['type']=='agent_settled'
             assert events[-1]['aborted']==(name=='cancel')
-            assert sum(e['type']=='tool_execution_start' for e in events)==int(name in ('read','missing'))
-            assert sum(e['type']=='tool_execution_end' for e in events)==int(name in ('read','missing'))
+            starts=[e for e in events if e['type']=='tool_execution_start']
+            ends=[e for e in events if e['type']=='tool_execution_end']
+            assert len(starts)==len(ends)==int(tool)
+            if tool:
+                assert starts[0]['toolCallId']==ends[0]['toolCallId']=='read-id'
+                assert ends[0]['isError'] is (name=='missing')
+            replies=[e['message'] for e in events if e['type']=='message_end' and e['message']['role']=='assistant']
+            reasons=['toolUse','stop'] if tool else [{'length':'length','cancel':'aborted','eof':'error'}[name]]
+            assert [m['stopReason'] for m in replies]==reasons
+            assert replies[-1].get('requestOutcomeUnknown',False) is (name in ('eof','cancel'))
         return canonical(dict(status=code,stdout=stdout,stderr=stderr.decode(),requests=peer.requests),work)
 
 
 def compare(standard,headless):
     apps=[Path(p).resolve() for p in (standard,headless)]
     profiles={label:inspect(app,i==1) for i,(label,app) in enumerate(zip(('standard','headless'),apps))}
-    samples=pack(json.loads(SAMPLES.read_text()))
-    for app in apps: assert pack(capture(app))==samples
+    samples=comparable(json.loads(SAMPLES.read_text()))
+    for app in apps: assert comparable(capture(app))==samples
     results={}
     with tempfile.TemporaryDirectory() as tmp:
         home=Path(tmp).resolve();work=home/'work';work.mkdir(mode=0o700)
@@ -87,12 +97,12 @@ def compare(standard,headless):
             modes={}
             for mode in ('print','json','rpc'):
                 first,second=[exchange(app,mode,name,work,env) for app in apps]
-                assert pack(first)==pack(second),(name,mode,first,second)
-                assert 'terminal-fixture-key' not in pack(first)
+                assert comparable(first)==comparable(second),(name,mode,first,second)
+                assert 'terminal-fixture-key' not in comparable(first)
                 modes[mode]=first
-            assert all(m['requests']==modes['print']['requests'] for m in modes.values()),name
-            assert modes['json']['stdout'][1:]==[e for e in modes['rpc']['stdout'] if e['type']!='response'],name
-            results[name]={mode:dict(exit=data['status'],requests=len(data['requests']),normalized_sha256=sha256(pack(data).encode())) for mode,data in modes.items()}
+            assert all(comparable(m['requests'])==comparable(modes['print']['requests']) for m in modes.values()),name
+            assert comparable(modes['json']['stdout'][1:])==comparable([e for e in modes['rpc']['stdout'] if e['type']!='response']),name
+            results[name]={mode:dict(exit=data['status'],requests=len(data['requests']),normalized_sha256=sha256(comparable(data).encode())) for mode,data in modes.items()}
         assert list(work.iterdir())==[work/'example.txt'] and not (home/'.rho').exists()
     return dict(pi=PI_SHA,profiles=profiles,commands_sha256=sha256(samples.encode()),cases=results)
 

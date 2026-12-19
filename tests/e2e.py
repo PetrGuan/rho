@@ -129,11 +129,11 @@ class Case(ConfigCases, SearchCases, SessionCases, ContextCases, ForkCases, Tree
         return p, normalized(requests, self.wd), normalized(events, self.wd)
 
     def test_rpc_matrix_wire_examples_for_all_commands(self):
-        from rpc_matrix import capture,SAMPLES
+        from rpc_matrix import capture,comparable,SAMPLES
         actual=capture(self.app)
         expected=json.loads(SAMPLES.read_text())
         self.assertEqual(actual,expected)
-        self.assertEqual(pack(actual),pack(expected))
+        self.assertEqual(comparable(actual),comparable(expected))
 
     def test_version_and_build_separation(self):
         for exe in APP, REPLAY:

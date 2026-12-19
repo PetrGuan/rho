@@ -13,6 +13,11 @@ from rpc_cases import Client
 SAMPLES=ROOT/'docs/rpc-examples.json'
 
 
+def comparable(value):
+    # JSON object order is not a contract. Array order and JSON types are.
+    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
+
+
 def canonical(value,work,log=None):
     """Keep all fields, call IDs, order and references. Only normalize time, private paths and session headers."""
     if isinstance(value,list): return [canonical(v,work,log) for v in value]
