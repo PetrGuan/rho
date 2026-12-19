@@ -107,6 +107,7 @@ pub fn forkMessages(a: Allocator, out: *Output, running: bool) ![]const ForkMess
     var used: usize = 0;
     s.commits.lock();
     defer s.commits.unlock();
+    if (s.publishing) return error.Busy;
     // The command owner also has to process abort. Bound work before reading the first row.
     const live_limit = 1024 * 1024;
     if (s.journal) |j| {
@@ -153,6 +154,7 @@ pub fn entries(a: Allocator, out: *Output, since: ?Bytes) !Journal.Snapshot {
     if (s.journal) |j| {
         s.commits.lock();
         defer s.commits.unlock();
+        if (s.publishing) return error.Busy;
         return j.entriesSince(a, since);
     }
     var start: usize = 0;

@@ -181,11 +181,11 @@ pub fn systemTokens(s: *Session, a: Allocator) !u64 {
 }
 
 /// Prepare both inputs before the first paid call. A split is not two history summaries.
-pub fn prepare(s: *Session, a: Allocator, focus: Bytes) !Inputs {
+pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize) !Inputs {
     const j = s.journal orelse return error.InMemorySession;
     if (j.file == null) return error.NothingToCompact;
     const system = try systemTokens(s, a);
-    const plan = try planning.prepare(a, j, try s.history.visible(a), s.model, system, s.compaction.keepRecentTokens, &s.cancel);
+    const plan = try planning.prepare(a, j, try s.history.visible(a), s.model, system, s.compaction.keepRecentTokens, protect, &s.cancel);
     try j.requireRows(1);
     var previous = plan.previous;
     if (previous) |value| {

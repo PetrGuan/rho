@@ -45,7 +45,7 @@ fn usage(m: msg.Message, model: Model) u64 {
     if (!std.mem.eql(u8, m.model orelse "", model.id) or !std.mem.eql(u8, m.provider orelse "", model.provider)) return 0;
     if (m.api != null and !model.same(m)) return 0;
     const info = m.usage orelse return 0;
-    if (info.overflowed orelse false) return 0;
+    if ((info.overflowed orelse false) or (info.contextIncomplete orelse false)) return 0;
     if (info.totalTokens != 0) return info.totalTokens;
     return info.input +| info.output +| info.cacheRead +| info.cacheWrite;
 }
@@ -189,7 +189,7 @@ fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *con
 }
 
 const Cut = struct { physical: usize, starts_turn: bool };
-fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.Cancel) !Cut {
+fn boundary(j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
     var accumulated: u64 = 0;
     var candidate: ?usize = null;
     var pos = rows.len;
@@ -203,7 +203,11 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
     }
     var cut = candidate orelse return error.NothingToCompact;
     const reason = rows[cut].item.?.message.stopReason;
-    if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
+    if (protect) |source| {
+        // An automatic continuation still needs its original trigger (including images).
+        while (cut > 0 and rows[cut].source > source) cut -= 1;
+        if (rows[cut].source > source) return error.MissingSource;
+    } else if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
     // Rewinding over labels must not turn a full history cut into a second paid request.
     const starts_turn = rows[cut].starts();
     // Retain intervening metadata, but never back up into hidden tool results.
@@ -222,7 +226,7 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
 }
 
 /// All slices borrow the caller's arena and the pinned history through summary generation.
-pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system_tokens: u64, keep: u64, cancel: *const os.Cancel) !Plan {
+pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system_tokens: u64, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Plan {
     try cancel.check();
     try j.check();
     const index = &j.index;
@@ -271,7 +275,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
-    const point = try boundary(j, rows, keep, cancel);
+    const point = try boundary(j, rows, keep, protect, cancel);
     const cut = point.physical;
     if (cut == 0 or cut >= rows.len) return error.NothingToCompact;
     var split = cut;

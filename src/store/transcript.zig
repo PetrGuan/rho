@@ -107,6 +107,11 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
             if (flag != .bool) return error.InvalidUsage;
             totals.overflowed = flag.bool;
         }
+        if (wire.field(usage, "contextIncomplete")) |flag| {
+            if (flag != .bool) return error.InvalidUsage;
+            totals.contextIncomplete = flag.bool;
+        }
+        if (totals.totalTokens == 0 and (wire.field(usage, "input") == null or wire.field(usage, "output") == null)) totals.contextIncomplete = true;
         m.usage = totals;
     };
     return m;

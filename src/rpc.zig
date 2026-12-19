@@ -166,10 +166,9 @@ const Controller = struct {
     fn deliver(self: *Controller, event: events.Event) !void {
         errdefer self.fatal = true;
         if ((event.type == .agent_end and event.willRetry != true) or event.type == .agent_settled) self.out.stream.?.draining = true;
-        if (event.type == .compaction_start) {
-            self.auto_compacting = true;
-            if (!self.s.cancel.stopped()) self.out.stream.?.draining = false;
-        } else if (event.type == .compaction_end) self.auto_compacting = false;
+        if (event.type == .compaction_start) self.auto_compacting = true;
+        if (event.type == .compaction_end) self.auto_compacting = false;
+        if ((event.type == .compaction_start or event.type == .agent_start) and !self.s.cancel.stopped()) self.out.stream.?.draining = false;
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);

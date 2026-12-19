@@ -26,9 +26,11 @@ pub const Policy = struct {
     pub fn limit(self: Policy, input: u64) ?u32 {
         const desired = self.maxTokens orelse return null;
         const free = self.contextWindow -| input;
-        const margin = @max(4096, (input *| 15 +| 99) / 100);
+        // The usual 4K floor must not consume an entire small local window.
+        const fixed = @min(4096, self.contextWindow / 2);
+        const margin = @max(fixed, (input *| 15 +| 99) / 100);
         var room = free -| margin;
-        if (room < 32768) room = @min(32768, free -| 4096);
+        if (room < 32768) room = @min(32768, free -| fixed);
         return @intCast(@min(desired, @max(1, room)));
     }
 
@@ -83,17 +85,22 @@ fn publish(change: *Session.Change, inputs: summary.Inputs) !void {
 
 /// Run inside the prompt's reservation. The response event is also a reader fence:
 /// the RPC owner must have finished any borrowed snapshot before the old view is freed.
-pub fn compact(s: *Session, action: Action, answer: ?usize) !Outcome {
+pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Outcome {
     const j = s.journal.?;
     var change: Session.Change = .{ .s = s, .pool = std.heap.ArenaAllocator.init(s.gpa), .action = .{ .compact = "" }, .previous = j.index.leaf(), .generation = s.generation };
     defer change.dispose();
-    const inputs = summary.prepare(s, change.pool.allocator(), "") catch |err| switch (err) {
+    const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
+    const inputs = summary.prepare(s, change.pool.allocator(), "", protect) catch |err| switch (err) {
         error.AlreadyCompacted, error.NothingToCompact => return .nothing,
+        error.LimitExceeded, error.HistoryLimitExceeded => {
+            try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
+            try s.sink.emit(.{ .type = .compaction_end, .reason = reason, .aborted = false, .willRetry = false, .errorMessage = if (err == error.LimitExceeded) "SummaryInputTooLarge" else @errorName(err) });
+            return .failed;
+        },
         else => return err,
     };
-    // Checkpoint, restored system and at least one new answer for recovery.
-    if (action == .recover) try j.requireRows(3);
-    const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
+    // Checkpoint, restored system and at least one new answer for continuation.
+    if (protect != null) try j.requireRows(3);
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
     publish(&change, inputs) catch |err| {
         const fatal = switch (err) {

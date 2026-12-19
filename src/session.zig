@@ -117,6 +117,7 @@ pub const Session = struct {
     commits: rt.Gate = .{},
     active: bool = false,
     changing: bool = false,
+    publishing: bool = false,
     cancel: os.Cancel = .{},
     clock: rt.Clock = .{},
 
@@ -284,7 +285,7 @@ pub const Session = struct {
                     if (t.summary == null) return;
                     break :blk try @import("compaction.zig").branch(s, a, t, &self.move, &self.usage) orelse return;
                 },
-                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus)).finish(s, a, &self.move.history, &self.usage),
+                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus, null)).finish(s, a, &self.move.history, &self.usage),
             };
             try self.publish(cp);
         }
@@ -298,6 +299,7 @@ pub const Session = struct {
                 s.commits.lock();
                 defer s.commits.unlock();
                 self.publication = try (try self.current()).reserveCheckpoint(cp);
+                s.publishing = true;
             }
             try self.publication.?.write(cp.line, &s.cancel);
             if (@hasDecl(@import("root"), "checkpointSynced")) @import("root").checkpointSynced();
@@ -311,6 +313,7 @@ pub const Session = struct {
             s.commits.lock();
             defer s.commits.unlock();
             s.journal.?.finishCheckpoint(pub_result, &s.history, &self.move.history);
+            s.publishing = false;
             if (pub_result.confirmed) {
                 if (self.action == .tree) s.journal.?.installRoute(&self.move);
                 // An automatic checkpoint does not rebind a running tool ticket or its queue.
@@ -743,13 +746,23 @@ pub const Session = struct {
         attempt.* = 0;
         try self.sink.emit(.{ .type = .auto_retry_end, .attempt = n, .success = reason == null, .finalError = reason });
     }
+    // continueRun may be answering an already committed user or a completed tool batch.
+    fn continuationSource(self: *Session) ?usize {
+        var cursor = std.mem.reverseIterator(self.history.entries.items);
+        while (cursor.next()) |entry| {
+            if (entry.hidden or entry.message.role == .system or entry.message.role == .toolResult) continue;
+            if (entry.message.role == .assistant and entry.message.stopReason != .toolUse) return null;
+            return entry.source;
+        }
+        return null;
+    }
     fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner, attempt: *u8) !msg.Message {
         try self.sink.emit(.{ .type = .agent_start });
         if (self.autoEnabled() and initial != null and self.history.count() != 0) {
             var check = std.heap.ArenaAllocator.init(self.gpa);
             defer check.deinit();
             if (try recovery.threshold(self, check.allocator())) {
-                if (try recovery.compact(self, .threshold, null) == .failed) {
+                if (try recovery.compact(self, .threshold, null, null) == .failed) {
                     try self.cancel.check();
                     return error.AutoCompactionFailed;
                 }
@@ -759,16 +772,17 @@ pub const Session = struct {
         var follow = initial == null and self.history.lastRole() == .assistant;
         var last: msg.Message = undefined;
         var turns: usize = 0;
-        var restart: enum { none, refusal, checkpoint } = .none;
+        var restart: enum { none, refusal, recovery, continuation } = .none;
+        var trigger = if (initial == null and self.autoEnabled()) self.continuationSource() else null;
         var recovered = false;
         while (true) {
             var pool = std.heap.ArenaAllocator.init(self.gpa);
             defer pool.deinit();
             const a = pool.allocator();
             var observed: recovery.Observed = .{};
-            if (restart != .none) {
-                try self.sink.emit(.{ .type = .agent_start });
-            } else if (turns > 0 and turns < limits.max.turns) {
+            const resubmitting = restart == .recovery;
+            if (restart != .none) try self.sink.emit(.{ .type = .agent_start });
+            if ((restart == .none or restart == .continuation) and turns > 0 and turns < limits.max.turns) {
                 if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
             }
             try self.sink.emit(.{ .type = .turn_start });
@@ -779,8 +793,16 @@ pub const Session = struct {
                 last = try self.commit(failure);
             } else {
                 // A refused request has already committed its inputs and previous tools.
-                if (restart != .refusal) try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
-                if (restart == .checkpoint) try self.requireRetryRoom();
+                if (restart != .refusal) {
+                    const start = self.history.entries.items.len;
+                    try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
+                    if (self.autoEnabled() and trigger == null) for (self.history.entries.items[start..]) |entry| {
+                        if (entry.message.role == .system) continue;
+                        trigger = entry.source;
+                        break;
+                    };
+                }
+                if (resubmitting or restart == .continuation) try self.requireRetryRoom();
                 turns += 1;
                 last = try self.respond(a, &observed);
             }
@@ -799,9 +821,11 @@ pub const Session = struct {
             const results = self.history.entries.items[first_result..];
             const next = try self.endTurn(last, results);
             const can_continue = next != .end and !self.cancel.stopped() and turns < limits.max.turns;
+            const continuing = more and last.stopReason == .toolUse;
+            const tool_source = if (continuing) self.history.entries.items[first_result - 1].source else null;
             if (can_continue and self.autoEnabled()) {
                 var action = self.compaction.classify(last, self.model, observed);
-                const completed = last.stopReason == .stop or (last.stopReason == .length and observed.output);
+                const completed = last.stopReason == .stop or continuing or (last.stopReason == .length and observed.output);
                 if (action == null and completed and try recovery.threshold(self, a)) action = .threshold;
                 if (action) |kind| {
                     try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
@@ -811,20 +835,23 @@ pub const Session = struct {
                             try recovery.exhausted(self);
                             return self.settleAnswer(last);
                         }
+                        if (trigger == null or self.cancel.stopped()) return self.settleAnswer(last);
                         recovered = true;
                         try self.omitAttempt(a, first_result - 1);
                     }
                     _ = pool.reset(.free_all);
-                    const outcome = try recovery.compact(self, kind, first_result - 1);
-                    const again = if (kind == .recover) outcome == .committed else last.stopReason == .stop and (self.pendingCount() != 0 or next == .again);
+                    const outcome = try recovery.compact(self, kind, first_result - 1, if (kind == .recover) trigger else tool_source);
+                    if (continuing and outcome == .failed and !self.cancel.stopped()) return error.AutoCompactionFailed;
+                    const again = if (kind == .recover) outcome == .committed else continuing or (last.stopReason == .stop and (self.pendingCount() != 0 or next == .again));
                     if (!again or self.cancel.stopped() or outcome == .failed) return self.settleAnswer(last);
                     base = self.history.entries.items.len;
-                    follow = kind != .recover;
-                    restart = .checkpoint;
+                    follow = kind != .recover and !continuing;
+                    trigger = tool_source;
+                    restart = if (kind == .recover) .recovery else .continuation;
                     continue;
                 }
             }
-            if (can_continue and !recovered and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, observed.retry_after)) |ms| {
+            if (can_continue and !resubmitting and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, observed.retry_after)) |ms| {
                 self.setRetryWait(true);
                 defer self.setRetryWait(false);
                 try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = true });
@@ -847,6 +874,7 @@ pub const Session = struct {
             };
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
             if (!more and self.pendingCount() == 0 and next != .again) break;
+            trigger = tool_source;
             follow = !more;
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });

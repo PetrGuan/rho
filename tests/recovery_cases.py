@@ -225,6 +225,89 @@ class RecoveryCases:
             self.assertIn('pending original',pack(requests[-1]));self.assertNotIn('pending original',pack(requests[:-1]))
             self.assertEqual(len(requests),2 if n==4 else 1)
 
+    def test_auto_recovery_cannot_summarize_away_a_new_image_and_prompt(self):
+        self.auto_settings();self.recovery_log()
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        for args,count in ((['--session','context'],3),(['--session-id','empty'],1)):
+            def respond(p,i):
+                if i==0:p.reply(REFUSED,400)
+                else:p.reply(summary('memo' if i==1 else 'done'))
+            with endpoint(respond) as srv,self.rpc(*args,'--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='analyze the attached diagram '+('x'*100),images=[image]);c.until('agent_settled')
+                self.assertEqual(len(srv.requests),count)
+                if count==1:self.assertFalse(events(c,'compaction_start'));continue
+                self.assertEqual(srv.requests[-1]['messages'][-1],srv.requests[0]['messages'][-1])
+                self.assertIn(image['data'],pack(srv.requests[-1]))
+                self.assertNotIn('analyze the attached',pack(srv.requests[1]))
+
+    def test_auto_preparation_size_limit_preserves_success_and_keeps_rpc_alive(self):
+        self.auto_settings(contextWindow=8000000)
+        text='X'*(4*1024*1024)
+        for mode in ('print','rpc'):
+            log=self.context_log([message('one',None,'user',text),answer('two','one',text),message('tail','two','user','recent '*8)],mode)
+            with endpoint(lambda p,i:p.reply(completion('real',8000001))) as srv:
+                flags=['--session',mode,'--model','m','--base-url',srv.url]
+                if mode=='rpc':
+                    with self.rpc(*flags) as c:
+                        c.call('prompt',message='ask');c.until('agent_settled')
+                        self.assertEqual(c.call('get_last_assistant_text'),dict(text='real'))
+                        self.assertEqual(events(c,'compaction_end')[0]['errorMessage'],'SummaryInputTooLarge')
+                else:
+                    result=self.transport(*flags,'-p','ask')
+                    self.assertEqual((result.returncode,result.stdout),(0,b'real\n'))
+                    self.assertIn(b'SummaryInputTooLarge',result.stderr)
+                self.assertEqual(len(srv.requests),1)
+            self.assertEqual(file_rows(log)[-1]['message']['stopReason'],'stop')
+
+    def test_auto_partial_completion_does_not_erase_large_prompt_or_become_a_future_anchor(self):
+        self.auto_settings();log=self.recovery_log()
+        raw='data: '+pack(dict(choices=[dict(delta=dict(content='answer'),finish_reason='stop')],usage=dict(completion_tokens=10)))+'\n\n'
+        with self.rpc('--session','context','--model','m',script=dict(responses=[raw,completion('partial',8,4,'length')])) as c:
+            c.call('prompt',message='x'*38000);c.until('agent_settled')
+            self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+            self.assertEqual(events(c,'compaction_end')[0]['errorMessage'],'IncompleteSummary')
+        usage=file_rows(log)[-1]['message']['usage'];self.assertTrue(usage['contextIncomplete']);self.assertEqual(usage['output'],10)
+        with self.rpc('--session','context','--model','m',script=dict(responses=[summary('summary'),summary('done')])) as c:
+            self.assertEqual(c.call('get_messages')['messages'][-1]['usage'],usage)
+            c.call('prompt',message='another');c.until('agent_settled')
+            self.assertEqual(events(c,'compaction_end')[0]['reason'],'threshold')
+            self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
+        self.assertNotIn('another',pack([r['body'] for r in c.trace if r['type']=='request'][0]))
+
+    def test_auto_threshold_after_tool_results_checks_before_continuing(self):
+        self.auto_settings();self.recovery_log()
+        (self.wd/'large').write_text('x'*40000)
+        with self.rpc('--session','context','--model','m',script=dict(responses=[batch(('read',dict(path='large'))),summary('memo'),summary('prefix'),summary('done')])) as c:
+            c.call('prompt',message='read');c.until('agent_settled')
+            self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+            self.assertFalse(events(c,'compaction_end')[0]['willRetry'])
+            self.assertEqual(len(events(c,'tool_execution_end')),1)
+            self.assertEqual(c.call('get_last_assistant_text')['text'],'done')
+        before,h,prefix,after=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual(after['tools'],before['tools']);self.assertNotIn('tools',h);self.assertNotIn('tools',prefix)
+        self.assertEqual(after['messages'][-2]['tool_calls'][0]['id'],after['messages'][-1]['tool_call_id'])
+        self.assertEqual(after['messages'][-1]['content'],'x'*40000)
+
+    def test_auto_successful_recovery_tool_followup_has_its_own_refusal_budget(self):
+        self.auto_settings();self.retry_settings();self.recovery_log()
+        def respond(p,n):
+            if n==0:p.reply(REFUSED,400)
+            elif n==1:p.reply(summary('memo'))
+            elif n==2:p.reply(batch(('bash',dict(command='echo once >> marks'))))
+            elif n==3:p.reply('rejected',429)
+            else:p.reply(summary('done'))
+        with endpoint(respond) as srv,self.rpc('--session','context','--allow-effects','shell','--model','m','--base-url',srv.url) as c:
+            c.call('prompt',message='go');c.until('agent_settled')
+            self.assertEqual([e['success'] for e in events(c,'auto_retry_end')],[True])
+            self.assertEqual(len(srv.requests),5);self.assertEqual(srv.requests[3],srv.requests[4])
+        self.assertEqual((self.wd/'marks').read_text(),'once\n')
+
+    def test_auto_small_window_does_not_clamp_a_fresh_request_to_one_token(self):
+        self.auto_settings(contextWindow=4096,reserveTokens=512,keepRecentTokens=512,maxTokens=1024)
+        with self.rpc('--no-tools','--model','m',script=dict(responses=[completion('done')])) as c:
+            c.call('prompt',message='hello');c.until('agent_settled')
+        req,=[r['body'] for r in c.trace if r['type']=='request'];self.assertEqual(req['max_tokens'],1024)
+
     def test_auto_abort_after_sync_publishes_checkpoint_but_never_retries(self):
         self.auto_settings();log=self.recovery_log()
         self.script.write_text(pack(dict(responses=[completion('part',9900,0,'length'),summary('memo')])))
@@ -238,6 +321,8 @@ class RecoveryCases:
                 self.assertEqual(file_rows(log)[-1]['type'],'compaction')
                 stop=c.send('abort');self.assertTrue(c.call('get_state')['isCompacting'])
                 self.assertEqual(c.call('abort',ok=False),'AlreadyAborting')
+                self.assertEqual(c.call('get_entries',ok=False),'Busy')
+                self.assertEqual(c.call('get_fork_messages',ok=False),'Busy')
                 parent.sendall(b'!');end=c.until('compaction_end')
                 self.assertFalse(end['willRetry'] or end['aborted']);self.assertEqual(end['result']['summary'],'memo')
                 self.assertTrue(c.until('agent_settled')['aborted']);self.assertTrue(c.until('response',stop)['success'])
