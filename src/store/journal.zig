@@ -532,14 +532,17 @@ pub const Journal = struct {
         errdefer self.index.current = previous;
         if (label) |name| try self.metadata(id, name);
         if (move.leaf == previous) return;
+        self.installRoute(move);
+        std.mem.swap(msg.History, history, &move.history);
+    }
+    pub fn installRoute(self: *Journal, move: *const Move) void {
         // Do not borrow the worker arena. A changed route is recorded on the next prompt.
         if (!std.mem.eql(u8, move.saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
         self.saved.provider = move.saved.provider;
         self.saved.thinking = move.saved.thinking;
-        std.mem.swap(msg.History, history, &move.history);
     }
 
-    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes };
+    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
 
     /// Preview against a private node table. The new cut always names an existing
     /// entry, so the read-only ID map can stay shared until the final append.
@@ -572,6 +575,7 @@ pub const Journal = struct {
     pub const Publication = struct {
         file: File,
         node: records.Node,
+        label: ?records.Node = null,
         prefix: Bytes,
         confirmed: bool = false,
         pub fn write(self: *Publication, bytes: Bytes, cancel: *const os.Cancel) !void {
@@ -582,18 +586,25 @@ pub const Journal = struct {
     pub fn reserveCheckpoint(self: *Journal, cp: Checkpoint) !Publication {
         const file = self.file orelse return error.UnsavedSession;
         const owned = self.pool.allocator();
-        try self.index.reserve(owned, cp.id);
+        const label = if (cp.branch) |branch| branch.label_id else null;
+        try self.index.reserve(owned, cp.id, label);
         const prefix: Bytes = if (self.index.needs_lf) "\n" else "";
         const offset = try std.math.add(usize, @intCast(file.info.size), prefix.len);
-        return .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = .compaction, .parent = self.index.leaf(), .offset = offset, .len = cp.line.len - 1, .line = self.index.lines + 1 } };
+        var reservation: Publication = .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = if (cp.branch != null) .branch_summary else .compaction, .parent = if (cp.branch) |branch| branch.parent else self.index.leaf(), .offset = offset, .len = if (cp.branch != null) cp.result.len else cp.line.len - 1, .line = self.index.lines + 1 } };
+        if (label) |key| {
+            const start = cp.result.len + 1;
+            reservation.label = .{ .id = try owned.dupe(u8, key), .kind = .label, .parent = self.index.nodes.items.len, .offset = try std.math.add(usize, offset, start), .len = cp.line.len - start - 1, .line = reservation.node.line + 1 };
+        }
+        return reservation;
     }
     pub fn finishCheckpoint(self: *Journal, p: Publication, history: *msg.History, projected: *msg.History) void {
         self.file.?.poisoned = p.file.poisoned;
         if (!p.confirmed) return;
         self.file.?.info = p.file.info;
         self.index.addReserved(p.node);
+        if (p.label) |label| self.index.addReserved(label);
         self.index.needs_lf = false;
-        self.index.lines = p.node.line;
+        self.index.lines = if (p.label) |label| label.line else p.node.line;
         std.mem.swap(msg.History, history, projected);
     }
 

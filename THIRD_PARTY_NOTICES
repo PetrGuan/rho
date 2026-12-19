@@ -8,7 +8,7 @@ Rho adapts behavior and portions of Pi's argument and file handling (including
 path candidates, write queues, edit matching, diff formatting, directory listings
 and file search), session JSONL framing, migration and restoration, branch-local
 context edits, compaction cuts, summary preparation, nested file tracking and
-compaction/branch summary projection, settings
+compaction/branch summary projection and branch summarization, settings
 migration, project trust decisions, Bash process
 handling, output accumulation and truncation, event and
 message streams, agent loop, session event boundaries, nested tool usage,

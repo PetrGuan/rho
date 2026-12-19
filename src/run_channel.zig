@@ -89,7 +89,7 @@ pub const Run = struct {
         self.change = null;
     }
     /// The caller owns the returned bytes with session.gpa.
-    pub fn finishChange(self: *Run) !?[]u8 {
+    pub fn finishChange(self: *Run) !Session.ChangeResult {
         defer if (!self.active()) self.releaseChange();
         if (try self.next() != null) return error.UnexpectedProjectionEvent;
         return self.change.?.apply();

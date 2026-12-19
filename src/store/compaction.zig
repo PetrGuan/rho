@@ -291,6 +291,63 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     return .{ .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(items, model, system_tokens, change), .details = try files.finish(a) };
 }
 
+// Both paths are strictly decreasing in physical index. Merge back to the
+// deepest common row, with null denoting the virtual root.
+fn common(index: *const records.Index, target: ?usize) ?usize {
+    var left = index.leaf();
+    var right = target;
+    while (left != right) {
+        if (left == null or right == null) return null;
+        if (left.? > right.?) left = index.nodes.items[left.?].parent else right = index.nodes.items[right.?].parent;
+    }
+    return left;
+}
+
+pub const Branch = struct { items: []const Entry, details: Details };
+
+/// Pi branch-summarization.ts:109-269. Work only from the source projection:
+/// crossing an old checkpoint may include its summary, never its discarded raw input.
+pub fn leaving(a: Allocator, j: *const Journal, items: []const msg.Entry, target: ?usize, cancel: *const os.Cancel) !Branch {
+    const ancestor = common(&j.index, target);
+    var files: Files = .{};
+    var selected: std.ArrayList(Entry) = .empty;
+    var total: u64 = 0;
+    // Pi's fallback until the selected model has an explicit context window.
+    const budget = 128000 - 16384;
+    var full = false;
+    var i = items.len;
+    while (i > 0) {
+        try cancel.check();
+        i -= 1;
+        const item = &items[i];
+        const source = item.source orelse return error.MissingSource;
+        if (ancestor != null and source <= ancestor.?) continue;
+        const m = item.message;
+        if (m.role == .system or m.role == .toolResult or m.stopReason == .@"error" or m.stopReason == .aborted) continue;
+        const checkpoint = m.role == .branchSummary or m.role == .compactionSummary;
+        if (checkpoint) {
+            var row = std.heap.ArenaAllocator.init(j.gpa);
+            defer row.deinit();
+            try files.prior(a, try j.index.nodes.items[source].read(row.allocator(), j.source()));
+        }
+        if (full) continue;
+        const cost = try estimate(m);
+        if (total + cost > budget) {
+            if (!checkpoint or total * 10 >= budget * 9) {
+                if (selected.items.len == 0) return error.BranchSummaryTooLarge;
+                full = true;
+                continue;
+            }
+            full = true;
+        }
+        try files.observe(a, j, item);
+        try selected.append(a, item);
+        total += cost;
+    }
+    std.mem.reverse(Entry, selected.items);
+    return .{ .items = selected.items, .details = try files.finish(a) };
+}
+
 test "usage is anchored to original rows after edits; UTF-16, tools and images are estimated" {
     const t = std.testing;
     const model: Model = .{ .id = "m" };

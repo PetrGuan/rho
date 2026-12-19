@@ -161,16 +161,20 @@ const Ui = struct {
             }
             return;
         }
-        try self.run.startChange(.{ .tree = .{ .id = id } });
+        const summarized = std.mem.cutPrefix(u8, id, "--summarize ");
+        if (std.mem.eql(u8, id, "--summarize")) return error.EntryNotFound;
+        const target = if (summarized) |value| try cli.trimPipe(value) else id;
+        self.warned = false;
+        try self.run.startChange(.{ .tree = .{ .id = target, .summary = if (summarized != null) "" else null } });
         try self.reporter.set(.working);
-        try t.write("[Selecting branch · Ctrl+C to cancel]\r\n");
+        try t.write(if (summarized != null) "[Summarizing branch · Ctrl+C to cancel]\r\n" else "[Selecting branch · Ctrl+C to cancel]\r\n");
     }
     fn finishChange(self: *Ui) !void {
         const compact = self.run.change.?.action == .compact;
         self.redraw = true;
         self.restoring = true;
-        const draft = self.run.finishChange() catch |err| {
-            if (compact) if (self.run.change_usage) |usage| {
+        const result = self.run.finishChange() catch |err| {
+            if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
                 const reasoning = usage.reasoning orelse 0;
                 try self.term.write(if (usage.overflowed orelse false) "[Summary usage exceeds counter range]\r\n" else if (usage.totalTokens != 0)
@@ -179,7 +183,7 @@ const Ui = struct {
                     try std.fmt.bufPrint(&buf, "[Summary usage: {d} reasoning tokens; total unknown]\r\n", .{reasoning})
                 else
                     "[Summary usage: no nonzero total reported]\r\n");
-            };
+            }
             if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             if (self.out.session.request_uncertain) {
                 try self.term.display(modes.request_warning, true);
@@ -192,15 +196,16 @@ const Ui = struct {
             try self.term.write(@errorName(err));
             return self.term.write("]\r\n");
         };
-        defer if (draft) |bytes| self.out.session.gpa.free(bytes);
+        defer result.deinit(self.out.session.gpa);
         try self.reporter.sync(false);
         if (compact) {
             try self.reporter.set(.done);
             return self.term.write("[Compacted · original entries kept]\r\n");
         }
         try self.reporter.set(.idle);
-        if (draft) |text| try self.editor.loadDraft(text);
-        try self.term.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
+        if (result.data != null) try self.term.write("[Branch summary saved]\r\n");
+        if (result.draft) |text| try self.editor.loadDraft(text);
+        try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
         const text = self.editor.text.items;

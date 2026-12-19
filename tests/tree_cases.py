@@ -89,7 +89,7 @@ class TreeCases:
             for key,err in [('missing','EntryNotFound'),('cloud','ExplicitModelRequired'),('broken','IncompleteSessionTurn')]:
                 self.assertEqual(c.call('rho_navigate_tree',entryId=key,label='never',ok=False),err)
                 self.assertEqual(c.call('get_entries')['leafId'],'ok');self.assertEqual(c.call('get_state'),state)
-            self.assertEqual(c.call('rho_navigate_tree',entryId='u',summarize=True,ok=False),'SummarizationUnsupported')
+            self.assertEqual(c.call('rho_navigate_tree',entryId='u',summarize='true',ok=False),'InvalidSummaryOptions')
             c.call('steer',message='held')
             self.assertEqual(c.call('rho_navigate_tree',entryId='u',ok=False),'Busy')
             self.assertEqual(c.call('clear_queue')['steering'],['held'])

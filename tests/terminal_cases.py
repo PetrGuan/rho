@@ -269,6 +269,19 @@ class TerminalCases:
                 self.assertEqual(log.read_bytes(),before);t.send(b'\x04')
             self.assertFalse([e for e in t.trace if e['type']=='request'])
 
+    def test_pty_branch_summary_leaves_draft_unsent(self):
+        from branch_summary_cases import siblings
+        from compaction_cases import summary
+        src=self.context_log(siblings())
+        with terminal(self,'--session','context',script=dict(responses=[summary('handoff')])) as t:
+            t.until(READY);t.send(b'/tree --summarize target\r')
+            t.until(b'Summarizing branch');t.until(b'Branch summary saved');t.until(b'Draft restored');t.until(b'> destination question')
+            t.send(b'\x03\x04')
+        req,=[pack(r['body']) for r in t.trace if r['type']=='request']
+        self.assertIn('old task',req);self.assertNotIn('destination question',req)
+        saved=json.loads(src.read_bytes().splitlines()[-1])
+        self.assertEqual((saved['type'],saved['parentId']),('branch_summary','shared'))
+
     def test_pty_compact_does_not_present_missing_totals_as_zero(self):
         from compaction_cases import split
         src=self.prepare_summary(split()[:3]);prior=src.read_bytes()
