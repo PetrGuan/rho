@@ -30,7 +30,9 @@ pub const Decoder = struct {
     parts: std.ArrayList(Part) = .empty,
     started: bool = false,
     closed: bool = false,
+    clean_eof: bool = false,
     usage: msg.Usage = .{},
+    has_usage: bool = false,
     raw: ?Bytes = null,
     response_id: ?Bytes = null,
     response_model: ?Bytes = null,
@@ -154,19 +156,25 @@ pub const Decoder = struct {
         };
         if (wire.field(packet, "usage")) |u| if (u != .null) {
             if (u != .object) return error.InvalidUsage;
-            const prompt = (try wire.number(u, "prompt_tokens")) orelse 0;
+            const input = try wire.number(u, "prompt_tokens");
+            const output = try wire.number(u, "completion_tokens");
+            const total = try wire.number(u, "total_tokens");
             const details = wire.field(u, "prompt_tokens_details") orelse Value.null;
-            const reads = (try wire.number(details, "cached_tokens")) orelse (try wire.number(u, "prompt_cache_hit_tokens")) orelse (try wire.number(u, "cached_tokens")) orelse 0;
-            const writes = (try wire.number(details, "cache_write_tokens")) orelse (try wire.number(u, "cache_write_tokens")) orelse 0;
-            const out = (try wire.number(u, "completion_tokens")) orelse 0;
-            self.usage = .{
-                .input = prompt -| reads -| writes,
-                .output = out,
-                .cacheRead = reads,
-                .cacheWrite = writes,
-                .totalTokens = (try wire.number(u, "total_tokens")) orelse prompt +| out,
-                .reasoning = (try wire.number(wire.field(u, "completion_tokens_details") orelse Value.null, "reasoning_tokens")) orelse 0,
-            };
+            const reads = (try wire.number(details, "cached_tokens")) orelse (try wire.number(u, "prompt_cache_hit_tokens")) orelse (try wire.number(u, "cached_tokens"));
+            const writes = (try wire.number(details, "cache_write_tokens")) orelse (try wire.number(u, "cache_write_tokens"));
+            const reasoning = try wire.number(wire.field(u, "completion_tokens_details") orelse Value.null, "reasoning_tokens");
+            if (input != null or output != null or total != null or reads != null or writes != null or reasoning != null) {
+                // Supplemental fields are cumulative, not a second charge. A reasoning-only
+                // frame supplies no new total and must not erase one already reported.
+                const prompt = input orelse self.usage.input +| self.usage.cacheRead +| self.usage.cacheWrite;
+                self.usage.cacheRead = reads orelse self.usage.cacheRead;
+                self.usage.cacheWrite = writes orelse self.usage.cacheWrite;
+                self.usage.input = prompt -| self.usage.cacheRead -| self.usage.cacheWrite;
+                self.usage.output = output orelse self.usage.output;
+                self.usage.totalTokens = total orelse if (input != null or output != null) prompt +| self.usage.output else self.usage.totalTokens;
+                self.usage.reasoning = reasoning orelse self.usage.reasoning orelse 0;
+                self.has_usage = true;
+            }
         };
         const choices = wire.field(packet, "choices") orelse return error.MissingChoices;
         if (choices != .array or choices.array.items.len > 1) return error.InvalidChoices;
@@ -199,8 +207,17 @@ pub const Decoder = struct {
         if (try wire.str(choice, "finish_reason")) |reason| self.raw = try self.arena.dupe(u8, reason);
     }
 
+    /// A complete provider termination is independent of accepting its content.
+    pub fn terminated(self: *const Decoder) bool {
+        // [DONE] can precede an HTTP short body or a failed sink. Only a clean
+        // transport return and complete decoder flush can establish the outcome.
+        if (!self.clean_eof) return false;
+        const reason = self.raw orelse return false;
+        return std.meta.stringToEnum(enum { stop, length, tool_calls, function_call, content_filter }, reason) != null;
+    }
     pub fn finish(self: *Decoder) !msg.Message {
         try self.framer.end(self);
+        self.clean_eof = true;
         if (!self.started) return error.EmptyResponse;
         const reason = self.raw orelse if (!self.model.require_finish and self.closed)
             (if (self.tool_count == 0) @as(Bytes, "stop") else "tool_calls")

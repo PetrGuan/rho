@@ -42,7 +42,11 @@ def canonical(value,work,log=None):
 def capture(app):
     statuses=matrix(); samples={}
     with tempfile.TemporaryDirectory() as tmp:
-        home=Path(tmp).resolve();work=home/'work';work.mkdir(mode=0o700);env=isolated(home)
+        home=Path(tmp).resolve();env=isolated(home)
+        # System prompt estimates include cwd. Fix its UTF-16 length, not the measured usage.
+        work=home/('w'*(191-len(str(home).encode('utf-16-le'))//2));work.mkdir(mode=0o700)
+        assert len(str(work).encode('utf-16-le'))==384
+        sp.run([app,'--set-settings',pack(dict(compaction=dict(keepRecentTokens=1)))],cwd=work,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=6,check=True)
         rows=[message('first',None,'user','summarized'),message('keep','first','user','original'),
               dict(compact('cp','keep','keep','handoff'),systemMessage=None),edit('fix','cp','keep','replacement'),
               message('last','fix','assistant','prior answer',provider='local',model='mock',stopReason='stop')]
@@ -52,7 +56,7 @@ def capture(app):
         imported=sp.run([app,'--import-session',source],cwd=work,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=6)
         assert (imported.returncode,imported.stdout,imported.stderr)==(0,b'source\n',b'')
         log,=home.glob('.rho/agent/sessions/*/source.jsonl')
-        with Server([stream([dict(content='ok')])]) as peer, sp.Popen(
+        with Server([stream([dict(content='prefix')]),stream([dict(content='ok')])]) as peer, sp.Popen(
                 [app,'--mode','rpc','--session','source','--model','mock','--base-url',peer.url,'--no-tools'],
                 cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
             c=Client(proc)
@@ -85,11 +89,13 @@ def capture(app):
                 command('abort')
                 unsupported={'set_model':dict(provider='local',modelId='other'),'set_auto_compaction':dict(enabled=True),
                              'set_auto_retry':dict(enabled=True),'bash':dict(command='touch never',excludeFromContext=True),
-                             'compact':dict(customInstructions='summary'),'export_html':dict(outputPath='never')}
+                             'export_html':dict(outputPath='never')}
                 before=log.read_bytes()
                 for name,status in statuses.items():
                     if status=='否':command(name,**unsupported.get(name,{}))
                 assert log.read_bytes()==before and not (work/'never').exists() and not peer.requests
+                cp=command('compact',customInstructions='preserve decisions')
+                assert cp['firstKeptEntryId']=='fix' and cp['summary'].endswith('prefix') and len(peer.requests)==1
                 command('set_session_name',name='sample title')
                 assert json.loads(log.read_bytes().splitlines()[-1])['name']=='sample title'
                 before=log.read_bytes()
@@ -101,7 +107,7 @@ def capture(app):
                 assert command('fork',entryId='keep')==dict(cancelled=False,text='original')
                 assert command('new_session')==dict(cancelled=False)
                 assert command('prompt','agent_settled',message='inspect')==dict(disposition='started')
-                assert len(peer.requests)==1 and not samples['prompt']['stdout'][-1]['aborted']
+                assert len(peer.requests)==2 and not samples['prompt']['stdout'][-1]['aborted']
                 assert samples['prompt']['stdout'][1]['type']=='agent_start'
                 assert log.read_bytes()==before
                 c.write(b'{"id":"unknown","type":"not_a_command"}\n{bad}\n')

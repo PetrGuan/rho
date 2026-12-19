@@ -229,12 +229,19 @@ pub const Index = struct {
     first_damaged_entry: ?usize = null,
 
     pub fn add(self: *Index, a: Allocator, node: Node) !void {
-        if (node.id.len == 0 or node.id.len > 1024) return error.InvalidEntryId;
-        if (self.ids.contains(node.id)) return error.DuplicateEntryId;
+        try self.reserve(a, node.id);
+        self.addReserved(node);
+    }
+    pub fn reserve(self: *Index, a: Allocator, id: Bytes) !void {
+        if (id.len == 0 or id.len > 1024) return error.InvalidEntryId;
+        if (self.ids.contains(id)) return error.DuplicateEntryId;
         try limits.check(self.nodes.items.len, 1, limits.max.tokens);
-        try limits.check(self.id_bytes, node.id.len, limits.max.frame);
+        try limits.check(self.id_bytes, id.len, limits.max.frame);
         try self.nodes.ensureUnusedCapacity(a, 1);
-        try self.ids.putNoClobber(a, node.id, self.nodes.items.len);
+        try self.ids.ensureUnusedCapacity(a, 1);
+    }
+    pub fn addReserved(self: *Index, node: Node) void {
+        self.ids.putAssumeCapacityNoClobber(node.id, self.nodes.items.len);
         self.current = self.nodes.items.len;
         self.nodes.appendAssumeCapacity(node);
         self.id_bytes += node.id.len;

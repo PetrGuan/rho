@@ -235,6 +235,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .journal = journal,
         .title = options.session_name,
         .explicit_model = defaults.explicit_model,
+        .keep_recent_tokens = options.keep_recent_tokens,
         .system = try modes.instructions(a, system.items, @tagName(provider_id), model, cwd),
         .model = .{ .id = model, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check, .credential = if (replay) null else Transport.credential },
@@ -278,6 +279,8 @@ test {
     _ = config;
     _ = @import("store/trust.zig");
     _ = store;
+    _ = @import("store/compaction.zig");
+    _ = @import("compaction.zig");
     _ = rpc;
     _ = @import("rpc_client.zig");
     _ = http;

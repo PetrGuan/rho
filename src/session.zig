@@ -98,6 +98,7 @@ pub const Session = struct {
     title: ?Bytes = null,
     pending_title: ?[]u8 = null,
     explicit_model: bool = false,
+    keep_recent_tokens: u32 = 20000,
     steering: Queue = .{},
     follow_up: Queue = .{},
     initial_steers: usize = 0,
@@ -108,7 +109,7 @@ pub const Session = struct {
     gate: rt.Gate = .{},
     commits: rt.Gate = .{},
     active: bool = false,
-    navigating: bool = false,
+    changing: bool = false,
     cancel: os.Cancel = .{},
     clock: rt.Clock = .{},
 
@@ -187,56 +188,104 @@ pub const Session = struct {
         self.pending_title = owned;
     }
 
+    pub const Action = union(enum) { tree: struct { id: Bytes, label: ?Bytes = null }, compact: Bytes };
     /// Reserve before starting the worker. Join before applying or disposing the projection.
-    pub const Navigation = struct {
+    pub const Change = struct {
         s: *Session,
         pool: std.heap.ArenaAllocator,
-        id: Bytes,
-        label: ?Bytes,
+        action: Action,
+        publication: ?Journal.Publication = null,
+        usage: ?msg.Usage = null,
+        reply: ?[]u8 = null,
         previous: ?usize,
         generation: u64,
         move: Journal.Move = .{},
 
-        pub fn init(s: *Session, id: Bytes, label: ?Bytes) !Navigation {
+        pub fn init(s: *Session, action: Action) !Change {
             s.gate.lock();
             defer s.gate.unlock();
             if (s.active or s.steering.items.items.len != 0 or s.follow_up.items.items.len != 0) return error.Busy;
             const j = s.journal orelse return error.InMemorySession;
-            if (id.len == 0 or id.len > 1024) return error.EntryNotFound;
-            if (label) |value| try limits.check(0, value.len, 4096);
             var pool = std.heap.ArenaAllocator.init(s.gpa);
             errdefer pool.deinit();
-            const key = try pool.allocator().dupe(u8, id);
-            const name = if (label) |value| try pool.allocator().dupe(u8, value) else null;
+            const a = pool.allocator();
+            const owned: Action = switch (action) {
+                .tree => |t| blk: {
+                    if (t.id.len == 0 or t.id.len > 1024) return error.EntryNotFound;
+                    if (t.label) |value| try limits.check(0, value.len, 4096);
+                    break :blk .{ .tree = .{ .id = try a.dupe(u8, t.id), .label = if (t.label) |value| try a.dupe(u8, value) else null } };
+                },
+                .compact => |focus| .{ .compact = try a.dupe(u8, focus) },
+            };
             s.cancel = .{};
-            s.navigating = true;
+            s.changing = true;
             s.active = true;
-            return .{ .s = s, .id = key, .label = name, .previous = j.index.leaf(), .generation = s.generation, .pool = pool };
+            s.request_uncertain = false;
+            return .{ .s = s, .action = owned, .previous = j.index.leaf(), .generation = s.generation, .pool = pool };
         }
-        pub fn deinit(self: *Navigation) void {
+        pub fn deinit(self: *Change) void {
+            if (self.reply) |bytes| self.s.gpa.free(bytes);
             self.move.history.deinit(self.s.gpa);
             self.pool.deinit();
             self.s.settled();
         }
-        pub fn prepare(self: *Navigation) !void {
-            const s = self.s;
-            try s.journal.?.preview(self.pool.allocator(), self.id, &self.move, s.model, s.explicit_model, &s.cancel);
-        }
-        pub fn apply(self: *Navigation, a: Allocator) !?Bytes {
+        fn current(self: *Change) !*Journal {
             const s = self.s;
             try s.cancel.check();
-            const draft = if (self.move.text) |text| try a.dupe(u8, text) else null;
+            const j = s.journal orelse return error.SessionChanged;
+            if (s.generation != self.generation or j.index.leaf() != self.previous) return error.SessionChanged;
+            if (s.generation == std.math.maxInt(u64)) return error.Overflow;
+            return j;
+        }
+        pub fn prepare(self: *Change) !void {
+            const s = self.s;
+            const a = self.pool.allocator();
+            switch (self.action) {
+                .tree => |t| {
+                    try s.journal.?.preview(a, t.id, &self.move, s.model, s.explicit_model, &s.cancel);
+                    if (self.move.text) |text| self.reply = try s.gpa.dupe(u8, text);
+                },
+                .compact => |focus| {
+                    const cp = try @import("compaction.zig").prepare(s, a, focus, &self.move.history, &self.usage);
+                    self.reply = try s.gpa.dupe(u8, cp.result);
+                    {
+                        s.gate.lock();
+                        defer s.gate.unlock();
+                        s.commits.lock();
+                        defer s.commits.unlock();
+                        self.publication = try (try self.current()).reserveCheckpoint(cp);
+                    }
+                    try self.publication.?.write(cp.line, &s.cancel);
+                    if (@hasDecl(@import("root"), "checkpointSynced")) @import("root").checkpointSynced();
+                },
+            }
+        }
+        /// Owner after join, including disconnect. Cancellation cannot undo a confirmed append.
+        pub fn finishWrite(self: *Change) void {
+            const pub_result = self.publication orelse return;
+            const s = self.s;
             s.gate.lock();
             defer s.gate.unlock();
             s.commits.lock();
             defer s.commits.unlock();
-            try s.cancel.check();
-            const j = s.journal orelse return error.SessionChanged;
-            if (s.generation != self.generation or j.index.leaf() != self.previous) return error.SessionChanged;
-            const next = try std.math.add(u64, s.generation, 1);
-            try j.applyMove(&self.move, self.id, self.label, &s.history);
-            if (self.previous != j.index.leaf()) s.generation = next;
-            return draft;
+            s.journal.?.finishCheckpoint(pub_result, &s.history, &self.move.history);
+            if (pub_result.confirmed) s.generation += 1;
+        }
+        pub fn apply(self: *Change) !?[]u8 {
+            const s = self.s;
+            if (self.action == .tree) {
+                s.gate.lock();
+                defer s.gate.unlock();
+                s.commits.lock();
+                defer s.commits.unlock();
+                const j = try self.current();
+                const target = self.action.tree;
+                try j.applyMove(&self.move, target.id, target.label, &s.history);
+                if (self.previous != j.index.leaf()) s.generation += 1;
+            }
+            const result = self.reply;
+            self.reply = null;
+            return result;
         }
     };
 
@@ -265,7 +314,7 @@ pub const Session = struct {
         try self.queueLocked(delivery, input);
     }
     fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message) !void {
-        if (self.navigating) return error.Busy;
+        if (self.changing) return error.Busy;
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         try target.add(self.gpa, input);
     }
@@ -355,7 +404,7 @@ pub const Session = struct {
         self.progress = .{};
         self.sink.progress = null;
         self.active = false;
-        self.navigating = false;
+        self.changing = false;
         self.gate.wake();
     }
 
@@ -458,11 +507,19 @@ pub const Session = struct {
         try self.cancel.check();
         const history = self.history.entries.items;
         const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
-        const body = try chat.request(arena, self.model, transformed);
+        const answer = try self.sendRequest(arena, decoder, try chat.request(arena, self.model, transformed));
+        try self.cancel.check();
+        return answer;
+    }
+
+    /// Credentials are resolved per actual call, including standalone summaries.
+    pub fn sendRequest(self: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes) !msg.Message {
+        try self.cancel.check();
         const credential = if (self.provider.credential) |get| try get(self.provider.ctx, arena, self.model) else null;
         try self.cancel.check();
+        // A successful transport return must flush the final SSE frame even if
+        // cancellation races it. Callers check cancellation before using content.
         const direct = try self.provider.send(self.provider.ctx, .{ .body = body, .credential = credential, .cancel = &self.cancel }, decoder);
-        try self.cancel.check();
         if (direct) |answer| {
             if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
             for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
@@ -478,11 +535,11 @@ pub const Session = struct {
         var m = self.invoke(arena, &decoder) catch |err| blk: {
             // Keep this independent of history and listener success. A completed
             // response followed by an interrupted tool is not an uncertain POST.
-            self.request_uncertain = decoder.request_sent;
+            self.request_uncertain = decoder.request_sent and !decoder.terminated();
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
-            if (decoder.request_sent) failed.requestOutcomeUnknown = true;
+            if (self.request_uncertain) failed.requestOutcomeUnknown = true;
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
                 error.IncompleteStream => "Stream ended without finish_reason",
                 else => @errorName(err),

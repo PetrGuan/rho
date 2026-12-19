@@ -269,6 +269,30 @@ class TerminalCases:
                 self.assertEqual(log.read_bytes(),before);t.send(b'\x04')
             self.assertFalse([e for e in t.trace if e['type']=='request'])
 
+    def test_pty_compact_does_not_present_missing_totals_as_zero(self):
+        from compaction_cases import split
+        src=self.prepare_summary(split()[:3]);prior=src.read_bytes()
+        partial='data: '+pack(dict(choices=[dict(delta=dict(content='partial'),finish_reason='length')],
+                                  usage=dict(completion_tokens_details=dict(reasoning_tokens=7))))+'\n\n'
+        zero='data: '+pack(dict(choices=[dict(finish_reason='content_filter')],usage=dict(total_tokens=0)))+'\n\n'
+        with terminal(self,'--session','context',script=dict(responses=[partial,zero])) as t:
+            t.until(READY);t.send(b'/compact\r');t.until(b'7 reasoning tokens; total unknown');t.until(b'IncompleteSummary');t.until(READY)
+            t.send(b'/compact\r');t.until(b'no nonzero total reported');t.until(b'InvalidFinishReason');t.until(READY);t.send(b'\x04')
+        self.assertNotIn(b'0 tokens',t.data);self.assertEqual(src.read_bytes(),prior)
+
+    def test_pty_compact_returns_to_editor_and_updates_resume_only_after_commit(self):
+        from compaction_cases import split,summary
+        token='synthetic-terminal-key';self.env['OSC7577_TOKEN']=token
+        src=self.prepare_summary(split())
+        with terminal(self,'--session','context','--base-url','http://127.0.0.1:8001/v1',script=dict(responses=[summary('H'),summary('P')])) as t:
+            t.until(READY);t.send(b'/compact preserve decisions\r');t.until(b'[Compacted');t.until(READY);t.send(b'\x04')
+        old,new,clear=commands(t,token)
+        self.assertNotEqual(old,new);self.assertIsNone(clear)
+        cp=json.loads(src.read_bytes().splitlines()[-1]);self.assertEqual(cp['type'],'compaction')
+        self.assertIn(cp['id'],new[1]);self.assertNotIn('preserve decisions',pack(new))
+        req=[pack(r['body']) for r in t.trace if r['type']=='request']
+        self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
+
     def test_pty_status_capability_blocking_and_safe_labels(self):
         title='a\x1b\n'+'月'*1000
         op=batch(('write',dict(path='never',content='not-for-status')))

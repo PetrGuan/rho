@@ -537,15 +537,60 @@
       "stdin": {
         "type": "compact",
         "id": "sample-compact",
-        "customInstructions": "summary"
+        "customInstructions": "preserve decisions"
       },
       "stdout": [
+        {
+          "type": "compaction_start",
+          "reason": "manual"
+        },
+        {
+          "type": "compaction_end",
+          "reason": "manual",
+          "aborted": false,
+          "willRetry": false,
+          "result": {
+            "summary": "handoff\n\n---\n\n**Turn Context (split turn):**\n\nprefix",
+            "firstKeptEntryId": "fix",
+            "tokensBefore": 91,
+            "estimatedTokensAfter": 99,
+            "usage": {
+              "input": 8,
+              "output": 4,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 12,
+              "reasoning": 0
+            },
+            "details": {
+              "readFiles": [],
+              "modifiedFiles": []
+            }
+          }
+        },
         {
           "type": "response",
           "id": "sample-compact",
           "command": "compact",
-          "success": false,
-          "error": "Unsupported RPC command"
+          "success": true,
+          "data": {
+            "summary": "handoff\n\n---\n\n**Turn Context (split turn):**\n\nprefix",
+            "firstKeptEntryId": "fix",
+            "tokensBefore": 91,
+            "estimatedTokensAfter": 99,
+            "usage": {
+              "input": 8,
+              "output": 4,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 12,
+              "reasoning": 0
+            },
+            "details": {
+              "readFiles": [],
+              "modifiedFiles": []
+            }
+          }
         }
       ]
     },

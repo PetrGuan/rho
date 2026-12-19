@@ -178,6 +178,13 @@ const State = struct {
         if (self.failure) |err| return err;
         return self.clock.remaining(os.nowMs(.MONOTONIC));
     }
+    // Once curl is done, inspect its completion record and HTTP status before
+    // any late cancellation. Callback failures remain authoritative.
+    fn afterPerform(self: *State, running: c_int) !?c_int {
+        if (self.failure) |err| return err;
+        if (running == 0) return null;
+        return try self.check();
+    }
     fn perform(self: *State) !void {
         // Callbacks run synchronously on this request's worker. No shared easy handles,
         // retained pointers or callbacks can outlive remove_handle and the worker join.
@@ -189,8 +196,7 @@ const State = struct {
         while (true) {
             _ = try self.check();
             if (c.curl_multi_perform(multi, &running) != c.CURLM_OK) return error.HttpTransport;
-            const wait = try self.check();
-            if (running == 0) break;
+            const wait = try self.afterPerform(running) orelse break;
             var ready: c_int = 0;
             if (c.curl_multi_poll(multi, null, 0, wait, &ready) != c.CURLM_OK) return error.HttpTransport;
         }
@@ -269,6 +275,17 @@ test "local transport never accepts a public authority or a credential" {
     try t.expectError(error.ProviderMismatch, Http.credential(&local, a, .{ .provider = "openai", .id = "m" }));
     try t.expect(try Http.credential(&local, a, .{ .id = "m" }) == null);
     try t.expectError(error.InvalidOpenAIKey, validateKey("bad\r\nheader"));
+}
+
+test "late cancellation does not hide curl completion or callback failure" {
+    const t = std.testing;
+    var cancel: os.Cancel = .{};
+    var state: State = .{ .cancel = &cancel, .clock = .{ .start = 0, .limits = .{} }, .handle = undefined, .decoder = undefined };
+    cancel.stop();
+    try t.expect(try state.afterPerform(0) == null);
+    try t.expectError(error.Aborted, state.afterPerform(1));
+    state.failure = error.IncompleteStream;
+    try t.expectError(error.IncompleteStream, state.afterPerform(0));
 }
 
 test "headers, idle and overall deadlines are independent; receiving a byte never resets total" {

@@ -18,7 +18,8 @@ pub const Run = struct {
     fds: [2]c_int = .{ -1, -1 },
     gate: Gate = .{},
     input: msg.Entry = undefined,
-    navigation: ?Session.Navigation = null,
+    change: ?Session.Change = null,
+    change_usage: ?msg.Usage = null,
     listener: [1]events.Listener = undefined,
     previous: events.Sink = .{},
     pending: ?Packet = null,
@@ -38,7 +39,7 @@ pub const Run = struct {
             self.gate.unlock();
             self.join();
         }
-        self.releaseNavigation();
+        self.releaseChange();
         if (self.fds[0] >= 0) for (self.fds) |fd| {
             _ = c.close(fd);
         };
@@ -67,31 +68,36 @@ pub const Run = struct {
         errdefer self.session.sink = self.previous;
         self.thread = try self.session.startWorker(self.input.message, self, done);
     }
-    pub fn navigate(self: *Run, id: []const u8, label: ?[]const u8) !void {
+    pub fn startChange(self: *Run, action: Session.Action) !void {
         if (self.active()) return error.Busy;
         try self.initPipe();
         self.failed = null;
-        self.navigation = try Session.Navigation.init(self.session, id, label);
-        errdefer self.releaseNavigation();
-        self.thread = try std.Thread.spawn(.{}, buildTree, .{self});
+        self.change_usage = null;
+        self.change = try Session.Change.init(self.session, action);
+        errdefer self.releaseChange();
+        self.thread = try std.Thread.spawn(.{}, buildProjection, .{self});
     }
-    fn buildTree(self: *Run) void {
-        self.navigation.?.prepare() catch |err| return done(self, err);
+    fn buildProjection(self: *Run) void {
+        self.change.?.prepare() catch |err| return done(self, err);
         done(self, null);
     }
-    fn releaseNavigation(self: *Run) void {
-        if (self.navigation) |*nav| nav.deinit();
-        self.navigation = null;
+    fn releaseChange(self: *Run) void {
+        if (self.change) |*job| {
+            self.change_usage = job.usage;
+            job.deinit();
+        }
+        self.change = null;
     }
-    pub fn finishNavigation(self: *Run, a: std.mem.Allocator) !?[]const u8 {
-        defer if (!self.active()) self.releaseNavigation();
-        if (try self.next() != null) return error.UnexpectedNavigationEvent;
-        return self.navigation.?.apply(a);
+    /// The caller owns the returned bytes with session.gpa.
+    pub fn finishChange(self: *Run) !?[]u8 {
+        defer if (!self.active()) self.releaseChange();
+        if (try self.next() != null) return error.UnexpectedProjectionEvent;
+        return self.change.?.apply();
     }
     fn join(self: *Run) void {
         self.thread.?.join();
         self.thread = null;
-        if (self.navigation != null) return;
+        if (self.change) |*job| return job.finishWrite();
         self.session.sink = self.previous;
         self.input.pool.deinit();
     }
