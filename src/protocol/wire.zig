@@ -98,6 +98,7 @@ pub const Framer = struct {
     has_data: bool = false,
     after_cr: bool = false,
     recover_jsonl: bool = false,
+    jsonl_limit: usize = limits.max.frame,
     discarding: bool = false,
     size: usize = 0,
 
@@ -120,7 +121,8 @@ pub const Framer = struct {
             }
             const sep: Bytes = if (self.kind == .sse) "\r\n" else "\n";
             const at = std.mem.findAnyPos(u8, input, pos, sep) orelse input.len;
-            if (self.kind == .jsonl and self.recover_jsonl and (self.discarding or at - pos > limits.max.frame - self.size)) {
+            const maximum = if (self.kind == .jsonl) self.jsonl_limit else limits.max.frame;
+            if (self.kind == .jsonl and self.recover_jsonl and (self.discarding or at - pos > maximum - self.size)) {
                 self.line.clearRetainingCapacity();
                 self.size = 0;
                 if (!self.discarding) try sink.onFrame("", "");
@@ -129,7 +131,7 @@ pub const Framer = struct {
                 pos = at + 1;
                 continue;
             }
-            try limits.check(self.size, at - pos, limits.max.frame);
+            try limits.check(self.size, at - pos, maximum);
             self.size += at - pos;
             try self.line.appendSlice(self.allocator, input[pos..at]);
             if (at == input.len) break;

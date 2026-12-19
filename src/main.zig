@@ -279,6 +279,7 @@ test {
     _ = @import("store/trust.zig");
     _ = store;
     _ = rpc;
+    _ = @import("rpc_client.zig");
     _ = http;
     _ = @import("replay.zig");
     _ = @import("protocol/wire.zig");

@@ -13,7 +13,7 @@ handling, output accumulation and truncation, event and
 message streams, agent loop, session event boundaries, nested tool usage,
 tool and validation pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
-RPC command and session replacement contracts, fork paths, tree navigation,
+RPC command, client and session replacement contracts, fork paths, tree navigation,
 label resolution, output modes and interactive
 terminal keyboard negotiation, input framing, history, program status and
 resume reporting, and terminal lifecycle. tests/fixtures contains normalized output from the

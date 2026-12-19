@@ -52,6 +52,11 @@ pub fn build(b: *std.Build) void {
     probe.root_module.addImport("system", header);
     probe.root_module.addOptions("features", options);
     probe.root_module.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
+    const client = b.addModule("rho_rpc", .{ .root_source_file = b.path("src/rpc_client.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const client_probe = b.addExecutable(.{ .name = "rho-client-test", .root_module = b.createModule(.{ .root_source_file = b.path("tests/client_probe.zig"), .target = target, .optimize = optimize, .link_libc = true }) });
+    client_probe.root_module.addImport("rho_rpc", client);
+    const install_client_probe = b.addInstallArtifact(client_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
+    b.step("client-probe", "Build the standalone Zig RPC client test driver").dependOn(&install_client_probe.step);
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
     b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
     const e2e = b.addSystemCommand(&.{ "python3", "-B" });
@@ -60,6 +65,8 @@ pub fn build(b: *std.Build) void {
     e2e.addArtifactArg(fixture);
     e2e.addArg("--tls-probe");
     e2e.addArtifactArg(probe);
+    e2e.addArg("--client-probe");
+    e2e.addArtifactArg(client_probe);
     if (headless) e2e.addArg("--headless");
     const test_step = b.step("test", "Run unit, offline replay and loopback process tests");
     test_step.dependOn(&tests.step);
