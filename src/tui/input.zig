@@ -117,8 +117,8 @@ pub const Parser = struct {
             // Editing controls can clear the draft even while an old OSC is
             // incomplete. Its text, CR and LF remain quarantined until ST/BEL or a new key.
             if (self.state == .control) if (control(byte)) |key| switch (key) {
-                .clear, .interrupt, .home, .end, .backspace, .kill => try sink.key(key),
-                else => {},
+                .enter, .newline, .escape, .pause => {}, // payload, introducer or SUB
+                else => try sink.key(key),
             };
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
@@ -401,6 +401,16 @@ test "an ESC before the handoff still owns its suffix after an unterminated OSC"
         try p.feed("x", 70, &q);
         try std.testing.expectEqual(q.wanted.len, q.index);
     }
+}
+
+test "only editing controls cross an incomplete OSC, not payload, CR or LF" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var q: Probe = .{ .wanted = &.{ .up, .down, .clear, .undo, .home, .eof, .backspace, .kill, .interrupt, .{ .text = "x" } } };
+    try p.feed("\x1b]7501;?", 0, &q);
+    p.discardPartial();
+    try p.feed("\x10\x0e\x15\x1f\x01\x04\x7f\x0b\x03junk\r\n\x07x", 42, &q);
+    try std.testing.expectEqual(q.wanted.len, q.index);
 }
 
 test "a fresh ESC after a stale OSC expires unless it completes ST" {

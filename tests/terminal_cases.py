@@ -242,6 +242,18 @@ class TerminalCases:
             req,=[e['body'] for e in t.trace if e['type']=='request']
             self.assertEqual(req['messages'][-1]['content'][0]['text'],'x')
 
+    def test_pty_tree_history_and_undo_after_old_osc_use_the_visible_draft(self):
+        from context_cases import message
+        self.context_log([message('u',None,'user','private draft')])
+        for keys,want in [(b'\x10','publicx'),(b'\x10\x0e','private draftx'),(b'\x15\x1f','private draftx')]:
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]]*2)) as t:
+                t.until(READY);t.send(b'public\r');t.until('done:月'.encode());t.until(READY)
+                t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(keys+b'old body\r\x1b[200~x\x1b[201~\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            requests=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in requests],['public',want])
+
     def test_pty_tree_stale_sequence_cannot_swallow_a_new_clear(self):
         from context_cases import message
         rows=[message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')]
