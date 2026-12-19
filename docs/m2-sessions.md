@@ -45,7 +45,7 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 
 使用旧分支的当前投影，尊重隐藏、替换和检查点，不重新读取已压缩掉的旧正文。这一点比固定 Pi 的原始路径收集更保守。忽略工具结果正文、推理、错误与取消回答，图片以占位符表示。已配对结果中记录的嵌套调用只提供文件路径。按 Pi 的默认窗口回退值 128,000 减去 16,384 预留量，先扣除系统说明、固定提示和用户要求，再按实际序列化内容从最近消息向前选取；旧检查点也不例外。超出预算且没有一条可选时明确失败，不执行摘要请求，另有限制 8 MiB 的序列化预算；不是实际服务能力保证。无内容、选择当前非输入叶时不发请求。返回工具调用、空白、截断或失败不采用。检查点沿用单写者协议；`parentId` 指向实际目标，`fromId` 是离开前的叶 ID。可选标签与摘要一起同步，短写或同步失败时需检查日志，不能假设磁盘无变更。
 
-`python3 -B tests/compare_branch.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 对照共享祖先、不同根、选中用户/自定义消息、隐藏和替换，共 64 组。实际传入模型的正文标记、写回父节点和草稿分别核对。
+`python3 -B tests/compare_branch.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 对照共享祖先、不同根、选中用户/自定义消息、隐藏和替换，共 64 组。实际传入模型的正文标记、写回父节点和草稿分别核对。[标准版实测 `8be57ca`](measurements/m3-branch-macos-arm64.json) · [终端与裁剪对照](measurements/m3-branch-headless-macos-arm64.json)：ReleaseSmall 标准版 738,592 B、headless 682,656 B。标准版首帧 P50/P95 4.6166/5.2307 ms，恢复 1000 条至首次 `get_state` 9.7523/10.6302 ms。均为本机启动和恢复样本，不包含真实模型耗时。
 
 ### 历史与模型请求
 
