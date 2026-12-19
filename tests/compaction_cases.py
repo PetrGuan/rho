@@ -93,8 +93,9 @@ class CompactionCases:
     def test_compact_rechecks_edited_batch_identity_and_omits_failed_prose(self):
         def op(key):return dict(type='toolCall',id=key,name='read',arguments=dict(path=key))
         def result(key,parent):return message(key,parent,'toolResult',key+' output'+('X'*51200 if key=='secret' else ''),toolName='read',toolCallId=key,isError=key=='b')
-        rows=[message('user',None,'user','test'),message('call','user','assistant',[op('a'),op('b'),op('secret')],stopReason='toolUse'),
-              result('b','call'),result('secret','b'),result('a','secret'),edit('partial','a','call',[op('a'),op('b')]),
+        rows=[message('user',None,'user','test'),message('call','user','assistant',[op('a'),op('b'),op('secret'),op('invalid')],stopReason='toolUse'),
+              result('b','call'),result('secret','b'),result('a','secret'),result('invalid','a'),
+              edit('partial','invalid','call',[op('a'),op('b'),dict(op('invalid'),argumentsError='discarded')]),
               message('failed','partial','assistant','failed text',stopReason='error'),
               message('aborted','failed','assistant','aborted text',stopReason='aborted'),
               message('tail','aborted','user','next')]
@@ -105,7 +106,7 @@ class CompactionCases:
             self.assertLess(result['tokensBefore'],1000)
         req,=[r['body'] for r in c.trace if r['type']=='request']
         text=req['messages'][1]['content'][0]['text']
-        for hidden in ('secret','failed text','aborted text'):self.assertNotIn(hidden,text)
+        for hidden in ('secret','invalid output','failed text','aborted text'):self.assertNotIn(hidden,text)
         for part in ('[id="a"] read(','[id="b"] read(','[Tool result id="b" isError=true]: b output','[Tool result id="a" isError=false]: a output'):
             self.assertIn(part,text)
         self.assertIn(b'secret output',src.read_bytes())
@@ -190,12 +191,13 @@ class CompactionCases:
         src=self.prepare_summary(split());before=src.read_bytes()
         filtered=stream([dict(content='filtered')],'content_filter').replace('data: [DONE]',
               'data: '+pack(dict(choices=[],usage=dict(prompt_tokens=20,completion_tokens=10,total_tokens=30)))+'\r\n\r\ndata: [DONE]')
-        with Server([summary('first'),filtered]) as peer,self.rpc('--session','context','--model','m','--base-url',peer.url) as c:
-            self.assertEqual(c.call('compact',ok=False),'InvalidFinishReason')
-            end=c.seen[-2]
-            self.assertEqual((end['type'],end['usage']['totalTokens']),('compaction_end',42))
-            self.assertNotIn('requestOutcomeUnknown',end)
-        self.assertEqual(len(peer.requests),2);self.assertEqual(src.read_bytes(),before)
+        for tail in (filtered,filtered.split('data: [DONE]')[0].rstrip()):
+            with Server([summary('first'),tail]) as peer,self.rpc('--session','context','--model','m','--base-url',peer.url) as c:
+                self.assertEqual(c.call('compact',ok=False),'InvalidFinishReason')
+                end=c.seen[-2]
+                self.assertEqual((end['type'],end['usage']['totalTokens']),('compaction_end',42))
+                self.assertNotIn('requestOutcomeUnknown',end)
+            self.assertEqual(len(peer.requests),2);self.assertEqual(src.read_bytes(),before)
 
     def test_compact_late_abort_waits_for_commit_while_state_remains_readable(self):
         src=self.prepare_summary(split())

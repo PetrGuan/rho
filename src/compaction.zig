@@ -62,7 +62,7 @@ const Text = struct {
             .image => try body.add("[image omitted]"),
             .thinking => {},
             .call => |c| {
-                if (m.stopReason != .toolUse or c.argumentsError != null) continue;
+                if (!planning.includesCall(m.stopReason, b)) continue;
                 if (calls.bytes.items.len != 0) try calls.add("; ");
                 try calls.add("[id=");
                 try calls.add(try wire.encode(self.a, c.id));

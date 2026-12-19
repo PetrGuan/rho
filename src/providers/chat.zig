@@ -30,6 +30,7 @@ pub const Decoder = struct {
     parts: std.ArrayList(Part) = .empty,
     started: bool = false,
     closed: bool = false,
+    clean_eof: bool = false,
     usage: msg.Usage = .{},
     has_usage: bool = false,
     raw: ?Bytes = null,
@@ -206,12 +207,13 @@ pub const Decoder = struct {
 
     /// A complete provider termination is independent of accepting its content.
     pub fn terminated(self: *const Decoder) bool {
-        if (!self.closed) return false;
+        if (!self.closed and !self.clean_eof) return false;
         const reason = self.raw orelse return false;
         return std.meta.stringToEnum(enum { stop, length, tool_calls, function_call, content_filter }, reason) != null;
     }
     pub fn finish(self: *Decoder) !msg.Message {
         try self.framer.end(self);
+        self.clean_eof = true;
         if (!self.started) return error.EmptyResponse;
         const reason = self.raw orelse if (!self.model.require_finish and self.closed)
             (if (self.tool_count == 0) @as(Bytes, "stop") else "tool_calls")

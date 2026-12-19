@@ -25,13 +25,17 @@ pub const Plan = struct {
     details: Details,
 };
 
+pub fn includesCall(reason: ?msg.Stop, part: msg.Block) bool {
+    return reason == .toolUse and part == .call and part.call.argumentsError == null;
+}
+
 fn estimate(m: msg.Message) !u64 {
     var count: u64 = if (m.summary) |s| try chars(s) else 0;
     for (m.content) |part| count += switch (part) {
         .text => |s| try chars(s),
         .thinking => |t| try chars(t.thinking),
         .image => 4800,
-        .call => |call| try chars(call.name) + try chars(call.arguments.bytes),
+        .call => |call| if (includesCall(m.stopReason, part)) try chars(call.name) + try chars(call.arguments.bytes) else 0,
     };
     return (count + 3) / 4;
 }
@@ -46,17 +50,18 @@ fn usage(m: msg.Message, model: Model) u64 {
 }
 
 const Visible = struct {
-    calls: []const msg.Block = &.{},
+    assistant: ?*const msg.Message = null,
     fn accept(self: *Visible, item: *const msg.Entry) bool {
         const m = item.message;
         if (m.role == .system) return false;
         if (m.role != .toolResult) {
-            self.calls = if (m.stopReason == .toolUse) m.content else &.{};
+            self.assistant = if (m.role == .assistant) &item.message else null;
             return m.stopReason != .@"error" and m.stopReason != .aborted;
         }
         if (item.detached_result) return false;
-        for (self.calls) |part| {
-            if (part == .call and std.mem.eql(u8, part.call.id, m.toolCallId orelse "") and std.mem.eql(u8, part.call.name, m.toolName orelse "")) return true;
+        const previous = self.assistant orelse return false;
+        for (previous.content) |part| {
+            if (includesCall(previous.stopReason, part) and std.mem.eql(u8, part.call.id, m.toolCallId orelse "") and std.mem.eql(u8, part.call.name, m.toolName orelse "")) return true;
         }
         return false;
     }
@@ -113,7 +118,7 @@ const Files = struct {
     fn observe(self: *Files, a: Allocator, j: *const Journal, item: Entry) !void {
         const m = item.message;
         if (m.role == .assistant) for (m.content) |part| {
-            if (part != .call or part.call.argumentsError != null or m.stopReason != .toolUse) continue;
+            if (!includesCall(m.stopReason, part)) continue;
             var row = std.heap.ArenaAllocator.init(j.gpa);
             defer row.deinit();
             try self.call(a, part.call.name, try wire.parse(row.allocator(), part.call.arguments.bytes));
