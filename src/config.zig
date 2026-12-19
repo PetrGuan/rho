@@ -13,6 +13,7 @@ const ProviderId = @import("protocol/message.zig").ProviderId;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
+const retry_numbers = .{ "maxRetries", "baseDelayMs", "maxAgentDelayMs", "maxRetryDelayMs" };
 
 fn child(data: Value, key: Bytes) !Value {
     const result = data.object.get(key) orelse return .{ .object = .empty };
@@ -61,6 +62,17 @@ fn migrate(a: Allocator, data: *Value, saving: bool) !void {
             try retry.object.put(a, "provider", provider);
             _ = retry.object.orderedRemove("maxDelayMs");
         }
+        // Old settings were JSON numbers, so 2000.0 and 2e3 are valid integral delays.
+        inline for (retry_numbers) |key| {
+            const parent: ?*Value = if (comptime std.mem.eql(u8, key, "maxRetryDelayMs")) retry.object.getPtr("provider") else retry;
+            if (parent) |scope| if (scope.* == .object) {
+                if (scope.object.getPtr(key)) |v| if (v.* == .float and v.float >= 0 and v.float <= 3600000 and v.float == @trunc(v.float)) {
+                    // Read before result-location semantics switch the active union tag.
+                    const n: i64 = @intFromFloat(v.float);
+                    v.* = .{ .integer = n };
+                };
+            };
+        }
     }
 }
 
@@ -103,7 +115,7 @@ const View = struct {
                 if (v != .bool) return error.InvalidSetting;
                 self.retry.enabled = v.bool;
             }
-            inline for (.{ "maxRetries", "baseDelayMs", "maxAgentDelayMs", "maxRetryDelayMs" }) |key| {
+            inline for (retry_numbers) |key| {
                 const scope = if (comptime std.mem.eql(u8, key, "maxRetryDelayMs")) try child(policy, "provider") else policy;
                 if (wire.field(scope, key)) |v| {
                     const maximum = if (comptime std.mem.eql(u8, key, "maxRetries")) 8 else 3600000;

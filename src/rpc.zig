@@ -479,7 +479,7 @@ const Controller = struct {
             },
             .get_available_thinking_levels => try r.success(.{ .levels = std.enums.values(cli.Thinking) }),
             .set_thinking_level, .cycle_thinking_level => {
-                if (self.job.active()) return error.Busy;
+                if (self.job.active() or r.busy_generation != null) return error.Busy;
                 if (kind == .set_thinking_level) {
                     const level = std.meta.stringToEnum(cli.Thinking, try required(v, "level")) orelse return error.InvalidThinkingLevel;
                     self.s.model.thinking = @tagName(level);

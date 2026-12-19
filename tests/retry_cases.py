@@ -41,6 +41,23 @@ class RetryCases:
         for bad in [dict(enabled=1),dict(maxRetries=9),dict(maxRetries=-1),dict(baseDelayMs=3600001),dict(maxAgentDelayMs='20')]:
             self.assertIn('settings',self.manage('--set-settings',pack(dict(retry=bad)),fail=True))
 
+    def test_retry_integral_legacy_delays_survive_read_and_locked_update(self):
+        home=self.user_home();home.mkdir(parents=True,mode=0o700)
+        settings=home/'settings.json'
+        for item in ('"maxDelayMs":2000.0','"provider":{"maxRetryDelayMs":2e3}'):
+            raw='{"retry":{'+item+',"maxRetries":2.0,"baseDelayMs":15.0},"unrelated":1}'
+            settings.write_text(raw);settings.chmod(0o600)
+            self.manage('--mode','rpc');self.assertEqual(settings.read_text(),raw)
+            self.manage('--set-settings','{"retry":{"enabled":true}}')
+            data=json.loads(settings.read_bytes());self.assertEqual(data['unrelated'],1)
+            delay=data['retry']['provider']['maxRetryDelayMs']
+            self.assertEqual(delay,2000);self.assertIs(type(delay),int)
+            self.assertEqual(data['retry']['baseDelayMs'],15)
+        before=settings.read_bytes()
+        for bad in ('0.125','-1.0','3600001.0'):
+            self.manage('--set-settings','{"retry":{"maxDelayMs":'+bad+'}}',fail=True)
+            self.assertEqual(settings.read_bytes(),before)
+
     def test_retry_attempts_exhaustion_delays_events_and_explicit_toggle(self):
         self.retry_settings(enabled=False,baseDelayMs=10,maxAgentDelayMs=20)
         def respond(peer,i):reject(peer,('Retry-After','0.03') if i==1 else None)
@@ -105,12 +122,15 @@ class RetryCases:
                 send(b'{"type":"prompt","id":"start","message":"inspect"}\n')
                 until(b'"type":"context_edit"')
                 send(b'{"type":"get_entries","id":"big"}\n');until(b'"id":"big"')
-                send(b'{"type":"get_state"}\n'*12+b'{"type":"prompt","message":"must stay busy","id":"b"}\n'+
+                send(b'{"type":"get_state"}\n'*12+b'{"type":"cycle_thinking_level","id":"cycle"}\n'+
+                     b'{"type":"set_thinking_level","level":"high","id":"set"}\n'+
+                     b'{"type":"prompt","message":"must stay busy","id":"b"}\n'+
                      b'{"type":"abort_retry","id":"cancel"}\n')
                 until(b'"id":"cancel"');until(b'"type":"agent_settled"')
                 rest,err=proc.communicate(timeout=6);self.assertEqual((proc.returncode,err),(0,b''))
                 events=list(map(json.loads,(seen+rest).splitlines()))
-                self.assertEqual([r.get('error') for r in events if r.get('id')=='b'],['Busy'])
+                self.assertEqual([(r['id'],r.get('error')) for r in events if r.get('id') in ('cycle','set','b')],
+                                 [('cycle','Busy'),('set','Busy'),('b','Busy')])
                 self.assertEqual([r['success'] for r in events if r.get('id')=='cancel'],[True])
                 self.assertEqual([r['aborted'] for r in events if r['type']=='agent_settled'],[True])
             finally:
