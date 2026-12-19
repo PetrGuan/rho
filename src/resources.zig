@@ -36,11 +36,20 @@ pub const Command = struct {
 pub const Catalog = struct {
     commands: []const Command = &.{},
     warnings: Bytes = "",
+    skill_commands: bool = true,
+
+    pub fn invocations(self: Catalog) []const Command {
+        if (!self.skill_commands) for (self.commands, 0..) |cmd, i| {
+            if (cmd.source == .skill) return self.commands[0..i];
+        };
+        return self.commands;
+    }
 
     pub fn expand(self: Catalog, a: Allocator, text: Bytes) !Bytes {
         if (self.commands.len == 0 or text.len < 2 or text[0] != '/') return text;
         const invocation = text[1..];
         if (std.mem.startsWith(u8, invocation, skill_prefix)) {
+            if (!self.skill_commands) return text;
             const space = std.mem.findScalar(u8, invocation, ' ') orelse invocation.len;
             for (self.commands) |cmd| {
                 if (cmd.source != .skill or !eq(cmd.name, invocation[0..space])) continue;
@@ -132,7 +141,13 @@ const Scan = struct {
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer temp.deinit();
         const tmp = temp.allocator();
-        const raw = try instructions.readMarkdown(tmp, dir.fd, name, info, 1024 * 1024);
+        const raw = instructions.readMarkdown(tmp, dir.fd, name, info, 1024 * 1024) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory => return err,
+            else => {
+                try self.warn(err, path);
+                return if (kind == .skill) error.InvalidSkillFile else error.InvalidTemplateFile;
+            },
+        };
         const doc = frontmatter.parse(tmp, raw) catch |err| switch (err) {
             error.InvalidFrontmatter, error.UnsupportedFrontmatter => return self.warn(err, path),
             else => return err,
@@ -199,10 +214,12 @@ const Scan = struct {
         std.mem.sortUnstable([:0]const u8, entries.items, {}, less);
         if (kind == .skill) for (entries.items) |name| {
             if (!eq(name, "SKILL.md")) continue;
-            try self.add(kind, scope, dir, name, try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged);
-            return dir.verify();
+            const marker = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
+            try self.add(kind, scope, dir, name, marker);
+            if (c.S.ISREG(marker.mode)) return dir.verify();
         };
         for (entries.items) |name| {
+            if (kind == .skill and eq(name, "SKILL.md")) continue;
             const info = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
             if (kind == .skill and c.S.ISDIR(info.mode)) {
                 try self.subdir(kind, scope, dir, name, info, depth + 1);
@@ -262,6 +279,7 @@ pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
     defer pool.deinit();
     const tmp = pool.allocator();
     var scan = Scan{ .a = a, .scratch = tmp, .cwd = cwd };
+    errdefer if (scan.warnings.items.len != 0) os.write(2, scan.warnings.items) catch {};
     for (options.prompt_paths.items) |path| try scan.explicit(.prompt, path);
     for (options.skill_paths.items) |path| try scan.explicit(.skill, path);
     if (!options.no_templates or !options.no_skills) {
@@ -282,5 +300,5 @@ pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
             return l.source == .prompt and r.source == .skill;
         }
     }.before);
-    return .{ .commands = scan.commands.items, .warnings = scan.warnings.items };
+    return .{ .commands = scan.commands.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
 }

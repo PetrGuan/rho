@@ -126,7 +126,7 @@ const Ui = struct {
         defer a.free(blocks);
         var input_pool = std.heap.ArenaAllocator.init(a);
         defer input_pool.deinit();
-        blocks[0] = .{ .text = try self.out.catalog.expand(input_pool.allocator(), text) };
+        blocks[0] = .{ .text = try self.out.prepareText(input_pool.allocator(), text, images.len != 0, true) };
         @memcpy(blocks[1..], images);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
@@ -256,6 +256,7 @@ const Ui = struct {
             try self.newline();
             try self.term.write("New session\r\n");
         } else self.launch(text, &.{}) catch |err| {
+            if (err == error.MissingPrompt) return self.term.write("\r\n[Empty expansion · draft kept]\r\n");
             if (err != error.LimitExceeded) return err;
             return self.term.write("\r\n[Expansion too large · draft kept]\r\n");
         };

@@ -66,15 +66,17 @@ pub const Queue = struct {
         try self.items.append(gpa, item);
         self.bytes += bytes;
     }
+    fn text(item: msg.Entry) Bytes {
+        for (item.message.content) |part| if (part == .text) return part.text;
+        return "";
+    }
+    fn allTexts(self: *const Queue, buf: *[limits.max.events]Bytes) []const Bytes {
+        for (self.items.items, 0..) |item, i| buf[i] = text(item);
+        return buf[0..self.items.items.len];
+    }
     fn texts(self: *const Queue, a: Allocator) ![]const Bytes {
         const items = try a.alloc(Bytes, self.available().len);
-        for (self.available(), items) |item, *dest| {
-            dest.* = "";
-            for (item.message.content) |part| if (part == .text) {
-                dest.* = try a.dupe(u8, part.text);
-                break;
-            };
-        }
+        for (self.available(), items) |item, *dest| dest.* = try a.dupe(u8, text(item));
         return items;
     }
     fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message), maximum: usize) !void {
@@ -394,18 +396,32 @@ pub const Session = struct {
         if (self.changing) return error.Busy;
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         try target.add(self.gpa, input);
+        errdefer target.drop(target.items.pop().?);
+        // Include claimed entries: a rejected preflight can return them at any time.
+        var steer: [limits.max.events]Bytes = undefined;
+        var follow: [limits.max.events]Bytes = undefined;
+        const q = Queued{ .steering = self.steering.allTexts(&steer), .followUp = self.follow_up.allTexts(&follow) };
+        try wire.checkFrame(self.gpa, q.event());
     }
     pub fn pendingCount(self: *Session) usize {
         self.gate.lock();
         defer self.gate.unlock();
         return self.steering.available().len + self.follow_up.available().len;
     }
-    pub const Queued = struct { steering: []const Bytes, followUp: []const Bytes };
-    pub fn queueSnapshot(self: *Session, a: Allocator, clear: bool) !Queued {
+    pub const Queued = struct {
+        steering: []const Bytes,
+        followUp: []const Bytes,
+        pub fn event(self: Queued) struct { type: enum { queue_update } = .queue_update, steering: []const Bytes, followUp: []const Bytes } {
+            return .{ .steering = self.steering, .followUp = self.followUp };
+        }
+    };
+    /// Validate the owner's full response under the same lock before clearing any input.
+    pub fn queueSnapshot(self: *Session, a: Allocator, clear_reply: anytype) !Queued {
         self.gate.lock();
         defer self.gate.unlock();
         const result: Queued = .{ .steering = try self.steering.texts(a), .followUp = try self.follow_up.texts(a) };
-        if (clear) {
+        if (@TypeOf(clear_reply) != @TypeOf(null)) {
+            try clear_reply.checkData(result);
             self.initial_steers = 0;
             self.steering.clearPending();
             self.follow_up.clearPending();

@@ -57,9 +57,15 @@ const Reply = struct {
     fn release(self: Reply) void {
         if (self.id) |id| self.out.session.gpa.free(id);
     }
+    fn envelope(self: Reply, data: anytype) struct { type: enum { response } = .response, id: ?Bytes, command: Bytes, success: bool = true, data: @TypeOf(data) } {
+        return .{ .id = self.id, .command = self.command, .data = data };
+    }
+    pub fn checkData(self: Reply, data: anytype) !void {
+        try wire.checkFrame(self.out.session.gpa, self.envelope(data));
+    }
     fn success(self: *Reply, data: anytype) !void {
         self.answered = true;
-        try self.out.line(.{ .type = .response, .id = self.id, .command = self.command, .success = true, .data = data });
+        try self.out.line(self.envelope(data));
     }
     fn disposition(self: *Reply, value: enum { started, queued, handled }) !void {
         try self.success(.{ .disposition = value });
@@ -128,9 +134,9 @@ const Controller = struct {
         if (!force and self.s.pendingCount() == self.queued) return;
         var pool = std.heap.ArenaAllocator.init(self.s.gpa);
         defer pool.deinit();
-        const q = try self.s.queueSnapshot(pool.allocator(), false);
+        const q = try self.s.queueSnapshot(pool.allocator(), null);
         self.queued = q.steering.len + q.followUp.len;
-        try self.out.line(.{ .type = .queue_update, .steering = q.steering, .followUp = q.followUp });
+        try self.out.line(q.event());
     }
     fn take(self: *Controller) !?events.Event {
         if (self.preflight) |pending| {
@@ -344,10 +350,11 @@ const Controller = struct {
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
         const start_now = kind == .prompt and !self.job.active() and r.busy_generation == null;
         if (kind == .prompt and !start_now and behavior == null) return error.Busy;
-        parts[0] = .{ .text = if (expand.bool) try self.out.catalog.expand(a, text) else text };
+        parts[0] = .{ .text = try self.out.prepareText(a, text, parts.len > 1, expand.bool) };
         const m = msg.Message{ .role = .user, .content = parts, .timestamp = os.nowMs(.REALTIME) };
         if (start_now) return self.start(r, m);
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
+        try r.checkData(.{ .disposition = .queued });
         try self.s.queue(delivery, m);
         try r.disposition(.queued);
         try self.queueEvent(true);
@@ -463,7 +470,7 @@ const Controller = struct {
                 try r.success(@as(?bool, null));
             },
             .clear_queue => {
-                const removed = try self.s.queueSnapshot(a, true);
+                const removed = try self.s.queueSnapshot(a, r);
                 // A preflight may return its claim after clear, replacing the same number of inputs.
                 try self.queueEvent(removed.steering.len != 0 or removed.followUp.len != 0);
                 try r.success(removed);
@@ -500,7 +507,11 @@ const Controller = struct {
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
-            .get_commands => try r.success(.{ .commands = self.out.catalog.commands }),
+            .get_commands => {
+                const data = .{ .commands = self.out.catalog.invocations() };
+                try r.checkData(data);
+                try r.success(data);
+            },
             .new_session, .switch_session => try self.replace(a, r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s), null),
             .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out, self.job.active()) }),
             .fork, .clone => {

@@ -102,6 +102,7 @@ pub const Options = struct {
     needs_resources: bool = false,
     no_context_files: bool = false,
     no_skills: bool = false,
+    skill_commands: bool = true,
     no_templates: bool = false,
     skill_paths: Args = .empty,
     prompt_paths: Args = .empty,

@@ -105,6 +105,13 @@ pub const Output = struct {
         try self.session.bind(.{ .listeners = self.listeners });
     }
 
+    pub fn prepareText(self: *const Output, a: std.mem.Allocator, text: Bytes, images: bool, expand: bool) !Bytes {
+        const result = if (expand) try self.catalog.expand(a, text) else text;
+        if (result.len == 0 and !images) return error.MissingPrompt;
+        if (result.ptr != text.ptr and result.len > @import("limits.zig").max.tokens / 6) try @import("protocol/wire.zig").checkFrame(self.session.gpa, result);
+        return result;
+    }
+
     pub fn print(self: *Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
         if (initial.len == 0 and rest.len == 0) return error.MissingPrompt;
         var last: ?msg.Message = null;
@@ -117,7 +124,7 @@ pub const Output = struct {
             const text = if (i == 0) initial else rest[i - 1];
             var input = std.heap.ArenaAllocator.init(self.session.gpa);
             defer input.deinit();
-            blocks[0] = .{ .text = try self.catalog.expand(input.allocator(), text) };
+            blocks[0] = .{ .text = try self.prepareText(input.allocator(), text, i == 0 and images.len != 0, true) };
             last = self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] }) catch |err| {
                 // RPC has its own worker-failure path. JSON must close the accepted
                 // run once, but must never append to a broken protocol frame.

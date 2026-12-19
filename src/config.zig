@@ -101,6 +101,7 @@ const View = struct {
     base_url: ?Bytes = null,
     thinking: cli.Thinking = .off,
     block_images: bool = false,
+    skill_commands: bool = true,
     compaction: @import("recovery.zig").Policy = .{},
     retry: @import("retry.zig").Policy = .{},
     tools: cli.Tools = cli.defaults,
@@ -131,6 +132,10 @@ const View = struct {
         if (try field(data, "defaultThinkingLevel")) |level| self.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSetting;
         if (try field(data, "steeringMode")) |mode| self.steering = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
         if (try field(data, "followUpMode")) |mode| self.follow_up = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
+        if (wire.field(data, "enableSkillCommands")) |flag| {
+            if (flag != .bool) return error.InvalidSetting;
+            self.skill_commands = self.skill_commands and flag.bool;
+        }
         if (wire.field(try child(data, "images"), "blockImages")) |value| {
             if (value != .bool) return error.InvalidSetting;
             // A project may restrict image transmission, never relax the user's restriction.
@@ -265,6 +270,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     };
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
+    options.skill_commands = view.skill_commands;
     options.compaction = user_view.compaction;
     if (options.compaction.enabled) options.compaction.validate() catch return error.InvalidUserSettings;
     options.retry = user_view.retry;

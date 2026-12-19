@@ -137,6 +137,59 @@ class ResourceCases:
             self.assertEqual(req['messages'][-1]['content'][0]['text'],'/skill:unlisted a b')
         self.assertFalse(self.logs())
 
+    def test_resource_rpc_limits_encoded_queue_and_clear_reply_before_mutation(self):
+        agent=self.resource_home();put(agent/'prompts'/'repeat.md','$1'*50)
+        with self.rpc('--no-session',script={}) as c:
+            def repeated(n):return '/repeat '+"'"+'"'*n+"'"
+            c.call('steer',message='A')
+            self.assertEqual(c.call('follow_up',message=repeated(90000),ok=False),'LimitExceeded')
+            self.assertEqual(c.call('follow_up',message=repeated(12000),ok=False),'LimitExceeded')
+            self.assertEqual(c.call('get_state')['pendingMessageCount'],1)
+            plain='/repeat '+'a'*90000
+            c.call('follow_up',message=plain)
+            self.assertEqual(c.call('steer',message=plain,ok=False),'LimitExceeded')
+            self.assertEqual(c.call('clear_queue',id='id'*2200000,ok=False),'LimitExceeded')
+            self.assertEqual(c.call('get_state')['pendingMessageCount'],2)
+            removed=c.call('clear_queue');self.assertEqual(removed['steering'],['A'])
+            self.assertTrue(removed['followUp']==['a'*4500000]);self.assertEqual(c.call('get_state')['pendingMessageCount'],0)
+            self.assertTrue(all(len(pack(e).encode())<=8388608 for e in c.seen))
+
+    def test_resource_disabled_skill_commands_keep_model_visibility_separate(self):
+        agent=self.resource_home();path=skill(agent/'skills'/'demo','explicit body')
+        self.manage('--approve','--set-project-settings',pack(dict(enableSkillCommands=True)))
+        for setting in (dict(enableSkillCommands=False),dict(skills=dict(enableSkillCommands=False))):
+            put(agent/'settings.json',pack(setting))
+            with self.rpc('--no-session','--approve',script=dict(responses=[stream([dict(content='ok')])])) as c:
+                self.assertEqual(c.call('get_commands')['commands'],[])
+                ask(c,'/skill:demo unchanged');self.assertEqual(messages(c),['/skill:demo unchanged'])
+            req,=[e['body'] for e in c.trace if e['type']=='request']
+            self.assertIn(str(path),req['messages'][0]['content']);self.assertNotIn('explicit body',pack(req))
+        self.assertIn('settings',self.manage('--set-settings','{"enableSkillCommands":1}',fail=True))
+
+    def test_resource_empty_expansion_requires_an_image_even_after_rewrite(self):
+        agent=self.resource_home();put(agent/'prompts'/'empty.md','$1')
+        with self.rpc(script=dict(rpc_hooks=True,responses=[stream([dict(content='ok')])])) as c:
+            for kind in ('prompt','steer','follow_up'):
+                self.assertEqual(c.call(kind,message='/rewrite /empty',ok=False),'MissingPrompt')
+            self.assertEqual(c.call('get_state')['pendingMessageCount'],0);self.assertFalse(self.logs())
+            image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+            c.call('prompt',message='/empty',images=[image]);c.until('agent_settled')
+        req,=[e['body'] for e in c.trace if e['type']=='request'];self.assertIn(image['data'],pack(req))
+        p,req,_=self.replay([],['--no-session','-p','/empty']);self.assertEqual((p.returncode,len(req)),(1,0));self.assertIn(b'prompt',p.stderr)
+
+    def test_resource_skill_marker_link_does_not_hide_real_children(self):
+        agent=self.resource_home();base=agent/'skills'/'group';skill(base/'child','valid')
+        (base/'SKILL.md').symlink_to('child/SKILL.md')
+        with self.rpc(script={},stderr=b'UnsafeResource') as c:
+            self.assertEqual([cmd['name'] for cmd in c.call('get_commands')['commands']],['skill:child'])
+
+    def test_resource_unreadable_template_diagnostic_is_actionable_and_body_free(self):
+        agent=self.resource_home();file=put(agent/'prompts'/'unsafe.md','not public');file.chmod(0o660)
+        error=self.manage('--mode','rpc',fail=True)
+        self.assertIn('--no-prompt-templates',error);self.assertIn('unsafe.md',error)
+        self.assertNotIn('--no-context-files',error);self.assertNotIn('not public',error)
+        self.assertEqual(self.manage('-np','--mode','rpc'),'')
+
     def test_resource_expanded_queue_is_frozen_and_does_not_dispatch_inserted_commands(self):
         agent=self.resource_home();template=put(agent/'prompts'/'fmt.md','/handled $@')
         with self.rpc('--no-session',script=dict(rpc_hooks=True,responses=[stream([dict(content='ok')])]*2)) as c:

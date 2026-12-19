@@ -35,6 +35,8 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.InvalidUserSettings => "cannot read, validate or update user settings.json; check JSON and private permissions",
             error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
             error.InvalidContextFile => "cannot safely load AGENTS.md or CLAUDE.md; check instruction files or pass --no-context-files",
+            error.InvalidTemplateFile => "cannot safely load a prompt template; check its permissions, remove the explicit path or use --no-prompt-templates for defaults",
+            error.InvalidSkillFile => "cannot safely load a skill; check its permissions, remove the explicit path or use --no-skills for defaults",
             error.InvalidTrustStore => "cannot read, validate or update user trust.json",
             error.NoUserState, error.AgentDirInProject => "choose a private --agent-dir outside the project and Pi directories",
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and a loopback --base-url, or explicitly select --model openai/ID (see --help)",

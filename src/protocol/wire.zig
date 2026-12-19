@@ -56,6 +56,19 @@ pub fn encodedSize(v: anytype) !u64 {
     return sink.fullCount();
 }
 
+/// Check a shallow generated protocol frame before committing its associated mutation.
+pub fn checkFrame(gpa: Allocator, v: anytype) !void {
+    const size = try encodedSize(v);
+    if (size > limits.max.frame) return error.LimitExceeded;
+    // A JSON scanner can split one escaped string into many tokens.
+    if (size <= limits.max.tokens) return;
+    const buf = try gpa.alloc(u8, @intCast(size));
+    defer gpa.free(buf);
+    var w = std.Io.Writer.fixed(buf);
+    try std.json.Stringify.value(v, .{ .emit_null_optional_fields = false }, &w);
+    try validate(gpa, w.buffered(), limits.max.frame);
+}
+
 pub fn encode(a: Allocator, v: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(a, v, .{ .emit_null_optional_fields = false });
 }
