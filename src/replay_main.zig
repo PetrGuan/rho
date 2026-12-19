@@ -1,6 +1,9 @@
 const std = @import("std");
 
 /// Test-only handoff barrier: no wall-clock guess about when the worker finished syncing.
+pub fn warmCheck() void {
+    barrier("RHO_TEST_WARM_CHECK_FD");
+}
 pub fn statsStarted() void {
     barrier("RHO_TEST_STATS_FD");
 }
@@ -39,6 +42,13 @@ fn barrier(name: [*:0]const u8) void {
 var syncs: usize = 0;
 /// A test peer can fail the third append's sync (input, refusal, omission).
 pub fn sessionSync(fd: c_int) c_int {
+    if (std.c.getenv("RHO_TEST_WARM_SYNC_FD") != null) {
+        syncs += 1;
+        if (syncs == 3) {
+            barrier("RHO_TEST_WARM_SYNC_FD");
+            if (std.c.getenv("RHO_TEST_FAIL_WARM_SYNC") != null) return -1;
+        }
+    }
     if (std.c.getenv("RHO_TEST_FAIL_CHECKPOINT_SYNC") != null) {
         checkpointSynced();
         return -1;

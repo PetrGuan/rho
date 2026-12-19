@@ -102,6 +102,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         return 0;
     }
     try options.resolveFlags(&.{});
+    if (options.warming != null and options.selected != .rpc) return error.InvalidCacheRoute;
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
@@ -243,6 +244,8 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     if (sources.current.catalog.warnings.len != 0) try os.write(2, sources.current.catalog.warnings);
     if (options.tools.contains(.read)) registry[0].ctx = &sources.current.readable;
 
+    var warming: @import("cache_warming.zig").Warmer = undefined;
+    if (options.warming) |policy| warming = .{ .model = model, .policy = policy };
     var agent: session.Session = .{
         .gpa = gpa,
         .cwd = cwd,
@@ -252,6 +255,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .explicit_model = defaults.explicit_model,
         .compaction = options.compaction,
         .retry_policy = options.retry,
+        .warming = if (options.warming != null) &warming else null,
         .system = sources.current.system,
         .model = .{ .id = model, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check, .credential = if (replay) null else Transport.credential },
@@ -298,6 +302,7 @@ test {
     _ = @import("store/memory.zig");
     _ = @import("compaction.zig");
     _ = @import("retry.zig");
+    _ = @import("cache_warming.zig");
     _ = @import("recovery.zig");
     _ = @import("templates.zig");
     _ = @import("frontmatter.zig");

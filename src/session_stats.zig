@@ -128,6 +128,7 @@ const Builder = struct {
             const m = item.message;
             switch (item.memory) {
                 .omit => continue,
+                .cache_warm => try self.add(.cache_warm, m.provider, m.model, m.usage orelse return error.InvalidUsage),
                 .keep => try self.add(.tools, null, null, m.usage orelse .{}),
                 .none => {
                     self.count(m.role);

@@ -11,16 +11,18 @@ const Bytes = []const u8;
 
 pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize) !wire.Raw {
     const item = items[i];
-    const target = switch (item.memory) {
-        .omit, .keep => |at| at,
-        .none => return error.MissingSource,
-    };
-    if (target >= i) return error.MissingSource;
+    if (i == 0) return error.MissingSource;
     var buf: [32]u8 = undefined;
     const m = item.message;
     const id = try item.memoryId(a, session, i + 1);
     const parent = try items[i - 1].memoryId(a, session, i);
     const stamp = try os.timestampMs(&buf, m.timestamp);
+    const target = switch (item.memory) {
+        .omit, .keep => |at| at,
+        .cache_warm => return .{ .bytes = try wire.encode(a, .{ .type = .usage, .id = id, .parentId = parent, .timestamp = stamp, .kind = .cache_warm, .provider = m.provider, .model = m.model, .usage = m.usage }) },
+        .none => return error.MissingSource,
+    };
+    if (target >= i) return error.MissingSource;
     const ref = try items[target].memoryId(a, session, target + 1);
     const raw = if (item.memory == .omit)
         try wire.encode(a, .{ .type = .context_edit, .id = id, .parentId = parent, .timestamp = stamp, .targetId = ref, .replacement = std.json.Value.null })

@@ -93,6 +93,36 @@ fn userBlocks(a: Allocator, value: Value, text: Bytes) ![]msg.Block {
 }
 
 const Question = struct { reply: Reply, key: [32]u8 };
+const Replacement = struct {
+    root: @import("platform/path.zig").Root,
+    next: ?Journal,
+    history: msg.History,
+    model: Bytes,
+    thinking: Bytes,
+    system: Bytes,
+
+    fn deinit(self: *Replacement, gpa: Allocator) void {
+        self.root.close();
+        if (self.next) |*j| j.deinit();
+        self.history.deinit(gpa);
+    }
+};
+
+// Exactly one validated command may wait for a cancelled refresh. Never replay
+// the input hook or reopen a different session by resolving its prefix again.
+const Handoff = struct {
+    reply: Reply,
+    action: Action,
+    const Action = union(enum) { input: struct { entry: msg.Entry, delivery: ?Session.Delivery }, replace: Replacement, reload };
+    fn deinit(self: *Handoff) void {
+        switch (self.action) {
+            .replace => |*candidate| candidate.deinit(self.reply.out.session.gpa),
+            .input => |input| input.entry.pool.deinit(),
+            .reload => {},
+        }
+        self.reply.release();
+    }
+};
 const Controller = struct {
     out: *modes.Output,
     s: *Session,
@@ -107,6 +137,7 @@ const Controller = struct {
     preflight: ?Reply = null,
     change: ?Reply = null,
     change_abort: ?Reply = null,
+    handoff: ?Handoff = null,
     reported: std.ArrayList(Diagnostic) = .empty,
 
     fn bind(self: *Controller) !void {
@@ -206,6 +237,7 @@ const Controller = struct {
         self.change = pending;
         self.out.stream.?.started(action == .stats);
         switch (action) {
+            .warm => unreachable, // Scheduled by the owner, never a client command.
             .stats => {},
             .compact => try self.out.line(.{ .type = .compaction_start, .reason = .manual }),
             .tree => |tree| if (tree.summary != null) try self.out.line(.{ .type = .branch_summary_start, .targetId = tree.id }),
@@ -270,7 +302,74 @@ const Controller = struct {
         };
         try reply.success(@as(?bool, null));
     }
+    fn refreshing(self: *const Controller) bool {
+        return self.job.change != null and self.job.change.?.action == .warm;
+    }
+    fn warmIn(self: *Controller) ?u32 {
+        const w = self.s.warming orelse return null;
+        if (self.job.active() or self.question != null or self.closing or !self.out.ready() or self.s.pendingCount() != 0) return null;
+        return w.waitMs(self.s);
+    }
+    fn disarm(self: *Controller) void {
+        if (self.job.active()) return;
+        if (self.s.warming) |w| w.plan = null;
+    }
+    fn interruptWarm(self: *Controller, r: *Reply, action: Handoff.Action) !void {
+        if (self.handoff != null or self.change_abort != null) return error.Busy;
+        const held = try r.hold();
+        errdefer held.release();
+        self.s.gate.lock();
+        defer self.s.gate.unlock();
+        if (self.s.publishing) return error.Busy;
+        self.handoff = .{ .reply = held, .action = action };
+        self.s.cancel.stop();
+    }
+    fn resumeAfterWarm(self: *Controller) anyerror!void {
+        const outcome = self.finishWarm();
+        var pending = self.handoff orelse return outcome;
+        self.handoff = null;
+        defer pending.deinit();
+        const r = &pending.reply;
+        outcome catch |err| {
+            if (!self.out.broken) r.fail(@errorName(err)) catch {};
+            return err;
+        };
+        const io = self.out.stream.?;
+        if (self.change_abort != null or io.draining or io.eof or self.closing or os.signalStatus() != 0) return r.fail("Aborted");
+        const result = switch (pending.action) {
+            .input => |input| self.deliverInput(r, input.entry.message, input.delivery),
+            .replace => |*candidate| self.install(r, candidate, .{}),
+            .reload => self.reload(r),
+        };
+        result catch |err| try self.failCommand(r, err);
+    }
+    fn startWarm(self: *Controller) !void {
+        if (self.warmIn() != 0) return;
+        // Do not issue a billable request if the host has already lost its event pipe.
+        try self.out.line(.{ .type = .cache_warm_start });
+        self.job.startChange(.warm) catch |err| {
+            self.s.warming.?.plan = null;
+            return self.out.line(.{ .type = .cache_warm_end, .success = false, .errorMessage = @errorName(err) });
+        };
+        self.out.stream.?.started(false);
+    }
+    fn finishWarm(self: *Controller) !void {
+        const result = self.job.finishChange() catch |err| {
+            if (self.job.active()) return err;
+            self.s.warming.?.plan = null;
+            const fatal = err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed;
+            self.out.line(.{ .type = .cache_warm_end, .success = false, .aborted = err == error.Aborted, .errorMessage = @errorName(err), .requestOutcomeUnknown = if (self.s.request_uncertain) @as(?bool, true) else null }) catch |delivery| return if (fatal) err else delivery;
+            self.s.request_uncertain = false;
+            if (fatal) return err;
+            return;
+        };
+        defer result.deinit(self.s.gpa);
+        self.s.warming.?.plan = null;
+        try self.out.line(.{ .type = .entry_appended, .entry = wire.Raw{ .bytes = result.data.? } });
+        try self.out.line(.{ .type = .cache_warm_end, .success = true });
+    }
     fn pump(self: *Controller) !void {
+        if (self.refreshing()) return self.finishAbort(self.resumeAfterWarm());
         if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
         while (self.take() catch |err| return self.finishAbort(err)) |e| {
@@ -294,6 +393,7 @@ const Controller = struct {
         self.s.abort();
         try self.cancelQuestion();
         try self.drain();
+        if (self.s.warming) |w| w.plan = null;
     }
     fn start(self: *Controller, r: *Reply, m: msg.Message) !void {
         if (self.s.journal) |j| try j.check();
@@ -348,18 +448,32 @@ const Controller = struct {
                 .confirm => return self.ask(r, action),
                 .handled => return r.disposition(.handled),
                 .shutdown => {
+                    if (self.refreshing()) self.s.abort();
                     self.closing = true;
                     return r.disposition(.handled);
                 },
             }
         }
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
-        const start_now = kind == .prompt and !self.job.active() and r.busy_generation == null;
+        const start_now = kind == .prompt and (!self.job.active() or self.refreshing()) and r.busy_generation == null;
         if (kind == .prompt and !start_now and behavior == null) return error.Busy;
         const m = try self.out.prepareInput(a, text, parts, expand.bool);
-        if (start_now) return self.start(r, m);
-        const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
-        try self.s.queue(delivery, m);
+        const delivery: ?Session.Delivery = if (start_now) null else if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
+        if (self.refreshing()) {
+            const entry = try msg.Entry.init(self.s.gpa, m);
+            errdefer entry.pool.deinit();
+            if (delivery) |mode| try self.s.checkQueued(mode, &entry);
+            return self.interruptWarm(r, .{ .input = .{ .entry = entry, .delivery = delivery } });
+        }
+        try self.deliverInput(r, m, delivery);
+    }
+    fn deliverInput(self: *Controller, r: *Reply, m: msg.Message, delivery: ?Session.Delivery) !void {
+        const mode = delivery orelse {
+            self.disarm();
+            return self.start(r, m);
+        };
+        try self.s.queue(mode, m);
+        self.disarm();
         try r.disposition(.queued);
         try self.queueEvent(true);
     }
@@ -372,62 +486,73 @@ const Controller = struct {
         } else if (hooks.beforeSwitch) |before| {
             if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
         }
-        const root = try @import("platform/path.zig").Root.launch(self.s.cwd);
-        defer root.close();
-        var next = if (self.s.journal) |old| try Journal.init(self.s.gpa, old.location, old.cwd, null) else null;
-        defer if (next) |*j| j.deinit();
-        var history: msg.History = .{};
-        defer history.deinit(self.s.gpa);
         const defaults = self.options.defaults;
-        var model = defaults.model;
-        var thinking = defaults.thinking;
         const sources = &self.out.sources.?.current;
-        var system = sources.default_system;
+        var candidate = Replacement{ .root = try @import("platform/path.zig").Root.launch(self.s.cwd), .next = null, .history = .{}, .model = defaults.model, .thinking = defaults.thinking, .system = sources.default_system };
+        var deferred = false;
+        defer if (!deferred) candidate.deinit(self.s.gpa);
+        if (self.s.journal) |old| candidate.next = try Journal.init(self.s.gpa, old.location, old.cwd, null);
         var forked: branch.Result = .{};
         if (selection) |target| {
-            if (next) |*j| {
-                forked = try branch.prepare(a, self.s.journal.?, j, target, &history);
+            if (candidate.next) |*j| {
+                forked = try branch.prepare(a, self.s.journal.?, j, target, &candidate.history);
             } else {
-                forked = try views.memoryFork(a, self.out, target, &history);
-                model = self.s.model.id;
-                thinking = self.s.model.thinking;
-                system = self.s.system;
+                forked = try views.memoryFork(a, self.out, target, &candidate.history);
+                candidate.model = self.s.model.id;
+                candidate.thinking = self.s.model.thinking;
+                candidate.system = self.s.system;
             }
         } else if (path) |target| {
-            _ = try next.?.restore(target, &history);
-            try next.?.warnDamaged();
+            _ = try candidate.next.?.restore(target, &candidate.history);
+            try candidate.next.?.warnDamaged();
         }
-        if (path != null or (selection != null and next != null)) {
-            const j = &next.?;
+        if (path != null or (selection != null and candidate.next != null)) {
+            const j = &candidate.next.?;
             const saved = j.saved;
-            if (!defaults.explicit_model) model = try saved.resumeModel(self.s.model.provider, defaults.model);
+            if (!defaults.explicit_model) candidate.model = try saved.resumeModel(self.s.model.provider, defaults.model);
             if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
-                thinking = @tagName(level);
+                candidate.thinking = @tagName(level);
             };
-            if (!eq(model, defaults.model)) system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, model, self.s.cwd);
+            if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, candidate.model, self.s.cwd);
         }
         if (os.signalStatus() != 0) return error.Aborted;
+        if (self.refreshing()) {
+            std.debug.assert(selection == null);
+            try self.interruptWarm(r, .{ .replace = candidate });
+            deferred = true;
+            return;
+        }
+        try self.install(r, &candidate, forked);
+    }
+    fn install(self: *Controller, r: *Reply, candidate: *Replacement, forked: branch.Result) !void {
+        const hooks = self.options.hooks;
         try self.abort();
-        try root.verify();
-        if (next) |*j| try j.check();
+        try candidate.root.verify();
+        if (candidate.next) |*j| try j.check();
         if (os.signalStatus() != 0) return error.Aborted;
         if (forked.conversation) {
             try self.s.journal.?.check();
-            try next.?.publishFork(&.{});
+            try candidate.next.?.publishFork(&.{});
         }
         // From here on the old runtime cannot be used to recover a failed binding.
         self.fatal = true;
         if (hooks.shutdown) |f| f(hooks.ctx.?);
         self.s.sink = .{};
         if (hooks.detach) |f| f(hooks.ctx.?);
-        try self.s.install(&history, if (next) |*j| j else null);
-        self.s.model.id = model;
-        self.s.model.thinking = thinking;
-        self.s.system = system;
+        try self.s.install(&candidate.history, if (candidate.next) |*j| j else null);
+        self.s.model.id = candidate.model;
+        self.s.model.thinking = candidate.thinking;
+        self.s.system = candidate.system;
         try self.queueEvent(false);
         try self.bind();
         self.fatal = false;
         try r.success(.{ .cancelled = false, .text = forked.text });
+    }
+    fn reload(self: *Controller, r: *Reply) !void {
+        const sources = self.out.sources.?;
+        try sources.reload(self.s);
+        const catalog = sources.current.catalog;
+        try r.success(.{ .count = catalog.invocations().len, .warnings = catalog.warnings });
     }
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
@@ -435,6 +560,14 @@ const Controller = struct {
             .get_state, .get_messages, .get_entries, .get_last_assistant_text, .abort, .clear_queue, .rho_reload => {},
             else => return error.ResourceReloadRequired,
         };
+        if (self.handoff != null) switch (kind) {
+            .abort, .get_state, .get_messages, .get_entries, .get_last_assistant_text, .get_commands, .get_available_thinking_levels => {},
+            else => return error.Busy,
+        };
+        if (kind == .rho_reload) {
+            if (r.id) |id| if (id.len > 4096) return error.InvalidReloadId;
+            if (self.refreshing() and r.busy_generation == null and self.question == null and self.s.pendingCount() == 0) return self.interruptWarm(r, .reload);
+        }
         if (self.change != null) switch (kind) {
             .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
             else => return error.Busy,
@@ -451,9 +584,10 @@ const Controller = struct {
                 // A checkpoint can already be in fsync. Do not block state queries
                 // or claim a cancellation outcome before that worker has joined.
                 if (self.change_abort != null) return error.AlreadyAborting;
-                if (self.change != null or self.auto_compacting) {
+                if (self.change != null or self.auto_compacting or self.refreshing()) {
                     self.change_abort = try r.hold();
                     self.s.abort();
+                    try self.cancelQuestion();
                     return;
                 }
                 try self.abort();
@@ -464,6 +598,7 @@ const Controller = struct {
                 const enabled = wire.field(v, "enabled") orelse return error.MissingField;
                 if (enabled != .bool) return error.InvalidCompactionSettings;
                 if (enabled.bool) try self.s.compaction.validate();
+                self.disarm();
                 self.s.compaction.enabled = enabled.bool;
                 try r.success(@as(?bool, null));
             },
@@ -485,9 +620,14 @@ const Controller = struct {
                 try r.success(removed);
             },
             .get_state => {
-                var state = try views.state(a, self.out, self.job.active() and self.change == null, self.preflight != null);
+                var state = try views.state(a, self.out, self.job.active() and self.change == null and !self.refreshing(), self.preflight != null);
+                if (self.s.warming != null) {
+                    const delay = self.warmIn();
+                    state.cacheWarming = .{ .state = if (self.refreshing()) .refreshing else if (delay != null) .scheduled else .inactive, .nextInMs = delay };
+                }
                 state.isCompacting = self.auto_compacting;
                 if (self.change != null) switch (self.job.change.?.action) {
+                    .warm => unreachable,
                     .stats => state.isReadingStats = true,
                     .compact => state.isCompacting = true,
                     .tree => |tree| {
@@ -520,11 +660,8 @@ const Controller = struct {
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
             .rho_reload => {
-                if (r.id) |id| if (id.len > 4096) return error.InvalidReloadId;
-                const sources = self.out.sources.?;
-                try sources.reload(self.s);
-                const catalog = sources.current.catalog;
-                try r.success(.{ .count = catalog.invocations().len, .warnings = catalog.warnings });
+                self.disarm();
+                try self.reload(r);
             },
             .get_commands => {
                 const data = .{ .commands = self.out.sources.?.current.catalog.invocations() };
@@ -550,11 +687,13 @@ const Controller = struct {
                 if (self.job.active() or r.busy_generation != null) return error.Busy;
                 if (kind == .set_thinking_level) {
                     const level = std.meta.stringToEnum(cli.Thinking, try required(v, "level")) orelse return error.InvalidThinkingLevel;
+                    self.disarm();
                     self.s.model.thinking = @tagName(level);
                     try r.success(@as(?bool, null));
                 } else {
                     const levels = std.enums.values(cli.Thinking);
                     const current = std.meta.stringToEnum(cli.Thinking, self.s.model.thinking) orelse return error.InvalidThinkingLevel;
+                    self.disarm();
                     self.s.model.thinking = @tagName(levels[(@as(usize, @backingInt(current)) + 1) % levels.len]);
                     try r.success(.{ .level = self.s.model.thinking });
                 }
@@ -584,11 +723,12 @@ const Controller = struct {
         if (retry_cancelled) return reply.success(@as(?bool, null));
         if (eq(reply.command, "extension_ui_response")) return self.ui(reply.id, v);
         const kind = std.meta.stringToEnum(Kind, reply.command) orelse return reply.fail("Unsupported RPC command");
-        self.execute(a, &reply, kind, v) catch |err| {
-            if (err == error.WriteFailed or reply.answered) return err;
-            try reply.fail(@errorName(err));
-            if (self.fatal or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
-        };
+        self.execute(a, &reply, kind, v) catch |err| try self.failCommand(&reply, err);
+    }
+    fn failCommand(self: *Controller, reply: *Reply, err: anyerror) !void {
+        if (err == error.WriteFailed or reply.answered) return err;
+        try reply.fail(@errorName(err));
+        if (self.fatal or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
     }
 };
 
@@ -605,6 +745,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
     const s = out.session;
     var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
+    defer if (self.handoff) |*pending| pending.deinit();
     defer if (self.preflight) |r| r.release();
     defer if (self.change) |r| r.release();
     defer if (self.change_abort) |r| r.release();
@@ -629,7 +770,8 @@ fn drive(self: *Controller) !void {
             io.overloaded = false;
             try os.write(2, "rho: RPC input backlog full during output backpressure; cancelled active run\n");
         }
-        switch (try self.job.wait(0, io.buffered())) {
+        switch (try self.job.wait(0, io.buffered(), self.warmIn())) {
+            .timer => try self.startWarm(),
             .event => try self.pump(),
             .stop => break,
             .input => {

@@ -40,6 +40,11 @@ if mode.startswith('prompt'):
         send(dict(type='agent_end'))
         if mode!='prompt_timeout':send(dict(type='agent_settled'))
         send(reply(one,disposition='started'))
+        if mode=='prompt_warmed':
+            two=read();assert two['message']=='second'
+            send(dict(type='cache_warm_start'));send(dict(type='entry_appended',entry=dict(type='usage',kind='cache_warm')))
+            send(dict(type='cache_warm_end',success=True));send(reply(two,disposition='started'));send(dict(type='agent_start'))
+            send(dict(type='entry_appended',entry=dict(type='custom_message',content=[])));send(dict(type='agent_settled'))
     sys.stdin.buffer.read();sys.exit(0)
 if mode.startswith('tail_'):
     if mode=='tail_run':send(reply(one,disposition='started'));send(dict(type='agent_start'))
@@ -90,6 +95,14 @@ class ClientCases:
             sent=next(r for r in records if 'one' in r)
             self.assertCountEqual([r['id'] for r in records if 'id' in r],[sent['one'],sent['two']])
         return records
+
+    def test_client_prompt_waiter_does_not_own_an_independent_cache_refresh(self):
+        rows=self.drive_client('prompt_warmed')
+        events=['agent_start','message_update','agent_end','agent_settled']
+        next_run=['agent_start','entry_appended','agent_settled']
+        self.assertEqual([r['global'] for r in rows if 'global' in r],events+['cache_warm_start','entry_appended','cache_warm_end']+next_run)
+        self.assertEqual([r['event'] for r in rows if 'event' in r],events+next_run)
+        self.assertEqual([r['disposition'] for r in rows if 'disposition' in r],['started','started'])
 
     def test_client_reverse_responses_listener_snapshot_ui_and_duplicate(self):
         rows=self.drive_client('reverse')

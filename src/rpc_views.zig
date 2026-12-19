@@ -103,6 +103,7 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
                 } else history.hide(target);
                 history.hide(at);
             },
+            .cache_warm => history.hide(at),
             .keep => |first| {
                 if (first >= at) return error.MissingSource;
                 checkpoint = at;
@@ -226,6 +227,7 @@ pub const State = struct {
     isPreflighting: ?bool = null,
     isNavigating: ?bool = null,
     isReadingStats: ?bool = null,
+    cacheWarming: ?struct { state: enum { inactive, scheduled, refreshing }, nextInMs: ?u32 = null } = null,
     isRetrying: ?bool = null,
     resourceReloadRequired: ?bool = null,
     autoRetryEnabled: ?bool = null,
