@@ -176,6 +176,22 @@ class TerminalCases:
         self.assertTrue(src.read_bytes().startswith(before))
         self.assertIsNone(json.loads(src.read_bytes()[len(before):].splitlines()[0])['parentId'])
 
+    def test_pty_tree_interrupt_and_queued_enter_across_reads_preserve_original_crlf(self):
+        from context_cases import message
+        rows=[dict(type='custom',id='meta',parentId=None,data='x'*(12*1048576)),
+              message('draft','meta','user','a\r\nb'),message('answer',None,'assistant','prior',stopReason='stop')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/tree draft\r');t.until(b'[Selecting branch');t.send(b'\x03')
+            t.until(b'[Cancelled]');t.until(READY);t.send(b'/tree\r');t.until(b'* answer  assistant');t.until(READY)
+            t.send(b'/tree draft\r');t.until(b'[Selecting branch');t.send(b'\r\x1b[13u')
+            t.until(b'Draft restored');t.until(READY);t.until(b'b')
+            while t.read(.06): pass
+            self.assertEqual(src.read_bytes(),before)
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'a\r\nb')
+
     def test_pty_status_capability_blocking_and_safe_labels(self):
         title='a\x1b\n'+'月'*1000
         op=batch(('write',dict(path='never',content='not-for-status')))

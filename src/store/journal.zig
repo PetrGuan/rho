@@ -488,9 +488,16 @@ pub const Journal = struct {
         return dest;
     }
 
-    /// Rebuild the selected path before moving the cursor. Navigation without a
-    /// label is transient: only a subsequent append changes the last on-disk row.
-    pub fn navigate(self: *Journal, a: Allocator, id: Bytes, label: ?Bytes, history: *msg.History, model: @import("../providers/chat.zig").Model, explicit_model: bool) !?Bytes {
+    pub const Move = struct {
+        history: msg.History = .{},
+        saved: transcript.Saved = .{},
+        leaf: ?usize = null,
+        text: ?Bytes = null,
+    };
+
+    /// The worker reads the locked file and immutable index; only the owner may append or move.
+    pub fn preview(self: *const Journal, a: Allocator, id: Bytes, move: *Move, model: @import("../providers/chat.zig").Model, explicit_model: bool, cancel: *const os.Cancel) !void {
+        try cancel.check();
         try self.check();
         if (self.file == null) return error.UnsavedSession;
         const i = self.index.ids.get(id) orelse return error.EntryNotFound;
@@ -503,32 +510,32 @@ pub const Journal = struct {
             text = try @import("branch.zig").textContent(a, if (node.kind == .custom_message) v else wire.field(v, "message") orelse return error.InvalidContent);
             try limits.check(0, text.?.len, limits.max.frame);
         }
-        const previous = self.index.leaf();
-        const leaf = if (text != null) node.parent else i;
-        if (leaf == previous) {
-            if (label) |name| try self.metadata(id, name);
-            return text;
-        }
+        move.text = text;
+        move.leaf = if (text != null) node.parent else i;
+        if (move.leaf == self.index.leaf()) return;
         var view = self.index;
-        view.current = leaf;
-        var projected: msg.History = .{};
-        defer projected.deinit(self.gpa);
-        const saved = try transcript.restore(self.gpa, a, &view, self.source(), 3, &projected, &self.problem, .{ .cut = if (leaf) |cut| .{ .index = &self.index, .source = self.source(), .leaf = cut } else null });
-        if (!explicit_model and projected.entries.items.len != 0) {
-            const route = try saved.resumeModel(model.provider, model.id);
+        view.current = move.leaf;
+        var problem: usize = 0;
+        move.saved = try transcript.restore(self.gpa, a, &view, self.source(), 3, &move.history, &problem, .{ .cancel = cancel, .cut = if (move.leaf) |cut| .{ .index = &self.index, .source = self.source(), .leaf = cut } else null });
+        if (!explicit_model and move.history.entries.items.len != 0) {
+            const route = try move.saved.resumeModel(model.provider, model.id);
             if (!std.mem.eql(u8, route, model.id)) return error.ExplicitModelRequired;
         }
+    }
+
+    pub fn applyMove(self: *Journal, move: *Move, id: Bytes, label: ?Bytes, history: *msg.History) !void {
         try self.check();
         if (os.signalStatus() != 0) return error.Aborted;
-        self.index.current = leaf;
+        const previous = self.index.leaf();
+        self.index.current = move.leaf;
         errdefer self.index.current = previous;
         if (label) |name| try self.metadata(id, name);
-        // Do not borrow the command arena. A changed route is recorded on the next prompt.
-        if (!std.mem.eql(u8, saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
-        self.saved.provider = saved.provider;
-        self.saved.thinking = saved.thinking;
-        std.mem.swap(msg.History, history, &projected);
-        return text;
+        if (move.leaf == previous) return;
+        // Do not borrow the worker arena. A changed route is recorded on the next prompt.
+        if (!std.mem.eql(u8, move.saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
+        self.saved.provider = move.saved.provider;
+        self.saved.thinking = move.saved.thinking;
+        std.mem.swap(msg.History, history, &move.history);
     }
 
     /// Offline management: open and lock an exact log, materialize only the new projection.

@@ -77,7 +77,6 @@ const Ui = struct {
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
-        self.restoring = false;
         const t = self.term;
         const text = self.editor.text.items;
         if (!t.ansi) {
@@ -160,15 +159,27 @@ const Ui = struct {
             }
             return;
         }
-        var pool = std.heap.ArenaAllocator.init(s.gpa);
+        try self.run.navigate(id, null);
+        try self.reporter.set(.working);
+        try t.write("[Selecting branch · Ctrl+C to cancel]\r\n");
+    }
+    fn finishTree(self: *Ui) !void {
+        var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
         defer pool.deinit();
-        const draft = try s.navigate(pool.allocator(), id, null);
+        self.redraw = true;
+        self.restoring = true;
+        const draft = self.run.finishNavigation(pool.allocator()) catch |err| {
+            if (self.run.active() or err == error.OutOfMemory) return err;
+            try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
+            if (err == error.Aborted) return self.term.write("[Cancelled]\r\n");
+            try self.term.write("[Tree: ");
+            try self.term.write(@errorName(err));
+            return self.term.write("]\r\n");
+        };
         try self.reporter.sync(false);
         try self.reporter.set(.idle);
-        self.editor.reset();
-        self.restoring = true;
-        if (draft) |text| try self.editor.edit(.{ .paste = text });
-        try t.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
+        if (draft) |text| try self.editor.loadDraft(text);
+        try self.term.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
         const text = self.editor.text.items;
@@ -193,7 +204,7 @@ const Ui = struct {
                     try self.term.write("]\r\n");
                 },
             };
-            if (!self.restoring) self.editor.reset();
+            self.editor.reset();
             return;
         }
         if (std.mem.eql(u8, command, "/help")) {
@@ -288,6 +299,10 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
+        if (self.run.navigation != null or self.restoring) switch (k) {
+            .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
+            else => return,
+        };
         switch (k) {
             .interrupt, .escape => return self.cancel(),
             .pause => {
@@ -311,7 +326,6 @@ const Ui = struct {
             .status => return self.reporter.negotiated(),
             .bad_paste => return self.rejectEdit(),
             .enter => {
-                if (self.restoring) return;
                 if (self.rejected) {
                     self.rejected = false;
                     return;
@@ -399,6 +413,7 @@ const Ui = struct {
         }
     }
     fn event(self: *Ui) !void {
+        if (self.run.navigation != null) return self.finishTree();
         const e = self.run.next() catch |err| blk: {
             if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
             self.completed = false;
@@ -465,6 +480,19 @@ const Ui = struct {
             if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
             try self.term.cursor(!self.run.active() or self.dialog != null);
             try self.draw();
+            // A delayed Enter can be in a later read. Keep parsing (especially
+            // bracketed paste) without submitting until the displayed draft owns fresh input.
+            if (self.restoring and !self.stopping and !self.pause) {
+                const got = c.read(self.term.fd, &buf, buf.len);
+                if (got > 0) {
+                    try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
+                    continue;
+                }
+                if (got < 0 and c.errno(got) == .INTR) continue;
+                if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
+                self.parser.interrupt();
+                self.restoring = false;
+            }
             var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
             const n = c.poll(&fds, fds.len, 50);
             if (n < 0) {

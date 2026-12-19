@@ -108,6 +108,7 @@ pub const Session = struct {
     gate: rt.Gate = .{},
     commits: rt.Gate = .{},
     active: bool = false,
+    navigating: bool = false,
     cancel: os.Cancel = .{},
     clock: rt.Clock = .{},
 
@@ -172,7 +173,7 @@ pub const Session = struct {
         if (name.len == 0 or name.len > 4096) return error.InvalidSessionName;
         self.gate.lock();
         defer self.gate.unlock();
-        if (self.active) return error.Busy;
+        if (self.active or self.steering.items.items.len != 0 or self.follow_up.items.items.len != 0) return error.Busy;
         self.commits.lock();
         defer self.commits.unlock();
         if (self.journal) |j| if (j.file != null) {
@@ -186,20 +187,58 @@ pub const Session = struct {
         self.pending_title = owned;
     }
 
-    /// The editor receives a draft, never an implicitly submitted prompt.
-    pub fn navigate(self: *Session, a: Allocator, id: Bytes, label: ?Bytes) !?Bytes {
-        self.gate.lock();
-        defer self.gate.unlock();
-        if (self.active or self.steering.items.items.len != 0 or self.follow_up.items.items.len != 0) return error.Busy;
-        self.commits.lock();
-        defer self.commits.unlock();
-        const j = self.journal orelse return error.InMemorySession;
-        const generation = try std.math.add(u64, self.generation, 1);
-        const prior = j.index.leaf();
-        const text = try j.navigate(a, id, label, &self.history, self.model, self.explicit_model);
-        if (prior != j.index.leaf()) self.generation = generation;
-        return text;
-    }
+    /// Reserve before starting the worker. Join before applying or disposing the projection.
+    pub const Navigation = struct {
+        s: *Session,
+        pool: std.heap.ArenaAllocator,
+        id: Bytes,
+        label: ?Bytes,
+        previous: ?usize,
+        generation: u64,
+        move: Journal.Move = .{},
+
+        pub fn init(s: *Session, id: Bytes, label: ?Bytes) !Navigation {
+            s.gate.lock();
+            defer s.gate.unlock();
+            if (s.active or s.steering.items.items.len != 0 or s.follow_up.items.items.len != 0) return error.Busy;
+            const j = s.journal orelse return error.InMemorySession;
+            if (id.len == 0 or id.len > 1024) return error.EntryNotFound;
+            if (label) |value| try limits.check(0, value.len, 4096);
+            var pool = std.heap.ArenaAllocator.init(s.gpa);
+            errdefer pool.deinit();
+            const key = try pool.allocator().dupe(u8, id);
+            const name = if (label) |value| try pool.allocator().dupe(u8, value) else null;
+            s.cancel = .{};
+            s.navigating = true;
+            s.active = true;
+            return .{ .s = s, .id = key, .label = name, .previous = j.index.leaf(), .generation = s.generation, .pool = pool };
+        }
+        pub fn deinit(self: *Navigation) void {
+            self.move.history.deinit(self.s.gpa);
+            self.pool.deinit();
+            self.s.settled();
+        }
+        pub fn prepare(self: *Navigation) !void {
+            const s = self.s;
+            try s.journal.?.preview(self.pool.allocator(), self.id, &self.move, s.model, s.explicit_model, &s.cancel);
+        }
+        pub fn apply(self: *Navigation, a: Allocator) !?Bytes {
+            const s = self.s;
+            try s.cancel.check();
+            const draft = if (self.move.text) |text| try a.dupe(u8, text) else null;
+            s.gate.lock();
+            defer s.gate.unlock();
+            s.commits.lock();
+            defer s.commits.unlock();
+            try s.cancel.check();
+            const j = s.journal orelse return error.SessionChanged;
+            if (s.generation != self.generation or j.index.leaf() != self.previous) return error.SessionChanged;
+            const next = try std.math.add(u64, s.generation, 1);
+            try j.applyMove(&self.move, self.id, self.label, &s.history);
+            if (self.previous != j.index.leaf()) s.generation = next;
+            return draft;
+        }
+    };
 
     pub fn abort(self: *Session) void {
         self.gate.lock();
@@ -226,6 +265,7 @@ pub const Session = struct {
         try self.queueLocked(delivery, input);
     }
     fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message) !void {
+        if (self.navigating) return error.Busy;
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         try target.add(self.gpa, input);
     }
@@ -315,6 +355,7 @@ pub const Session = struct {
         self.progress = .{};
         self.sink.progress = null;
         self.active = false;
+        self.navigating = false;
         self.gate.wake();
     }
 

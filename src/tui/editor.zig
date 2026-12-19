@@ -118,6 +118,12 @@ pub const Editor = struct {
         }
         self.typing = typing;
     }
+    pub fn loadDraft(self: *Editor, text: Bytes) !void {
+        try limits.check(0, text.len, limits.max.frame);
+        try self.text.ensureTotalCapacity(self.gpa, text.len);
+        self.reset();
+        try self.restore(.{ .text = text, .cursor = text.len });
+    }
     fn pasted(self: *Editor, data: Bytes) !void {
         const text = try self.gpa.alloc(u8, data.len);
         defer self.gpa.free(text);

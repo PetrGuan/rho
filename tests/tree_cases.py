@@ -100,6 +100,36 @@ class TreeCases:
             c.call('abort')
         self.assertEqual(src.read_bytes(),before)
 
+    def test_rpc_tree_title_refuses_pending_input_and_questions(self):
+        self.saved('--session-id','old');log,=self.logs();before=log.read_bytes()
+        with self.rpc('--session','old',script=dict(rpc_hooks=True)) as c:
+            c.call('steer',message='pending')
+            self.assertEqual(c.call('set_session_name',name='lost',ok=False),'Busy')
+            self.assertEqual(c.call('clear_queue')['steering'],['pending'])
+            c.send('prompt',message='/confirm');c.until('extension_ui_request')
+            self.assertEqual(c.call('set_session_name',name='lost',ok=False),'Busy')
+            c.call('abort')
+            self.assertNotIn('sessionName',c.call('get_state'))
+        self.assertEqual(before,log.read_bytes())
+
+    def test_rpc_tree_cancel_preserves_old_projection_leaf_and_label(self):
+        rows=[message('first',None,'user','original'),dict(type='custom',id='meta',parentId='first',data='x'*(12*1048576)),
+              message('selection','meta','user','draft'),message('prior','first','assistant','answer',stopReason='stop')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with self.rpc('--session','context') as c:
+            c.write(b'{"type":"rho_navigate_tree","id":"go","entryId":"selection","label":"never"}\n'
+                    b'{"type":"get_state","id":"state"}\n{"type":"abort","id":"stop"}\n')
+            state=c.until('response','state')['data']
+            self.assertTrue(state['isNavigating']);self.assertFalse(state['isStreaming'])
+            self.assertEqual(c.until('response','go')['data'],dict(cancelled=True,aborted=True))
+            self.assertTrue(c.until('response','stop')['success'])
+            self.assertEqual(c.call('get_entries',since='prior'),dict(entries=[],leafId='prior'))
+            self.assertEqual(c.call('get_last_assistant_text')['text'],'answer')
+            self.assertNotIn('isNavigating',c.call('get_state'))
+            self.assertEqual(c.call('rho_navigate_tree',entryId='selection')['editorText'],'draft')
+            self.assertEqual(c.call('get_entries',since='prior')['leafId'],'meta')
+        self.assertEqual(before,src.read_bytes())
+
     def test_rpc_tree_titles_before_and_after_first_commit_and_memory(self):
         for flags in [('--no-session',),('--session-id','named')]:
             with self.rpc(*flags,script=dict(responses=[CASES['read'][1]])) as c:
