@@ -4,7 +4,7 @@
 
 ## 用户级与项目级
 
-用户目录优先级是 `--agent-dir`、`RHO_CODING_AGENT_DIR`、`~/.rho/agent`。使用独立的用户私有目录（`0700`）和文件（`0600`），不跟随链接或复用 Pi 目录。不要把该目录放进工作树；在 HOME 本身启动时默认不加载位于树内的用户层，可指定外部目录。启动树与当前、默认用户状态目录或 Pi 状态目录重叠时，拒绝建立 `edit` / `write` 授权，以免模型留下下一次启动才生效的用户级决定。此限制不能约束显式授权的 Shell。只读取缺省值不建档。
+用户目录优先级是 `--agent-dir`、`RHO_CODING_AGENT_DIR`、`~/.rho/agent`。使用独立的用户私有目录（`0700`）和文件（`0600`），不跟随链接或复用 Pi 目录。不要把该目录放进工作树；在 HOME 本身启动时默认不加载位于树内的用户层，可指定外部目录。启动树与当前、默认用户状态目录或 Pi 状态目录重叠时，拒绝建立 `edit` / `write` 授权，以免模型留下下一次启动才生效的用户级决定。此限制不能约束显式授权的 Shell。未设置 HOME 时也不能通过模型文件工具修改 `.pi` 或 `.rho/agent` 路径。只读取缺省值不建档。
 
 `settings.json` 接受 UTF-8 JSON 对象（可带 BOM），上限 8 MiB。程序依次应用内置默认值、用户层、经信任的 `<cwd>/.rho/settings.json`、CLI。运行时的可用字段以 [config.zig](../src/config.zig) 的 `View.apply` 和 [cli.zig](../src/cli.zig) 的工具选择逻辑为准，不是下方五份 Pi schema 的全集。
 
@@ -34,3 +34,5 @@
 | `schemas/theme.schema.json` | `src/modes/interactive/theme/theme-schema.ts` |
 
 可选核对：`python3 -B tests/check_config.py /path/to/pi`。需要固定 SHA 的干净检出、已安装依赖和支持直接载入 TypeScript 及 `registerHooks` 的 Node。脚本不写入上游；两次独立进程重新生成并与已提交的 6 份输出逐字节比较，检查本地 `$ref` 缺失、未使用定义以及引用点的 `default`、`deprecated`、`description`。`zig build test` 不需要 Node。
+
+[PR #162](https://github.com/PetrGuan/rho/pull/162) 产品提交 `fec12f5`，Apple M5、macOS 27.3、Zig 0.17.1。四档 `zig build install replay test` 开启 APFS 选测，分别 75 项 Zig 和 57 项进程测试通过。`tests/check_config.py` 的两次渲染与固定检出完全相同。`python3 -B tests/bench.py` 退出 0，[原始测量](measurements/m2-settings-macos-arm64.json)中 ReleaseSmall 为 459,840 B、热启动 P50 3.3531 ms、RPC 首次 `get_state` P50 3.1721 ms。
