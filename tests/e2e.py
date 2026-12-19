@@ -22,6 +22,7 @@ from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, p
 from search_cases import SearchCases
 from config_cases import ConfigCases
 from session_cases import SessionCases
+from rpc_cases import RpcCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -80,7 +81,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, SearchCases, SessionCases, unittest.TestCase):
+class Case(ConfigCases, SearchCases, SessionCases, RpcCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
 

@@ -193,13 +193,6 @@ pub const Journal = struct {
         self.finish() catch {};
         self.pool.deinit();
     }
-    pub fn reset(self: *Journal) !void {
-        var fresh = try init(self.gpa, self.location, self.cwd, null);
-        errdefer fresh.deinit();
-        try self.finish();
-        self.pool.deinit();
-        self.* = fresh;
-    }
     pub fn filePath(self: *const Journal, a: Allocator) !Bytes {
         return std.fs.path.join(a, &.{ self.location.name, self.name });
     }
@@ -304,6 +297,23 @@ pub const Journal = struct {
         if (header.timestamp) |stamp| self.timestamp = stamp;
         self.saved = saved;
         return saved;
+    }
+
+    pub const Snapshot = struct { entries: []const wire.Raw, leafId: std.json.Value };
+    /// Snapshot the physical log, including inactive branches. Rows borrow only the command arena.
+    pub fn entriesSince(self: *const Journal, a: Allocator, since: ?Bytes) !Snapshot {
+        try self.check();
+        const start = if (since) |id| (self.index.ids.get(id) orelse return error.EntryNotFound) + 1 else 0;
+        const nodes = self.index.nodes.items[start..];
+        const raw = try a.alloc(wire.Raw, nodes.len);
+        var total: usize = 0;
+        for (nodes, raw) |node, *item| {
+            try limits.check(total, node.len, limits.max.history);
+            total += node.len;
+            item.* = .{ .bytes = try node.raw(a, self.file.?.fd) };
+        }
+        try self.check();
+        return .{ .entries = raw, .leafId = self.index.parentValue(self.index.leaf()) };
     }
 
     pub fn encodeHeader(self: *const Journal, a: Allocator) !Bytes {

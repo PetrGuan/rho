@@ -86,6 +86,8 @@ pub const Framer = struct {
     name: std.ArrayList(u8) = .empty,
     has_data: bool = false,
     after_cr: bool = false,
+    recover_jsonl: bool = false,
+    discarding: bool = false,
     size: usize = 0,
 
     pub fn deinit(self: *Framer) void {
@@ -107,6 +109,15 @@ pub const Framer = struct {
             }
             const sep: Bytes = if (self.kind == .sse) "\r\n" else "\n";
             const at = std.mem.findAnyPos(u8, input, pos, sep) orelse input.len;
+            if (self.kind == .jsonl and self.recover_jsonl and (self.discarding or at - pos > limits.max.frame - self.size)) {
+                self.line.clearRetainingCapacity();
+                self.size = 0;
+                if (!self.discarding) try sink.onFrame("", "");
+                self.discarding = at == input.len;
+                if (self.discarding) return;
+                pos = at + 1;
+                continue;
+            }
             try limits.check(self.size, at - pos, limits.max.frame);
             self.size += at - pos;
             try self.line.appendSlice(self.allocator, input[pos..at]);

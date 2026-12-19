@@ -8,6 +8,7 @@ const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
 const session = @import("session.zig");
+const rpc = @import("rpc.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
@@ -17,11 +18,19 @@ const Script = struct {
     append_on_bind: bool = false,
     cancel_on_request: ?usize = null,
     require_finish: bool = true,
+    rpc_hooks: bool = false,
+    shutdown_on_bind: bool = false,
+    fail_on_bind: ?usize = null,
+    veto_switch: bool = false,
+    diagnostics: []const rpc.Diagnostic = &.{},
+    replacement_diagnostics: ?[]const rpc.Diagnostic = null,
 };
 
 pub const Replay = struct {
     script: Script,
     issued: usize = 0,
+    binds: usize = 0,
+    trace_gate: @import("runtime.zig").Gate = .{},
     trace_fd: ?c_int = null,
     hold_fd: ?c_int = null,
 
@@ -43,12 +52,15 @@ pub const Replay = struct {
 
     fn trace(self: *Replay, record: anytype) !void {
         const output = self.trace_fd orelse return;
+        self.trace_gate.lock();
+        defer self.trace_gate.unlock();
         const encoded = try wire.encode(std.heap.c_allocator, record);
         defer std.heap.c_allocator.free(encoded);
         try os.write(output, encoded);
         try os.write(output, "\n");
     }
     pub fn dispose(self: *Replay) void {
+        defer self.trace_gate.deinit();
         self.trace(.{ .type = .dispose }) catch return;
         if (self.hold_fd) |hold| {
             // An explicit test barrier, not a timed guess about signal delivery.
@@ -65,8 +77,41 @@ pub const Replay = struct {
     }
     pub fn bind(p: ?*anyopaque, s: *session.Session) !void {
         const self: *Replay = @ptrCast(@alignCast(p.?));
+        self.binds += 1;
         try self.trace(.{ .type = .bound });
+        if (self.script.fail_on_bind == self.binds) return error.ScriptedBindFailure;
         if (self.script.append_on_bind) try s.appendStartup(&.{.{ .text = "bound" }});
+    }
+    pub fn rpcHooks(self: *Replay) rpc.Hooks {
+        if (!self.script.rpc_hooks) return .{};
+        return .{ .ctx = self, .input = intercept, .answer = answered, .beforeSwitch = beforeSwitch, .shutdown = shutdown, .detach = detach, .shutdown_on_bind = self.script.shutdown_on_bind, .diagnostics = diagnostics };
+    }
+    fn diagnostics(p: *anyopaque) []const rpc.Diagnostic {
+        const self: *Replay = @ptrCast(@alignCast(p));
+        if (self.binds > 1) if (self.script.replacement_diagnostics) |items| return items;
+        return self.script.diagnostics;
+    }
+    fn intercept(_: *anyopaque, text: Bytes) rpc.Input {
+        if (std.mem.eql(u8, text, "/handled")) return .handled;
+        if (std.mem.eql(u8, text, "/shutdown")) return .shutdown;
+        if (std.mem.eql(u8, text, "/confirm")) return .{ .confirm = .{ .title = "Example", .message = "Acknowledge test request?" } };
+        return .pass;
+    }
+    fn answered(p: *anyopaque, result: ?bool) void {
+        const self: *Replay = @ptrCast(@alignCast(p));
+        self.trace(.{ .type = .answer, .confirmed = result }) catch {};
+    }
+    fn beforeSwitch(p: *anyopaque) bool {
+        const self: *Replay = @ptrCast(@alignCast(p));
+        return !self.script.veto_switch;
+    }
+    fn shutdown(p: *anyopaque) void {
+        const self: *Replay = @ptrCast(@alignCast(p));
+        self.trace(.{ .type = .shutdown }) catch {};
+    }
+    fn detach(p: *anyopaque) void {
+        const self: *Replay = @ptrCast(@alignCast(p));
+        self.trace(.{ .type = .detach }) catch {};
     }
     pub fn onEvent(p: *anyopaque, event: events.Event) !void {
         const self: *Replay = @ptrCast(@alignCast(p));

@@ -1,0 +1,370 @@
+//! Pi modes/rpc/{rpc-mode,rpc-types}.ts (MIT, Earendil Inc.).
+//! The command owner serves stdin during streaming. Only it writes protocol frames.
+const std = @import("std");
+const cli = @import("cli.zig");
+const os = @import("platform.zig");
+const modes = @import("modes.zig");
+const Session = @import("session.zig").Session;
+const msg = @import("protocol/message.zig");
+const events = @import("protocol/events.zig");
+const wire = @import("protocol/wire.zig");
+const limits = @import("limits.zig");
+const views = @import("rpc_views.zig");
+const Run = @import("run_channel.zig").Run;
+const Journal = @import("store/journal.zig").Journal;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Value = std.json.Value;
+fn eq(a: Bytes, b: Bytes) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub const Input = union(enum) { pass, handled, shutdown, confirm: struct { title: Bytes, message: Bytes } };
+pub const Diagnostic = struct { type: Bytes, message: Bytes };
+pub const Hooks = struct {
+    ctx: ?*anyopaque = null,
+    input: ?*const fn (*anyopaque, Bytes) Input = null,
+    answer: ?*const fn (*anyopaque, ?bool) void = null,
+    beforeSwitch: ?*const fn (*anyopaque) bool = null,
+    shutdown: ?*const fn (*anyopaque) void = null,
+    detach: ?*const fn (*anyopaque) void = null,
+    /// Results borrow the shared host through shutdown, not an individual session.
+    diagnostics: ?*const fn (*anyopaque) []const Diagnostic = null,
+    shutdown_on_bind: bool = false,
+};
+pub const Options = struct {
+    can_send: bool,
+    explicit_model: bool,
+    explicit_thinking: bool,
+    prefix: Bytes,
+    hooks: Hooks,
+};
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
+const Reply = struct {
+    out: *modes.Output,
+    id: ?Bytes,
+    command: Bytes,
+    answered: bool = false,
+    fn success(self: *Reply, data: anytype) !void {
+        self.answered = true;
+        try self.out.line(.{ .type = .response, .id = self.id, .command = self.command, .success = true, .data = data });
+    }
+    fn disposition(self: *Reply, value: enum { started, queued, handled }) !void {
+        try self.success(.{ .disposition = value });
+    }
+    fn fail(self: *Reply, reason: Bytes) !void {
+        self.answered = true;
+        try self.out.line(.{ .type = .response, .id = self.id, .command = self.command, .success = false, .@"error" = reason });
+    }
+};
+
+fn required(value: Value, key: Bytes) !Bytes {
+    return try wire.str(value, key) orelse error.MissingField;
+}
+fn userMessage(a: Allocator, value: Value, text: Bytes) !msg.Message {
+    var parts: std.ArrayList(msg.Block) = .empty;
+    try parts.append(a, .{ .text = text });
+    if (wire.field(value, "images")) |images| {
+        if (images != .array or images.array.items.len >= limits.max.blocks) return error.InvalidImages;
+        for (images.array.items) |image| {
+            if (!eq(try required(image, "type"), "image")) return error.InvalidImages;
+            const item = try @import("attachments.zig").fromEncoded(a, try required(image, "data"), try required(image, "mimeType"));
+            try parts.append(a, .{ .image = item });
+        }
+    }
+    if (text.len == 0 and parts.items.len == 1) return error.MissingPrompt;
+    return .{ .role = .user, .content = parts.items, .timestamp = os.nowMs(.REALTIME) };
+}
+
+const Question = struct { reply: Reply, key: [32]u8 };
+const Controller = struct {
+    out: *modes.Output,
+    s: *Session,
+    job: Run,
+    options: Options,
+    initial_model: Bytes,
+    initial_thinking: Bytes,
+    initial_system: Bytes,
+    queued: usize = 0,
+    settled: bool = true,
+    fatal: bool = false,
+    closing: bool = false,
+    question: ?Question = null,
+    reported: std.ArrayList(Diagnostic) = .empty,
+
+    fn bind(self: *Controller) !void {
+        try self.out.bind();
+        const hooks = self.options.hooks;
+        const diagnostics = if (hooks.diagnostics) |get| get(hooks.ctx.?) else &.{};
+        for (diagnostics) |d| {
+            for (self.reported.items) |prior| {
+                if (eq(prior.type, d.type) and eq(prior.message, d.message)) break;
+            } else {
+                try limits.check(self.reported.items.len, 1, limits.max.events);
+                try self.reported.append(self.s.gpa, d);
+                try os.write(2, "rho: ");
+                try os.write(2, d.type);
+                try os.write(2, ": ");
+                try os.write(2, d.message);
+                try os.write(2, "\n");
+            }
+        }
+        if (hooks.shutdown_on_bind) self.closing = true;
+    }
+    fn queueEvent(self: *Controller, force: bool) !void {
+        if (!force and self.s.pendingCount() == self.queued) return;
+        var pool = std.heap.ArenaAllocator.init(self.s.gpa);
+        defer pool.deinit();
+        const q = try self.s.queueSnapshot(pool.allocator(), false);
+        self.queued = q.steering.len + q.followUp.len;
+        try self.out.line(.{ .type = .queue_update, .steering = q.steering, .followUp = q.followUp });
+    }
+    fn take(self: *Controller) !?events.Event {
+        return self.job.take() catch |err| {
+            self.fatal = true;
+            if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err) });
+            return err;
+        };
+    }
+    fn deliver(self: *Controller, event: events.Event) !void {
+        errdefer self.fatal = true;
+        const sink: events.Sink = .{ .listeners = self.out.listeners };
+        try sink.emit(event);
+        if (event.type == .message_start) try self.queueEvent(false);
+        if (event.type == .agent_settled) self.settled = true;
+        self.job.release();
+    }
+    fn pump(self: *Controller) !void {
+        // Do not admit another prompt between the last continuation decision and settlement.
+        while (try self.take()) |e| {
+            try self.deliver(e);
+            switch (e.type) {
+                .turn_end, .agent_end, .agent_settled => continue,
+                else => return,
+            }
+        }
+    }
+    fn drain(self: *Controller) !void {
+        while (self.job.active()) try self.pump();
+    }
+    fn abort(self: *Controller) !void {
+        self.s.abort();
+        try self.cancelQuestion();
+        try self.drain();
+    }
+    fn start(self: *Controller, r: *Reply, m: msg.Message) !void {
+        if (!self.options.can_send or self.s.model.id.len == 0) return error.ExpectedModelAndLoopbackBaseUrl;
+        if (self.s.journal) |j| try j.check();
+        try self.job.start(m);
+        const first = try self.take() orelse return error.MissingStart;
+        if (first.type != .agent_start) {
+            self.fatal = true;
+            return error.MissingStart;
+        }
+        try r.disposition(.started);
+        self.settled = false;
+        try self.deliver(first);
+        // Keep pipelined steering input out of the already accepted first request.
+        while (try self.take()) |event| {
+            try self.deliver(event);
+            if (event.type == .message_end and event.message.?.role == .user) return;
+        }
+    }
+    fn ask(self: *Controller, r: *Reply, request: Input) !void {
+        if (self.question != null) return error.UiRequestPending;
+        var bytes: [16]u8 = undefined;
+        std.c.arc4random_buf(&bytes, bytes.len);
+        const key = std.fmt.bytesToHex(bytes, .lower);
+        var reply = r.*;
+        reply.command = @tagName(std.meta.stringToEnum(Kind, r.command).?);
+        if (r.id) |id| reply.id = try self.s.gpa.dupe(u8, id);
+        self.question = .{ .reply = reply, .key = key };
+        try self.out.line(.{ .type = .extension_ui_request, .id = &key, .method = .confirm, .title = request.confirm.title, .message = request.confirm.message });
+    }
+    fn finishQuestion(self: *Controller, answer: ?bool, respond: bool) !void {
+        var pending = self.question orelse return;
+        self.question = null;
+        defer if (pending.reply.id) |id| self.s.gpa.free(id);
+        const hooks = self.options.hooks;
+        if (hooks.answer) |f| f(hooks.ctx.?, answer);
+        if (!respond) return;
+        if (answer == null) return pending.reply.fail("Cancelled");
+        try pending.reply.disposition(.handled);
+    }
+    fn cancelQuestion(self: *Controller) !void {
+        try self.finishQuestion(null, true);
+    }
+    fn ui(self: *Controller, id: ?Bytes, value: Value) !void {
+        const q = self.question orelse return;
+        if (!eq(id orelse return, &q.key)) return;
+        if (wire.field(value, "cancelled")) |v| if (v == .bool and v.bool) return self.cancelQuestion();
+        if (wire.field(value, "confirmed")) |v| if (v == .bool) return self.finishQuestion(v.bool, true);
+    }
+    fn submit(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
+        const text = try required(v, "message");
+        const m = try userMessage(a, v, text);
+        const behavior = try wire.str(v, "streamingBehavior");
+        if (behavior) |b| if (kind != .prompt or (!eq(b, "steer") and !eq(b, "followUp"))) return error.InvalidStreamingBehavior;
+        const hooks = self.options.hooks;
+        if (hooks.input) |f| {
+            const action = f(hooks.ctx.?, text);
+            switch (action) {
+                .pass => {},
+                .confirm => return self.ask(r, action),
+                .handled => return r.disposition(.handled),
+                .shutdown => {
+                    self.closing = true;
+                    return r.disposition(.handled);
+                },
+            }
+        }
+        if (kind == .prompt and !self.job.active()) return self.start(r, m);
+        if (kind == .prompt and behavior == null) return error.Busy;
+        const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
+        try self.s.queue(delivery, m);
+        try r.disposition(.queued);
+        try self.queueEvent(true);
+    }
+
+    fn replace(self: *Controller, r: *Reply, path: ?Bytes) !void {
+        const hooks = self.options.hooks;
+        if (hooks.beforeSwitch) |before| if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
+        if (self.s.journal == null and path != null) return error.InMemorySession;
+        var next = if (self.s.journal) |old| try Journal.init(self.s.gpa, old.location, old.cwd, null) else null;
+        defer if (next) |*j| j.deinit();
+        var history: msg.History = .{};
+        defer history.deinit(self.s.gpa);
+        var model = self.initial_model;
+        var thinking = self.initial_thinking;
+        var system = self.initial_system;
+        if (path) |target| {
+            if (target.len == 0 or std.mem.findScalar(u8, target, 0) != null) return error.InvalidSessionId;
+            const j = &next.?;
+            const saved = try j.restore(target, &history);
+            if (!self.options.explicit_model) model = saved.model orelse model;
+            if (!self.options.explicit_thinking) if (saved.thinking) |level| {
+                thinking = @tagName(level);
+            };
+            if (!eq(model, self.initial_model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, model, self.s.cwd);
+        }
+        if (os.signalStatus() != 0) return error.Aborted;
+        try self.abort();
+        if (next) |*j| try j.check();
+        if (os.signalStatus() != 0) return error.Aborted;
+        // From here on the old runtime cannot be used to recover a failed binding.
+        self.fatal = true;
+        if (hooks.shutdown) |f| f(hooks.ctx.?);
+        self.s.sink = .{};
+        if (hooks.detach) |f| f(hooks.ctx.?);
+        try self.s.install(&history, if (next) |*j| j else null);
+        self.s.model.id = model;
+        self.s.model.thinking = thinking;
+        self.s.system = system;
+        try self.queueEvent(false);
+        try self.bind();
+        self.fatal = false;
+        try r.success(.{ .cancelled = false });
+    }
+    fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
+        if (self.closing and kind != .abort) return error.ShuttingDown;
+        switch (kind) {
+            .prompt, .steer, .follow_up => try self.submit(a, r, kind, v),
+            .abort => {
+                try self.abort();
+                try r.success(@as(?bool, null));
+            },
+            .clear_queue => {
+                const removed = try self.s.queueSnapshot(a, true);
+                try self.queueEvent(false);
+                try r.success(removed);
+            },
+            .get_state => try r.success(try views.state(a, self.out, self.job.active())),
+            .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
+            .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
+            .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
+            .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
+            .new_session => {
+                if (wire.field(v, "parentSession") != null) return error.ParentSessionUnsupported;
+                try self.replace(r, null);
+            },
+            .switch_session => try self.replace(r, try required(v, "sessionPath")),
+            .set_steering_mode, .set_follow_up_mode => {
+                const mode = std.meta.stringToEnum(cli.QueueMode, try required(v, "mode")) orelse return error.InvalidQueueMode;
+                self.s.setQueueMode(if (kind == .set_steering_mode) .steer else .follow_up, mode == .all);
+                try r.success(@as(?bool, null));
+            },
+            .get_available_thinking_levels => try r.success(.{ .levels = std.enums.values(cli.Thinking) }),
+            .set_thinking_level, .cycle_thinking_level => {
+                if (self.job.active()) return error.Busy;
+                if (kind == .set_thinking_level) {
+                    const level = std.meta.stringToEnum(cli.Thinking, try required(v, "level")) orelse return error.InvalidThinkingLevel;
+                    self.s.model.thinking = @tagName(level);
+                    try r.success(@as(?bool, null));
+                } else {
+                    const levels = std.enums.values(cli.Thinking);
+                    const current = std.meta.stringToEnum(cli.Thinking, self.s.model.thinking) orelse return error.InvalidThinkingLevel;
+                    self.s.model.thinking = @tagName(levels[(@as(usize, @backingInt(current)) + 1) % levels.len]);
+                    try r.success(.{ .level = self.s.model.thinking });
+                }
+            },
+        }
+    }
+    pub fn onFrame(self: *Controller, _: Bytes, payload: Bytes) !void {
+        var pool = std.heap.ArenaAllocator.init(self.s.gpa);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var reply: Reply = .{ .out = self.out, .id = null, .command = "parse" };
+        const v = wire.parse(a, payload) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return reply.fail("Invalid JSON command");
+        };
+        reply.id = wire.str(v, "id") catch return reply.fail("Invalid id");
+        reply.command = required(v, "type") catch return reply.fail("Missing command type");
+        if (eq(reply.command, "extension_ui_response")) return self.ui(reply.id, v);
+        const kind = std.meta.stringToEnum(Kind, reply.command) orelse return reply.fail("Unsupported RPC command");
+        self.execute(a, &reply, kind, v) catch |err| {
+            if (err == error.WriteFailed or reply.answered) return err;
+            try reply.fail(@errorName(err));
+            if (self.fatal or err == error.OutOfMemory) return err;
+        };
+    }
+};
+
+pub fn serve(out: *modes.Output, options: Options) !void {
+    // Stalled stdout must not hold a tool or model open forever. Restore inherited flags on exit.
+    const sys = @import("system");
+    const flags = std.c.fcntl(1, sys.F_GETFL);
+    if (flags < 0) return error.WriteFailed;
+    const change = std.c.isatty(1) == 0 and flags & sys.O_NONBLOCK == 0;
+    if (change and std.c.fcntl(1, sys.F_SETFL, @as(c_int, flags | sys.O_NONBLOCK)) < 0) return error.WriteFailed;
+    defer if (change) {
+        _ = std.c.fcntl(1, sys.F_SETFL, flags);
+    };
+    const s = out.session;
+    var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options, .initial_model = s.model.id, .initial_thinking = s.model.thinking, .initial_system = s.system };
+    defer self.reported.deinit(s.gpa);
+    defer self.finishQuestion(null, false) catch {};
+    defer self.job.deinit();
+    var framer: wire.Framer = .{ .allocator = s.gpa, .kind = .jsonl, .recover_jsonl = true };
+    defer framer.deinit();
+    try self.bind();
+    var buf: [16384]u8 = undefined;
+    while (!self.closing or self.job.active() or self.question != null) {
+        switch (try self.job.wait(0)) {
+            .event => try self.pump(),
+            .stop => break,
+            .input => {
+                const n = os.read(0, &buf) catch |err| {
+                    if (err == error.Aborted) break;
+                    return err;
+                };
+                if (n == 0) {
+                    try framer.end(&self);
+                    break;
+                }
+                try framer.feed(buf[0..n], &self);
+            },
+        }
+    }
+    try self.abort();
+}

@@ -63,7 +63,12 @@ pub fn nowMs(clock: c.clockid_t) i64 {
 }
 
 pub fn timestamp(buf: *[32]u8) ![]const u8 {
-    const ms: u64 = @intCast(@max(0, nowMs(.REALTIME)));
+    return timestampMs(buf, nowMs(.REALTIME));
+}
+
+pub fn timestampMs(buf: *[32]u8, value: i64) ![]const u8 {
+    if (value < 0 or value > 253402300799999) return error.InvalidTimestamp;
+    const ms: u64 = @intCast(value);
     const instant: std.time.epoch.EpochSeconds = .{ .secs = ms / 1000 };
     const date = instant.getEpochDay().calculateYearDay();
     const day = date.calculateMonthDay();

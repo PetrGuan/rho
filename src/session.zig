@@ -7,6 +7,7 @@ const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
 const tools = @import("tools/runner.zig");
+const Journal = @import("store/journal.zig").Journal;
 const limits = @import("limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -46,6 +47,17 @@ pub const Queue = struct {
         try self.items.append(gpa, item);
         self.bytes += bytes;
     }
+    fn texts(self: *const Queue, a: Allocator) ![]const Bytes {
+        const items = try a.alloc(Bytes, self.items.items.len);
+        for (self.items.items, items) |item, *dest| {
+            dest.* = "";
+            for (item.message.content) |part| if (part == .text) {
+                dest.* = try a.dupe(u8, part.text);
+                break;
+            };
+        }
+        return items;
+    }
     fn select(self: *Queue, arena: Allocator, out: *std.ArrayList(msg.Message), consume: bool) !void {
         const n = if (self.mode == .all) self.items.items.len else @min(1, self.items.items.len);
         for (self.items.items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
@@ -70,13 +82,14 @@ pub const Session = struct {
     sink: events.Sink = .{},
     progress: events.Progress = .{},
     history: msg.History = .{},
-    journal: ?*@import("store/journal.zig").Journal = null,
+    journal: ?*Journal = null,
     title: ?Bytes = null,
     steering: Queue = .{},
     follow_up: Queue = .{},
     generation: u64 = 1,
     run_id: u64 = 0,
     gate: rt.Gate = .{},
+    commits: rt.Gate = .{},
     active: bool = false,
     cancel: os.Cancel = .{},
     clock: rt.Clock = .{},
@@ -88,6 +101,7 @@ pub const Session = struct {
         self.history.deinit(self.gpa);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
+        self.commits.deinit();
         self.gate.deinit();
     }
 
@@ -105,14 +119,27 @@ pub const Session = struct {
     }
 
     pub fn reset(self: *Session) !void {
+        var journal = if (self.journal) |j| try Journal.init(self.gpa, j.location, j.cwd, null) else null;
+        defer if (journal) |*j| j.deinit();
+        var history: msg.History = .{};
+        defer history.deinit(self.gpa);
+        try self.install(&history, if (journal) |*j| j else null);
+    }
+
+    /// Prepared values are exchanged, not copied. Caller disposes the outgoing values.
+    pub fn install(self: *Session, history: *msg.History, journal: ?*Journal) !void {
         self.gate.lock();
         defer self.gate.unlock();
         if (self.active) return error.Busy;
         const generation = try std.math.add(u64, self.generation, 1);
-        if (self.journal) |journal| try journal.reset();
+        if ((self.journal == null) != (journal == null)) return error.SessionModeMismatch;
+        if (self.journal) |old| {
+            try old.finish();
+            std.mem.swap(Journal, old, journal.?);
+        }
         self.generation = generation;
-        self.title = null;
-        self.history.deinit(self.gpa);
+        self.title = if (self.journal) |j| j.saved.title else null;
+        std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
     }
@@ -142,10 +169,27 @@ pub const Session = struct {
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         try target.add(self.gpa, input);
     }
-    fn pending(self: *Session) bool {
+    pub fn pendingCount(self: *Session) usize {
         self.gate.lock();
         defer self.gate.unlock();
-        return self.steering.items.items.len != 0 or self.follow_up.items.items.len != 0;
+        return self.steering.items.items.len + self.follow_up.items.items.len;
+    }
+    pub const Queued = struct { steering: []const Bytes, followUp: []const Bytes };
+    pub fn queueSnapshot(self: *Session, a: Allocator, clear: bool) !Queued {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const result: Queued = .{ .steering = try self.steering.texts(a), .followUp = try self.follow_up.texts(a) };
+        if (clear) {
+            self.steering.clear(self.gpa);
+            self.follow_up.clear(self.gpa);
+        }
+        return result;
+    }
+    pub fn setQueueMode(self: *Session, delivery: Delivery, all: bool) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const target = if (delivery == .steer) &self.steering else &self.follow_up;
+        target.mode = if (all) .all else .one;
     }
     pub fn peek(self: *Session, a: Allocator) ![]const msg.Message {
         self.gate.lock();
@@ -189,6 +233,9 @@ pub const Session = struct {
     }
 
     fn record(self: *Session, m: msg.Message) !msg.Message {
+        // Snapshot readers never hold this lock across a listener or a stdout write.
+        self.commits.lock();
+        defer self.commits.unlock();
         const saved = try self.history.append(self.gpa, m);
         errdefer self.history.undoAppend();
         if (m.role == .assistant) try self.history.checkResults(m);
@@ -334,7 +381,7 @@ pub const Session = struct {
             const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
             try self.sink.emit(.{ .type = .turn_end, .message = last, .toolResults = results });
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
-            if (!more and !self.pending() and next != .again) break;
+            if (!more and self.pendingCount() == 0 and next != .again) break;
             follow = !more;
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
