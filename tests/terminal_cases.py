@@ -301,16 +301,20 @@ class TerminalCases:
         self.manage('--agent-dir',str(custom),'--set-settings',pack(dict(localBaseUrl='http://127.0.0.1:8001/v1')))
         self.saved('--agent-dir',str(custom),'--session-id','other')
         log,=custom.glob('sessions/*/*.jsonl')
+        reopen=['--agent-dir',str(custom),'--session',str(log),'--thinking','high']
+        before=log.read_bytes()
         for sig in [signal.SIGTERM,signal.SIGHUP]:
-            with terminal(self,'--agent-dir',str(custom),'--session',str(log),status=128+sig) as t:
+            with terminal(self,*reopen,status=128+sig) as t:
                 t.until(READY);t.proc.send_signal(sig)
             report,=commands(t,token)
             cwd,argv=report
             self.assertEqual(argv[argv.index('--agent-dir')+1],str(custom))
             self.assertEqual(argv[argv.index('--session')+1],str(log))
             check=sp.run([*argv,'--mode','rpc'],cwd=cwd,env=self.env,capture_output=True,input=b'{"type":"get_state"}\n',timeout=5)
-            self.assertEqual(json.loads(check.stdout)['data']['sessionFile'],str(log))
-        with terminal(self,'--agent-dir',str(custom),'--session',str(log)) as t:
+            state=json.loads(check.stdout)['data']
+            self.assertEqual((state['sessionFile'],state['thinkingLevel']),(str(log),'high'))
+            self.assertEqual(log.read_bytes(),before)
+        with terminal(self,*reopen) as t:
             t.until(READY);t.send(b'/new\r');t.until(b'New session');t.until(READY);t.send(b'\x04')
         self.assertEqual(commands(t,token),[report,None])
         self.env['RHO_PROGRAM_STATUS']='0'

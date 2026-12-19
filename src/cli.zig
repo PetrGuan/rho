@@ -236,6 +236,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (std.meta.stringToEnum(Thinking, level)) |t| {
                 o.thinking = t;
                 o.explicit_thinking = true;
+                remember = true;
             } else o.invalid_thinking = true;
         } else if (eql(arg, "--system-prompt")) {
             o.system = try take(argv, &i);
