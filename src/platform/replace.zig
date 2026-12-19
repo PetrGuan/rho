@@ -168,6 +168,16 @@ pub const Target = struct {
 
     pub fn commit(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
         try limits.check(0, data.len, limits.max.frame);
+        try self.commitChecked(data, cancel);
+    }
+
+    pub fn createCopy(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
+        if (self.original != null) return error.PathAlreadyExists;
+        try limits.check(0, data.len, limits.max.history);
+        try self.commitChecked(data, cancel);
+    }
+
+    fn commitChecked(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
         try cancel.check();
         const leaf = try std.posix.toPosixPath(self.parent.leaf);
         try self.verify(&leaf, cancel);

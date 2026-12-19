@@ -62,6 +62,17 @@ pub fn nowMs(clock: c.clockid_t) i64 {
     return @as(i64, t.sec) * 1000 + @divTrunc(t.nsec, 1_000_000);
 }
 
+pub fn timestamp(buf: *[32]u8) ![]const u8 {
+    const ms: u64 = @intCast(@max(0, nowMs(.REALTIME)));
+    const instant: std.time.epoch.EpochSeconds = .{ .secs = ms / 1000 };
+    const date = instant.getEpochDay().calculateYearDay();
+    const day = date.calculateMonthDay();
+    const seconds = instant.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        date.year, day.month.numeric(), day.day_index + 1, seconds.getHoursIntoDay(), seconds.getMinutesIntoHour(), seconds.getSecondsIntoMinute(), ms % 1000,
+    });
+}
+
 pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
     const path = c.getcwd(buf, buf.len) orelse return error.WorkingDirectoryUnavailable;
     return std.mem.sliceTo(path[0..buf.len], 0);

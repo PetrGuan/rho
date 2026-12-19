@@ -143,6 +143,35 @@ const Harness = struct {
     }
 };
 
+test "known result budget exhaustion stops before assistant commit and dispatch" {
+    var h: Harness = .{ .mode = .bad, .input = read_response };
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.history.bytes = @import("limits.zig").max.history - 16 * 1024;
+    try s.bind(.{ .listeners = &.{.{ .ctx = &h, .notify = Harness.onEvent }} });
+    try t.expectError(error.ToolResultsExceedHistoryBudget, s.prompt(prompt));
+    try t.expectEqual(1, h.calls);
+    try t.expectEqual(0, h.results);
+    try t.expectEqual(0, h.assistant_ends);
+    try t.expectEqual(.user, s.history.entries.items[s.history.entries.items.len - 1].message.role);
+}
+
+test "a closed session log cannot advance memory or issue the next model call" {
+    var h: Harness = .{};
+    var journal = try @import("store/journal.zig").Journal.init(t.allocator, .{ .name = "" }, "/", null);
+    defer journal.deinit();
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.journal = &journal;
+    try s.appendStartup(&.{.{ .text = "initial" }});
+    const used = s.history.bytes;
+    try journal.finish();
+    try t.expectError(error.SessionClosed, s.prompt(prompt));
+    try t.expectEqual(1, s.history.entries.items.len);
+    try t.expectEqual(used, s.history.bytes);
+    try t.expectEqual(0, h.calls);
+}
+
 test "error before/after start, explicit result and abort have one assistant and closed lifecycle" {
     var h: Harness = .{};
     for ([_]@TypeOf(h.mode){ .ok, .fail, .fail_late, .abort, .direct }) |mode| {

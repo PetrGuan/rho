@@ -31,6 +31,15 @@ pub const Location = struct {
         return .{ .name = name, .project = true, .pi = try protectPi(a, cwd, name) };
     }
 
+    pub fn sessions(self: Location, a: Allocator, cwd: Bytes) !Location {
+        if (self.project) return error.InvalidAgentDir;
+        // Unlike a printable encoding this is bounded for deep paths. Always verify header.cwd too.
+        const bucket = try a.print("{x:0>16}", .{std.hash.Wyhash.hash(0, cwd)});
+        const name = try std.fs.path.join(a, &.{ self.name, "sessions", bucket });
+        if (name.len >= std.posix.PATH_MAX) return error.NameTooLong;
+        return .{ .name = name, .pi = try protectPi(a, cwd, name) };
+    }
+
     /// Missing data never creates a directory. Only explicit stores pass create=true.
     pub fn open(self: Location, create: bool) !?Directory {
         const launch = try path.lookup(c.AT.FDCWD, ".") orelse return error.ProjectChanged;

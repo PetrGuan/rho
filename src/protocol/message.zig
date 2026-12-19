@@ -50,6 +50,14 @@ pub const Usage = struct {
     totalTokens: u64 = 0,
     reasoning: ?u64 = null,
 };
+pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
+
+pub fn validModel(id: Bytes) bool {
+    if (id.len == 0 or id.len > 4096) return false;
+    for (id) |ch| if (ch < 32 or ch == 127) return false;
+    return true;
+}
+
 pub const Stop = enum { pending, stop, toolUse, length, aborted, @"error" };
 pub const Role = enum { system, user, assistant, toolResult, custom };
 
@@ -126,6 +134,12 @@ pub const Entry = struct {
     pub fn init(gpa: Allocator, m: Message) !Entry {
         var pool = std.heap.ArenaAllocator.init(gpa);
         errdefer pool.deinit();
+        if (m.role == .toolResult and m.content.len == 1 and m.content[0] == .text) {
+            // Keep the built-in result in one allocation, matching the reservation below.
+            const size = resultSize(m.toolCallId orelse "", m.toolName orelse "", m.content[0].text.len, if (m.details) |d| d.bytes.len else 0);
+            const a = pool.allocator();
+            a.free(try a.alloc(u8, size));
+        }
         const value = try m.owned(pool.allocator());
         return .{ .message = value, .pool = pool };
     }
@@ -133,6 +147,10 @@ pub const Entry = struct {
         try w.write(self.message);
     }
 };
+
+fn resultSize(id: Bytes, name: Bytes, text: usize, details: usize) usize {
+    return id.len + name.len + text + details + @sizeOf(Block) + @alignOf(Block);
+}
 
 pub const History = struct {
     entries: std.ArrayList(Entry) = .empty,
@@ -148,12 +166,54 @@ pub const History = struct {
         self.bytes += cost;
         return item.message;
     }
+    /// Bound the entire batch before dispatch. The owner appends only its results until turn_end.
+    pub fn checkResults(self: *const History, assistant: Message) !void {
+        if (assistant.stopReason != .toolUse and assistant.stopReason != .length) return;
+        var used = self.bytes;
+        for (assistant.content) |b| {
+            if (b != .call) continue;
+            const c = b.call;
+            // 50 KiB window plus notices; truncation details can JSON-escape every byte.
+            const details: usize = if (std.mem.eql(u8, c.name, "edit")) limits.max.diff else if (std.mem.eql(u8, c.name, "bash") or std.mem.eql(u8, c.name, "grep") or std.mem.eql(u8, c.name, "find") or std.mem.eql(u8, c.name, "ls")) 320 * 1024 else 0;
+            const payload = if (c.argumentsError) |why| resultSize(c.id, c.name, @max(why.len, "Operation aborted".len), 0) else resultSize(c.id, c.name, 64 * 1024, details);
+            // Zig 0.17.1 ArenaAllocator grows the first node by 50%. Include bookkeeping/padding.
+            const cost = payload + payload / 2 + 128 + @sizeOf(Entry);
+            if (payload > limits.max.record / 6 or cost > limits.max.history - used) return error.ToolResultsExceedHistoryBudget;
+            used += cost;
+        }
+    }
+
+    pub fn undoAppend(self: *History) void {
+        const last = self.entries.pop().?;
+        self.bytes -= last.pool.queryCapacity() + @sizeOf(Entry);
+        last.pool.deinit();
+    }
+
     pub fn deinit(self: *History, gpa: Allocator) void {
         for (self.entries.items) |e| e.pool.deinit();
         self.entries.deinit(gpa);
         self.* = .{};
     }
 };
+
+test "reservation includes escaped shell details and the capacity of the promoted arena" {
+    const t = std.testing;
+    const call: Call = .{ .id = "abc", .name = "bash", .arguments = .{ .bytes = "{}" } };
+    const payload = resultSize(call.id, call.name, 64 * 1024, 320 * 1024);
+    const reserve = payload + payload / 2 + 128 + @sizeOf(Entry);
+    var history: History = .{ .bytes = limits.max.history - reserve };
+    defer history.deinit(t.allocator);
+    const one: Block = .{ .call = call };
+    var truncated = one;
+    truncated.call.argumentsError = "output truncated";
+    const near_limit: History = .{ .bytes = limits.max.history - 4096 };
+    try near_limit.checkResults(.{ .role = .assistant, .stopReason = .length, .content = &.{truncated} });
+    try t.expectError(error.ToolResultsExceedHistoryBudget, history.checkResults(.{ .role = .assistant, .stopReason = .toolUse, .content = &.{ one, one } }));
+    try history.checkResults(.{ .role = .assistant, .stopReason = .toolUse, .content = &.{one} });
+    const text: [64 * 1024]u8 = @splat('x');
+    const details: [320 * 1024]u8 = @splat('0');
+    _ = try history.append(t.allocator, .{ .role = .toolResult, .toolName = call.name, .toolCallId = call.id, .content = &.{.{ .text = &text }}, .details = .{ .bytes = &details } });
+}
 
 fn find(list: []const Declaration, name: Bytes) ?usize {
     for (list, 0..) |d, i| if (std.mem.eql(u8, d.name, name)) return i;

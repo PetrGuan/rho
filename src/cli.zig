@@ -27,7 +27,14 @@ pub const help =
     \\      --allow-effects LIST  Direct CLI only: write, shell, or write,shell
     \\                         write: edit/write under the launch directory, including hidden files
     \\                         shell: arbitrary Bash as you, NOT restricted to the project
-    \\      --no-session       In-memory only (currently always enabled)
+    \\      --no-session       In-memory only; otherwise save private per-project JSONL
+    \\  -c, --continue         Resume this project's most recently modified session
+    \\      --session ID|PATH  Open a saved Rho session in this project
+    \\      --session-id ID    Create a new session with this ID (never overwrite)
+    \\  -n, --name NAME        Session title; saved with the next prompt
+    \\      --list-sessions    List saved IDs in this project and exit
+    \\      --import-session PATH   Read source without changing it, save a copy, print ID
+    \\      --use-current-cwd  Import only: use this project if the stored directory is missing
     \\      --thinking LEVEL   off, minimal, low, medium, high, xhigh, max
     \\      --system-prompt S  Replace the default instructions
     \\  -h, --help             Show this help
@@ -38,13 +45,14 @@ pub const help =
 ;
 
 pub const Mode = enum { interactive, text, json, rpc };
-pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
+pub const Thinking = @import("protocol/message.zig").Thinking;
 const Tool = enum { read, bash, edit, write, ls, find, grep };
 pub const Tools = std.EnumSet(Tool);
 pub const defaults = Tools.initMany(&.{ .read, .bash, .edit, .write });
 const Option = struct { name: Bytes, value: ?Bytes };
 pub const Flag = struct { name: Bytes, boolean: bool };
 
+pub const SessionChoice = union(enum) { memory, recent, open: Bytes, create: Bytes, list, import: Bytes };
 pub const TrustCommand = enum { status, yes, no, clear };
 pub const Management = union(enum) { trust: TrustCommand, user: Bytes, project: Bytes };
 pub const QueueMode = enum { @"one-at-a-time", all };
@@ -62,6 +70,9 @@ pub const Options = struct {
     agent_dir: ?Bytes = null,
     trust: ?bool = null,
     management: ?Management = null,
+    session: ?SessionChoice = null,
+    session_name: ?Bytes = null,
+    import_here: bool = false,
     steering: QueueMode = .@"one-at-a-time",
     follow_up: QueueMode = .@"one-at-a-time",
     needs_resources: bool = false,
@@ -183,6 +194,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             } else o.management = if (eql(arg, "--set-settings")) .{ .user = value } else .{ .project = value };
         } else if (eql(arg, "--model")) {
             o.model = try take(argv, &i);
+            if (!@import("protocol/message.zig").validModel(o.model.?)) return error.InvalidModel;
         } else if (eql(arg, "--base-url")) {
             o.base_url = try take(argv, &i);
         } else if (eql(arg, "--thinking")) {
@@ -197,8 +209,19 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else if (eql(arg, "--append-system-prompt")) {
             try o.append.append(arena, try take(argv, &i));
             remember = true;
-        } else if (eql(arg, "--no-session")) {
-            // Only in-memory sessions exist in this build.
+        } else if (eql(arg, "--use-current-cwd")) {
+            o.import_here = true;
+        } else if (eql(arg, "--name") or eql(arg, "-n")) {
+            const name = try trimPipe(try take(argv, &i));
+            if (name.len > 4096) return error.InvalidSessionName;
+            o.session_name = name;
+        } else if (member(arg, &.{ "--no-session", "-c", "--continue", "--session", "--session-id", "--list-sessions", "--import-session" })) {
+            if (o.session != null) return error.ConflictingSessionOptions;
+            if (eql(arg, "--no-session")) o.session = .memory else if (eql(arg, "--list-sessions")) o.session = .list else if (eql(arg, "-c") or eql(arg, "--continue")) o.session = .recent else {
+                const value = try take(argv, &i);
+                if (value.len == 0) return error.MissingOptionValue;
+                o.session = if (eql(arg, "--session")) .{ .open = value } else if (eql(arg, "--session-id")) .{ .create = value } else .{ .import = value };
+            }
         } else if (member(arg, &.{ "--extension", "-e", "--skill", "--prompt-template", "--theme", "--models" })) {
             // Recognize Pi resume arguments without pretending to run the requested resources.
             _ = try take(argv, &i);
@@ -239,7 +262,10 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
     }
     try o.selectTools(defaults);
-    if (o.management != null and (o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;
+    if (o.management != null and o.session != null) return error.InvalidManagementOptions;
+    const admin = o.management != null or (o.session != null and (o.session.? == .list or o.session.? == .import));
+    if (o.import_here and (o.session == null or o.session.? != .import)) return error.InvalidManagementOptions;
+    if (admin and (o.session_name != null or o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;
     if (o.selected == .rpc and (o.files.items.len != 0 or o.messages.items.len != 0)) return error.RpcTakesStdin;
     return o;
 }

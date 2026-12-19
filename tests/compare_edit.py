@@ -99,7 +99,7 @@ def main():
         assert len(samples) == len(expected)
         script = work/'script'
         env['RHO_TEST_SCRIPT'] = str(script)
-        cmd = [args.replay.resolve(), '--allow-effects', 'write', '--mode', 'json', '-p', 'edit']
+        cmd = [args.replay.resolve(), '--no-session', '--allow-effects', 'write', '--mode', 'json', '-p', 'edit']
         for i, (case, ref) in enumerate(zip(samples, expected)):
             (work/'x').write_bytes(case['source'].encode())
             call = batch(('edit', dict(path='x', edits=case['edits'])))

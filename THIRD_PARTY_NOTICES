@@ -6,7 +6,8 @@ MIT License — see LICENSE for the complete permission and warranty notice.
 
 Rho adapts behavior and portions of Pi's argument and file handling (including
 path candidates, write queues, edit matching, diff formatting, directory listings
-and file search), settings migration, project trust decisions, Bash process
+and file search), session JSONL framing, migration and restoration, settings
+migration, project trust decisions, Bash process
 handling, output accumulation and truncation, event and
 message streams, agent loop, tool and validation pipelines, Chat Completions
 adapter and output modes. tests/fixtures contains normalized output from the

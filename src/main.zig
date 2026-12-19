@@ -6,6 +6,8 @@ const limits = @import("limits.zig");
 const attachments = @import("attachments.zig");
 const Output = @import("modes.zig").Output;
 const session = @import("session.zig");
+const store = @import("store/journal.zig");
+const msg = @import("protocol/message.zig");
 const tools = @import("tools/runner.zig");
 const events = @import("protocol/events.zig");
 const Local = @import("providers/local.zig").Local;
@@ -20,6 +22,14 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
     const status = run(init, replay) catch |err| blk: {
         os.write(2, "rho: ") catch {};
         os.write(2, switch (err) {
+            error.SessionBusy => "another process holds the session; no changes made",
+            error.SessionWriteOutcomeUnknown => "session save not confirmed; inspect the log before retrying",
+            error.SessionSyncFailed => "session bytes written but sync failed; inspect the log before retrying",
+            error.SessionCloseFailed => "session close failed; inspect the log before retrying",
+            error.MissingSessionCwd => "MissingSessionCwd: stored directory is missing; use --use-current-cwd to import a copy here",
+            error.SessionProjectMismatch => "the saved working directory differs; open the session from its original project",
+            error.IncompleteSessionTurn => "session has unfinished tool calls; inspect the previous run before continuing",
+            error.UseImportSession => "use --import-session FILE for an explicit read-only import",
             error.InvalidUserSettings => "cannot read, validate or update user settings.json; check JSON and private permissions",
             error.InvalidProjectSettings => "cannot read, validate or update project .rho/settings.json",
             error.InvalidTrustStore => "cannot read, validate or update user trust.json",
@@ -78,8 +88,64 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    const explicit_model = options.model != null;
     const startup = try config.start(a, gpa, cwd, &options, null);
     if (startup.handled) return 0;
+    var history: msg.History = .{};
+    defer history.deinit(gpa);
+    var journal: ?store.Journal = null;
+    defer if (journal) |*book| book.deinit();
+    const choice = options.session;
+    if (choice == null or choice.? != .memory) {
+        if (startup.user) |user| {
+            const location = try user.sessions(a, cwd);
+            if (choice) |selected| switch (selected) {
+                .list => {
+                    for (try store.list(a, gpa, location, cwd)) |row| {
+                        try os.write(1, row.id);
+                        try os.write(1, "\n");
+                    }
+                    return 0;
+                },
+                .import => |file| {
+                    var problem: usize = 0;
+                    const imported = @import("store/import.zig").copy(a, gpa, location, cwd, file, options.import_here, &problem, &.{}) catch |err| return sessionError(err, problem);
+                    try os.write(1, imported);
+                    try os.write(1, "\n");
+                    return 0;
+                },
+                else => {},
+            };
+            journal = try store.Journal.init(gpa, location, cwd, if (choice != null and choice.? == .create) choice.?.create else null);
+            if (choice != null and choice.? == .create) try journal.?.expectNew();
+            if (choice != null and (choice.? == .recent or choice.? == .open)) {
+                const book = &journal.?;
+                const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
+                if (book.index.damaged != 0) try os.write(2, try a.print("rho: warning: ignored malformed session rows ({d}, last at line {d}); original bytes retained\n", .{ book.index.damaged, book.index.last_damaged }));
+                if (options.session_name == null) options.session_name = prior.title;
+                if (!explicit_model) if (prior.model) |name| {
+                    options.model = try a.dupe(u8, name);
+                };
+                if (!options.explicit_thinking) if (prior.thinking) |level| {
+                    options.thinking = level;
+                };
+            }
+        } else if (choice != null) return error.NoUserState;
+    }
+    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null);
+    if (journal) |*book| try book.finish();
+    return outcome;
+}
+
+fn sessionError(err: anyerror, line: usize) anyerror {
+    if (line != 0) {
+        var buf: [64]u8 = undefined;
+        os.write(2, std.fmt.bufPrint(&buf, "rho: session line {d}: ", .{line}) catch return err) catch {};
+    }
+    return err;
+}
+
+fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal) !u8 {
     if (mode == .interactive) return error.InteractiveNotAvailableUsePrint;
     const model = options.model orelse if (replay) "mock" else "";
     if (mode != .rpc and !replay and (options.base_url == null or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
@@ -126,6 +192,9 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var agent: session.Session = .{
         .gpa = gpa,
         .cwd = cwd,
+        .history = history.*,
+        .journal = journal,
+        .title = options.session_name,
         .system = system.items,
         .model = .{ .id = model, .thinking = @tagName(options.thinking), .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send },
@@ -134,6 +203,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         .steering = .{ .mode = if (options.steering == .all) .all else .one },
         .follow_up = .{ .mode = if (options.follow_up == .all) .all else .one },
     };
+    history.* = .{};
     defer agent.deinit();
     var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
     var listeners: [2]events.Listener = undefined;
@@ -160,6 +230,7 @@ test {
     _ = cli;
     _ = config;
     _ = @import("store/trust.zig");
+    _ = store;
     _ = Local;
     _ = @import("replay.zig");
     _ = @import("protocol/wire.zig");

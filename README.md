@@ -2,7 +2,7 @@
 
 **A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server to inspect a project and, with explicit permission, change files. No Node.js or Bun runtime required.
 
-**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、内存会话和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；不含交互式 TUI、云端登录或完整 RPC。
+**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；不含交互式 TUI、云端登录或完整 RPC。
 
 ## 构建与使用
 
@@ -35,6 +35,18 @@ zig build test
 ```
 
 [优先级、迁移与写回规则](docs/m2-settings.md)。不要在设置或命令行参数中存放密钥。
+
+### 保存与恢复会话
+
+默认从首条对话开始在用户目录的 `sessions/` 中保存私有 JSONL，**包含提示、附件、模型输出、原始工具参数与结果，未加密**。敏感任务请在启动时用 `--no-session` 禁止保存会话；这不会禁止模型请求或工具产生的文件。未设置可用的用户目录（例如工作目录是 HOME）时默认使用内存。
+
+```sh
+./zig-out/bin/rho --name '查找启动耗时' -p '先看入口'
+./zig-out/bin/rho --list-sessions
+./zig-out/bin/rho -c -p '再看配置加载'
+```
+
+上例假设已设置本机服务。`--session ID或路径` 打开当前目录的已有 Rho 日志；`--session-id ID` **只新建**，冲突即失败。`--import-session 文件` 只读打开来源，另建兼容副本，不自动打开 Pi 目录。恢复会把历史内容发给当前选择的模型；请只使用可信来源。[格式、导入与故障恢复](docs/m2-sessions.md)。
 
 ### 检索文件
 

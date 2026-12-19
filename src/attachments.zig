@@ -26,8 +26,18 @@ fn symbol(lib: *std.DynLib, comptime T: type, name: [:0]const u8) !T {
     return lib.lookup(T, name) orelse error.ImageLibraryUnavailable;
 }
 
+pub fn fromEncoded(a: Allocator, data: Bytes, mime: Bytes) !msg.Image {
+    try limits.check(0, data.len, limits.max.frame);
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try a.alloc(u8, try decoder.calcSizeForSlice(data));
+    try decoder.decode(bytes, data);
+    const actual = imageType(bytes) orelse return error.InvalidImage;
+    if (std.mem.eql(u8, actual, "image/bmp") or !std.mem.eql(u8, actual, mime)) return error.InvalidImage;
+    return attach(a, bytes, actual, data);
+}
+
 /// Query ImageIO lazily. The normal text path never loads the image frameworks.
-fn attach(a: Allocator, bytes: Bytes, mime: Bytes) !msg.Image {
+fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes) !msg.Image {
     var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
     defer cf.close();
     var io = try std.DynLib.openZ("/System/Library/Frameworks/ImageIO.framework/ImageIO");
@@ -53,6 +63,7 @@ fn attach(a: Allocator, bytes: Bytes, mime: Bytes) !msg.Image {
         dim.* = @intCast(value);
     }
     try limits.imageSize(dimensions[0], dimensions[1]);
+    if (encoded) |image| return .{ .mimeType = mime, .data = image };
     if (!std.mem.eql(u8, mime, "image/bmp")) return encode(a, bytes, mime);
     // Convert BMP, but do not resize until the final model has been selected.
     const newString = try symbol(&cf, *const fn (?Ref, [*:0]const u8, u32) callconv(.c) ?Ref, "CFStringCreateWithCString");
@@ -100,7 +111,7 @@ pub fn collect(a: Allocator, cwd: Bytes, files: []const Bytes) !Files {
         const head = try std.fmt.allocPrint(a, "<file name=\"{s}\">", .{path});
         try limits.append(a, &text, head, limits.max.frame);
         if (imageType(bytes)) |mime| {
-            if (attach(a, bytes, mime)) |image| {
+            if (attach(a, bytes, mime, null)) |image| {
                 try limits.check(images.items.len, 1, limits.max.blocks - 1);
                 try limits.check(used, image.data.len, limits.max.frame);
                 used += image.data.len;

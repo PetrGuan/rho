@@ -304,6 +304,7 @@ pub const Runner = struct {
     fn validationFailure(job: *Job, problem: Bytes) !?rt.Result {
         // Only the model's tool result, never stderr. Keep malformed large inputs out of the reply.
         const raw = job.call.arguments.bytes;
+        if (problem.len > 4096) return .failure("Invalid arguments: field path exceeds display limit");
         if (raw.len > 4096) return .failure(problem);
         return .failure(try std.fmt.allocPrint(job.pool.allocator(), "{s}\nReceived arguments: {s}", .{ problem, raw }));
     }

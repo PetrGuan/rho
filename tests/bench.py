@@ -42,8 +42,8 @@ def binaries(prefix, work):
                 arch=output('lipo','-archs',app), sections=output('size','-m',app).splitlines())
 
 
-def spawn_rpc(app, work):
-    p = sp.Popen([app,'--mode','rpc'], cwd=work, env=isolated(work), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+def spawn_rpc(app, work, *args, env=None):
+    p = sp.Popen([app,'--mode','rpc',*args], cwd=work, env=env or isolated(work), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
     try:
         p.stdin.write(STATE)
         p.stdin.flush()
@@ -53,6 +53,8 @@ def spawn_rpc(app, work):
         ready = time.perf_counter_ns()
         reply = json.loads(line)
         assert reply['id']=='bench' and reply['success'] and not reply['data']['isStreaming']
+        if args:
+            assert reply['data']['sessionId']=='sample' and reply['data']['messageCount']==1000
         return p, ready
     except BaseException:
         p.kill()
@@ -110,7 +112,7 @@ def timed_edit(replay, work, env, miss):
     else:
         path.unlink(missing_ok=True)
     start = time.perf_counter_ns()
-    p = sp.run([replay,'--mode','json','--allow-effects','write','-p','edit'], cwd=work,
+    p = sp.run([replay,'--no-session','--mode','json','--allow-effects','write','-p','edit'], cwd=work,
                env=env, input=b'', capture_output=True, timeout=10)
     end = time.perf_counter_ns()
     assert p.returncode == 0 and not p.stderr, p.stderr[:180]
@@ -190,7 +192,14 @@ def main():
                                ('edit',dict(path='edit.txt',edits=[dict(oldText='old',newText='new')]))),
             'edit_miss':batch(('edit',dict(path='edit.txt',oldText='a'*8191+'b',newText='x'))),
         }
-        for task in ['version','get_state','replay','loopback',*operations]:
+        run_timed([args.small.resolve()/'test/rho','--session-id','sample','-p','inspect'],work,replay_env,'done:月\n'.encode())
+        sample, = home.glob('.rho/agent/sessions/*/sample.jsonl')
+        header = sample.read_bytes().split(b'\n')[0]
+        body = b''.join((pack(dict(type='message',id=str(i),parentId=str(i-1) if i else None,
+                                    message=dict(role='user',content='测'*100,timestamp=i)))+'\n').encode() for i in range(1000))
+        sample.write_bytes(header+b'\n'+body)
+        report['fixture_hashes']['restore_1000_body']=sha256(body)
+        for task in ['version','get_state','replay','loopback','journal','restore_1000',*operations]:
             if task in operations:
                 script=pack(dict(responses=[operations[task],stream([dict(content='ok')])])).encode()
                 (work/'edits').write_bytes(script)
@@ -207,6 +216,14 @@ def main():
                             end = run_timed([app,'--version'],work,env,VERSION)
                         elif task=='get_state':
                             proc,end = spawn_rpc(app,work)
+                            close_rpc(proc)
+                        elif task=='journal':
+                            end=run_timed([path/'test/rho','--session-id','save','-p','inspect'],work,replay_env,'done:月\n'.encode())
+                            log=sample.with_name('save.jsonl')
+                            assert json.loads(log.read_bytes().splitlines()[-1])['message']['stopReason']=='stop'
+                            log.unlink()
+                        elif task=='restore_1000':
+                            proc,end=spawn_rpc(app,work,'--session','sample',env=env)
                             close_rpc(proc)
                         elif task in operations:
                             start,end = timed_edit(path/'test/rho',work,edit_env,task=='edit_miss')
