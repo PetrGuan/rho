@@ -328,6 +328,16 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_session_cache_estimate_is_separate_from_billed_total(self):
+        from usage_cases import relay
+        turns=[relay(dict(prompt_tokens=4000,completion_tokens=1,cached_tokens=hits,cost=.25,is_byok=False)) for hits in (3000,1000)]
+        with terminal(self,'--no-session',script=dict(responses=turns)) as t:
+            t.until(READY)
+            for text in (b'first',b'second'):
+                t.send(text+b'\r');t.until(b'answer');t.until(READY)
+            t.send(b'/session\r');t.until(b'cost 0.5 (reported)');t.until(b'Possible cache misses: 1');t.until(b'3000 tokens');t.until(b'estimated extra cost unknown');t.until(READY);t.send(b'\x04')
+        self.assertEqual(len([r for r in t.trace if r['type']=='request']),2)
+
     def test_pty_session_reader_holds_typeahead_as_a_draft(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'/session\rnext draft\r');t.until(b'[Session: 0 messages');t.until(READY+b'next draft')

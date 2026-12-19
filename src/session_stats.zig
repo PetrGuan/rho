@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
 const Usage = msg.Usage;
+const cache = @import("cache_stats.zig");
 
 const Tokens = struct {
     input: u64,
@@ -69,6 +70,7 @@ pub const Stats = struct {
     totalFromProvider: bool = false,
     costBreakdown: []const Bucket = &.{},
     cacheWarm: ?Totals = null,
+    cacheWaste: ?cache.Totals = null,
     nonWarm: ?Totals = null,
     contextUsage: ?Context = null,
 };
@@ -80,38 +82,44 @@ const Builder = struct {
     stats: Stats,
     all: ?Usage = null,
     warm: ?Usage = null,
+    misses: cache.Scan = .{},
     other: ?Usage = null,
     groups: std.StringHashMapUnmanaged(usize) = .empty,
     ordered: std.ArrayList(Group) = .empty,
     key_bytes: usize = 0,
 
-    fn group(self: *Builder, provider: ?Bytes, model: ?Bytes, tools: bool) !*Group {
+    fn group(self: *Builder, provider: ?Bytes, model: ?Bytes, tools: bool) !usize {
         const p = provider orelse "";
         const m = model orelse "";
         if ((provider != null and !msg.validModel(p)) or (model != null and !msg.validModel(m))) return error.InvalidUsageModel;
         // Names can contain '/', including a model literally named Tools/summaries.
         var buf: [8193]u8 = undefined;
         const key = if (tools) "" else try std.fmt.bufPrint(&buf, "{s}\x00{s}", .{ p, m });
-        if (self.groups.get(key)) |index| return &self.ordered.items[index];
+        if (self.groups.get(key)) |index| return index;
         try limits.check(self.ordered.items.len, 1, 1024);
         try limits.check(self.key_bytes, key.len, 1024 * 1024);
         self.key_bytes += key.len;
         const owned = try self.a.dupe(u8, key);
-        try self.groups.putNoClobber(self.a, owned, self.ordered.items.len);
+        const index = self.ordered.items.len;
+        try self.groups.putNoClobber(self.a, owned, index);
         const item = try self.ordered.addOne(self.a);
         item.* = .{ .provider = if (provider != null) owned[0..p.len] else null, .model = if (model != null) owned[p.len + 1 ..] else null, .tools = tools };
-        return item;
+        return index;
     }
-    const Kind = enum { model, tools, cache_warm };
-    fn add(self: *Builder, kind: Kind, provider: ?Bytes, model: ?Bytes, usage: Usage) !void {
+    const Kind = enum { assistant, tools, cache_warm, other };
+    fn add(self: *Builder, kind: Kind, provider: ?Bytes, model: ?Bytes, usage: Usage, timestamp: ?i64) !void {
         var u = usage;
         // The optional splits are subsets. A total-only report still carries a count.
         u.totalTokens = u.meteredTokens();
         self.all = Usage.combine(self.all, u);
         const subtotal = if (kind == .cache_warm) &self.warm else &self.other;
         subtotal.* = Usage.combine(subtotal.*, u);
-        const item = try self.group(provider, model, kind == .tools);
+        const index = try self.group(provider, model, kind == .tools);
+        const item = &self.ordered.items[index];
         item.usage = Usage.combine(item.usage, u);
+        if (kind == .assistant or kind == .cache_warm) {
+            self.misses.observe(u, if (provider != null and model != null) index else null, timestamp, kind == .cache_warm);
+        }
     }
     fn count(self: *Builder, role: msg.Role) void {
         self.stats.totalMessages += 1;
@@ -128,16 +136,19 @@ const Builder = struct {
             const m = item.message;
             switch (item.memory) {
                 .omit => continue,
-                .cache_warm => try self.add(.cache_warm, m.provider, m.model, m.usage orelse return error.InvalidUsage),
-                .keep => try self.add(.tools, null, null, m.usage orelse .{}),
+                .cache_warm => try self.add(.cache_warm, m.provider, m.model, m.usage orelse return error.InvalidUsage, m.timestamp),
+                .keep => {
+                    self.misses.reset();
+                    try self.add(.tools, null, null, m.usage orelse .{}, null);
+                },
                 .none => {
                     self.count(m.role);
                     if (m.role == .assistant) {
                         for (m.content) |part| {
                             if (part == .call) self.stats.toolCalls += 1;
                         }
-                        try self.add(.model, m.provider, m.responseModel orelse m.model, m.usage orelse .{});
-                    } else if (m.role == .toolResult and m.usage != null) try self.add(.tools, null, null, m.usage.?);
+                        try self.add(.assistant, m.provider, m.responseModel orelse m.model, m.usage orelse .{}, m.timestamp);
+                    } else if (m.role == .toolResult and m.usage != null) try self.add(.tools, null, null, m.usage.?, null);
                 },
             }
         }
@@ -155,7 +166,8 @@ const Builder = struct {
                     self.count(role);
                     if (role != .assistant and role != .toolResult) continue;
                 },
-                .usage, .compaction, .branch_summary => {},
+                .usage => {},
+                .compaction, .branch_summary => self.misses.reset(),
                 else => continue,
             }
             try limits.check(0, node.len, remaining);
@@ -167,17 +179,20 @@ const Builder = struct {
             const usage = if (wire.field(body, "usage")) |raw| try Usage.parse(raw) else null;
             if (node.kind == .usage) {
                 const warm = std.mem.eql(u8, try wire.str(row, "kind") orelse "", "cache_warm");
-                try self.add(if (warm) .cache_warm else .model, try wire.str(row, "provider"), try wire.str(row, "model"), usage orelse return error.InvalidUsage);
+                const time = if (warm) wire.str(row, "timestamp") catch null else null;
+                const stamp = if (time) |v| os.parseTimestamp(v) catch null else null;
+                try self.add(if (warm) .cache_warm else .other, try wire.str(row, "provider"), try wire.str(row, "model"), usage orelse return error.InvalidUsage, stamp);
             } else if (node.role == .assistant) {
                 const parts = wire.field(body, "content") orelse return error.IncompleteSessionStats;
                 if (parts == .array) for (parts.array.items) |part| {
                     if (std.mem.eql(u8, try wire.str(part, "type") orelse "", "toolCall")) self.stats.toolCalls += 1;
                 };
                 const model = try wire.str(body, "responseModel") orelse try wire.str(body, "model");
-                try self.add(.model, try wire.str(body, "provider"), model, usage orelse .{});
+                const stamp = wire.number(body, "timestamp") catch null;
+                try self.add(.assistant, try wire.str(body, "provider"), model, usage orelse .{}, if (stamp) |v| @intCast(v) else null);
             } else if (node.kind != .message or usage != null) {
                 // An old summary without usage is unpriced, not a free model call.
-                try self.add(.tools, null, null, usage orelse .{});
+                try self.add(.tools, null, null, usage orelse .{}, null);
             }
         }
         try j.check();
@@ -187,6 +202,7 @@ const Builder = struct {
         self.stats.tokens = sum.tokens;
         self.stats.cost = sum.cost;
         self.stats.totalFromProvider = sum.totalFromProvider;
+        if (self.misses.totals.missCount != 0) self.stats.cacheWaste = self.misses.totals;
         if (self.warm != null) {
             self.stats.cacheWarm = totals(self.warm);
             self.stats.nonWarm = totals(self.other);

@@ -87,7 +87,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `abort_retry` | 是 | — | 仅中止正在等待的重试，不取消已经启动的请求 |
 | `bash` | 否 | command, excludeFromContext? | — |
 | `abort_bash` | 否 | — | — |
-| `get_session_stats` | 部分 | — | 空闲时按整份原始记录计量；费用未知为 null，包含按模型分组与预热小计，见[用量与费用](m3-usage.md) |
+| `get_session_stats` | 部分 | — | 空闲时按整份原始记录计量；费用未知为 null，包含按模型分组、预热小计和缓存未命中估算，见[用量与费用](m3-usage.md) |
 | `export_html` | 否 | outputPath? | — |
 | `switch_session` | 部分 | sessionPath | cancelled；只打开同项目已有 Rho 日志，不从内存模式切换到磁盘 |
 | `fork` | 是 | entryId、position? | cancelled、text?；默认 before 仅用户消息，返回待编辑的原文；Rho 扩展 at 保留所选条目 |
