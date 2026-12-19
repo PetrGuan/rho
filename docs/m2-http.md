@@ -40,3 +40,9 @@
 | RPC 首轮后较首轮前 physical footprint 增量中位数（5 次，B） | 802,816 | 835,584 |
 
 首轮内存还包含工作线程和历史，不把它归因于单一库。未测冷启动。
+
+### 会话级重试的开销
+
+`7c552ec` · [标准版](measurements/m3-retry-macos-arm64.json) · [终端和裁剪版](measurements/m3-retry-headless-macos-arm64.json)。ReleaseSmall 标准版 739,520 B，较 `a08514b` 增加 928 B；headless 700,736 B。标准版 10 个空闲 RPC 进程的单实例 physical footprint 中位数 1,818,624 B，恢复 1000 条至首次状态 P50/P95 9.9207/10.4958 ms。
+
+[初版的单次测量](measurements/m3-retry-loaded-macos-arm64.json)时机器负载很高，不能用它估计重试代码的影响。另做了[同机交错 A/B](measurements/m3-retry-ab-macos-arm64.json)：每项每版 3 批，各预热 5 次、测 50 次，按次轮换顺序。`get_state` P50/P95 3.4205/3.9858 → 3.4345/3.7942 ms，PTY 首帧 4.4873/5.2626 → 4.5332/5.1349 ms。测的是默认关闭时的启动成本，不含服务端等待或冷启动。
