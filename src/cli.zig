@@ -17,6 +17,10 @@ pub const help =
     \\  -a, --approve          Trust project settings and named ancestor instructions for this run
     \\ -na, --no-approve       Ignore project resources for this run (takes precedence)
     \\ -nc, --no-context-files Skip user and project AGENTS.md / CLAUDE.md instructions
+    \\      --skill PATH       Register a Markdown skill file or directory (repeatable)
+    \\      --prompt-template PATH   Register a Markdown template file or directory
+    \\ -ns, --no-skills        Skip default skill directories
+    \\ -np, --no-prompt-templates   Skip default prompt directories
     \\      --trust-project status|yes|no|clear   Inspect or remember trust; no model request
     \\      --set-settings JSON   Merge a user settings patch, then exit
     \\      --set-project-settings JSON   Merge settings only for a trusted project
@@ -50,6 +54,7 @@ pub const help =
     \\  -h, --help             Show this help
     \\  -v, --version          Show version
     \\Not a sandbox. @file attaches that file even outside the working directory.
+    \\Visible skill snapshots can be read by exact location, not by directory.
     \\--no-session does not prevent file changes. Project settings cannot authorize tools.
     \\
 ;
@@ -96,6 +101,10 @@ pub const Options = struct {
     follow_up: QueueMode = .@"one-at-a-time",
     needs_resources: bool = false,
     no_context_files: bool = false,
+    no_skills: bool = false,
+    no_templates: bool = false,
+    skill_paths: Args = .empty,
+    prompt_paths: Args = .empty,
     tools: Tools = defaults,
     tool_input: ?Bytes = null,
     excluded: Tools = .empty,
@@ -268,7 +277,12 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
                 if (value.len == 0) return error.MissingOptionValue;
                 o.session = if (eql(arg, "--session")) .{ .open = value } else if (eql(arg, "--session-id")) .{ .create = value } else .{ .import = value };
             }
-        } else if (member(arg, &.{ "--extension", "-e", "--skill", "--prompt-template", "--theme", "--models" })) {
+        } else if (eql(arg, "--skill") or eql(arg, "--prompt-template")) {
+            const path = try take(argv, &i);
+            if (path.len == 0) return error.MissingOptionValue;
+            const target = if (eql(arg, "--skill")) &o.skill_paths else &o.prompt_paths;
+            try target.append(arena, path);
+        } else if (member(arg, &.{ "--extension", "-e", "--theme", "--models" })) {
             // Recognize Pi resume arguments without pretending to run the requested resources.
             _ = try take(argv, &i);
             o.needs_resources = true;
@@ -281,7 +295,13 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else if (member(arg, &.{ "--no-context-files", "-nc" })) {
             o.no_context_files = true;
             remember = true;
-        } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes" })) {
+        } else if (member(arg, &.{ "--no-skills", "-ns" })) {
+            o.no_skills = true;
+            remember = true;
+        } else if (member(arg, &.{ "--no-prompt-templates", "-np" })) {
+            o.no_templates = true;
+            remember = true;
+        } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-themes" })) {
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
             // Never persist this in resume_flags or accept it through extension options.
@@ -341,6 +361,13 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     return o;
 }
 
+pub fn whitespace(cp: u21) bool {
+    return switch (cp) {
+        9...13, 32, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => true,
+        else => false,
+    };
+}
+
 /// ECMAScript trim for the pipe only, not argv or attachment contents.
 pub fn trimPipe(input: Bytes) !Bytes {
     const view = try std.unicode.Utf8View.init(input);
@@ -349,12 +376,9 @@ pub fn trimPipe(input: Bytes) !Bytes {
     var end: usize = 0;
     while (it.i < input.len) {
         const pos = it.i;
-        switch (it.nextCodepoint().?) {
-            9...13, 32, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => {},
-            else => {
-                if (start == null) start = pos;
-                end = it.i;
-            },
+        if (!whitespace(it.nextCodepoint().?)) {
+            if (start == null) start = pos;
+            end = it.i;
         }
     }
     return input[start orelse 0 .. end];

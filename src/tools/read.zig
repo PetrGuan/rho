@@ -156,6 +156,17 @@ const Selection = struct {
     }
 };
 
+/// Exact registered paths select already loaded bytes, never a second filesystem lookup.
+pub const Snapshots = std.StringHashMapUnmanaged(Bytes);
+pub fn snapshot(a: Allocator, text: Bytes, range: Range, cancel: *const os.Cancel) !Result {
+    if (range.offset == 0) return error.InvalidOffset;
+    try cancel.check();
+    var selection: Selection = .{ .range = range };
+    try selection.decoded(text);
+    try cancel.check();
+    return selection.finish(a);
+}
+
 /// Returned text is owned by arena. The descriptor never escapes the call, even on cancellation.
 pub fn read(arena: Allocator, cwd: Bytes, path: Bytes, range: Range, cancel: *const os.Cancel) !Result {
     try cancel.check();

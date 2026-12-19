@@ -150,6 +150,7 @@ pub const Replay = struct {
     }
     fn intercept(_: *anyopaque, text: Bytes) rpc.Input {
         if (std.mem.eql(u8, text, "/handled")) return .handled;
+        if (std.mem.cutPrefix(u8, text, "/rewrite ")) |value| return .{ .rewrite = value };
         if (std.mem.eql(u8, text, "/shutdown")) return .shutdown;
         if (std.mem.eql(u8, text, "/confirm")) return .{ .confirm = .{ .title = "Example", .message = "Acknowledge test request?" } };
         return .pass;

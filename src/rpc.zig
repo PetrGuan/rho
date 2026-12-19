@@ -20,7 +20,7 @@ fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 
-pub const Input = union(enum) { pass, handled, shutdown, confirm: struct { title: Bytes, message: Bytes } };
+pub const Input = union(enum) { pass, handled, rewrite: Bytes, shutdown, confirm: struct { title: Bytes, message: Bytes } };
 pub const Diagnostic = struct { type: Bytes, message: Bytes };
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
@@ -73,7 +73,7 @@ const Reply = struct {
 fn required(value: Value, key: Bytes) !Bytes {
     return try wire.str(value, key) orelse error.MissingField;
 }
-fn userMessage(a: Allocator, value: Value, text: Bytes) !msg.Message {
+fn userBlocks(a: Allocator, value: Value, text: Bytes) ![]msg.Block {
     var parts: std.ArrayList(msg.Block) = .empty;
     try parts.append(a, .{ .text = text });
     if (wire.field(value, "images")) |images| {
@@ -85,7 +85,7 @@ fn userMessage(a: Allocator, value: Value, text: Bytes) !msg.Message {
         }
     }
     if (text.len == 0 and parts.items.len == 1) return error.MissingPrompt;
-    return .{ .role = .user, .content = parts.items, .timestamp = os.nowMs(.REALTIME) };
+    return parts.items;
 }
 
 const Question = struct { reply: Reply, key: [32]u8 };
@@ -321,8 +321,10 @@ const Controller = struct {
         if (wire.field(value, "confirmed")) |v| if (v == .bool) return self.finishQuestion(v.bool, true);
     }
     fn submit(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
-        const text = try required(v, "message");
-        const m = try userMessage(a, v, text);
+        var text = try required(v, "message");
+        const parts = try userBlocks(a, v, text);
+        const expand = wire.field(v, "expandPromptTemplates") orelse Value{ .bool = true };
+        if (expand != .bool) return error.InvalidExpansionOption;
         const behavior = try wire.str(v, "streamingBehavior");
         if (behavior) |b| if (kind != .prompt or (!eq(b, "steer") and !eq(b, "followUp"))) return error.InvalidStreamingBehavior;
         const hooks = self.options.hooks;
@@ -330,6 +332,7 @@ const Controller = struct {
             const action = f(hooks.ctx.?, text);
             switch (action) {
                 .pass => {},
+                .rewrite => |replacement| text = replacement,
                 .confirm => return self.ask(r, action),
                 .handled => return r.disposition(.handled),
                 .shutdown => {
@@ -339,8 +342,11 @@ const Controller = struct {
             }
         }
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
-        if (kind == .prompt and !self.job.active() and r.busy_generation == null) return self.start(r, m);
-        if (kind == .prompt and behavior == null) return error.Busy;
+        const start_now = kind == .prompt and !self.job.active() and r.busy_generation == null;
+        if (kind == .prompt and !start_now and behavior == null) return error.Busy;
+        parts[0] = .{ .text = if (expand.bool) try self.out.catalog.expand(a, text) else text };
+        const m = msg.Message{ .role = .user, .content = parts, .timestamp = os.nowMs(.REALTIME) };
+        if (start_now) return self.start(r, m);
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
         try self.s.queue(delivery, m);
         try r.disposition(.queued);
@@ -494,7 +500,7 @@ const Controller = struct {
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
-            .get_commands => try r.success(.{ .commands = @as([]const Bytes, &.{}) }),
+            .get_commands => try r.success(.{ .commands = self.out.catalog.commands }),
             .new_session, .switch_session => try self.replace(a, r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s), null),
             .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out, self.job.active()) }),
             .fork, .clone => {

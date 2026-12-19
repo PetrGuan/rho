@@ -92,7 +92,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `get_last_assistant_text` | 是 | — | text 或 null；跳过没有文本的失败、取消和工具消息 |
 | `set_session_name` | 是 | name | 空闲时更新标题；已有文件立即追加，未建档时随第一条对话保存 |
 | `get_messages` | 是 | — | messages；[活动分支的消息投影](m2-sessions.md#分支上的上下文编辑)，含有效的上下文替换、compactionSummary、branchSummary，不是原始日志 |
-| `get_commands` | 是 | — | commands；无扩展、技能和模板时为空 |
+| `get_commands` | 是 | — | commands；模板和 `skill:名称` 的描述、来源与作用域，无注册命令时为空 |
 
 ### 手动摘要
 
@@ -135,6 +135,8 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 `python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组原始树、父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
 
 ### 运行和轮次边界
+
+[技能与模板](m3-resources.md)在输入处理后、提问或入队前展开一次。`prompt`、`steer`、`follow_up` 还接受 Rho 扩展字段 `expandPromptTemplates:false` 同时禁用两种展开。`queue_update` 与 `clear_queue` 处理的是准备好的文本，恢复时不要作为新命令再次展开。`get_commands` 不返回文件正文。
 
 [安全重试策略](m2-http.md#会话级重试)默认关闭。`set_auto_retry` 修改本进程的策略，不保存。重试时 `agent_end.willRetry:true` 后有 `auto_retry_start`（attempt、maxAttempts、delayMs、errorMessage）和失败隐藏记录的 `entry_appended`。等待期可用 `get_state` 的 `isRetrying:true` 或 `abort_retry`。下一次尝试重新发 `agent_start`，没有新的 prompt 应答；`auto_retry_end` 报告最终 success、attempt 和可选 finalError。恢复轮可以继续工具调用，必须仍以 `agent_settled` 为准。
 

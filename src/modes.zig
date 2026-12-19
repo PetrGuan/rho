@@ -56,6 +56,7 @@ fn drain(w: *std.Io.Writer, data: []const Bytes, splat: usize) std.Io.Writer.Err
 
 pub const Output = struct {
     mode: cli.Mode,
+    catalog: @import("resources.zig").Catalog = .{},
     session: *Session,
     listeners: []const events.Listener,
     id: [32]u8 = undefined,
@@ -114,7 +115,9 @@ pub const Output = struct {
         while (i <= rest.len) : (i += 1) {
             if (i == 0 and initial.len == 0) continue;
             const text = if (i == 0) initial else rest[i - 1];
-            blocks[0] = .{ .text = text };
+            var input = std.heap.ArenaAllocator.init(self.session.gpa);
+            defer input.deinit();
+            blocks[0] = .{ .text = try self.catalog.expand(input.allocator(), text) };
             last = self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] }) catch |err| {
                 // RPC has its own worker-failure path. JSON must close the accepted
                 // run once, but must never append to a broken protocol frame.

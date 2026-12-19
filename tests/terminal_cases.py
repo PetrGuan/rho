@@ -328,6 +328,21 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_resource_input_expands_once_without_registering_explicit_paths(self):
+        from resource_cases import skill
+        from instruction_cases import put
+        self.env['OSC7577_TOKEN']='synthetic-skill-key'
+        path=skill(self.wd/'short','/quit $@')
+        template=put(self.wd/'prompt.md','/skill:short $1')
+        with terminal(self,'--skill',str(path),'--prompt-template',str(template),'--base-url','http://127.0.0.1:8001/v1',
+                      script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY);t.send(b'/prompt hello\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'/skill:short hi\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertFalse([v for v in commands(t,'synthetic-skill-key') if v])
+        first,second=[r['body'] for r in t.trace if r['type']=='request']
+        self.assertEqual(first['messages'][-1]['content'][0]['text'],'/skill:short hello')
+        self.assertIn('/quit $@\n</skill>\n\nhi',second['messages'][-1]['content'][0]['text'])
+
     def test_pty_memory_compact_keeps_raw_entries_without_host_resume(self):
         from compaction_cases import summary
         token='synthetic-terminal-key';self.env['OSC7577_TOKEN']=token

@@ -229,14 +229,24 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         try system.appendSlice(a, part);
     }
 
-    if (!options.no_context_files) {
-        // Management commands never need project resource discovery. Keep it separate from settings.
-        var bound = startup.project_root;
-        if (bound != null and !try @import("store/directory.zig").projectResourcesAllowed(a, cwd, startup.user)) bound = null;
-        @import("instructions.zig").append(a, gpa, &system, cwd, startup.user, bound) catch |err| switch (err) {
-            error.Aborted, error.OutOfMemory => return err,
-            else => return error.InvalidContextFile,
+    // Management commands never need discovery. Keep resource scope separate from settings.
+    const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
+    const bound = if (discover and startup.project_root != null and try @import("store/directory.zig").projectResourcesAllowed(a, cwd, startup.user)) startup.project_root else null;
+    if (!options.no_context_files) @import("instructions.zig").append(a, gpa, &system, cwd, startup.user, bound) catch |err| switch (err) {
+        error.Aborted, error.OutOfMemory => return err,
+        else => return error.InvalidContextFile,
+    };
+    const catalog = try @import("resources.zig").load(a, gpa, cwd, &options, startup.user, bound != null);
+    if (catalog.warnings.len != 0) try os.write(2, catalog.warnings);
+    var snapshots: @import("tools/read.zig").Snapshots = .empty;
+    if (options.tools.contains(.read)) {
+        for (catalog.commands) |cmd| if (cmd.source == .skill and !cmd.document.manual) {
+            try snapshots.put(a, cmd.sourceInfo.path, cmd.document.raw);
         };
+        if (snapshots.count() != 0) {
+            registry[0].ctx = &snapshots;
+            try catalog.appendSkills(a, &system);
+        }
     }
 
     var agent: session.Session = .{
@@ -262,7 +272,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     errdefer if (agent.request_uncertain) {
         diagnostic(modes.request_warning);
     };
-    var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
+    var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{}, .catalog = catalog };
     var listeners: [2]events.Listener = undefined;
     listeners[0] = .{ .ctx = &out, .notify = Output.notify };
     if (replay) {
@@ -296,6 +306,8 @@ test {
     _ = @import("compaction.zig");
     _ = @import("retry.zig");
     _ = @import("recovery.zig");
+    _ = @import("templates.zig");
+    _ = @import("frontmatter.zig");
     _ = rpc;
     _ = @import("rpc_client.zig");
     _ = http;

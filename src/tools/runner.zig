@@ -135,12 +135,18 @@ fn changeFile(ctx: Context, _: Value) !rt.Result {
     return request.run(ctx.arena, ctx.mailbox.gpa, ctx.cancel);
 }
 
+fn registered(ctx: ?*anyopaque, path: Bytes) ?Bytes {
+    const files: *const reader.Snapshots = @ptrCast(@alignCast(ctx orelse return null));
+    return files.get(path);
+}
+
 fn readFile(ctx: Context, args: Value) !rt.Result {
     const path = (try wire.str(args, "path")) orelse return error.MissingPath;
-    const result = try reader.read(ctx.arena, ctx.cwd, path, .{
+    const range: reader.Range = .{
         .offset = (try wire.number(args, "offset")) orelse 1,
         .limit = try wire.number(args, "limit"),
-    }, ctx.cancel);
+    };
+    const result = if (registered(ctx.ctx, path)) |text| try reader.snapshot(ctx.arena, text, range, ctx.cancel) else try reader.read(ctx.arena, ctx.cwd, path, range, ctx.cancel);
     return .{ .text = result.text, .structured = .{ .text = result.text } };
 }
 
@@ -322,7 +328,9 @@ pub const Runner = struct {
         try self.checkCurrent(job);
         const a = job.pool.allocator();
         if (tool.execute == readFile) {
-            const path = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
+            const name = try wire.str(job.args, "path") orelse return error.MissingPath;
+            if (registered(tool.ctx, name) != null) return;
+            const path = try Path.parse(a, self.binding.cwd, name);
             if (siblings) if (self.binding.writes) |scope| try path.preflight(a, scope.root, .read, self.cancel);
         }
         if (tool.execute == runSearch) {

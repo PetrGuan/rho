@@ -124,7 +124,9 @@ const Ui = struct {
         const a = self.out.session.gpa;
         const blocks = try a.alloc(msg.Block, images.len + 1);
         defer a.free(blocks);
-        blocks[0] = .{ .text = text };
+        var input_pool = std.heap.ArenaAllocator.init(a);
+        defer input_pool.deinit();
+        blocks[0] = .{ .text = try self.out.catalog.expand(input_pool.allocator(), text) };
         @memcpy(blocks[1..], images);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
@@ -253,7 +255,10 @@ const Ui = struct {
             try self.out.bind();
             try self.newline();
             try self.term.write("New session\r\n");
-        } else try self.launch(text, &.{});
+        } else self.launch(text, &.{}) catch |err| {
+            if (err != error.LimitExceeded) return err;
+            return self.term.write("\r\n[Expansion too large · draft kept]\r\n");
+        };
         try self.editor.remember();
     }
     fn cancel(self: *Ui) !void {
