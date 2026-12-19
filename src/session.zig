@@ -262,6 +262,7 @@ pub const Session = struct {
             if (entries[entries.len - 1].message.role == .assistant and self.steering.items.items.len == 0 and self.follow_up.items.items.len == 0) return error.NoInput;
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
+        self.request_sent = false;
         self.cancel = .{};
         self.initial_steers = self.steering.items.items.len;
         self.active = true;
