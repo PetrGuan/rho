@@ -97,6 +97,7 @@ pub const State = struct {
     sessionFile: ?Bytes = null,
     model: ?struct { id: Bytes, provider: Bytes, api: enum { @"openai-completions" } = .@"openai-completions" },
     isStreaming: bool,
+    isPreflighting: ?bool = null,
     isCompacting: bool = false,
     autoCompactionEnabled: bool = false,
     messageCount: usize,
@@ -106,7 +107,7 @@ pub const State = struct {
     followUpMode: cli.QueueMode,
 };
 
-pub fn state(a: Allocator, out: *Output, active: bool) !State {
+pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
     const s = out.session;
     const pending = s.pendingCount();
     s.commits.lock();
@@ -116,7 +117,8 @@ pub fn state(a: Allocator, out: *Output, active: bool) !State {
         .sessionName = s.title,
         .sessionFile = if (s.journal) |j| (if (j.file != null) try j.filePath(a) else null) else null,
         .model = if (s.model.id.len > 0) .{ .id = s.model.id, .provider = s.model.provider } else null,
-        .isStreaming = active,
+        .isStreaming = active and !preflight,
+        .isPreflighting = if (preflight) true else null,
         .messageCount = s.history.entries.items.len,
         .pendingMessageCount = pending,
         .thinkingLevel = s.model.thinking,

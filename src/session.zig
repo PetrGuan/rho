@@ -228,6 +228,18 @@ pub const Session = struct {
         if (!try self.begin(input, if_busy)) return null;
         return try self.run(input);
     }
+    /// Reserve synchronously, before the worker can race an abort or a queued command.
+    /// The caller owns input, ctx and the session through thread.join().
+    pub fn startWorker(self: *Session, input: msg.Message, ctx: *anyopaque, done: *const fn (*anyopaque, ?anyerror) void) !std.Thread {
+        if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
+        _ = try self.begin(input, null);
+        errdefer self.settled();
+        return std.Thread.spawn(.{}, worker, .{ self, input, ctx, done });
+    }
+    fn worker(self: *Session, input: msg.Message, ctx: *anyopaque, done: *const fn (*anyopaque, ?anyerror) void) void {
+        _ = self.run(input) catch |err| return done(ctx, err);
+        done(ctx, null);
+    }
     pub fn continueRun(self: *Session) !msg.Message {
         _ = try self.begin(null, null);
         return self.run(null);
@@ -281,6 +293,7 @@ pub const Session = struct {
     }
     fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue) !msg.Message {
         var value = m;
+        value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
         var replacements = std.heap.ArenaAllocator.init(self.gpa);
@@ -333,6 +346,11 @@ pub const Session = struct {
             self.gate.lock();
             q.claimed = 0;
             self.gate.unlock();
+        };
+        if (self.hooks.preflight) |check| for (batch.items[batch.items.len - claimed ..]) |queued| {
+            if (self.cancel.stopped()) return error.QueuedInputRejected;
+            check(self.hooks.ctx, queued, &self.cancel) catch |err| return if (err == error.OutOfMemory) err else error.QueuedInputRejected;
+            if (self.cancel.stopped()) return error.QueuedInputRejected;
         };
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;
@@ -404,6 +422,7 @@ pub const Session = struct {
 
     fn run(self: *Session, initial: ?msg.Message) !msg.Message {
         defer self.settled();
+        const binding = tools.Binding.pin(&self.cwd, &self.writes);
         if (initial) |input| if (self.hooks.preflight) |check| {
             try check(self.hooks.ctx, input, &self.cancel);
         };
@@ -413,7 +432,7 @@ pub const Session = struct {
         self.sink.progress = &self.progress;
         var runner: tools.Runner = .{
             .gpa = self.gpa,
-            .binding = .pin(&self.cwd, &self.writes),
+            .binding = binding,
             .retain_structured = false,
             .tools = &self.registry,
             .cancel = &self.cancel,
@@ -433,6 +452,7 @@ pub const Session = struct {
         self.gate.lock();
         defer self.gate.unlock();
         const notes = self.boundary_notes orelse return error.NotAtTurnBoundary;
+        try limits.check(0, content.len, limits.max.blocks);
         for (content) |block| if (block != .text or !std.unicode.utf8ValidateSlice(block.text)) return error.InvalidUserBlock;
         try notes.add(self.gpa, .{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
     }

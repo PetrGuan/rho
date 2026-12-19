@@ -195,6 +195,49 @@ test "one sequential tool serializes the entire group, including hooks" {
     try t.expect(!out[0].is_error and !out[1].is_error);
 }
 
+test "a denied outer effect batch cannot be reintroduced by a sibling's nested result hook" {
+    const Client = struct {
+        const child: msg.Call = .{ .id = "child", .name = "write", .arguments = .{ .bytes = "{\"path\":\"hidden\",\"content\":\"unexpected\"}" } };
+        fn run(_: tools.Context, _: Value) !rt.Result {
+            return .{ .text = "ok", .usage = .{ .input = std.math.maxInt(u64) } };
+        }
+        fn before(_: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+            try t.expectError(error.ChildrenNotAvailable, inv.child(child));
+            return null;
+        }
+        fn after(_: ?*anyopaque, inv: tools.Invocation, _: rt.Result) !tools.Patch {
+            if (inv.parent == null and std.mem.eql(u8, inv.call.name, "probe")) {
+                const result = try inv.child(child);
+                return .{ .text = result.text, .is_error = result.is_error };
+            }
+            return .{};
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    var cancel: os.Cancel = .{};
+    const owner: Owner = .{ .cwd = cwd, .writes = &scope, .registry = &.{ tools.write, .{ .declaration = probe, .execute = Client.run } } };
+    var r = runner(&cancel, &owner);
+    const raw = (try r.dispatch(a, &.{example}, null))[0];
+    try t.expect(raw.usage.?.overflowed.?);
+    try t.expectEqual(std.math.maxInt(i64), raw.usage.?.input);
+    r.hooks = .{ .before = Client.before, .after = Client.after };
+    const valid: msg.Call = .{ .id = "b", .name = "write", .arguments = .{ .bytes = "{\"path\":\"top\",\"content\":\"also wrong\"}" } };
+    const invalid: msg.Call = .{ .id = "c", .name = "write", .arguments = .{ .bytes = "{}" } };
+    const result = try r.dispatch(a, &.{ example, valid, invalid }, null);
+    for (result) |out| try t.expect(out.is_error);
+    try t.expectEqualStrings("Mutation batch rejected before execution", result[0].text);
+    for ([_][]const u8{ "top", "hidden" }) |name| try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, name, .{}));
+    try t.expect(!(try r.dispatch(a, &.{example}, null))[0].is_error);
+    try t.expectEqualStrings("unexpected", try tmp.dir.readFileAlloc(t.io, "hidden", a, .limited(32)));
+}
+
 test "write authorization is scoped, rechecked after hooks and required for nested calls" {
     const Rewrite = struct {
         mode: enum { escape, project, redirect, new_grant, identity, revoke, valid, cancel },

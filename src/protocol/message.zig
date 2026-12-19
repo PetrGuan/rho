@@ -164,6 +164,7 @@ pub const Entry = struct {
     pool: std.heap.ArenaAllocator,
     message: Message,
     pub fn init(gpa: Allocator, m: Message) !Entry {
+        try limits.check(0, m.content.len, limits.max.blocks);
         var pool = std.heap.ArenaAllocator.init(gpa);
         errdefer pool.deinit();
         if (m.role == .toolResult and m.content.len == 1 and m.content[0] == .text) {

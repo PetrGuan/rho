@@ -103,6 +103,37 @@ class RpcCases:
                     if proc.poll() is None: proc.kill()
                     client.reader.join(4)
 
+    def test_rpc_preflight_can_be_queried_and_cancelled_without_starting_a_request(self):
+        with self.rpc(script=dict(wait_first_preflight=True,responses=[stream([dict(content='ok')])])) as c:
+            key=c.send('prompt',message='blocked')
+            state=c.call('get_state')
+            self.assertTrue(state['isPreflighting'])
+            self.assertFalse(state['isStreaming'])
+            self.assertEqual(c.call('new_session',ok=False),'Busy')
+            self.assertEqual(c.call('prompt',message='no',ok=False),'Busy')
+            self.assertEqual(c.call('prompt',message='pending',streamingBehavior='steer'),dict(disposition='queued'))
+            c.call('abort')
+            self.assertEqual(c.seen[-2],dict(type='response',id=key,command='prompt',success=False,error='Aborted'))
+            self.assertFalse(self.logs())
+            self.assertEqual(c.call('clear_queue'),dict(steering=['pending'],followUp=[]))
+            c.call('new_session')
+            c.call('prompt',message='next')
+            c.until('agent_settled')
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+        self.assertEqual(sum(e['type']=='agent_start' for e in c.seen),1)
+
+    def test_rpc_queue_preflight_has_the_same_policy_and_does_not_drop_rejected_input(self):
+        with self.rpc('--no-session',script=dict(reject_input='denied',responses=[stream([dict(content='ok')])])) as c:
+            self.assertEqual(c.call('prompt',message='denied',ok=False),'ScriptedPreflightFailure')
+            for kind in ('steer','follow_up'):
+                c.call(kind,message='denied')
+                c.call('prompt',message='request')
+                self.assertEqual(c.until('agent_settled')['error'],'QueuedInputRejected')
+                self.assertNotIn('denied',pack(c.call('get_messages')))
+                self.assertEqual(c.call('get_state')['pendingMessageCount'],1)
+                self.assertIn(['denied'],c.call('clear_queue').values())
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+
     def test_rpc_preflight_rejects_once_and_leaves_navigation_usable(self):
         with self.rpc(script=dict(fail_first_preflight=True,rpc_hooks=True,responses=[stream([dict(content='ok')])])) as c:
             self.assertEqual(c.call('prompt',message='veto',ok=False),'ScriptedPreflightFailure')
@@ -117,9 +148,19 @@ class RpcCases:
         self.assertEqual(sum(e['type']=='agent_settled' for e in c.seen),1)
         self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
 
+    def test_rpc_deferred_note_block_limit_matches_restore(self):
+        for n in (256,257):
+            name=f'n{n}'
+            p,_,_=self.replay([CASES['read'][1]],['--session-id',name,'-p','inspect'],turn_note=['note']*n)
+            self.assertEqual(p.returncode,0 if n==256 else 1,p.stderr)
+            with self.rpc('--session',name) as c:
+                rows=c.call('get_entries')['entries']
+                notes=[r['message'] for r in rows if r.get('message',{}).get('role')=='custom']
+                self.assertEqual([len(m['content']) for m in notes],[256] if n==256 else [])
+
     def test_rpc_one_committed_message_per_end_and_turn_notes_after_tools(self):
         (self.wd/'example.txt').write_text('sample')
-        script=dict(responses=CASES['read'],replacement_text='canonical',turn_note='note')
+        script=dict(responses=CASES['read'],replacement_text='canonical',turn_note=['note'])
         with self.rpc('--session-id','boundaries',script=script) as c:
             c.call('prompt',message='inspect')
             c.until('agent_settled')
@@ -449,6 +490,14 @@ class RpcCases:
                         except ProcessLookupError: break
                         time.sleep(.01)
                     else: self.fail('child still active behind response backpressure')
+                    if case=='after':
+                        response=bytearray()
+                        while response.count(b'"type":"agent_settled"')<2:
+                            self.assertTrue(select.select([proc.stdout],[],[],5)[0])
+                            part=os.read(proc.stdout.fileno(),65536)
+                            self.assertTrue(part)
+                            response.extend(part)
+                        seen+=bytes(response)
                     rest,err=proc.communicate(timeout=6)
                     self.assertEqual(proc.returncode,0,err)
                     if case=='overloaded': self.assertIn(b'backlog full',err)

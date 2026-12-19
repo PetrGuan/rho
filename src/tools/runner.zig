@@ -261,6 +261,7 @@ pub const Runner = struct {
     depth: usize = 0,
     child_count: usize = 0,
     parallel: bool = false,
+    effects_blocked: bool = false,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
     sink: events.Sink = .{},
@@ -429,6 +430,7 @@ pub const Runner = struct {
                         job.thread = null;
                     }
                     var result = try self.finalize(job, parent, value);
+                    result.usage = msg.Usage.combine(null, result.usage);
                     const text = try arena.dupe(u8, result.text);
                     // Structured output is for listeners and programmatic calls, not model history.
                     const structured = result.structured;
@@ -473,23 +475,29 @@ pub const Runner = struct {
         for (jobs, calls) |*job, call| job.* = .{ .pool = std.heap.ArenaAllocator.init(self.gpa), .call = call };
         var i: usize = 0;
         defer for (jobs[i..]) |job| job.pool.deinit();
-        // A bad or denied sibling must not leave a partially executed batch of writes.
+        // Nested dispatch inherits a denied outer batch. A sequential batch that
+        // has not examined all siblings cannot approve additional effects either.
+        const inherited = self.effects_blocked;
+        defer self.effects_blocked = inherited;
         if (!serial or mutating) {
-            for (jobs) |*job| try self.start(job, parent);
+            for (jobs) |*job| {
+                try self.start(job, parent);
+                if (job.immediate != null) self.effects_blocked = true;
+            }
             if (mutating) {
-                var rejected = false;
                 for (jobs) |*job| {
                     self.authorize(job, jobs.len > 1) catch |err| {
                         if (err == error.OutOfMemory) return err;
                         job.immediate = .failure(@errorName(err));
                     };
-                    rejected = rejected or job.immediate != null;
+                    if (job.immediate != null) self.effects_blocked = true;
                 }
-                if (rejected) for (jobs) |*job| {
+                if (self.effects_blocked) for (jobs) |*job| {
                     if (job.change != null or job.command != null) job.immediate = .failure("Mutation batch rejected before execution");
                 };
             }
         }
+        if (serial and !mutating and calls.len > 1) self.effects_blocked = true;
         while (i < calls.len) {
             const end = @min(calls.len, i + if (serial) @as(usize, 1) else limits.max.tasks);
             if (serial and !mutating) try self.start(&jobs[i], parent);

@@ -167,7 +167,10 @@ const Meter = struct {
         }
         if (e.type == .turn_end and self.turns == 1) {
             try t.expectEqual(.toolResult, self.s.history.entries.getLast().message.role);
-            try self.s.deferCustom(&.{.{ .text = "listener-note" }});
+            const cap = @import("limits.zig").max.blocks;
+            const many: [cap + 1]msg.Block = @splat(.{ .text = "listener-note" });
+            try t.expectError(error.LimitExceeded, self.s.deferCustom(&many));
+            try self.s.deferCustom(many[0..cap]);
         }
     }
 };
@@ -182,6 +185,7 @@ test "nested tokens are charged once, notes follow all results and explicit end 
     _ = try s.prompt(initial);
     try t.expectEqual(2, m.requests);
     try t.expectEqual(1, s.pendingCount());
+    try t.expectEqual(@import("limits.zig").max.blocks, s.history.entries.items[5].message.content.len);
     try t.expectError(error.NotAtTurnBoundary, s.deferCustom(&.{}));
     _ = try s.continueRun();
     try t.expectEqual(4, m.requests);
