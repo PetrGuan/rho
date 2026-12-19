@@ -18,3 +18,18 @@
 ## 离线验收
 
 `zig build test` 使用独立临时 HOME 和回环端点。额外的 `src/http_probe.zig` 仅为测试程序根，使用临时 CA、固定回环 HTTPS 和假键，不安装。正式二进制不含该路由，测试不需要云端凭据。覆盖已信任临时证书、拒绝自签名和 IP 不匹配、跨源 303/307、认证/限流/服务器错误、417、头/空闲/总期限、首片先于 EOF、取消切换、慢管道与未完整的 HTTP 实体。端点互操作只在本机模拟，未实测任何付费型号。
+
+## 同机测量
+
+`1504476` · Apple M5，macOS 27.3 arm64，Zig 0.17.1。`python3 -B tests/bench.py zig-out/ReleaseSmall zig-out/ReleaseFast` 的[样本](measurements/m2-http-macos-arm64.json)：签名后 589,216 / 884,944 B。ReleaseSmall 空 RPC 首次状态 P50/P95 3.2452/3.4367 ms；两轮回环含一次 read 到退出 5.6194/6.0890 ms。10 个空闲进程的单实例 physical footprint 中位数 1,736,704 B。
+
+`python3 -B tests/bench_transport.py <上版 ReleaseSmall> <本版 ReleaseSmall>` 的[交错 A/B](measurements/m2-http-ab-macos-arm64.json)：每档预热 5 次，实测 50 次。两版均只直接链接系统 libSystem 和 libcurl，无新增运行时下载。旧档是同一工具链的 `9a84222` 构建。不是无网络库对比，也不是 TLS 握手基准。
+
+| ReleaseSmall | 上版 | 本版 |
+|---|---:|---:|
+| 签名后字节 | 587,632 | 589,216 |
+| `--version` P50/P95，ms | 3.4941 / 3.9509 | 3.4945 / 3.9342 |
+| 创建进程到回环 HTTP 首条 `text_delta` P50/P95，ms | 5.0285 / 5.4534 | 4.9942 / 5.5444 |
+| RPC 首轮后较首轮前 physical footprint 增量中位数（5 次，B） | 802,816 | 835,584 |
+
+首轮内存还包含工作线程和历史，不把它归因于单一库。未测冷启动。
