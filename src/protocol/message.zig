@@ -56,6 +56,26 @@ pub const Usage = struct {
     cacheWrite: u64 = 0,
     totalTokens: u64 = 0,
     reasoning: ?u64 = null,
+    overflowed: ?bool = null,
+
+    // Tokens on disk must round-trip through JSON's signed integer representation.
+    fn sum(x: u64, y: u64, overflow: *?bool) u64 {
+        const cap = std.math.maxInt(i64);
+        if (x > cap or y > cap - x) {
+            overflow.* = true;
+            return cap;
+        }
+        return x + y;
+    }
+    pub fn combine(left: ?Usage, right: ?Usage) ?Usage {
+        if (left == null and right == null) return null;
+        const x = left orelse Usage{};
+        const y = right orelse Usage{};
+        var total: Usage = .{ .overflowed = if ((x.overflowed orelse false) or (y.overflowed orelse false)) true else null };
+        inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
+        if (x.reasoning != null or y.reasoning != null) total.reasoning = sum(x.reasoning orelse 0, y.reasoning orelse 0, &total.overflowed);
+        return total;
+    }
 };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
 
@@ -144,6 +164,7 @@ pub const Entry = struct {
     pool: std.heap.ArenaAllocator,
     message: Message,
     pub fn init(gpa: Allocator, m: Message) !Entry {
+        try limits.check(0, m.content.len, limits.max.blocks);
         var pool = std.heap.ArenaAllocator.init(gpa);
         errdefer pool.deinit();
         if (m.role == .toolResult and m.content.len == 1 and m.content[0] == .text) {

@@ -34,7 +34,6 @@ pub const Hooks = struct {
 };
 pub const Defaults = struct { model: Bytes, thinking: Bytes, explicit_model: bool, explicit_thinking: bool };
 pub const Options = struct {
-    can_send: bool,
     defaults: Defaults,
     base_system: Bytes,
     prefix: Bytes,
@@ -47,6 +46,15 @@ const Reply = struct {
     command: Bytes,
     answered: bool = false,
     busy_generation: ?u64 = null,
+    fn hold(self: Reply) !Reply {
+        var copy = self;
+        copy.command = @tagName(std.meta.stringToEnum(Kind, self.command).?);
+        if (self.id) |id| copy.id = try self.out.session.gpa.dupe(u8, id);
+        return copy;
+    }
+    fn release(self: Reply) void {
+        if (self.id) |id| self.out.session.gpa.free(id);
+    }
     fn success(self: *Reply, data: anytype) !void {
         self.answered = true;
         try self.out.line(.{ .type = .response, .id = self.id, .command = self.command, .success = true, .data = data });
@@ -89,6 +97,7 @@ const Controller = struct {
     fatal: bool = false,
     closing: bool = false,
     question: ?Question = null,
+    preflight: ?Reply = null,
     reported: std.ArrayList(Diagnostic) = .empty,
 
     fn bind(self: *Controller) !void {
@@ -119,8 +128,28 @@ const Controller = struct {
         try self.out.line(.{ .type = .queue_update, .steering = q.steering, .followUp = q.followUp });
     }
     fn take(self: *Controller) !?events.Event {
+        if (self.preflight) |pending| {
+            self.preflight = null;
+            var reply = pending;
+            defer reply.release();
+            const first = self.job.take() catch |err| {
+                try reply.fail(@errorName(err));
+                if (self.job.active() or err == error.OutOfMemory) {
+                    self.fatal = true;
+                    return err;
+                }
+                return null;
+            };
+            if (first == null or first.?.type != .agent_start) {
+                self.fatal = true;
+                return error.MissingStart;
+            }
+            try reply.disposition(.started);
+            self.settled = false;
+            return first;
+        }
         return self.job.take() catch |err| {
-            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget);
+            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.Aborted);
             if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err) });
             self.settled = true;
@@ -135,7 +164,7 @@ const Controller = struct {
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
-        if (event.type == .turn_end) {
+        if (event.type == .turn_end or event.type == .entry_appended) {
             const io = self.out.stream.?;
             // Include commands prefetched while answering queries at the boundary,
             // but do not let a continuously writing client hold the worker forever.
@@ -152,7 +181,7 @@ const Controller = struct {
         while (try self.take()) |e| {
             try self.deliver(e);
             switch (e.type) {
-                .turn_end, .agent_end, .agent_settled => continue,
+                .turn_end, .entry_appended, .agent_end, .agent_settled => continue,
                 else => return,
             }
         }
@@ -167,39 +196,25 @@ const Controller = struct {
         try self.drain();
     }
     fn start(self: *Controller, r: *Reply, m: msg.Message) !void {
-        if (!self.options.can_send or self.s.model.id.len == 0) return error.ExpectedModelAndLoopbackBaseUrl;
         if (self.s.journal) |j| try j.check();
+        const pending = try r.hold();
+        errdefer pending.release();
         try self.job.start(m);
-        const first = try self.take() orelse return error.MissingStart;
-        if (first.type != .agent_start) {
-            self.fatal = true;
-            return error.MissingStart;
-        }
+        self.preflight = pending;
         self.out.stream.?.started();
-        try r.disposition(.started);
-        self.settled = false;
-        try self.deliver(first);
-        // Keep pipelined steering input out of the already accepted first request.
-        while (try self.take()) |event| {
-            try self.deliver(event);
-            if (event.type == .message_end and event.message.?.role == .user) return;
-        }
     }
     fn ask(self: *Controller, r: *Reply, request: Input) !void {
         if (self.question != null) return error.UiRequestPending;
         var bytes: [16]u8 = undefined;
         std.c.arc4random_buf(&bytes, bytes.len);
         const key = std.fmt.bytesToHex(bytes, .lower);
-        var reply = r.*;
-        reply.command = @tagName(std.meta.stringToEnum(Kind, r.command).?);
-        if (r.id) |id| reply.id = try self.s.gpa.dupe(u8, id);
-        self.question = .{ .reply = reply, .key = key };
+        self.question = .{ .reply = try r.hold(), .key = key };
         try self.out.line(.{ .type = .extension_ui_request, .id = &key, .method = .confirm, .title = request.confirm.title, .message = request.confirm.message });
     }
     fn finishQuestion(self: *Controller, answer: ?bool, respond: bool) !void {
         var pending = self.question orelse return;
         self.question = null;
-        defer if (pending.reply.id) |id| self.s.gpa.free(id);
+        defer pending.reply.release();
         const hooks = self.options.hooks;
         if (hooks.answer) |f| f(hooks.ctx.?, answer);
         if (!respond) return;
@@ -243,6 +258,7 @@ const Controller = struct {
     }
 
     fn replace(self: *Controller, r: *Reply, path: ?Bytes) !void {
+        if (self.preflight != null) return error.Busy;
         const hooks = self.options.hooks;
         if (hooks.beforeSwitch) |before| if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
         const root = try @import("platform/path.zig").Root.launch(self.s.cwd);
@@ -297,7 +313,7 @@ const Controller = struct {
                 try self.queueEvent(false);
                 try r.success(removed);
             },
-            .get_state => try r.success(try views.state(a, self.out, self.job.active())),
+            .get_state => try r.success(try views.state(a, self.out, self.job.active(), self.preflight != null)),
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
@@ -364,6 +380,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
     const s = out.session;
     var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
+    defer if (self.preflight) |r| r.release();
     defer self.finishQuestion(null, false) catch {};
     const outcome = drive(&self);
     if (self.job.deinit()) |err| switch (err) {

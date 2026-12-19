@@ -184,15 +184,84 @@ test "one sequential tool serializes the entire group, including hooks" {
     var second = first;
     second.declaration.name = "serial";
     second.sequential = true;
-    var r = runner(&cancel, &.{ .registry = &.{ first, second } });
-    r.clock = .{ .ctx = &trace, .get = Trace.now };
-    r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
-    var other = example;
-    other.name = "serial";
-    other.id = "b";
-    const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
-    try t.expectEqualStrings("pbxapbxa", trace.steps.items);
-    try t.expect(!out[0].is_error and !out[1].is_error);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", pool.allocator());
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    for ([_]?*tools.WriteScope{ null, &scope }) |grant| {
+        trace.steps.clearRetainingCapacity();
+        const owner: Owner = .{ .registry = &.{ first, second, tools.write }, .writes = grant, .cwd = cwd };
+        var r = runner(&cancel, &owner);
+        r.clock = .{ .ctx = &trace, .get = Trace.now };
+        r.hooks = .{ .ctx = &trace, .before = Trace.before, .after = Trace.after };
+        var other = example;
+        other.name = "serial";
+        other.id = "b";
+        const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
+        try t.expectEqualStrings("pbxapbxa", trace.steps.items);
+        try t.expect(!out[0].is_error and !out[1].is_error);
+    }
+}
+
+test "a denied outer effect batch cannot be reintroduced by a sibling's nested result hook" {
+    const Client = struct {
+        const child: msg.Call = .{ .id = "child", .name = "write", .arguments = .{ .bytes = "{\"path\":\"hidden\",\"content\":\"unexpected\"}" } };
+        fn run(_: tools.Context, _: Value) !rt.Result {
+            return .{ .text = "ok", .usage = .{ .input = std.math.maxInt(u64) } };
+        }
+        fn before(_: ?*anyopaque, inv: tools.Invocation) !?rt.Result {
+            try t.expectError(error.ChildrenNotAvailable, inv.child(child));
+            return null;
+        }
+        fn after(_: ?*anyopaque, inv: tools.Invocation, _: rt.Result) !tools.Patch {
+            if (inv.parent == null and std.mem.eql(u8, inv.call.name, "probe") and !std.mem.eql(u8, inv.call.id, "plain")) {
+                const result = try inv.child(child);
+                return .{ .text = result.text, .is_error = result.is_error };
+            }
+            return .{};
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    var cancel: os.Cancel = .{};
+    const owner: Owner = .{ .cwd = cwd, .writes = &scope, .registry = &.{ tools.read, tools.write, .{ .declaration = probe, .execute = Client.run } } };
+    var r = runner(&cancel, &owner);
+    const raw = (try r.dispatch(a, &.{example}, null))[0];
+    try t.expect(raw.usage.?.overflowed.?);
+    try t.expectEqual(std.math.maxInt(i64), raw.usage.?.input);
+    r.hooks = .{ .before = Client.before, .after = Client.after };
+    const valid: msg.Call = .{ .id = "b", .name = "write", .arguments = .{ .bytes = "{\"path\":\"top\",\"content\":\"also wrong\"}" } };
+    const invalid: msg.Call = .{ .id = "c", .name = "write", .arguments = .{ .bytes = "{}" } };
+    const result = try r.dispatch(a, &.{ example, valid, invalid }, null);
+    for (result) |out| try t.expect(out.is_error);
+    try t.expectEqualStrings("Mutation batch rejected before execution", result[0].text);
+    for ([_][]const u8{ "top", "hidden" }) |name| try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, name, .{}));
+    const outside: msg.Call = .{ .id = "bad-read", .name = "read", .arguments = .{ .bytes = "{\"path\":\"../outside\"}" } };
+    const no_writers = try r.dispatch(a, &.{ example, outside }, null);
+    try t.expectEqualStrings("Mutation batch rejected before execution", no_writers[0].text);
+    try t.expectEqualStrings("OutsideWorktree", no_writers[1].text);
+    var sequential = owner.registry[2];
+    sequential.sequential = true;
+    const serial_owner: Owner = .{ .registry = &.{ sequential, tools.read, tools.write }, .writes = &scope, .cwd = cwd };
+    var serial = runner(&cancel, &serial_owner);
+    serial.hooks = r.hooks;
+    const guarded = try serial.dispatch(a, &.{ example, outside }, null);
+    try t.expectEqualStrings("Mutation batch rejected before execution", guarded[0].text);
+    const late = try serial.dispatch(a, &.{ outside, example }, null);
+    try t.expectEqualStrings("Mutation batch rejected before execution", late[1].text);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "hidden", .{}));
+    var plain = example;
+    plain.id = "plain";
+    const allowed = try serial.dispatch(a, &.{ plain, example }, null);
+    try t.expect(!allowed[0].is_error and !allowed[1].is_error);
+    try t.expectEqualStrings("unexpected", try tmp.dir.readFileAlloc(t.io, "hidden", a, .limited(32)));
 }
 
 test "write authorization is scoped, rechecked after hooks and required for nested calls" {

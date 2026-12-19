@@ -17,12 +17,17 @@ pub const Provider = struct {
     ctx: *anyopaque,
     /// Borrow request data for the duration of this call. Null means finish the SSE stream.
     send: *const fn (*anyopaque, Request, *chat.Decoder) anyerror!?msg.Message,
+    /// Verify availability without issuing a request; resolve request credentials later.
+    check: ?*const fn (*anyopaque, chat.Model, *const os.Cancel) anyerror!void = null,
     credential: ?*const fn (*anyopaque, Allocator, chat.Model) anyerror!?Bytes = null,
 };
 pub const Decision = enum { normal, end, again };
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
     bind: ?*const fn (?*anyopaque, *Session) anyerror!void = null,
+    preflight: ?*const fn (?*anyopaque, msg.Message, *const os.Cancel) anyerror!void = null,
+    /// May replace visible assistant text, never a tool call, usage or finish reason.
+    finalText: ?*const fn (?*anyopaque, Allocator, Bytes) anyerror!?Bytes = null,
     prepareNext: ?*const fn (?*anyopaque, *Session) anyerror!void = null,
     transform: ?*const fn (?*anyopaque, Allocator, []const msg.Entry) anyerror![]const msg.Entry = null,
     finishTurn: ?*const fn (?*anyopaque, msg.Message, []const msg.Entry) anyerror!Decision = null,
@@ -69,9 +74,9 @@ pub const Queue = struct {
         }
         return items;
     }
-    fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message)) !void {
+    fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message), maximum: usize) !void {
         const items = self.available();
-        const n = if (self.mode == .all) items.len else @min(1, items.len);
+        const n = @min(items.len, if (self.mode == .all) maximum else @min(1, maximum));
         for (items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
     }
 };
@@ -93,6 +98,8 @@ pub const Session = struct {
     title: ?Bytes = null,
     steering: Queue = .{},
     follow_up: Queue = .{},
+    initial_steers: usize = 0,
+    boundary_notes: ?*Queue = null,
     generation: u64 = 1,
     run_id: u64 = 0,
     gate: rt.Gate = .{},
@@ -173,6 +180,9 @@ pub const Session = struct {
         if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
         self.gate.lock();
         defer self.gate.unlock();
+        try self.queueLocked(delivery, input);
+    }
+    fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message) !void {
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
         try target.add(self.gpa, input);
     }
@@ -187,6 +197,7 @@ pub const Session = struct {
         defer self.gate.unlock();
         const result: Queued = .{ .steering = try self.steering.texts(a), .followUp = try self.follow_up.texts(a) };
         if (clear) {
+            self.initial_steers = 0;
             self.steering.clearPending();
             self.follow_up.clearPending();
         }
@@ -203,23 +214,45 @@ pub const Session = struct {
         defer self.gate.unlock();
         var list: std.ArrayList(msg.Message) = .empty;
         const target = if (self.steering.available().len != 0) &self.steering else &self.follow_up;
-        try target.select(a, &list);
+        try target.select(a, &list, limits.max.events);
         return list.items;
     }
 
     /// Receives one user or custom message. The answer borrows this session until reset/deinit.
     pub fn prompt(self: *Session, input: msg.Message) !msg.Message {
+        return (try self.submit(input, null)).?;
+    }
+    /// Null means the input was atomically queued behind the run holding the reservation.
+    pub fn submit(self: *Session, input: msg.Message, if_busy: ?Delivery) !?msg.Message {
         if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
-        return self.run(input);
+        if (!try self.begin(input, if_busy)) return null;
+        return try self.run(input);
+    }
+    /// Reserve synchronously, before the worker can race an abort or a queued command.
+    /// The caller owns input, ctx and the session through thread.join().
+    pub fn startWorker(self: *Session, input: msg.Message, ctx: *anyopaque, done: *const fn (*anyopaque, ?anyerror) void) !std.Thread {
+        if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
+        _ = try self.begin(input, null);
+        errdefer self.settled();
+        return std.Thread.spawn(.{}, worker, .{ self, input, ctx, done });
+    }
+    fn worker(self: *Session, input: msg.Message, ctx: *anyopaque, done: *const fn (*anyopaque, ?anyerror) void) void {
+        _ = self.run(input) catch |err| return done(ctx, err);
+        done(ctx, null);
     }
     pub fn continueRun(self: *Session) !msg.Message {
+        _ = try self.begin(null, null);
         return self.run(null);
     }
-    fn begin(self: *Session, continuing: bool) !void {
+    fn begin(self: *Session, initial: ?msg.Message, if_busy: ?Delivery) !bool {
         self.gate.lock();
         defer self.gate.unlock();
-        if (self.active) return error.Busy;
-        if (continuing) {
+        if (self.active) {
+            const delivery = if_busy orelse return error.Busy;
+            try self.queueLocked(delivery, initial.?);
+            return false;
+        }
+        if (initial == null) {
             const entries = self.history.entries.items;
             for (entries) |entry| {
                 if (entry.message.role != .system) break;
@@ -228,7 +261,9 @@ pub const Session = struct {
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
         self.cancel = .{};
+        self.initial_steers = self.steering.items.items.len;
         self.active = true;
+        return true;
     }
     fn settled(self: *Session) void {
         self.gate.lock();
@@ -258,8 +293,25 @@ pub const Session = struct {
     }
     fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue) !msg.Message {
         var value = m;
+        value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
+        var replacements = std.heap.ArenaAllocator.init(self.gpa);
+        defer replacements.deinit();
+        if (value.role == .assistant and value.stopReason != .@"error" and value.stopReason != .aborted) if (self.hooks.finalText) |edit| {
+            const a = replacements.allocator();
+            var parts: ?[]msg.Block = null;
+            var total: usize = 0;
+            for (value.content, 0..) |part, i| if (part == .text) {
+                const updated = try edit(self.hooks.ctx, a, part.text) orelse continue;
+                try limits.check(total, updated.len, limits.max.frame);
+                if (!std.unicode.utf8ValidateSlice(updated)) return error.InvalidUtf8;
+                total += updated.len;
+                if (parts == null) parts = try a.dupe(msg.Block, value.content);
+                parts.?[i] = .{ .text = try a.dupe(u8, updated) };
+            };
+            if (parts) |blocks| value.content = blocks;
+        };
         const saved = try self.record(value);
         if (source) |q| {
             self.gate.lock();
@@ -284,7 +336,8 @@ pub const Session = struct {
             defer self.gate.unlock();
             const q = if (self.steering.items.items.len != 0) &self.steering else if (allow_follow_up) &self.follow_up else break :blk null;
             const first = batch.items.len;
-            try q.select(arena, &batch);
+            // Input accepted during a slow preflight belongs to the next turn, never this prompt.
+            try q.select(arena, &batch, if (initial != null) self.initial_steers else limits.max.events);
             claimed = batch.items.len - first;
             q.claimed = claimed;
             break :blk q;
@@ -293,6 +346,14 @@ pub const Session = struct {
             self.gate.lock();
             q.claimed = 0;
             self.gate.unlock();
+        };
+        if (self.hooks.preflight) |check| for (batch.items[batch.items.len - claimed ..]) |queued| {
+            try self.cancel.check();
+            check(self.hooks.ctx, queued, &self.cancel) catch |err| switch (err) {
+                error.OutOfMemory, error.Aborted => return err,
+                else => return error.QueuedInputRejected,
+            };
+            try self.cancel.check();
         };
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
         var count: usize = 0;
@@ -355,6 +416,7 @@ pub const Session = struct {
             m.toolName = call.name;
             m.isError = result.is_error;
             m.details = result.details;
+            m.usage = result.usage;
             m.durationMs = result.duration;
             _ = try self.commit(m);
         }
@@ -362,12 +424,18 @@ pub const Session = struct {
     }
 
     fn run(self: *Session, initial: ?msg.Message) !msg.Message {
-        try self.begin(initial == null);
         defer self.settled();
+        const binding = tools.Binding.pin(&self.cwd, &self.writes);
+        if (initial) |input| if (self.hooks.preflight) |check| {
+            try check(self.hooks.ctx, input, &self.cancel);
+        };
+        try self.cancel.check();
+        if (self.provider.check) |check| try check(self.provider.ctx, self.model, &self.cancel);
+        try self.cancel.check();
         self.sink.progress = &self.progress;
         var runner: tools.Runner = .{
             .gpa = self.gpa,
-            .binding = .pin(&self.cwd, &self.writes),
+            .binding = binding,
             .retain_structured = false,
             .tools = &self.registry,
             .cancel = &self.cancel,
@@ -380,6 +448,39 @@ pub const Session = struct {
         // File recovery takes precedence even when the event sink or history has failed.
         if (runner.write_error) |err| return err;
         return outcome;
+    }
+
+    /// Borrow the boundary only while finishTurn and turn_end listeners are running.
+    pub fn deferCustom(self: *Session, content: []const msg.Block) !void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const notes = self.boundary_notes orelse return error.NotAtTurnBoundary;
+        try limits.check(0, content.len, limits.max.blocks);
+        for (content) |block| if (block != .text or !std.unicode.utf8ValidateSlice(block.text)) return error.InvalidUserBlock;
+        try notes.add(self.gpa, .{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
+    }
+
+    fn endTurn(self: *Session, last: msg.Message, results: []const msg.Entry) !Decision {
+        var notes: Queue = .{};
+        defer notes.clear(self.gpa);
+        const decision = blk: {
+            self.gate.lock();
+            self.boundary_notes = &notes;
+            self.gate.unlock();
+            defer {
+                self.gate.lock();
+                self.boundary_notes = null;
+                self.gate.unlock();
+            }
+            const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
+            try self.sink.emit(.{ .type = .turn_end, .message = last, .toolResults = results });
+            break :blk next;
+        };
+        for (notes.items.items) |note| {
+            const saved = try self.record(note.message);
+            try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .content = saved.content } });
+        }
+        return decision;
     }
 
     fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner) !msg.Message {
@@ -407,8 +508,7 @@ pub const Session = struct {
             const first_result = self.history.entries.items.len;
             const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, runner, last) else false;
             const results = self.history.entries.items[first_result..];
-            const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
-            try self.sink.emit(.{ .type = .turn_end, .message = last, .toolResults = results });
+            const next = try self.endTurn(last, results);
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
             if (!more and self.pendingCount() == 0 and next != .again) break;
             follow = !more;

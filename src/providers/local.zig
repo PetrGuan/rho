@@ -27,6 +27,12 @@ pub const Local = struct {
         return .{ .url = try std.fmt.allocPrintSentinel(a, "http://127.0.0.1:{d}{s}{s}/chat/completions", .{ port, slash, path }, 0) };
     }
 
+    pub fn check(p: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
+        const self: *Local = @ptrCast(@alignCast(p));
+        try cancel.check();
+        if (self.url == null or model.id.len == 0) return error.ExpectedModelAndLoopbackBaseUrl;
+    }
+
     pub fn send(p: *anyopaque, request: Request, decoder: *chat.Decoder) !?Message {
         const self: *Local = @ptrCast(@alignCast(p));
         const url = self.url orelse return error.MissingBaseUrl;

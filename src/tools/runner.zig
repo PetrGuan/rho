@@ -161,6 +161,33 @@ pub const Invocation = struct {
     call: msg.Call,
     args: *Value,
     cancel: *os.Cancel,
+    children: ?*Children = null,
+
+    /// Only a synchronous owner-side after hook can request a child. An unvalidated
+    /// before hook must not be able to launch another operation through this route.
+    pub fn child(self: Invocation, call: msg.Call) anyerror!rt.Result {
+        const scope = self.children orelse return error.ChildrenNotAvailable;
+        const runner = scope.runner;
+        try self.cancel.check();
+        if (runner.depth >= limits.max.tasks or runner.child_count >= limits.max.blocks) return error.NestedCallLimit;
+        if (call.id.len == 0 or call.id.len > 1024 or std.mem.eql(u8, call.id, self.call.id) or scope.ids.contains(call.id)) return error.InvalidChildId;
+        if (runner.parallel) if (runner.lookup(call.name)) |tool| {
+            if (tool.sequential) return error.SequentialChildNeedsExclusiveParent;
+        };
+        try scope.ids.putNoClobber(self.arena, try self.arena.dupe(u8, call.id), {});
+        runner.child_count += 1;
+        runner.depth += 1;
+        defer runner.depth -= 1;
+        const result = (try runner.dispatch(self.arena, &.{call}, self.call.id))[0];
+        scope.usage = msg.Usage.combine(scope.usage, result.usage);
+        return result;
+    }
+};
+
+const Children = struct {
+    runner: *Runner,
+    usage: ?msg.Usage = null,
+    ids: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 pub const Patch = struct {
@@ -231,6 +258,10 @@ pub const Runner = struct {
     tools: *const []const Tool,
     write_error: ?EffectError = null,
     retain_structured: bool = true,
+    depth: usize = 0,
+    child_count: usize = 0,
+    parallel: bool = false,
+    effects_blocked: bool = false,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
     sink: events.Sink = .{},
@@ -313,13 +344,16 @@ pub const Runner = struct {
         if (job.oom) return error.OutOfMemory;
         if (!job.executed or job.write_error != null) return result;
         const after = self.hooks.after orelse return result;
-        const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator() }, result) catch |err| {
+        var children: Children = .{ .runner = self };
+        const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator(), .children = &children }, result) catch |err| {
             if (err == error.OutOfMemory) return err;
             var failed = rt.Result.failure(@errorName(err));
             failed.duration = result.duration;
+            failed.usage = msg.Usage.combine(result.usage, children.usage);
             return failed;
         };
         var out = result;
+        out.usage = msg.Usage.combine(result.usage, children.usage);
         if (patch.text) |text| {
             out.text = text;
             out.structured = null;
@@ -340,6 +374,9 @@ pub const Runner = struct {
     }
 
     fn group(self: *Runner, arena: Allocator, jobs: []Job, results: []rt.Result, parent: ?Bytes) !void {
+        const was_parallel = self.parallel;
+        self.parallel = was_parallel or jobs.len > 1;
+        defer self.parallel = was_parallel;
         const first = self.ticket;
         self.ticket.operation = try std.math.add(u64, first.operation, jobs.len);
         var box = try rt.Mailbox.init(self.gpa, self.cancel, first, jobs.len);
@@ -387,7 +424,13 @@ pub const Runner = struct {
                     .partialResult = .{ .content = &.{.{ .text = text }} },
                 }),
                 .terminal => |value| {
+                    // A nested invocation can reuse the slot (and target) only after actual release.
+                    if (job.thread) |thread| {
+                        thread.join();
+                        job.thread = null;
+                    }
                     var result = try self.finalize(job, parent, value);
+                    result.usage = msg.Usage.combine(null, result.usage);
                     const text = try arena.dupe(u8, result.text);
                     // Structured output is for listeners and programmatic calls, not model history.
                     const structured = result.structured;
@@ -404,6 +447,7 @@ pub const Runner = struct {
                         .toolName = call.name,
                         .isError = result.is_error,
                         .durationMs = result.duration,
+                        .usage = result.usage,
                         .result = .{ .content = &.{.{ .text = text }}, .structuredContent = structured, .details = result.details },
                     });
                 },
@@ -411,11 +455,20 @@ pub const Runner = struct {
         }
     }
 
+    fn verify(self: *Runner, job: *Job, siblings: bool) !void {
+        self.authorize(job, siblings) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            job.immediate = .failure(@errorName(err));
+        };
+    }
+
     /// Preparation is ordered; execution may finish out of order. Borrowed calls must outlive dispatch.
     /// Returned results are copied into arena in source order, never worker completion order.
     pub fn dispatch(self: *Runner, arena: Allocator, calls: []const msg.Call, parent: ?Bytes) ![]rt.Result {
         try limits.check(0, calls.len, limits.max.blocks);
         var serial = false;
+        // A result hook can issue a child write even if every declared sibling is read-only.
+        const nested_effects = self.hooks.after != null and self.binding.writes != null;
         var mutating = false;
         for (calls, 0..) |c, i| {
             if (c.id.len == 0 or c.name.len == 0) return error.InvalidTool;
@@ -431,26 +484,35 @@ pub const Runner = struct {
         for (jobs, calls) |*job, call| job.* = .{ .pool = std.heap.ArenaAllocator.init(self.gpa), .call = call };
         var i: usize = 0;
         defer for (jobs[i..]) |job| job.pool.deinit();
-        // A bad or denied sibling must not leave a partially executed batch of writes.
-        if (!serial or mutating) {
-            for (jobs) |*job| try self.start(job, parent);
-            if (mutating) {
-                var rejected = false;
+        // Nested dispatch inherits a denied outer batch. A sequential batch that
+        // has not examined all siblings cannot approve additional effects either.
+        const inherited = self.effects_blocked;
+        defer self.effects_blocked = inherited;
+        const whole_batch = !serial or mutating or calls.len == 1;
+        if (whole_batch) {
+            for (jobs) |*job| {
+                try self.start(job, parent);
+                if (job.immediate != null) self.effects_blocked = true;
+            }
+            if (mutating or nested_effects) {
                 for (jobs) |*job| {
-                    self.authorize(job, jobs.len > 1) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        job.immediate = .failure(@errorName(err));
-                    };
-                    rejected = rejected or job.immediate != null;
+                    try self.verify(job, jobs.len > 1 or nested_effects);
+                    if (job.immediate != null) self.effects_blocked = true;
                 }
-                if (rejected) for (jobs) |*job| {
+                if (self.effects_blocked) for (jobs) |*job| {
                     if (job.change != null or job.command != null) job.immediate = .failure("Mutation batch rejected before execution");
                 };
             }
         }
+        var denied = inherited;
         while (i < calls.len) {
             const end = @min(calls.len, i + if (serial) @as(usize, 1) else limits.max.tasks);
-            if (serial and !mutating) try self.start(&jobs[i], parent);
+            if (!whole_batch) {
+                try self.start(&jobs[i], parent);
+                if (nested_effects) try self.verify(&jobs[i], true);
+                denied = denied or jobs[i].immediate != null;
+                self.effects_blocked = denied or end < calls.len;
+            }
             try self.group(arena, jobs[i..end], results[i..end], parent);
             for (jobs[i..end]) |job| job.pool.deinit();
             i = end;

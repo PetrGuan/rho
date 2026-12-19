@@ -60,7 +60,7 @@ pub const Run = struct {
         self.listener[0] = .{ .ctx = self, .notify = relay };
         self.session.sink = .{ .listeners = &self.listener };
         errdefer self.session.sink = self.previous;
-        self.thread = try std.Thread.spawn(.{}, worker, .{self});
+        self.thread = try self.session.startWorker(self.input.message, self, done);
     }
     fn join(self: *Run) void {
         self.thread.?.join();
@@ -68,11 +68,11 @@ pub const Run = struct {
         self.session.sink = self.previous;
         self.input.pool.deinit();
     }
-    fn worker(self: *Run) void {
-        const result = self.session.prompt(self.input.message);
+    fn done(p: *anyopaque, failure: ?anyerror) void {
+        const self: *Run = @ptrCast(@alignCast(p));
         self.gate.lock();
         defer self.gate.unlock();
-        if (result) |_| {} else |err| self.failed = err;
+        self.failed = failure;
         self.signal();
     }
     // One-byte blocking writes cannot fill the pipe: the next event needs an acknowledgement.

@@ -103,6 +103,103 @@ class RpcCases:
                     if proc.poll() is None: proc.kill()
                     client.reader.join(4)
 
+    def test_rpc_preflight_can_be_queried_and_cancelled_without_starting_a_request(self):
+        with self.rpc(script=dict(wait_first_preflight=True,responses=[stream([dict(content='ok')])])) as c:
+            key=c.send('prompt',message='blocked')
+            state=c.call('get_state')
+            self.assertTrue(state['isPreflighting'])
+            self.assertFalse(state['isStreaming'])
+            self.assertEqual(c.call('new_session',ok=False),'Busy')
+            self.assertEqual(c.call('prompt',message='no',ok=False),'Busy')
+            self.assertEqual(c.call('prompt',message='pending',streamingBehavior='steer'),dict(disposition='queued'))
+            c.call('abort')
+            self.assertEqual(c.seen[-2],dict(type='response',id=key,command='prompt',success=False,error='Aborted'))
+            self.assertFalse(self.logs())
+            self.assertEqual(c.call('clear_queue'),dict(steering=['pending'],followUp=[]))
+            c.call('new_session')
+            c.call('prompt',message='next')
+            c.until('agent_settled')
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+        self.assertEqual(sum(e['type']=='agent_start' for e in c.seen),1)
+
+    def test_rpc_abort_during_queue_preflight_is_not_a_policy_failure(self):
+        with self.rpc('--no-session',script=dict(wait_input='waiting')) as c:
+            c.call('steer',message='waiting')
+            c.call('prompt',message='first')
+            c.until('turn_start')
+            c.call('abort')
+            self.assertEqual(c.seen[-2],dict(type='agent_settled',aborted=True,error='Aborted'))
+            self.assertEqual(c.call('clear_queue')['steering'],['waiting'])
+            self.assertEqual(c.call('get_messages')['messages'],[])
+        self.assertFalse(any(e['type']=='request' for e in c.trace))
+
+    def test_rpc_queue_preflight_has_the_same_policy_and_does_not_drop_rejected_input(self):
+        with self.rpc('--no-session',script=dict(reject_input='denied',responses=[stream([dict(content='ok')])])) as c:
+            self.assertEqual(c.call('prompt',message='denied',ok=False),'ScriptedPreflightFailure')
+            for kind in ('steer','follow_up'):
+                c.call(kind,message='denied')
+                c.call('prompt',message='request')
+                self.assertEqual(c.until('agent_settled')['error'],'QueuedInputRejected')
+                self.assertNotIn('denied',pack(c.call('get_messages')))
+                self.assertEqual(c.call('get_state')['pendingMessageCount'],1)
+                self.assertIn(['denied'],c.call('clear_queue').values())
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+
+    def test_rpc_preflight_rejects_once_and_leaves_navigation_usable(self):
+        with self.rpc(script=dict(fail_first_preflight=True,rpc_hooks=True,responses=[stream([dict(content='ok')])])) as c:
+            self.assertEqual(c.call('prompt',message='veto',ok=False),'ScriptedPreflightFailure')
+            self.assertEqual(c.call('get_messages'),dict(messages=[]))
+            self.assertFalse(c.call('get_state')['isStreaming'])
+            self.assertFalse(self.logs())
+            self.assertEqual(c.call('new_session'),dict(cancelled=False))
+            self.assertEqual(c.call('prompt',message='/handled'),dict(disposition='handled'))
+            self.assertEqual(c.call('prompt',message='retry explicitly'),dict(disposition='started'))
+            c.until('agent_settled')
+        self.assertEqual(sum(e['type']=='agent_start' for e in c.seen),1)
+        self.assertEqual(sum(e['type']=='agent_settled' for e in c.seen),1)
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+
+    def test_rpc_deferred_note_block_limit_matches_restore(self):
+        for n in (256,257):
+            name=f'n{n}'
+            p,_,_=self.replay([CASES['read'][1]],['--session-id',name,'-p','inspect'],turn_note=['note']*n)
+            self.assertEqual(p.returncode,0 if n==256 else 1,p.stderr)
+            with self.rpc('--session',name) as c:
+                rows=c.call('get_entries')['entries']
+                notes=[r['message'] for r in rows if r.get('message',{}).get('role')=='custom']
+                self.assertEqual([len(m['content']) for m in notes],[256] if n==256 else [])
+
+    def test_rpc_one_committed_message_per_end_and_turn_notes_after_tools(self):
+        (self.wd/'example.txt').write_text('sample')
+        script=dict(responses=CASES['read'],replacement_text='canonical',turn_note=['note'])
+        with self.rpc('--session-id','boundaries',script=script) as c:
+            c.call('prompt',message='inspect')
+            c.until('agent_settled')
+            messages=c.call('get_messages')['messages']
+            self.assertEqual(c.call('get_last_assistant_text'),dict(text='canonical'))
+            records=c.call('get_entries')['entries']
+            self.assertEqual([r['message'] for r in records if r['type']=='message'],messages)
+            self.assertEqual([m['role'] for m in messages],['system','user','assistant','toolResult','custom','assistant','custom'])
+            public=[e['message'] for e in c.seen if e['type']=='message_end' and e['message']['role']=='assistant']
+            self.assertEqual(public,[messages[2],messages[5]])
+            self.assertEqual(public,[e['message'] for e in c.seen if e['type']=='turn_end'])
+            self.assertEqual([e['messages'] for e in c.seen if e['type']=='agent_end'],[messages])
+            self.assertEqual(sum(e['type']=='entry_appended' for e in c.seen),2)
+        persisted=[e['row'] for e in c.trace if e['type']=='persisted']
+        self.assertEqual([r['message'] for r in persisted],public)
+        self.assertEqual([r['type'] for r in c.trace if r['type'] in ('finalize','persisted')],['finalize','persisted']*2)
+        for i,r in enumerate(c.trace):
+            if r['type']=='persisted':
+                self.assertEqual(c.trace[i+1]['event']['type'],'message_end')
+                self.assertEqual(c.trace[i+1]['event']['message'],r['row']['message'])
+        log,=self.logs()
+        self.assertEqual(file_rows(log)[1:],records)
+        requests=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual(len(requests),2)
+        self.assertEqual(requests[1]['messages'][-3]['content'],'canonical')
+        self.assertEqual(requests[1]['messages'][-2]['role'],'tool')
+        self.assertEqual(requests[1]['messages'][-1]['content'][0]['text'],'note')
+
     def test_rpc_wire_preflight_large_record_and_unterminated_last_command(self):
         with self.rpc('--no-session') as c:
             self.assertIn('ExpectedModel',c.call('prompt',ok=False,message='no model'))
@@ -404,6 +501,14 @@ class RpcCases:
                         except ProcessLookupError: break
                         time.sleep(.01)
                     else: self.fail('child still active behind response backpressure')
+                    if case=='after':
+                        response=bytearray()
+                        while response.count(b'"type":"agent_settled"')<2:
+                            self.assertTrue(select.select([proc.stdout],[],[],5)[0])
+                            part=os.read(proc.stdout.fileno(),65536)
+                            self.assertTrue(part)
+                            response.extend(part)
+                        seen+=bytes(response)
                     rest,err=proc.communicate(timeout=6)
                     self.assertEqual(proc.returncode,0,err)
                     if case=='overloaded': self.assertIn(b'backlog full',err)
