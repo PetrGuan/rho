@@ -1,0 +1,225 @@
+"""Exercise on-disk state using only private, disposable HOME and project directories."""
+import json
+import os
+from pathlib import Path
+import resource
+import signal
+import subprocess
+
+from contract import CASES, Server, batch, pack, sha256, stream
+
+
+def file_rows(file):
+    return [json.loads(line) for line in file.read_bytes().split(b'\n') if line.strip()]
+
+
+class SessionCases:
+    def logs(self):
+        return sorted((Path(self.env['HOME'])/'.rho/agent/sessions').glob('*/*.jsonl'))
+
+    def saved(self, *flags, response='done', prompt='hello'):
+        return self.replay([stream([dict(content=response)])], [*flags,'-p',prompt])
+
+    def test_jsonl_lazy_first_user_exclusive_creation_and_memory_mode(self):
+        self.manage('--session-id','empty','--mode','rpc','--model','m','--thinking','high','--system-prompt','hello','--name','custom')
+        self.assertFalse((Path(self.env['HOME'])/'.rho').exists())
+        self.saved('--no-session')
+        self.assertEqual(self.logs(),[])
+        self.manage('--session','bad','--no-session',fail=True)
+        self.manage('--session-id','../escape','--mode','rpc',fail=True)
+        with Server(['']) as peer, subprocess.Popen([self.app,'--base-url',peer.url,'--model','m','--session-id','first','-p','问'],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=self.wd,env=self.env) as proc:
+            try:
+                self.assertTrue(peer.entered.wait(4))
+                log, = self.logs()
+                self.assertEqual(log.stat().st_mode & 0o777,0o600)
+                self.assertEqual(log.parent.stat().st_mode & 0o777,0o700)
+                rows=file_rows(log)
+                self.assertEqual((rows[0]['type'],rows[0]['id'],rows[0]['version'],rows[0]['cwd']),('session','first',3,str(self.wd)))
+                self.assertEqual([r['type'] for r in rows[1:]],['model_change','thinking_level_change','message','message'])
+                self.assertEqual(rows[1]['modelId'],'m')
+                self.assertEqual([r['message']['role'] for r in rows[3:]],['system','user'])
+                self.assertEqual(rows[-1]['message']['content'][0]['text'],'问')
+                before=log.read_bytes()
+                self.assertIn('another process',self.manage('--session','first','--mode','rpc',fail=True))
+                self.assertEqual(before,log.read_bytes())
+                proc.terminate()
+                proc.communicate(timeout=4)
+                self.assertEqual(proc.returncode,143)
+            finally:
+                if proc.poll() is None: proc.kill()
+        after=log.read_bytes()
+        self.assertTrue(after.startswith(before))
+        self.assertEqual(file_rows(log)[-1]['message']['stopReason'],'aborted')
+        p, req, _ = self.saved('--session-id','first')
+        self.assertEqual((p.returncode,req),(1,[]))
+        self.assertIn(b'SessionAlreadyExists',p.stderr)
+        self.assertEqual(log.read_bytes(),after)
+
+    def test_jsonl_resume_id_prefix_path_and_recent_do_not_replay_tool_calls(self):
+        command = ('bash', dict(command='echo once >> executions'))
+        p, requests, _ = self.replay([batch(command),CASES['read'][1]], ['--allow-effects','shell','--model','prior','--thinking','high','--session-id','test-1','--mode','json','-p','first'])
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(json.loads(p.stdout.splitlines()[0])['id'],'test-1')
+        log, = self.logs()
+        self.assertEqual(log.name,'test-1.jsonl')
+        for flags in [('--session','test'),('--session',str(log)),('-c',)]:
+            before=log.read_bytes()
+            p, req, events=self.saved(*flags,prompt='again')
+            self.assertEqual((p.returncode,len(req)),(0,1),p.stderr)
+            self.assertEqual(req[0]['model'],'prior')
+            self.assertEqual(req[0]['reasoning_effort'],'high')
+            self.assertEqual([item['function']['name'] for item in req[0]['tools']],['read'])
+            history=req[0]['messages']
+            self.assertEqual(history[1]['content'][0]['text'],'first')
+            self.assertEqual([m['tool_call_id'] for m in history if m['role']=='tool'],['op-0'])
+            self.assertFalse(any(e['type']=='tool_execution_start' for e in events))
+            self.assertEqual((self.wd/'executions').read_bytes(),b'once\n')
+            self.assertTrue(log.read_bytes().startswith(before))
+            items=file_rows(log)[1:]
+            self.assertIsNone(items[0]['parentId'])
+            self.assertEqual([m['parentId'] for m in items[1:]],[m['id'] for m in items[:-1]])
+            self.assertEqual(len(set(m['id'] for m in items)),len(items))
+        self.saved('--session-id','test-2')
+        self.assertIn('AmbiguousSessionId',self.manage('--session','test','--mode','rpc',fail=True))
+        self.assertEqual(set(self.manage('--list-sessions').splitlines()), {'test-1','test-2'})
+        other=self.wd/'other'
+        other.mkdir()
+        self.assertEqual(self.manage('--list-sessions',directory=other),'')
+        self.manage('--session',str(log),'--mode','rpc',directory=other,fail=True)
+        self.assertEqual(self.logs()[0],log)
+
+    def test_jsonl_explicit_open_header_scan_boundary_bad_records_and_separators(self):
+        self.saved('--session-id','bounds')
+        log, = self.logs()
+        rows=file_rows(log)
+        rows[0]['padding']='a'*(1024*1024)
+        rows[-2]['message']['content'][0]['text']='中'*(400000)
+        big=('\nnot-json\n'+'\n'.join(map(pack,rows))).encode()
+        log.write_bytes(big)
+        self.assertEqual(self.manage('--list-sessions'),'')
+        p, req, _=self.saved('--session',str(log),prompt='after')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(req[0]['messages'][1]['content'][0]['text'],rows[-2]['message']['content'][0]['text'])
+        self.assertIn(b'ignored malformed',p.stderr)
+        self.assertTrue(log.read_bytes().startswith(big+b'\n{"type":"message"'))
+        broken=log.read_bytes()+b'{"type":"message"'
+        log.write_bytes(broken)
+        p,_,_=self.saved('--session',str(log))
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertTrue(log.read_bytes().startswith(broken+b'\n{"type":"message"'))
+        for invalid in (b'{}',b'not json',b'{"type":"session","id":1}',b'{"other":1}\n'+pack(rows[0]).encode()):
+            log.write_bytes(invalid)
+            self.manage('--session',str(log),'--mode','rpc',fail=True)
+            self.assertEqual(log.read_bytes(),invalid)
+
+    def test_jsonl_rejects_unknown_versions_invalid_graphs_and_unfinished_tools(self):
+        self.saved('--session-id','test')
+        log, = self.logs()
+        header,_,_,system,user,assistant=file_rows(log)
+        system['parentId']=None
+        pending=dict(assistant,message=dict(assistant['message'],stopReason='toolUse',content=[dict(type='toolCall',id='q',name='bash',arguments={'command':'touch never'})]))
+        for bad,code in [([dict(header,version=4)],'UnsupportedSessionVersion'),([header,system,system],'DuplicateEntryId'),
+                         ([header,user],'MissingOrForwardParent'),([header,dict(system,parentId=system['id'])],'CyclicParent'),
+                         ([header,dict(system,type='future')],'UnsupportedSessionEntry'),([header,system,user,pending],'unfinished tool')]:
+            original='\n'.join(map(pack,bad)).encode()
+            log.write_bytes(original)
+            err=self.manage('--session',str(log),'--mode','rpc','--allow-effects','shell',fail=True)
+            self.assertIn(code,err)
+            self.assertIn('line ',err)
+            self.assertEqual(log.read_bytes(),original)
+            self.assertFalse((self.wd/'never').exists())
+
+    def test_jsonl_explicit_readonly_import_collision_migration_and_active_branch(self):
+        source=self.wd/'source.jsonl'
+        head=dict(type='session',id='legacy',cwd=str(self.wd))
+        user=dict(type='message',message=dict(role='user',content='原文',timestamp=1))
+        source.write_bytes((pack(head)+'\n'+pack(user)).encode())
+        original=sha256(source.read_bytes())
+        self.assertEqual(self.manage('--list-sessions'),'')
+        self.assertEqual(self.manage('--import-session',str(source)),'legacy\n')
+        self.assertEqual(self.manage('--import-session',str(source)),'legacy-1\n')
+        self.assertEqual(sha256(source.read_bytes()),original)
+        dest=next(p for p in self.logs() if p.name=='legacy.jsonl')
+        first=file_rows(dest)
+        self.assertEqual(first[0]['version'],3)
+        self.assertEqual(len(first[1]['id']),8)
+        self.assertIsNone(first[1]['parentId'])
+        self.assertEqual(self.manage('--import-session',str(dest)),'legacy\n')
+        self.assertEqual(len(self.logs()),2)
+        self.assertEqual(file_rows(dest),first)
+        copy=[dict(head,version=2,id='branch'),dict(user,id='a',parentId=None),
+              dict(user,id='b',parentId='a',message=dict(role='user',content='unselected')),
+              dict(user,id='c',parentId='a',message=dict(role='hookMessage',content='selected'))]
+        source.write_text('\n'.join(map(pack,copy)))
+        original=sha256(source.read_bytes())
+        self.assertEqual(self.manage('--import-session',str(source)),'branch\n')
+        p,req,_=self.saved('--session','branch',prompt='now')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual([m['content'][0]['text'] for m in req[0]['messages'] if m['role']=='user'], ['原文','selected','now'])
+        log=dest.parent/'branch.jsonl'
+        branch=file_rows(log)
+        self.assertEqual(branch[3]['message']['role'],'custom')
+        self.assertEqual(branch[4]['parentId'],'c')
+        self.assertEqual(branch[-1]['message']['role'],'assistant')
+        self.assertEqual(sha256(source.read_bytes()),original)
+        self.manage('--session',str(source),'--mode','rpc',fail=True)
+        self.assertEqual(sha256(source.read_bytes()),original)
+        before=self.logs()
+        missing=[dict(head,version=3,id='imported',cwd=str(self.wd/'missing')),
+                 dict(type='model_change',id='m',parentId=None,provider='local',modelId='import-model'),
+                 dict(type='thinking_level_change',id='t',parentId='m',thinkingLevel='low')]
+        source.write_text('\n'.join(map(pack,missing)))
+        original=sha256(source.read_bytes())
+        self.assertIn('MissingSessionCwd',self.manage('--import-session',str(source),fail=True))
+        self.assertEqual(self.logs(),before)
+        self.assertEqual(self.manage('--import-session',str(source),'--use-current-cwd'),'imported\n')
+        self.assertEqual(sha256(source.read_bytes()),original)
+        p,req,_=self.saved('--session','imported')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual((req[0]['model'],req[0]['reasoning_effort']),('import-model','low'))
+        self.manage('--use-current-cwd','--mode','rpc',fail=True)
+
+    def test_jsonl_titles_stable_header_and_refusal_to_redirect_exact_ids(self):
+        p,_,_=self.saved('--mode','json','--session-id','abc','--name','  调试  ')
+        log, = self.logs()
+        records=file_rows(log)
+        self.assertEqual([e['name'] for e in records if e['type']=='session_info'],['调试'])
+        self.assertEqual(records[0]['timestamp'],json.loads(p.stdout.splitlines()[0])['timestamp'])
+        self.saved('--session-id','abcd')
+        p=subprocess.run([self.app,'--mode','rpc','--session','abc'],cwd=self.wd,env=self.env,capture_output=True,
+                         input=b'{"type":"get_state"}\n{"type":"new_session"}\n{"type":"get_state"}',timeout=4)
+        self.assertEqual(p.returncode,0,p.stderr)
+        a,_,b=map(json.loads,p.stdout.splitlines())
+        self.assertEqual(a['data']['sessionName'],'调试')
+        self.assertEqual(a['data']['sessionFile'],str(log))
+        self.assertNotEqual(b['data']['sessionId'],'abc')
+        self.assertNotIn('sessionName',b['data'])
+        self.assertNotIn('sessionFile',b['data'])
+        log.write_bytes(b'invalid')
+        self.assertIn('NotSession',self.manage('--session','abc','--mode','rpc',fail=True))
+        self.assertEqual(log.read_bytes(),b'invalid')
+        log.unlink()
+        log.symlink_to('abcd.jsonl')
+        self.assertIn('InvalidStateFile',self.manage('--session','abc','--mode','rpc',fail=True))
+        self.assertEqual(self.manage('--list-sessions'),'abcd\n')
+
+    def test_jsonl_file_size_failure_stops_before_executing_a_command(self):
+        def restrict():
+            signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE,(256,256))
+        script=batch(('bash',dict(command='touch forbidden')))
+        self.script.write_text(pack(dict(responses=[script])))
+        p=subprocess.run([self.replay_app,'--allow-effects','shell','-p','start'], cwd=self.wd,env=self.env,input=b'',
+                         capture_output=True,timeout=6,preexec_fn=restrict)
+        self.assertEqual(p.returncode,1,p.stderr)
+        self.assertIn(b'session save not confirmed',p.stderr)
+        self.assertFalse((self.wd/'forbidden').exists())
+        log, = self.logs()
+        self.assertLessEqual(log.stat().st_size,256)
+        original=log.read_bytes()
+        p,req,_=self.saved('--session',str(log))
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(len(req),1)
+        self.assertTrue(log.read_bytes().startswith(original+b'\n'))
+        self.assertFalse((self.wd/'forbidden').exists())

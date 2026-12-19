@@ -1,0 +1,233 @@
+//! Streaming JSONL scanner and immutable byte-offset index. Never repairs its input.
+// Pi core/session-manager.ts:287-355, 610-754 (MIT, Earendil Inc.).
+const std = @import("std");
+const c = std.c;
+const os = @import("../platform.zig");
+const limits = @import("../limits.zig");
+const wire = @import("../protocol/wire.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Value = std.json.Value;
+const scan_limit = 1024 * 1024;
+pub const format = "rho-v1";
+
+pub fn idValid(id: Bytes) bool {
+    if (id.len == 0 or id.len > 128 or !std.ascii.isAlphanumeric(id[0]) or !std.ascii.isAlphanumeric(id[id.len - 1])) return false;
+    for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
+    return true;
+}
+
+pub fn string(v: Value, key: Bytes) !Bytes {
+    const s = try wire.str(v, key) orelse return error.InvalidSessionRecord;
+    if (s.len == 0) return error.InvalidSessionRecord;
+    return s;
+}
+
+pub const Header = struct {
+    id: Bytes,
+    cwd: Bytes,
+    version: u64,
+    native: bool,
+    timestamp: ?Bytes,
+    parent_session: ?Bytes,
+    end: usize = 0,
+    fn parse(value: Value) !Header {
+        if (!std.mem.eql(u8, try string(value, "type"), "session")) return error.NotSession;
+        const version = if (wire.field(value, "version") != null) try wire.number(value, "version") orelse return error.InvalidSessionVersion else 1;
+        if (version < 1 or version > 3) return error.UnsupportedSessionVersion;
+        const id = try string(value, "id");
+        const cwd = try string(value, "cwd");
+        if (!std.fs.path.isAbsolute(cwd) or std.mem.findScalar(u8, cwd, 0) != null) return error.InvalidSessionCwd;
+        const native = std.mem.eql(u8, try wire.str(value, "format") orelse "", format);
+        if (native and (version != 3 or !idValid(id))) return error.NotSession;
+        const timestamp = try wire.str(value, "timestamp");
+        if (timestamp) |time| if (time.len > 64) return error.InvalidTimestamp;
+        return .{ .id = id, .cwd = cwd, .version = version, .native = native, .timestamp = timestamp, .parent_session = try wire.str(value, "parentSession") };
+    }
+};
+
+const Row = struct { offset: usize, bytes: Bytes, terminated: bool };
+
+fn readAt(fd: c_int, buf: []u8, offset: usize) !usize {
+    while (os.signalStatus() == 0) {
+        const n = c.pread(fd, buf.ptr, buf.len, @intCast(offset));
+        if (n > 0) return @intCast(n);
+        if (n == 0 or c.errno(n) != .INTR) return error.SessionReadFailed;
+    }
+    return error.Aborted;
+}
+
+const Reader = struct {
+    fd: c_int,
+    size: usize,
+    gpa: Allocator,
+    pos: usize = 0,
+    window: [32768]u8 = undefined,
+    rest: Bytes = "",
+    pending: std.ArrayList(u8) = .empty,
+
+    fn next(self: *Reader) !?Row {
+        if (self.pos == self.size) return null;
+        const offset = self.pos;
+        self.pending.clearRetainingCapacity();
+        while (true) {
+            if (self.rest.len == 0) {
+                const n = try readAt(self.fd, self.window[0..@min(self.window.len, self.size - self.pos)], self.pos);
+                self.rest = self.window[0..n];
+            }
+            const len = std.mem.findScalar(u8, self.rest, '\n') orelse self.rest.len;
+            const lf = len != self.rest.len;
+            const part = self.rest[0..len];
+            const consumed = len + @as(usize, @intFromBool(lf));
+            self.pos += consumed;
+            self.rest = self.rest[consumed..];
+            if (lf or self.pos == self.size) {
+                if (self.pending.items.len == 0) return .{ .offset = offset, .bytes = part, .terminated = lf };
+                try limits.append(self.gpa, &self.pending, part, limits.max.record);
+                return .{ .offset = offset, .bytes = self.pending.items, .terminated = lf };
+            }
+            try limits.append(self.gpa, &self.pending, part, limits.max.record);
+        }
+    }
+};
+
+fn parse(a: Allocator, row: Row) !?Value {
+    var bytes = row.bytes;
+    if (row.offset == 0) bytes = std.mem.cutPrefix(u8, bytes, "\xef\xbb\xbf") orelse bytes;
+    if (std.mem.trim(u8, bytes, " \t\r").len == 0) return null;
+    return wire.parseLimited(a, bytes, limits.max.record) catch |err| switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidUtf8 => null,
+        else => return err,
+    };
+}
+
+pub fn discover(a: Allocator, gpa: Allocator, fd: c_int, size: usize) !?Header {
+    var reader: Reader = .{ .gpa = gpa, .fd = fd, .size = @min(size, scan_limit) };
+    defer reader.pending.deinit(gpa);
+    while (try reader.next()) |row| {
+        if (!row.terminated and size > scan_limit) return null;
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        defer pool.deinit();
+        const value = try parse(pool.allocator(), row) orelse continue;
+        var h = try Header.parse(value);
+        if (!h.native) return null;
+        h.cwd = try a.dupe(u8, h.cwd);
+        h.id = try a.dupe(u8, h.id);
+        h.timestamp = null;
+        h.parent_session = null;
+        return h;
+    }
+    return null;
+}
+
+pub fn readRange(fd: c_int, buf: []u8, offset: usize) !void {
+    var n: usize = 0;
+    while (n < buf.len) n += try readAt(fd, buf[n..], offset + n);
+}
+
+pub const Kind = enum { message, model_change, thinking_level_change, session_info, label, usage, custom, custom_message };
+pub const Node = struct {
+    id: Bytes,
+    parent: ?usize,
+    kind: Kind,
+    offset: usize,
+    len: usize,
+    line: usize,
+
+    pub fn read(self: Node, a: Allocator, fd: c_int) !Value {
+        const data = try a.alloc(u8, self.len);
+        try readRange(fd, data, self.offset);
+        return wire.parseLimited(a, data, limits.max.record);
+    }
+};
+
+pub const Index = struct {
+    ids: std.StringHashMapUnmanaged(usize) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    id_bytes: usize = 0,
+    needs_lf: bool = false,
+    lines: usize = 0,
+    damaged: usize = 0,
+    last_damaged: usize = 0,
+
+    pub fn add(self: *Index, a: Allocator, node: Node) !void {
+        if (node.id.len == 0 or node.id.len > 1024) return error.InvalidEntryId;
+        if (self.ids.contains(node.id)) return error.DuplicateEntryId;
+        try limits.check(self.nodes.items.len, 1, limits.max.tokens);
+        try limits.check(self.id_bytes, node.id.len, limits.max.frame);
+        try self.nodes.ensureUnusedCapacity(a, 1);
+        try self.ids.putNoClobber(a, node.id, self.nodes.items.len);
+        self.nodes.appendAssumeCapacity(node);
+        self.id_bytes += node.id.len;
+    }
+    pub fn rollback(self: *Index, count: usize) void {
+        while (self.nodes.items.len > count) {
+            const node = self.nodes.pop().?;
+            _ = self.ids.remove(node.id);
+            self.id_bytes -= node.id.len;
+        }
+    }
+    pub fn leaf(self: *const Index) ?usize {
+        return if (self.nodes.items.len == 0) null else self.nodes.items.len - 1;
+    }
+    pub fn parentValue(self: *const Index, parent: ?usize) Value {
+        return if (parent) |idx| .{ .string = self.nodes.items[idx].id } else .null;
+    }
+    pub fn branch(self: *const Index, a: Allocator) ![]usize {
+        var chain: std.ArrayList(usize) = .empty;
+        var cursor = self.leaf();
+        while (cursor) |i| {
+            try chain.append(a, i);
+            cursor = self.nodes.items[i].parent;
+        }
+        std.mem.reverse(usize, chain.items);
+        return chain.items;
+    }
+
+    pub fn scan(self: *Index, owned: Allocator, gpa: Allocator, fd: c_int, size: usize, problem: *usize) !Header {
+        var r: Reader = .{ .fd = fd, .size = size, .gpa = gpa };
+        defer r.pending.deinit(gpa);
+        var header: ?Header = null;
+        while (r.pos < size) {
+            problem.* = self.lines + 1;
+            const row = (try r.next()).?;
+            self.lines += 1;
+            self.needs_lf = !row.terminated;
+            var pool = std.heap.ArenaAllocator.init(gpa);
+            defer pool.deinit();
+            const data = try parse(pool.allocator(), row) orelse {
+                if (std.mem.trim(u8, row.bytes, " \t\r").len > 0) {
+                    self.damaged += 1;
+                    self.last_damaged = self.lines;
+                }
+                continue;
+            };
+            if (header == null) {
+                var h = try Header.parse(data);
+                h.id = try owned.dupe(u8, h.id);
+                h.cwd = try owned.dupe(u8, h.cwd);
+                if (h.timestamp) |timestamp| h.timestamp = try owned.dupe(u8, timestamp);
+                if (h.parent_session) |parent| h.parent_session = try owned.dupe(u8, parent);
+                h.end = r.pos;
+                header = h;
+                continue;
+            }
+            const kind = std.meta.stringToEnum(Kind, try string(data, "type")) orelse return error.UnsupportedSessionEntry;
+            const legacy = header.?.version == 1;
+            if (legacy and (wire.field(data, "id") != null or wire.field(data, "parentId") != null)) return error.InvalidSessionVersion;
+            const id = if (legacy) try owned.print("{x:0>8}", .{self.nodes.items.len + 1}) else try owned.dupe(u8, try string(data, "id"));
+            const parent: ?usize = if (legacy) self.leaf() else blk: {
+                const field = wire.field(data, "parentId") orelse return error.MissingParent;
+                if (field == .null) break :blk null;
+                if (field != .string) return error.InvalidParent;
+                if (std.mem.eql(u8, id, field.string)) return error.CyclicParent;
+                // Requiring an earlier parent rules out forward links and cycles without recursion.
+                break :blk self.ids.get(field.string) orelse return error.MissingOrForwardParent;
+            };
+            try self.add(owned, .{ .id = id, .parent = parent, .kind = kind, .offset = row.offset, .len = row.bytes.len, .line = self.lines });
+        }
+        const result = header orelse return error.NotSession;
+        problem.* = 0;
+        return result;
+    }
+};

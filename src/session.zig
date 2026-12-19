@@ -70,6 +70,8 @@ pub const Session = struct {
     sink: events.Sink = .{},
     progress: events.Progress = .{},
     history: msg.History = .{},
+    journal: ?*@import("store/journal.zig").Journal = null,
+    title: ?Bytes = null,
     steering: Queue = .{},
     follow_up: Queue = .{},
     generation: u64 = 1,
@@ -98,7 +100,7 @@ pub const Session = struct {
     /// Binding can append context before the first turn. The subscriber sees the owned copy.
     pub fn appendStartup(self: *Session, content: []const msg.Block) !void {
         if (self.busy()) return error.Busy;
-        const saved = try self.history.append(self.gpa, .{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
+        const saved = try self.record(.{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
         try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .content = saved.content } });
     }
 
@@ -106,7 +108,10 @@ pub const Session = struct {
         self.gate.lock();
         defer self.gate.unlock();
         if (self.active) return error.Busy;
-        self.generation = try std.math.add(u64, self.generation, 1);
+        const generation = try std.math.add(u64, self.generation, 1);
+        if (self.journal) |journal| try journal.reset();
+        self.generation = generation;
+        self.title = null;
         self.history.deinit(self.gpa);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
@@ -183,11 +188,18 @@ pub const Session = struct {
         self.gate.wake();
     }
 
+    fn record(self: *Session, m: msg.Message) !msg.Message {
+        const saved = try self.history.append(self.gpa, m);
+        errdefer self.history.undoAppend();
+        if (self.journal) |journal| try journal.record(self.history.entries.items, self.model, self.title);
+        return saved;
+    }
+
     fn commit(self: *Session, m: msg.Message) !msg.Message {
         var value = m;
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
-        const saved = try self.history.append(self.gpa, value);
+        const saved = try self.record(value);
         try self.sink.emit(.{ .type = .message_end, .message = saved });
         return saved;
     }
@@ -258,6 +270,7 @@ pub const Session = struct {
         var calls: std.ArrayList(msg.Call) = .empty;
         for (assistant.content) |block| if (block == .call) try calls.append(a, block.call);
         if (calls.items.len == 0) return false;
+        if (self.journal) |journal| try journal.check();
         const outcomes = try runner.dispatch(a, calls.items, null);
         for (calls.items, outcomes) |call, result| {
             var m = try msg.Message.text(a, .toolResult, result.text);

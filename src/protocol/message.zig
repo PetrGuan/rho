@@ -148,6 +148,12 @@ pub const History = struct {
         self.bytes += cost;
         return item.message;
     }
+    pub fn undoAppend(self: *History) void {
+        const last = self.entries.pop().?;
+        self.bytes -= last.pool.queryCapacity() + @sizeOf(Entry);
+        last.pool.deinit();
+    }
+
     pub fn deinit(self: *History, gpa: Allocator) void {
         for (self.entries.items) |e| e.pool.deinit();
         self.entries.deinit(gpa);

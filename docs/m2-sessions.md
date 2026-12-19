@@ -1,0 +1,26 @@
+# 会话日志 · macOS arm64
+
+对应 [#23](https://github.com/PetrGuan/rho/issues/23) 和 [设计 §10](design-spec.md#s10)。这是本地 Chat Completions 支持的子集，不是 Pi 数据目录的替代品。
+
+## 选择和权限
+
+- 默认新建。`--no-session`、`-c/--continue`、`--session`、`--session-id`、`--list-sessions`、`--import-session` 互斥；前者不创建日志。默认用户目录不可用时可指定工作树外的 `--agent-dir`。已存在但权限不安全的存储不降级绕过检查。`--name/-n` 随下一条对话记录标题，不使用标题当文件名。
+- 日志位于 `<用户目录>/sessions/<cwd 的 16 位十六进制 Wyhash>/<id>.jsonl`，父目录私有、文件新建模式 0600。检查实际 cwd 和头部 ID，不依赖哈希唯一性；不跟随链接。`--session-id` 区别于 Pi 的打开或创建：**只创建**。ID 为 1–128 个 ASCII 字母、数字、`-_.`，首尾限字母数字。
+- `--list-sessions` 列出当前项目头部可识别的 Rho 日志，按修改时间倒序；`-c` 尝试第一项，空列表则新建。头发现最多扫描 1 MiB，不代表余下记录正常。`--session` 先找完整 ID，再匹配唯一前缀；路径限本项目的 Rho 会话目录。明确文件和完整 ID 不受头扫描预算限制。占用或打开失败不会重试另一个会话。
+- 所有历史内容都可能暴露给本次选择的模型。恢复时只重建最后条目的父链，重建当前 system 和工具，**不执行历史调用**，不沿用工具授权或服务地址。显式模型和思考等级优先于历史。导入前检查内容，尤其不要给陌生来源的会话开放 Shell 或写权限。
+
+## 导入与兼容
+
+`rho --import-session 路径` 只读打开一个显式指定的普通文件，打印副本 ID。不运行 Pi 的根目录搬迁脚本，不扫描原目录。先检查 cwd；缺失时可显式加 `--use-current-cwd` 将副本绑定当前项目，已存在的其他项目不可借此覆盖。重名加 `-1`、`-2` 等，发布仍要求目标不存在；已经在本项目正确位置的原生文件不复制。
+
+参照 [Pi session-manager.ts](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/session-manager.ts) 的 JSONL：首个有效值必须是 session 对象。无版本/v1 线性记录生成 ID 和父链，v2 的 hookMessage 转 custom；v3 保留正文原字节。副本头为 `version:3, format:"rho-v1"`。支持普通消息、模型和思考等级、标题、custom/custom_message、usage、label。未知类型、版本和不支持的模型内容不假装可恢复。尚不支持带压缩、分支摘要和 context_edit 的日志。
+
+扫描按 LF 分行，最后一条完整记录可无 LF；忽略语法损坏行，恢复时报告行号。只在下次成功写入时隔开旧末行，不截断它。拒绝重复 ID、缺失/前向/循环父项和没有配齐结果的可执行工具调用。单记录 32 MiB、最多 131072 个条目、ID 合计 8 MiB、内存历史与导入各限 64 MiB；显式打开通过偏移索引选取父链，不整文件读入内存。
+
+## 故障恢复
+
+首条 user/assistant 前不建档。首次独占创建后写入头、配置、已有消息；之后追加新记录。单写者持有非阻塞排他文件锁，写后 fsync 并检查身份和大小，再提交内存索引。不能防御恶意同用户进程，不保证断电零丢失。同步失败、关闭失败或短写可能留下部分甚至完整记录，**不要自动重试**。先核对文件尾部、目标文件和已执行命令，再显式打开核对过的日志或开始新会话。日志不是撤销机制。
+
+## 验证
+
+`zig build install replay test -Doptimize=ReleaseSmall -p zig-out/ReleaseSmall`。仅运行会话进程样本：`python3 -B tests/e2e.py zig-out/ReleaseSmall/bin/rho zig-out/ReleaseSmall/test/rho -k jsonl`。测试在隔离 HOME 内生成记录和本机 HTTP 请求，不读真实会话或密钥。`tests/bench.py` 的 `journal` 是两次脚本化回复和一次实际 read，`restore_1000` 是打开 1000 条合成消息到首个 RPC 状态响应，均包含进程启动。

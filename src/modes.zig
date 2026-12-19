@@ -9,17 +9,6 @@ const Session = @import("session.zig").Session;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
-fn timestamp(buf: *[32]u8) !Bytes {
-    const ms: u64 = @intCast(os.nowMs(.REALTIME));
-    const instant: std.time.epoch.EpochSeconds = .{ .secs = ms / 1000 };
-    const date = instant.getEpochDay().calculateYearDay();
-    const day = date.calculateMonthDay();
-    const seconds = instant.getDaySeconds();
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        date.year, day.month.numeric(), day.day_index + 1, seconds.getHoursIntoDay(), seconds.getMinutesIntoHour(), seconds.getSecondsIntoMinute(), ms % 1000,
-    });
-}
-
 fn writeText(text: Bytes) !void {
     if (std.c.isatty(1) == 0) return os.write(1, text);
     // Only the terminal projection is sanitized; redirected output preserves the exact bytes.
@@ -69,13 +58,16 @@ pub const Output = struct {
         const self: *Output = @ptrCast(@alignCast(ctx));
         if (self.mode == .json or self.mode == .rpc) try self.line(event);
     }
+    fn sessionId(self: *const Output) Bytes {
+        return if (self.session.journal) |j| j.id else &self.id;
+    }
     pub fn bind(self: *Output) !void {
         var random: [16]u8 = undefined;
         std.c.arc4random_buf(&random, random.len);
         self.id = std.fmt.bytesToHex(random, .lower);
         if (self.mode == .json) {
             var buf: [32]u8 = undefined;
-            try self.line(.{ .type = .session, .version = 3, .id = &self.id, .timestamp = try timestamp(&buf), .cwd = self.session.cwd });
+            try self.line(.{ .type = .session, .version = 3, .id = self.sessionId(), .timestamp = if (self.session.journal) |j| j.timestamp else try os.timestamp(&buf), .cwd = self.session.cwd });
         }
         try self.session.bind(.{ .listeners = self.listeners });
     }
@@ -138,7 +130,9 @@ pub const Output = struct {
         const kind = (wire.str(command, "type") catch null) orelse return self.reject(id, "parse");
         if (std.mem.eql(u8, kind, "get_state")) {
             try self.line(.{ .type = .response, .id = id, .command = kind, .success = true, .data = .{
-                .sessionId = &self.id,
+                .sessionId = self.sessionId(),
+                .sessionName = self.session.title,
+                .sessionFile = if (self.session.journal) |j| (if (j.file != null) try j.filePath(pool.allocator()) else null) else null,
                 .isStreaming = self.session.busy(),
                 .isCompacting = false,
                 .autoCompactionEnabled = false,

@@ -8,7 +8,16 @@ const Value = std.json.Value;
 
 /// Values are owned by arena. Missing fields are distinct from an explicit JSON null.
 pub fn parse(arena: Allocator, input: Bytes) !Value {
-    try limits.check(0, input.len, limits.max.frame);
+    return parseLimited(arena, input, limits.max.frame);
+}
+
+pub fn parseLimited(arena: Allocator, input: Bytes, maximum: usize) !Value {
+    try validate(arena, input, maximum);
+    return std.json.parseFromSliceLeaky(Value, arena, input, .{});
+}
+
+pub fn validate(arena: Allocator, input: Bytes, maximum: usize) !void {
+    try limits.check(0, input.len, maximum);
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
     // Bound expansion of tiny nested objects before materializing the tree.
     var scanner = std.json.Scanner.initCompleteInput(arena, input);
@@ -18,7 +27,6 @@ pub fn parse(arena: Allocator, input: Bytes) !Value {
         count += 1;
         if (count > limits.max.tokens or scanner.stackHeight() > limits.max.depth) return error.LimitExceeded;
     }
-    return std.json.parseFromSliceLeaky(Value, arena, input, .{});
 }
 
 pub fn field(value: Value, key: Bytes) ?Value {

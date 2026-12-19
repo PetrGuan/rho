@@ -1,0 +1,396 @@
+//! Lazily created private session log. One exclusive writer retains the descriptor until handoff.
+// Pi core/session-manager.ts (MIT, Earendil Inc.). The file is a log, not an instruction queue.
+const std = @import("std");
+const c = std.c;
+const tree = @import("../platform/path.zig");
+const os = @import("../platform.zig");
+const limits = @import("../limits.zig");
+const wire = @import("../protocol/wire.zig");
+const msg = @import("../protocol/message.zig");
+const dirs = @import("directory.zig");
+const records = @import("records.zig");
+const transcript = @import("transcript.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+fn freshId(a: Allocator) !Bytes {
+    var bytes: [16]u8 = undefined;
+    c.arc4random_buf(&bytes, bytes.len);
+    return a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower));
+}
+
+fn fileName(a: Allocator, id: Bytes) ![:0]const u8 {
+    if (!records.idValid(id)) return error.InvalidSessionId;
+    return a.printSentinel("{s}.jsonl", .{id}, 0);
+}
+
+const File = struct {
+    dir: dirs.Directory,
+    name: [:0]const u8,
+    fd: c_int,
+    info: c.Stat,
+    poisoned: bool = false,
+
+    fn open(location: dirs.Location, name: [:0]const u8, create: bool) !File {
+        const dir = try location.open(create) orelse return error.SessionNotFound;
+        errdefer dir.close();
+        if (!create) try dir.validate(try tree.lookup(dir.root.fd, name.ptr) orelse return error.SessionNotFound);
+        const fd = std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .EXLOCK = true, .NONBLOCK = true, .NOFOLLOW = true, .APPEND = true, .CREAT = create, .EXCL = create }, 0o600) catch |err| switch (err) {
+            error.WouldBlock => return error.SessionBusy,
+            error.PathAlreadyExists => return error.SessionAlreadyExists,
+            else => return err,
+        };
+        errdefer _ = c.close(fd);
+        const file: File = .{ .dir = dir, .name = name, .fd = fd, .info = try tree.stat(fd) };
+        try file.check();
+        return file;
+    }
+    fn close(self: File) !void {
+        defer self.dir.close();
+        if (c.close(self.fd) != 0) return error.SessionCloseFailed;
+    }
+    fn check(self: *const File) !void {
+        try self.dir.root.verify();
+        const parent = try os.requireWriteDirectory(self.dir.root.fd);
+        if (parent.mode & 0o077 != 0) return error.UnsafeStateDirectory;
+        try os.requireNoAcl(self.fd);
+        const info = try tree.lookup(self.dir.root.fd, self.name.ptr) orelse return error.SessionChanged;
+        try self.dir.validate(info);
+        try tree.checkReplaceable(info);
+        if (info.size < 0 or !tree.sameFile(self.info, info) or self.info.size != info.size or !std.meta.eql(self.info.mtime(), info.mtime()) or !std.meta.eql(self.info.ctime(), info.ctime())) return error.SessionChanged;
+    }
+    fn append(self: *File, bytes: Bytes) !void {
+        if (self.poisoned) return error.SessionWriteOutcomeUnknown;
+        try self.check();
+        const expected = try std.math.add(i64, self.info.size, @intCast(bytes.len));
+        self.poisoned = true;
+        try emit(self.fd, bytes, os.write, c.fsync);
+        const after = tree.stat(self.fd) catch return error.SessionWriteOutcomeUnknown;
+        if (after.size != expected or !tree.sameFile(self.info, after)) return error.SessionWriteOutcomeUnknown;
+        self.info = after;
+        self.check() catch return error.SessionWriteOutcomeUnknown;
+        self.poisoned = false;
+    }
+};
+
+fn emit(fd: c_int, bytes: Bytes, comptime write: anytype, comptime sync: anytype) !void {
+    write(fd, bytes) catch return error.SessionWriteOutcomeUnknown;
+    if (sync(fd) != 0) return error.SessionSyncFailed;
+}
+
+pub const Listing = struct {
+    id: Bytes,
+    modified: c.timespec,
+    fn newer(_: void, left: Listing, right: Listing) bool {
+        if (left.modified.sec != right.modified.sec) return left.modified.sec > right.modified.sec;
+        if (left.modified.nsec != right.modified.nsec) return left.modified.nsec > right.modified.nsec;
+        return std.mem.lessThan(u8, left.id, right.id);
+    }
+};
+
+fn inspect(dir: dirs.Directory, name: [:0]const u8, cwd: Bytes, a: Allocator, gpa: Allocator) !?Listing {
+    const item = try tree.lookup(dir.root.fd, name.ptr) orelse return null;
+    try dir.validate(item);
+    if (item.size <= 0) return null;
+    const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true }, 0);
+    defer _ = c.close(fd);
+    const now = try tree.stat(fd);
+    if (!tree.sameFile(item, now)) return null;
+    try dir.validate(now);
+    try os.requireNoAcl(fd);
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const header = try records.discover(pool.allocator(), gpa, fd, @intCast(item.size)) orelse return null;
+    if (!std.mem.eql(u8, cwd, header.cwd) or !std.mem.eql(u8, header.id, std.mem.cutSuffix(u8, name, ".jsonl") orelse return null)) return null;
+    return .{ .id = try a.dupe(u8, header.id), .modified = item.mtime() };
+}
+
+pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) ![]const Listing {
+    const dir = try location.open(false) orelse return &.{};
+    defer dir.close();
+    const fd = c.dup(dir.root.fd);
+    if (fd < 0) return error.SessionDiscoveryFailed;
+    const handle = c.fdopendir(fd) orelse {
+        _ = c.close(fd);
+        return error.SessionDiscoveryFailed;
+    };
+    defer _ = c.closedir(handle);
+    var found: std.ArrayList(Listing) = .empty;
+    while (true) {
+        if (os.signalStatus() != 0) return error.Aborted;
+        c._errno().* = 0;
+        const entry = c.readdir(handle) orelse {
+            if (c._errno().* != 0) return error.SessionDiscoveryFailed;
+            break;
+        };
+        if (entry.namlen >= entry.name.len or entry.name[entry.namlen] != 0) return error.InvalidDirectoryEntry;
+        const name = entry.name[0..entry.namlen :0];
+        if (!std.mem.endsWith(u8, name, ".jsonl")) continue;
+        const row = inspect(dir, name, cwd, a, gpa) catch |err| switch (err) {
+            error.OutOfMemory, error.Aborted => return err,
+            else => continue,
+        };
+        if (row) |info| {
+            try limits.check(found.items.len, 1, limits.max.tokens);
+            try found.append(a, info);
+        }
+    }
+    std.mem.sortUnstable(Listing, found.items, {}, Listing.newer);
+    return found.items;
+}
+
+pub const Journal = struct {
+    gpa: Allocator,
+    pool: std.heap.ArenaAllocator,
+    location: dirs.Location,
+    cwd: Bytes,
+    id: Bytes,
+    name: [:0]const u8,
+    timestamp: Bytes,
+    saved: transcript.Saved = .{},
+    file: ?File = null,
+    index: records.Index = .{},
+    problem: usize = 0,
+    closed: bool = false,
+
+    pub fn init(gpa: Allocator, location: dirs.Location, cwd: Bytes, requested: ?Bytes) !Journal {
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        errdefer pool.deinit();
+        const a = pool.allocator();
+        const id = if (requested) |s| try a.dupe(u8, s) else try freshId(a);
+        const name = try fileName(a, id);
+        var buf: [32]u8 = undefined;
+        const timestamp = try a.dupe(u8, try os.timestamp(&buf));
+        return .{ .gpa = gpa, .pool = pool, .location = location, .cwd = cwd, .id = id, .name = name, .timestamp = timestamp };
+    }
+    pub fn finish(self: *Journal) !void {
+        self.closed = true;
+        if (self.file) |file| {
+            self.file = null;
+            try file.close();
+        }
+    }
+    pub fn deinit(self: *Journal) void {
+        self.finish() catch {};
+        self.pool.deinit();
+    }
+    pub fn reset(self: *Journal) !void {
+        var fresh = try init(self.gpa, self.location, self.cwd, null);
+        errdefer fresh.deinit();
+        try self.finish();
+        self.pool.deinit();
+        self.* = fresh;
+    }
+    pub fn filePath(self: *const Journal, a: Allocator) !Bytes {
+        return std.fs.path.join(a, &.{ self.location.name, self.name });
+    }
+    fn select(self: *Journal, a: Allocator, choice: ?Bytes) !?Bytes {
+        if (choice) |s| {
+            if (std.mem.findScalar(u8, s, '/') != null) {
+                const full = try std.fs.path.resolveAlloc(a, &.{ self.cwd, s });
+                if (!std.mem.eql(u8, std.fs.path.dirname(full) orelse return error.SessionNotFound, self.location.name)) return error.UseImportSession;
+                return std.mem.cutSuffix(u8, std.fs.path.basename(full), ".jsonl") orelse return error.NotSession;
+            }
+            // Do not fall through to a different prefix match when the exact file is unreadable.
+            const name = try fileName(a, s);
+            const dir = try self.location.open(false) orelse return error.SessionNotFound;
+            defer dir.close();
+            if (try tree.lookup(dir.root.fd, name.ptr) != null) return s;
+        }
+        const found = try list(a, self.gpa, self.location, self.cwd);
+        if (choice) |prefix| {
+            var hit: ?Bytes = null;
+            var ambiguous = false;
+            for (found) |row| {
+                if (std.mem.eql(u8, row.id, prefix)) return row.id;
+                if (std.mem.startsWith(u8, row.id, prefix)) {
+                    if (hit != null) ambiguous = true;
+                    hit = row.id;
+                }
+            }
+            if (ambiguous) return error.AmbiguousSessionId;
+            return hit orelse return error.SessionNotFound;
+        }
+        return if (found.len == 0) null else found[0].id;
+    }
+
+    pub fn restore(self: *Journal, choice: ?Bytes, history: *msg.History) !transcript.Saved {
+        const owned = self.pool.allocator();
+        {
+            var search = std.heap.ArenaAllocator.init(self.gpa);
+            defer search.deinit();
+            const id = try self.select(search.allocator(), choice) orelse return .{};
+            self.id = try owned.dupe(u8, id);
+        }
+        self.name = try fileName(owned, self.id);
+        const file = try File.open(self.location, self.name, false);
+        errdefer file.close() catch {};
+        const header = try self.index.scan(owned, self.gpa, file.fd, @intCast(file.info.size), &self.problem);
+        if (!header.native) return error.UseImportSession;
+        if (!std.mem.eql(u8, header.cwd, self.cwd)) return error.SessionProjectMismatch;
+        if (!std.mem.eql(u8, header.id, self.id)) return error.SessionIdentityMismatch;
+        const saved = try transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, history, &self.problem);
+        try file.check();
+        self.file = file;
+        if (header.timestamp) |stamp| self.timestamp = stamp;
+        self.saved = saved;
+        return saved;
+    }
+
+    pub fn encodeHeader(self: *const Journal, a: Allocator) !Bytes {
+        return wire.encode(a, .{ .type = .session, .version = 3, .format = records.format, .id = self.id, .cwd = self.cwd, .timestamp = self.timestamp });
+    }
+
+    pub fn check(self: *const Journal) !void {
+        if (self.closed) return error.SessionClosed;
+        if (self.file) |*file| {
+            if (file.poisoned) return error.SessionWriteOutcomeUnknown;
+            try file.check();
+        }
+    }
+
+    const Batch = struct {
+        a: Allocator,
+        index: *records.Index,
+        owned: Allocator,
+        bytes: std.ArrayList(u8) = .empty,
+        start: usize,
+        line: usize,
+
+        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null }) !void {
+            const parent = self.index.leaf();
+            const id = try freshId(self.owned);
+            var buf: [32]u8 = undefined;
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name });
+            try wire.validate(self.a, raw, limits.max.record);
+            self.line += 1;
+            try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
+            try limits.append(self.a, &self.bytes, raw, limits.max.history);
+            try limits.append(self.a, &self.bytes, "\n", limits.max.history);
+        }
+    };
+
+    pub fn record(self: *Journal, entries: []const msg.Entry, model: @import("../providers/chat.zig").Model, title: ?Bytes) !void {
+        if (self.closed) return error.SessionClosed;
+        const last = entries[entries.len - 1].message;
+        if (self.file == null and last.role != .user and last.role != .assistant) return;
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const owned = self.pool.allocator();
+        const count = self.index.nodes.items.len;
+        errdefer self.index.rollback(count);
+        const initial = self.file == null;
+        var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines, .start = if (self.file) |f| @intCast(f.info.size) else 0 };
+        if (initial) {
+            try batch.bytes.appendSlice(a, try self.encodeHeader(a));
+            try batch.bytes.append(a, '\n');
+            batch.line += 1;
+        } else if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        var next = self.saved;
+        if (last.role == .user or last.role == .assistant) {
+            if (!std.mem.eql(u8, next.model orelse "", model.id)) {
+                next.model = try owned.dupe(u8, model.id);
+                try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });
+            }
+            if (!std.mem.eql(u8, next.thinking orelse "", model.thinking)) {
+                next.thinking = try owned.dupe(u8, model.thinking);
+                try batch.add(.thinking_level_change, .{ .thinkingLevel = model.thinking });
+            }
+            if (!std.mem.eql(u8, next.title orelse "", title orelse "")) {
+                next.title = if (title) |name| try owned.dupe(u8, name) else null;
+                try batch.add(.session_info, .{ .name = next.title });
+            }
+        }
+        const pending = if (initial) entries else entries[entries.len - 1 ..];
+        for (pending) |entry| try batch.add(.message, .{ .message = entry.message });
+        if (initial) self.file = try File.open(self.location, self.name, true);
+        self.file.?.append(batch.bytes.items) catch |err| {
+            self.file.?.poisoned = true;
+            return err;
+        };
+        self.saved = next;
+        self.index.lines = batch.line;
+        self.index.needs_lf = false;
+    }
+};
+
+test "a short write, sync failure or lost row cannot be replayed or become the next parent" {
+    const t = std.testing;
+    const Failure = struct {
+        var calls: usize = 0;
+        fn short(_: c_int, _: Bytes) !void {
+            calls += 1;
+            return error.WriteFailed;
+        }
+        fn written(_: c_int, _: Bytes) !void {
+            calls += 1;
+        }
+        fn badSync(_: c_int) c_int {
+            return -1;
+        }
+    };
+    try t.expectError(error.SessionWriteOutcomeUnknown, emit(1, "a", Failure.short, Failure.badSync));
+    try t.expectEqual(1, Failure.calls);
+    try t.expectError(error.SessionSyncFailed, emit(1, "b", Failure.written, Failure.badSync));
+    try t.expectEqual(2, Failure.calls);
+    var index: records.Index = .{};
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    for ([_]Bytes{ "ok", "lost" }, 0..) |id, i| try index.add(pool.allocator(), .{ .id = id, .parent = index.leaf(), .kind = .message, .offset = i, .len = 1, .line = i + 1 });
+    index.rollback(1);
+    try t.expect(!index.ids.contains("lost"));
+    try t.expectEqualStrings("ok", index.parentValue(index.leaf()).string);
+}
+
+test "failed append rolls back metadata, IDs and leaf; only a verified reopen can advance" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(path);
+    const dir = tmp.dir.handle;
+    try t.expect(c.fchmod(dir, 0o700) == 0);
+    var journal = try Journal.init(a, .{ .name = path }, path, "test");
+    defer journal.deinit();
+    var history: msg.History = .{};
+    defer history.deinit(a);
+    _ = try history.append(a, .{ .role = .user });
+    const before = "{\"type\":\"session\",\"version\":3,\"format\":\"rho-v1\",\"cwd\":\"/\",\"id\":\"test\"}\n{\"type\":\"session_info\",\"id\":\"first\",\"parentId\":null,\"name\":\"old\"}\n";
+    const file = try std.posix.openatZ(dir, journal.name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .APPEND = true }, 0o600);
+    defer _ = c.close(file);
+    try os.write(file, before);
+    const read_only = try std.posix.openatZ(dir, journal.name.ptr, .{}, 0);
+    journal.file = .{ .dir = .{ .private = true, .root = .{ .cwd = path, .fd = c.dup(dir) } }, .name = journal.name, .fd = read_only, .info = try tree.stat(read_only) };
+    _ = try journal.index.scan(journal.pool.allocator(), a, read_only, before.len, &journal.problem);
+    journal.saved.title = "old";
+    try t.expectError(error.SessionWriteOutcomeUnknown, journal.record(history.entries.items, .{ .id = "test" }, "lost"));
+    try t.expectError(error.SessionWriteOutcomeUnknown, journal.check());
+    try t.expectEqual(1, journal.index.ids.count());
+    try t.expectEqualStrings("first", journal.index.parentValue(journal.index.leaf()).string);
+    try t.expectEqualStrings("old", journal.saved.title.?);
+    try t.expect(c.close(read_only) == 0);
+    journal.file.?.fd = -1;
+    try t.expectError(error.SessionCloseFailed, journal.finish());
+    try t.expectError(error.SessionClosed, journal.record(history.entries.items, .{ .id = "test" }, null));
+    try journal.finish(); // never close a reused descriptor
+    var reopened = try Journal.init(a, .{ .name = path }, path, "test");
+    defer reopened.deinit();
+    reopened.file = .{ .dir = .{ .private = true, .root = .{ .cwd = path, .fd = c.dup(dir) } }, .name = reopened.name, .fd = c.dup(file), .info = try tree.stat(file) };
+    _ = try reopened.index.scan(reopened.pool.allocator(), a, file, before.len, &reopened.problem);
+    try reopened.record(history.entries.items, .{ .id = "test" }, "new");
+    try t.expectEqualStrings("new", reopened.saved.title.?);
+    var pool = std.heap.ArenaAllocator.init(a);
+    defer pool.deinit();
+    const first = try reopened.index.nodes.items[1].read(pool.allocator(), file);
+    try t.expectEqualStrings("first", try records.string(first, "parentId"));
+}
+
+test "import cancellation precedes opening the source or creating a copy" {
+    var cancel: os.Cancel = .{};
+    cancel.stop();
+    var problem: usize = 0;
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.Aborted, @import("import.zig").copy(a, a, .{ .name = "" }, "/", "missing", false, &problem, &cancel));
+}
