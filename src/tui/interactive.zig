@@ -189,7 +189,7 @@ const Ui = struct {
         self.dialog = .{ .question = q, .code = code };
         try self.term.write(if (q.shell) "\r\n[Rho permission: unrestricted Bash as you, NOT confined to the project]\r\n" else "\r\n[Rho permission: change file at this path, including overwrite]\r\n");
         try self.term.display(q.operation, false);
-        try self.term.write("\r\nAllow once: type ");
+        try self.term.write("\r\nCheck the full request. Marked pastes rejected; raw input cannot prove typing.\r\nAllow once: type ");
         try self.term.write(&code);
         try self.term.write(" then Enter. Enter alone denies: ");
     }
@@ -205,8 +205,7 @@ const Ui = struct {
         const d = &self.dialog.?;
         switch (k) {
             .enter => return self.decide(!d.invalid and d.len == d.code.len and std.mem.eql(u8, &d.code, &d.typed)),
-            .escape => return self.decide(false),
-            .interrupt => return self.cancel(),
+            .escape, .interrupt => return self.cancel(),
             .eof, .pause => {
                 if (k == .eof) self.stopping = true else self.pause = true;
                 self.rest = &.{};

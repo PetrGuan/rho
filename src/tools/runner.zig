@@ -334,8 +334,7 @@ pub const Runner = struct {
         const host = try self.binding.policy.require(scope.policy, tool.execute == runShell);
         if (host != null) {
             // Freeze the post-hook operation. A later hook cannot change strings behind a prompt.
-            const raw = try wire.encode(a, job.args);
-            if (raw.len > approval.max_bytes) return error.ApprovalTooLarge;
+            const raw = try approval.encode(a, job.args, false);
             job.args = try wire.parse(a, raw);
             var validator = try schema.Validator.init(a, tool.declaration.parameters);
             try validator.validate(&job.args, false);

@@ -62,11 +62,15 @@ pub fn supportsControls() bool {
     return term.len != 0 and !std.mem.eql(u8, term, "dumb");
 }
 
+pub fn canAsk() bool {
+    return supportsControls() and sys.tcgetpgrp(0) == sys.getpgrp();
+}
+
 pub fn connected(fd: c_int) bool {
     if (!os.terminal_owned.load(.seq_cst) or os.signalStatus() != 0 or interrupted.load(.acquire) or pause_requested.load(.acquire)) return false;
     var poll = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     if (c.poll(&poll, 1, 0) < 0 or poll[0].revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) return false;
-    return foreground(fd);
+    return sys.tcgetpgrp(fd) == sys.getpgrp();
 }
 
 pub const Terminal = struct {

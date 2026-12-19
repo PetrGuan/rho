@@ -98,7 +98,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
-    options.confirm_effects = !headless and mode == .interactive and @import("platform/tty.zig").supportsControls();
+    options.confirm_effects = !headless and mode == .interactive and @import("platform/tty.zig").canAsk();
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;

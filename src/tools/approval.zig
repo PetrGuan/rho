@@ -36,11 +36,18 @@ pub const Policy = struct {
     }
 };
 
+pub fn encode(a: std.mem.Allocator, value: anytype, escape: bool) !Bytes {
+    var buf: [max_bytes]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    std.json.Stringify.value(value, .{ .emit_null_optional_fields = false, .escape_unicode = escape }, &w) catch return error.ApprovalTooLarge;
+    return a.dupe(u8, w.buffered());
+}
+
 /// Escape control, direction and invisible characters; never approve a clipped proposal.
 pub fn describe(a: std.mem.Allocator, tool: Bytes, cwd: Bytes, name: ?Bytes, args: std.json.Value, parent: ?Bytes) !Bytes {
     const target = if (name) |leaf| try std.fs.path.join(a, &.{ cwd, leaf }) else null;
-    const encoded = try std.json.Stringify.valueAlloc(a, .{ .tool = tool, .cwd = cwd, .target = target, .arguments = args, .parentToolCallId = parent }, .{ .emit_null_optional_fields = false, .escape_unicode = true });
-    if (encoded.len > max_bytes) return error.ApprovalTooLarge;
+    if (parent) |id| if (!std.unicode.utf8ValidateSlice(id)) return error.InvalidUtf8;
+    const encoded = try encode(a, .{ .tool = tool, .cwd = cwd, .target = target, .arguments = args, .parentToolCallId = parent }, true);
     for (encoded) |byte| if (byte < 32 or byte >= 127) return error.UnprintableApproval;
     return encoded;
 }

@@ -9,6 +9,7 @@ import select
 import signal
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import termios
 import time
@@ -47,7 +48,7 @@ class Screen:
 
     def challenge(self):
         self.until(b'Enter alone denies: ')
-        operation,code=re.findall(rb'\r\n(\{"tool":[^\r\n]+\})\r\nAllow once: type ([0-9a-f]{8}) then Enter',self.data[:self.mark])[-1]
+        operation,code=re.findall(rb'\r\n(\{"tool":[^\r\n]+\})\r\nCheck the full request[^\r\n]+\r\nAllow once: type ([0-9a-f]{8}) then Enter',self.data[:self.mark])[-1]
         assert operation.isascii() and b'\x1b' not in operation
         return json.loads(operation),code
 
@@ -66,8 +67,14 @@ class Screen:
         raise AssertionError('did not release terminal and stop')
 
 
+def owner(argv):
+    # Do not run a preexec_fn in the multi-threaded HTTP test process.
+    claim='import os,sys,termios,fcntl; os.setsid(); fcntl.ioctl(0,termios.TIOCSCTTY,0); os.tcsetpgrp(0,os.getpgrp()); os.execv(sys.argv[1],sys.argv[1:])'
+    return [sys.executable,'-I','-S','-c',claim,*argv]
+
+
 @contextlib.contextmanager
-def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None):
+def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None,controlling=False):
     master,slave=pty.openpty()
     try:
         fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',24,80,0,0))
@@ -79,24 +86,33 @@ def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None):
                 case.script.write_text(pack({'responses':[],**script}))
                 exe=case.replay_app
                 env['RHO_TEST_TRACE_FD']=str(trace.fileno())
-            with sp.Popen([exe,*args],stdin=slave,stdout=slave,stderr=err,env=env,cwd=case.wd,
+            argv=[exe,*args]
+            with sp.Popen(owner(argv) if controlling else argv,stdin=slave,stdout=slave,stderr=err,env=env,cwd=case.wd,
                           pass_fds=(trace.fileno(),)) as proc:
                 screen=Screen(master,slave,proc)
                 screen.original=before
                 try:
                     yield screen
+                    # Darwin drains the session leader's PTY on exit, then revokes the slave.
+                    # Non-leader lifecycle tests below keep the slave usable for tcgetattr.
+                    if controlling:
+                        screen.until(LEAVE)
+                        while screen.read(.05): pass
                     code=proc.wait(5)
                     while screen.read(): pass
                     err.seek(0);errors=err.read();screen.errors=errors
                     case.assertEqual(code,status,(errors,screen.data[-500:]))
                     if error: case.assertIn(error,errors)
                     elif status==0: case.assertFalse(errors)
-                    case.assertEqual(termios.tcgetattr(slave),before)
+                    if not controlling: case.assertEqual(termios.tcgetattr(slave),before)
                     trace.seek(0);screen.trace=list(map(json.loads,trace))
                 finally:
                     if proc.poll() is None:
                         proc.send_signal(signal.SIGCONT)
                         proc.terminate()
+                        if controlling:
+                            until=time.monotonic()+3
+                            while time.monotonic()<until and proc.poll() is None: screen.read(.05)
                         try: proc.wait(3)
                         except sp.TimeoutExpired: proc.kill()
     finally:
@@ -122,7 +138,7 @@ class TerminalCases:
     def test_pty_effect_consent_is_one_call_not_one_path_or_one_load(self):
         first=('write',dict(path='中文.md',content='one'))
         second=('write',dict(path='中文.md',content='two'))
-        with Server([batch(first),batch(second),CASES['read'][1]]) as peer,terminal(self,'--model','m','--base-url',peer.url) as t:
+        with Server([batch(first),batch(second),CASES['read'][1]]) as peer,terminal(self,'--model','m','--base-url',peer.url,controlling=True) as t:
             t.until(READY);t.send(b'change\r')
             request,first_code=t.challenge()
             self.assertEqual(request,dict(tool='write',cwd=str(self.wd),target=str(self.wd/'中文.md'),arguments=first[1]))
@@ -143,7 +159,7 @@ class TerminalCases:
         write=('write',dict(path='nested/file',content='not yet'))
         shell=('bash',dict(command='echo first\n/bin/touch never',timeout=3))
         for reply in ('deny','paste'):
-            with terminal(self,'--no-session',script=dict(responses=[batch(write,shell),CASES['read'][1]])) as t:
+            with terminal(self,'--no-session',controlling=True,script=dict(responses=[batch(write,shell),CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'change\r');_,code=t.challenge();t.send(code+b'\r')
                 operation,code=t.challenge()
                 self.assertIn(b'unrestricted Bash as you',t.data)
@@ -157,12 +173,17 @@ class TerminalCases:
 
     def test_pty_effect_host_loss_or_cancel_cannot_authorize_a_command(self):
         shell=batch(('bash',dict(command='touch never')))
-        with terminal(self,'--no-session',script=dict(responses=[shell])) as t:
-            t.until(READY);t.send(b'run\r');t.challenge();t.send(b'\x03');t.until(b'[Cancelled]');t.until(READY);t.send(b'\x04')
+        with terminal(self,'--no-session',script=dict(responses=[shell,CASES['read'][1]]),controlling=False) as t:
+            t.until(READY);t.send(b'run\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertNotIn(b'Allow once:',t.data)
+        for key in (b'\x03',b'\x1b'):
+            with terminal(self,'--no-session',controlling=True,script=dict(responses=[shell])) as t:
+                t.until(READY);t.send(b'run\r');t.challenge();t.send(key);t.until(b'[Cancelled]');t.until(READY);t.send(b'\x04')
+            self.assertEqual(sum(r['type']=='request' for r in t.trace),1)
         self.assertFalse((self.wd/'never').exists())
         master,slave=pty.openpty()
         try:
-            with sp.Popen([self.replay_app,'--no-session','run'],stdin=slave,stdout=slave,stderr=sp.PIPE,
+            with sp.Popen(owner([self.replay_app,'--no-session','run']),stdin=slave,stdout=slave,stderr=sp.PIPE,
                           cwd=self.wd,env=dict(self.env,TERM='xterm')) as proc:
                 try:
                     screen=Screen(master,slave,proc);screen.challenge()
@@ -180,14 +201,14 @@ class TerminalCases:
         edit=batch(('edit',dict(path=given.name,oldText='old',newText='new')))
         plain.write_text('old')
         self.assertFalse(given.exists())
-        with terminal(self,'--no-session',script=dict(responses=[edit,CASES['read'][1]])) as t:
+        with terminal(self,'--no-session',controlling=True,script=dict(responses=[edit,CASES['read'][1]])) as t:
             t.until(READY);t.send(b'edit\r')
             operation,code=t.challenge()
             self.assertEqual(operation['target'],str(plain))
             given.write_text('old')
             t.send(code+b'\r');t.until(b'[tool edit done]');t.until(READY);t.send(b'\x04')
         self.assertEqual((plain.read_text(),given.read_text()),('new','old'))
-        with terminal(self,'--no-session',script=dict(responses=[edit,CASES['read'][1]])) as t:
+        with terminal(self,'--no-session',controlling=True,script=dict(responses=[edit,CASES['read'][1]])) as t:
             t.until(READY);t.send(b'edit\r');_,code=t.challenge()
             given.unlink();given.symlink_to(plain)
             t.send(code+b'\r');t.until(b'[tool edit failed]');t.until(READY);t.send(b'\x04')
@@ -200,11 +221,11 @@ class TerminalCases:
                 ([],batch(('write',dict(path='file',content='x'*16384)))),
                 (['--exclude-tools','write'],batch(write)),(['--no-tools'],batch(write)),
                 (['--allow-effects','write','--exclude-tools','write'],batch(write))]:
-            with terminal(self,'--no-session',*flags,script=dict(responses=[commands,CASES['read'][1]])) as t:
+            with terminal(self,'--no-session',*flags,controlling=True,script=dict(responses=[commands,CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'go\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertNotIn(b'Allow once: type',t.data)
             self.assertFalse((self.wd/'file').exists())
-        with terminal(self,'--no-session',script=dict(responses=[batch(('bash',dict(command='printf checked > accepted'))),CASES['read'][1]])) as t:
+        with terminal(self,'--no-session',controlling=True,script=dict(responses=[batch(('bash',dict(command='printf checked > accepted'))),CASES['read'][1]])) as t:
             t.until(READY);t.send(b'run\r');request,code=t.challenge()
             self.assertEqual(request['arguments']['command'],'printf checked > accepted')
             t.send(code+b'\r');t.until(b'[tool bash done]');t.until(READY);t.send(b'\x04')
