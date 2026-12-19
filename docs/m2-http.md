@@ -5,7 +5,7 @@
 ## 选择与费用边界
 
 - 直接 `--model openai/ID` 或 `--provider openai --model ID` 选择 OpenAI，只使用 `https://api.openai.com/v1/chat/completions`。ID 由使用者选择，不根据可用密钥猜测。也可在用户设置指定 `{"defaultProvider":"openai","defaultModel":"ID"}`，这会让之后未指定其他模型的请求默认发送到远程。**远程服务会收到提示、系统信息、历史、允许发送的附件和工具结果，可能产生费用。**
-- 如果用户已保存 `localBaseUrl`，`openai/ID` 可能是旧脚本使用的本地名称，简写会报歧义，必须用 `--provider local --model openai/ID` 或 `--provider openai --model ID` 消歧。普通 `--model ID`、`--model local/ID` 和 `--base-url` 均指向 `local`，不附加任何账号凭据。显式 `--provider` 后模型名按原样使用。只允许 `http://` 或 `https://`、`127.0.0.1` 或 `localhost`、明确端口和简单路径；始终规范为 `127.0.0.1`，证书也须匹配此 IP。禁止重定向、自动代理、URL 里的账号/参数和跨提供方回退。OpenAI 与 `--base-url` 互斥，忽略 `OPENAI_BASE_URL`。
+- 如果用户已保存 `localBaseUrl` 或用户目录因隔离策略不可用，`openai/ID` 可能是旧脚本使用的本地名称，简写会报歧义，必须用 `--provider local --model openai/ID` 或 `--provider openai --model ID` 消歧。普通 `--model ID`、`--model local/ID` 和 `--base-url` 均指向 `local`，不附加任何账号凭据。显式 `--provider` 后模型名按原样使用。只允许 `http://` 或 `https://`、`127.0.0.1` 或 `localhost`、明确端口和简单路径；始终规范为 `127.0.0.1`，证书也须匹配此 IP。禁止重定向、自动代理、URL 里的账号/参数和跨提供方回退。OpenAI 与 `--base-url` 互斥，忽略 `OPENAI_BASE_URL`。
 - 项目即使受信任，也不能选择网络目的地、开启远程提供方、覆盖远程型号或修改其默认思考等级。用户设置是独立的，日志不授予联网或工具权限。仅同一提供方继承已存思考等级。恢复跨本地/OpenAI 或改用不同远程型号时要求直接给出 `--model`；明确指定会向本次目标发送既有历史，务必先核对来源。RPC 从启动到退出使用同一提供方。
 - OpenAI 只从 `OPENAI_API_KEY` 获取 Bearer 值，在预检时查可用性，每次请求前再次解析。环境值不能含控制字符或空格。键不写日志、请求 JSON、错误回显或子进程环境；用户明确授予的 Shell 拥有用户权限，并非防止读取其他进程或文件的沙箱。不要把秘密直接放进提示、附件或工具参数。目前没有 OAuth、密钥写回或自动登录。
 

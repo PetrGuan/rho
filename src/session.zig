@@ -102,6 +102,7 @@ pub const Session = struct {
     boundary_notes: ?*Queue = null,
     generation: u64 = 1,
     run_id: u64 = 0,
+    request_sent: bool = false,
     gate: rt.Gate = .{},
     commits: rt.Gate = .{},
     active: bool = false,
@@ -152,6 +153,7 @@ pub const Session = struct {
             std.mem.swap(Journal, old, journal.?);
         }
         self.generation = generation;
+        self.request_sent = false;
         self.title = if (self.journal) |j| j.saved.title else null;
         std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
@@ -386,6 +388,7 @@ pub const Session = struct {
     fn respond(self: *Session, arena: Allocator) !msg.Message {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
         defer decoder.deinit();
+        defer self.request_sent = self.request_sent or decoder.request_sent;
         const start = rt.Timing.begin(self.clock);
         var m = self.invoke(arena, &decoder) catch |err| blk: {
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;

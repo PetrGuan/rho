@@ -7,6 +7,7 @@ const msg = @import("protocol/message.zig");
 const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
 const Bytes = []const u8;
+pub const request_warning = "The service may already have processed this request. Check before retrying.\n";
 pub fn instructions(a: std.mem.Allocator, prefix: Bytes, provider: Bytes, model: Bytes, cwd: Bytes) !Bytes {
     return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: {s}).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, provider, cwd });
 }
@@ -105,7 +106,7 @@ pub const Output = struct {
         if (m.stopReason == .@"error" or m.stopReason == .aborted or self.session.cancel.stopped()) {
             try os.write(2, m.errorMessage orelse "Operation aborted");
             try os.write(2, "\n");
-            if (m.requestOutcomeUnknown orelse false) try os.write(2, "The service may already have processed this request. Check before retrying.\n");
+            if (m.requestOutcomeUnknown orelse false) try os.write(2, request_warning);
             return 1;
         }
         for (m.content) |b| {

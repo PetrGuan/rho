@@ -185,6 +185,8 @@ const Controller = struct {
                 else => return,
             }
         }
+        // A fully delivered settlement and joined worker need no later pipe-loss warning.
+        self.s.request_sent = false;
     }
     fn drain(self: *Controller) !void {
         while (self.job.active()) try self.pump();

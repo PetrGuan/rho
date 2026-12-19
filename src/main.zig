@@ -39,7 +39,7 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and a loopback --base-url, or explicitly select --model openai/ID (see --help)",
             error.MissingOpenAIKey => "set OPENAI_API_KEY for explicitly selected OpenAI requests",
             error.InvalidOpenAIKey => "invalid OpenAI bearer key format",
-            error.AmbiguousProvider => "a local endpoint is configured; use --provider local --model openai/ID or --provider openai --model ID",
+            error.AmbiguousProvider => "cannot rule out a local endpoint; use --provider local --model openai/ID or --provider openai --model ID",
             error.ProviderEndpointConflict => "--base-url is only for local models; OpenAI uses its fixed HTTPS endpoint",
             error.ExplicitModelRequired => "saved session and launch provider/model differ; explicitly choose --model to send this history",
             error.RipgrepUnavailable => "grep requires a trusted rg executable outside the project on PATH",
@@ -215,6 +215,10 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     };
     history.* = .{};
     defer agent.deinit();
+    // RPC has joined its worker here. Never attempt to repair a broken protocol stream.
+    errdefer if (agent.request_sent) {
+        os.write(2, modes.request_warning) catch {};
+    };
     var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{} };
     var listeners: [2]events.Listener = undefined;
     listeners[0] = .{ .ctx = &out, .notify = Output.notify };

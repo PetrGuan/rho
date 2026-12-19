@@ -194,7 +194,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     var view: View = .{};
     load(a, user, &view) catch |err| return source(err, error.InvalidUserSettings);
     const user_view = view;
-    if (options.openai_shorthand and user_view.base_url != null) return error.AmbiguousProvider;
+    if (options.openai_shorthand and (user == null or user_view.base_url != null)) return error.AmbiguousProvider;
     if (user_view.provider != .local) {
         view.model = null;
         view.thinking = .off;

@@ -32,7 +32,7 @@ zig build test
 ./zig-out/bin/rho --provider openai --model MODEL_ID --no-session --no-tools -p '解释 Zig 中 defer 的用途'
 ```
 
-普通 `--model ID` 为本地模型；`--model openai/ID` 是远程简写，用户设置含 `localBaseUrl` 时会要求通过 `--provider` 消歧。要保留同名本地 ID，使用 `--provider local --model openai/ID --base-url ...`。仅回环地址可用 `--base-url`。见[端点、凭据与超时](docs/m2-http.md)。
+普通 `--model ID` 为本地模型；`--model openai/ID` 是远程简写，用户设置含 `localBaseUrl` 或用户目录不可用时会要求通过 `--provider` 消歧。要保留同名本地 ID，使用 `--provider local --model openai/ID --base-url ...`。仅回环地址可用 `--base-url`。见[端点、凭据与超时](docs/m2-http.md)。
 
 ### 保存偏好与项目信任
 

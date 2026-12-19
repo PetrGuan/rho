@@ -146,6 +146,8 @@ class TransportCases:
         with endpoint(lambda p,i:p.reply(stream([dict(content='local')]))) as srv:
             self.manage('--set-settings',pack(dict(localBaseUrl=srv.url,defaultModel='openai/model')))
             self.assertIn('--provider local',self.manage('--model','openai/model','--mode','rpc',fail=True))
+            self.assertIn('--provider local',self.manage('--no-session','--no-approve','--model','openai/model','--mode','rpc',directory=self.env['HOME'],fail=True))
+            self.assertEqual(self.manage('--no-session','--no-approve','--provider','openai','--model','model','--mode','rpc',directory=self.env['HOME']),'')
             with self.rpc('--provider','openai','--model','model') as c:
                 self.assertEqual(c.call('get_state')['model']['provider'],'openai')
             self.assertFalse(srv.requests)
@@ -265,6 +267,36 @@ class TransportCases:
             self.assertEqual(c.call('get_last_assistant_text'),{'text':'new'})
             self.assertNotIn('old-late',pack(c.seen[at:]))
             self.assertNotIn('首片',pack(srv.requests[1]))
+
+    def test_transport_broken_output_reports_post_without_replaying(self):
+        def respond(peer,i):
+            peer.headers_for()
+            peer.wfile.write(stream([dict(content='first')],None).encode())
+            peer.server.release.wait(4)
+            peer.wfile.write(stream([dict(content='next')]).encode())
+        for mode in ('json','rpc'):
+            with endpoint(respond) as srv, sp.Popen([self.app,'--no-session','--model','m','--base-url',srv.url,'--mode',mode,
+                    *(['-p','send'] if mode=='json' else [])],env=self.env,cwd=self.wd,stdin=sp.PIPE if mode=='rpc' else sp.DEVNULL,
+                    stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                try:
+                    if mode=='rpc':
+                        proc.stdin.write(b'{"type":"prompt","message":"send"}\n')
+                        proc.stdin.flush()
+                    seen=b''
+                    while b'"type":"text_delta"' not in seen:
+                        self.assertTrue(select.select([proc.stdout],[],[],4)[0])
+                        part=os.read(proc.stdout.fileno(),8192)
+                        self.assertTrue(part)
+                        seen+=part
+                    proc.stdout.close()
+                    srv.release.set()
+                    self.assertEqual(proc.wait(5),1)
+                    err=proc.stderr.read()
+                    self.assertIn(b'WriteFailed',err)
+                    self.assertIn(b'Check before retrying',err)
+                    self.assertEqual(len(srv.requests),1)
+                finally:
+                    if proc.poll() is None: proc.kill()
 
     def test_transport_slow_pipe_preserves_live_sse_order_and_full_output(self):
         pieces=[str(i)+':'+('月'*50) for i in range(800)]
