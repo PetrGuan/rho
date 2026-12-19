@@ -281,6 +281,7 @@ test {
     _ = @import("store/trust.zig");
     _ = store;
     _ = @import("store/compaction.zig");
+    _ = @import("store/memory.zig");
     _ = @import("compaction.zig");
     _ = @import("retry.zig");
     _ = @import("recovery.zig");

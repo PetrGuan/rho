@@ -80,6 +80,7 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
         result.text = try userText(a, user);
     } else if (n < items.len and items[n].message.role == .toolResult) return error.IncompleteSessionTurn;
     var pending: usize = 0;
+    var checkpoint: ?usize = null;
     for (items[0..n]) |item| {
         const m = item.message;
         if (m.stopReason == .toolUse) for (m.content) |b| {
@@ -88,15 +89,28 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
         if (m.role == .toolResult) pending -|= 1;
         _ = try history.append(s.gpa, m);
         const at = history.entries.items.len - 1;
-        history.entries.items[at].memory_origin = item.memory_origin orelse out.id;
-        if (item.edit_of) |target| {
-            if (target >= at) return error.MissingSource;
-            history.entries.items[at].edit_of = target;
-            history.hide(target);
-            history.hide(at);
+        const copied = &history.entries.items[at];
+        copied.memory_origin = item.memory_origin orelse out.id;
+        copied.source = at;
+        copied.memory = item.memory;
+        switch (item.memory) {
+            .none => {},
+            .omit => |target| {
+                if (target >= at) return error.MissingSource;
+                // A fork can end between the assistant omission and its result omissions.
+                if (items[target].message.role == .assistant) {
+                    for (try @import("retry.zig").targets(a, history.entries.items, target)) |i| history.hide(i);
+                } else history.hide(target);
+                history.hide(at);
+            },
+            .keep => |first| {
+                if (first >= at) return error.MissingSource;
+                checkpoint = at;
+            },
         }
     }
     if (pending != 0) return error.IncompleteSessionTurn;
+    if (checkpoint) |i| history.applyCheckpoint(i);
     return result;
 }
 
@@ -171,10 +185,10 @@ pub fn entries(a: Allocator, out: *Output, since: ?Bytes) !Journal.Snapshot {
     for (rows, raw, start + 1..) |item, *dest, i| {
         const id = try memoryId(a, out, item, i);
         var buf: [32]u8 = undefined;
-        const data = if (item.edit_of != null) blk: {
+        const data = if (item.memory != .none) blk: {
             s.commits.lock();
             defer s.commits.unlock();
-            break :blk (try @import("retry.zig").memoryEdit(a, s.history.entries.items, out.id, i - 1)).bytes;
+            break :blk (try @import("store/memory.zig").change(a, s.history.entries.items, out.id, i - 1)).bytes;
         } else try wire.encode(a, .{ .type = .message, .id = id, .parentId = leaf, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message });
         try limits.check(total, data.len, limits.max.history);
         total += data.len;
@@ -236,7 +250,7 @@ pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
         .isPreflighting = if (preflight) true else null,
         .isRetrying = if (waiting) true else null,
         .autoRetryEnabled = if (s.retry_policy.enabled) true else null,
-        .autoCompactionEnabled = s.autoEnabled(),
+        .autoCompactionEnabled = s.compaction.enabled,
         .messageCount = s.history.count(),
         .pendingMessageCount = pending,
         .thinkingLevel = s.model.thinking,

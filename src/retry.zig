@@ -57,13 +57,6 @@ pub fn targets(a: Allocator, entries: []const msg.Entry, attempt: usize) ![]cons
     return list.items;
 }
 
-pub fn memoryEdit(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize) !wire.Raw {
-    const target = items[i].edit_of orelse return error.MissingSource;
-    if (target >= i) return error.MissingSource;
-    var buf: [32]u8 = undefined;
-    return .{ .bytes = try wire.encode(a, .{ .type = .context_edit, .id = try items[i].memoryId(a, session, i + 1), .parentId = try items[i - 1].memoryId(a, session, i), .timestamp = try os.timestampMs(&buf, items[i].message.timestamp), .targetId = try items[target].memoryId(a, session, target + 1), .replacement = std.json.Value.null }) };
-}
-
 pub fn omitMemory(gpa: Allocator, a: Allocator, history: *msg.History, session: [32]u8, indices: []const usize) ![]const wire.Raw {
     const first = history.entries.items.len;
     const raw = try a.alloc(wire.Raw, indices.len);
@@ -71,8 +64,9 @@ pub fn omitMemory(gpa: Allocator, a: Allocator, history: *msg.History, session: 
     for (indices, first.., raw) |target, n, *row| {
         if (target >= first or history.entries.items[target].hidden) return error.MissingSource;
         _ = history.append(gpa, .{ .role = .custom, .timestamp = os.nowMs(.REALTIME) }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
-        history.entries.items[n].edit_of = target;
-        row.* = try memoryEdit(a, history.entries.items, session, n);
+        history.entries.items[n].memory = .{ .omit = target };
+        history.entries.items[n].source = n;
+        row.* = try @import("store/memory.zig").change(a, history.entries.items, session, n);
     }
     for (first..history.entries.items.len) |i| history.hide(i);
     return raw;

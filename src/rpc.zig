@@ -163,12 +163,13 @@ const Controller = struct {
             return err;
         };
     }
-    fn deliver(self: *Controller, event: events.Event) !void {
+    fn deliver(self: *Controller, event: events.Event) !bool {
         errdefer self.fatal = true;
         if ((event.type == .agent_end and event.willRetry != true) or event.type == .agent_settled) self.out.stream.?.draining = true;
         if (event.type == .compaction_start) self.auto_compacting = true;
         if (event.type == .compaction_end) self.auto_compacting = false;
         if ((event.type == .compaction_start or event.type == .agent_start) and !self.s.cancel.stopped()) self.out.stream.?.draining = false;
+        if (event.type == .agent_settled) try self.queueEvent(false);
         const sink: events.Sink = .{ .listeners = self.out.listeners };
         try sink.emit(event);
         if (event.type == .message_start) try self.queueEvent(false);
@@ -182,7 +183,15 @@ const Controller = struct {
             }
         }
         if (event.type == .agent_settled) self.settled = true;
+        // A queued input can block in preflight before the next public start event.
+        // Inspect the queue while the worker is still pinned, before it claims its prefix.
+        const may_wait = switch (event.type) {
+            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and self.s.pendingCount() != 0,
+            else => false,
+        };
+        if (may_wait) self.out.stream.?.draining = false;
         self.job.release();
+        return may_wait;
     }
     fn startChange(self: *Controller, r: *Reply, action: Session.Action) !void {
         const pending = try r.hold();
@@ -256,7 +265,7 @@ const Controller = struct {
         // Do not admit another prompt between the last continuation decision and settlement.
         while (self.take() catch |err| return self.finishAbort(err)) |e| {
             const omission = e.type == .entry_appended and e.entry.? == .edit;
-            try self.deliver(e);
+            if (try self.deliver(e)) return;
             if (omission) return; // A cancellable backoff can follow the last edit.
             switch (e.type) {
                 .turn_end, .entry_appended, .agent_end, .agent_settled, .compaction_end => continue,
@@ -432,10 +441,7 @@ const Controller = struct {
                 if (self.job.active() or r.busy_generation != null) return error.Busy;
                 const enabled = wire.field(v, "enabled") orelse return error.MissingField;
                 if (enabled != .bool) return error.InvalidCompactionSettings;
-                if (enabled.bool) {
-                    if (self.s.journal == null) return error.InMemorySession;
-                    try self.s.compaction.validate();
-                }
+                if (enabled.bool) try self.s.compaction.validate();
                 self.s.compaction.enabled = enabled.bool;
                 try r.success(@as(?bool, null));
             },
@@ -452,7 +458,8 @@ const Controller = struct {
             },
             .clear_queue => {
                 const removed = try self.s.queueSnapshot(a, true);
-                try self.queueEvent(false);
+                // A preflight may return its claim after clear, replacing the same number of inputs.
+                try self.queueEvent(removed.steering.len != 0 or removed.followUp.len != 0);
                 try r.success(removed);
             },
             .get_state => {

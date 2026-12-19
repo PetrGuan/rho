@@ -107,6 +107,21 @@ pub const Replay = struct {
         const wait = if (self.script.wait_input) |text| for (input.content) |part| {
             if (part == .text and std.mem.eql(u8, part.text, text)) break true;
         } else false else false;
+        // A test can change the queue while a prefix is claimed, then release preflight.
+        if (wait) if (self.hold_fd) |hold| {
+            self.hold_fd = null;
+            try os.write(hold, "!");
+            var fds = [_]std.c.pollfd{.{ .fd = hold, .events = std.c.POLL.IN, .revents = 0 }};
+            while (true) {
+                try cancel.check();
+                const n = std.c.poll(&fds, 1, 10);
+                if (n > 0) break;
+                if (n < 0 and std.c.errno(n) != .INTR) return error.Aborted;
+            }
+            var byte: [1]u8 = undefined;
+            if (try os.read(hold, &byte) != 1) return error.Aborted;
+            return cancel.check();
+        };
         if (self.script.wait_first_preflight or wait) {
             self.script.wait_first_preflight = false;
             var none: [0]std.c.pollfd = .{};

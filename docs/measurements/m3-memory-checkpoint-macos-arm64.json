@@ -1,0 +1,304 @@
+{
+  "commit": "0bd3911594e6f02ea328f888255adcd49f863477",
+  "sha256": "8fa22dc2fc3eb424da47914443dd6bf8c4546b8f8698bfc73824346f49b26afe",
+  "cpu": "Apple M5",
+  "os": "27.3",
+  "zig": "0.17.1",
+  "mode": "ReleaseSmall",
+  "warmup": 1,
+  "iterations": 10,
+  "method": "New --no-session --no-tools RPC each sample. Four 256 KiB prompts with loopback answers. vmmap after get_state immediately before compact and after reply. Timing includes both loopback summary requests and UTF-8 JSON conversion. get_entries checked afterwards.",
+  "samples": [
+    {
+      "compact_ns": 5812334,
+      "before": {
+        "private_resident_bytes": 7225836,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7225836,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13500416,
+        "physical_footprint_bytes": 8077312
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5943916,
+      "before": {
+        "private_resident_bytes": 7225836,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7225836,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13500416,
+        "physical_footprint_bytes": 8077312
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5633250,
+      "before": {
+        "private_resident_bytes": 7225836,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7225836,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13500416,
+        "physical_footprint_bytes": 8077312
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5508916,
+      "before": {
+        "private_resident_bytes": 7225836,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7225836,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13500416,
+        "physical_footprint_bytes": 8077312
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5877125,
+      "before": {
+        "private_resident_bytes": 7209452,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7209452,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13484032,
+        "physical_footprint_bytes": 8060928
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5789584,
+      "before": {
+        "private_resident_bytes": 7242220,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7242220,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13516800,
+        "physical_footprint_bytes": 8093696
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5441625,
+      "before": {
+        "private_resident_bytes": 7242220,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7242220,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13516800,
+        "physical_footprint_bytes": 8093696
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5845000,
+      "before": {
+        "private_resident_bytes": 7242220,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7242220,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13516800,
+        "physical_footprint_bytes": 8093696
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5827375,
+      "before": {
+        "private_resident_bytes": 7225836,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7225836,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13500416,
+        "physical_footprint_bytes": 8077312
+      },
+      "after": {
+        "private_resident_bytes": 11633132,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11633132,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17907712,
+        "physical_footprint_bytes": 12478054
+      }
+    },
+    {
+      "compact_ns": 5557625,
+      "before": {
+        "private_resident_bytes": 7176684,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 7176684,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 13451264,
+        "physical_footprint_bytes": 8028160
+      },
+      "after": {
+        "private_resident_bytes": 11600364,
+        "resident_bytes_by_vmmap_mode": {
+          "COW": 261848500,
+          "SHM": 81920,
+          "PRV": 11600364,
+          "NUL": 0,
+          "ALI": 16384
+        },
+        "ps_rss_bytes": 17874944,
+        "physical_footprint_bytes": 12478054
+      }
+    }
+  ],
+  "timing": {
+    "p50_ms": 5.7896,
+    "p95_ms": 5.9439,
+    "failed": 0,
+    "samples_ns": [
+      5812334,
+      5943916,
+      5633250,
+      5508916,
+      5877125,
+      5789584,
+      5441625,
+      5845000,
+      5827375,
+      5557625
+    ]
+  },
+  "physical_footprint_median_bytes": {
+    "before": 8077312.0,
+    "after": 12478054.0
+  }
+}

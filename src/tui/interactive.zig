@@ -219,10 +219,6 @@ const Ui = struct {
         }
         if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
             try self.newline();
-            if (self.out.session.journal == null) {
-                self.editor.reset();
-                return self.term.write("[Compaction requires a session log]\r\n");
-            }
             self.warned = false;
             try self.run.startChange(.{ .compact = try cli.trimPipe(command[8..]) });
             self.editor.reset();
@@ -457,6 +453,10 @@ const Ui = struct {
                 if (e.type == .tool_execution_start) try t.write(if (effect) " requested]\r\n" else " running]\r\n") else try t.write(if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
             },
             .agent_settled => {
+                if (e.errorMessage) |why| {
+                    try t.display(why, false);
+                    try self.newline();
+                }
                 const aborted = e.aborted orelse false;
                 if (aborted) {
                     self.completed = false;

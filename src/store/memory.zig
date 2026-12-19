@@ -1,0 +1,96 @@
+//! In-memory raw ordinals never move. Only the projected view starts at a checkpoint.
+const std = @import("std");
+const msg = @import("../protocol/message.zig");
+const wire = @import("../protocol/wire.zig");
+const os = @import("../platform.zig");
+const limits = @import("../limits.zig");
+const planning = @import("compaction.zig");
+const Journal = @import("journal.zig").Journal;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize) !wire.Raw {
+    const item = items[i];
+    const target = switch (item.memory) {
+        .omit, .keep => |at| at,
+        .none => return error.MissingSource,
+    };
+    if (target >= i) return error.MissingSource;
+    var buf: [32]u8 = undefined;
+    const m = item.message;
+    const id = try item.memoryId(a, session, i + 1);
+    const parent = try items[i - 1].memoryId(a, session, i);
+    const stamp = try os.timestampMs(&buf, m.timestamp);
+    const ref = try items[target].memoryId(a, session, target + 1);
+    const raw = if (item.memory == .omit)
+        try wire.encode(a, .{ .type = .context_edit, .id = id, .parentId = parent, .timestamp = stamp, .targetId = ref, .replacement = std.json.Value.null })
+    else
+        try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = parent, .timestamp = stamp, .summary = m.summary, .firstKeptEntryId = ref, .tokensBefore = m.tokensBefore, .usage = m.usage, .details = m.details });
+    return .{ .bytes = raw };
+}
+
+pub fn require(used: usize, checkpoint: usize, reserve: usize) !void {
+    limits.check(used, checkpoint +| reserve, limits.max.history) catch return error.HistoryLimitExceeded;
+}
+
+/// Stage just the new entry; old arenas stay owned by history even after the cut.
+pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, cancel: *const os.Cancel) !Journal.Checkpoint {
+    const items = history.entries.items;
+    if (plan.first >= items.len) return error.MissingSource;
+    _ = stage.append(gpa, .{ .role = .compactionSummary, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
+    const entry = &stage.entries.items[0];
+    entry.source = items.len;
+    entry.memory = .{ .keep = plan.first };
+    try require(history.bytes, stage.bytes, 0);
+    var filter: msg.History.Retained = .{};
+    const retained = try a.alloc(msg.Entry, 1 + @min(history.count(), items.len - plan.first));
+    retained[0] = entry.*;
+    var count: usize = 1;
+    for (items[plan.first..]) |item| {
+        try cancel.check();
+        if (!filter.accept(item)) continue;
+        retained[count] = item;
+        count += 1;
+    }
+    const after = try planning.tokens(a, retained[0..count], plan.model, plan.system, items.len);
+    return .{ .id = try entry.memoryId(a, session, items.len + 1), .line = "", .result = try plan.result(a, summary, usage, after), .estimated_after = after };
+}
+
+/// Under the commit lock. Do not mutate the previous projection on cancellation or allocation failure.
+pub fn publish(gpa: Allocator, history: *msg.History, stage: *msg.History, cancel: *const os.Cancel) !void {
+    const n = history.entries.items.len;
+    if (stage.entries.items.len != 1 or stage.entries.items[0].source != n) return error.SessionChanged;
+    limits.check(history.bytes, stage.bytes, limits.max.history) catch return error.HistoryLimitExceeded;
+    try history.entries.ensureUnusedCapacity(gpa, 1);
+    try cancel.check();
+    history.entries.appendAssumeCapacity(stage.entries.pop().?);
+    history.bytes += stage.bytes;
+    stage.bytes = 0;
+    history.applyCheckpoint(n);
+}
+
+test "a cancelled or oversized memory checkpoint cannot transfer ownership or hide entries" {
+    const t = std.testing;
+    var history: msg.History = .{};
+    defer history.deinit(t.allocator);
+    var stage: msg.History = .{};
+    defer stage.deinit(t.allocator);
+    _ = try history.append(t.allocator, .{ .role = .user });
+    _ = try history.append(t.allocator, .{ .role = .assistant, .stopReason = .stop });
+    _ = try stage.append(t.allocator, .{ .role = .compactionSummary, .summary = "summary" });
+    stage.entries.items[0].source = 2;
+    stage.entries.items[0].memory = .{ .keep = 1 };
+    var cancel: os.Cancel = .{};
+    history.bytes = limits.max.history - stage.bytes + 1;
+    try t.expectError(error.HistoryLimitExceeded, publish(t.allocator, &history, &stage, &cancel));
+    history.bytes -= 1;
+    cancel.stop();
+    try t.expectError(error.Aborted, publish(t.allocator, &history, &stage, &cancel));
+    try t.expect(history.checkpoint == null and history.excluded == 0 and stage.count() == 1);
+    try publish(t.allocator, &history, &stage, &.{});
+    try t.expect(history.bytes == limits.max.history and stage.count() == 0);
+    const visible = try history.snapshot(t.allocator);
+    defer t.allocator.free(visible);
+    try t.expect(visible.len == 2 and visible[0].message.role == .compactionSummary and visible[1].message.role == .assistant);
+    try t.expectEqual(msg.Role.assistant, history.lastRole().?);
+}
