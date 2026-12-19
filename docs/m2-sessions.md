@@ -28,7 +28,7 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 
 - 追加一条记录，不改写来源。`null` 隐藏；再次替换仍用**原始** ID，只有活动父链上最后一次编辑生效。可编辑用户、助手、工具结果和自定义消息的 `content`（字符串或该角色支持的块数组）；助手和工具结果的字符串转换成文本块。编辑不改模型、用量、工具结果详情等元数据。不能编辑系统指令、别的分支或已在保留区之前的内容。不可新造调用身份。写入前在独占锁内验证完整投影，失败不以原文替代；持久化结果未知时遵循下文故障规则。
 - 这不是删除、脱敏或撤回。原始记录仍在日志、`get_entries`、旧分支、输出文件或已生成的摘要中。隐藏工具调用不会把它的结果配给更早的同名 ID；仅隐藏结果时，请求仍补缺失结果。恢复时先按原记录验证工具配对，编辑与摘要均不能掩盖未确认的调用。
-- 仅最新 `compaction` 贡献摘要，再按 `firstKeptEntryId` 保留原条目和检查点后的内容；指向自身表示不保留旧条目。被保留的旧检查点 ID 仍可查询但不重复发送摘要。后续编辑可以指向保留区内的早期消息。v1 的 `firstKeptEntryIndex` 计入头行，迁移为条目 ID。模型和等级来自完整活动父链，摘要以普通用户消息包装，记录中的 `systemMessage` 不能覆盖本次系统指令或工具。遇到无效边界、错误分支或无法核实的投影，拒绝恢复，不通过 `-c` 猜另一个会话。
+- 仅最新 `compaction` 贡献摘要，再按 `firstKeptEntryId` 保留原条目和检查点后的内容；指向自身表示不保留旧条目。被保留的旧检查点 ID 仍可查询但不重复发送摘要。后续编辑可以指向保留区内的早期消息。v1 的 `firstKeptEntryIndex` 计入头行，迁移为条目 ID；边界之前有损坏条目无法确认下标时拒绝迁移，之后的坏尾保留。模型和等级来自完整活动父链，摘要以普通用户消息包装，记录中的 `systemMessage` 不能覆盖本次系统指令或工具。遇到无效边界、错误分支或无法核实的投影，拒绝恢复，不通过 `-c` 猜另一个会话。
 
 ### 历史与模型请求
 
@@ -47,3 +47,5 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 [原始数据](measurements/m2-sessions-macos-arm64.json) · `712474b`，Apple M5 / macOS 27.3 arm64，Zig 0.17.1。每项每档预热 5 次、交错 50 次。ReleaseSmall 签名后 **516,320 B**（比引入日志前增加 56,480 B，包含 JSONL 索引、投影、迁移及写入检查），ReleaseFast 752,816 B；无新增随包动态库。ReleaseSmall 热启动 `--version` P50/P95 为 3.2792/3.6768 ms，空 RPC 状态 3.1464/3.3544 ms，带日志读工具重放 2.7756/3.0189 ms，恢复 1000 条到首个状态响应 9.4081/9.9606 ms。10 个空闲进程的单实例 physical footprint 中位数 1,736,704 B。未测冷启动、实际推理或断电恢复。
 
 后续 [请求投影 `ef50038` 原始数据](measurements/m2-projection-macos-arm64.json)：同机同工具链，ReleaseSmall 570,896 B，ReleaseFast 851,408 B。ReleaseSmall `--version` P50/P95 3.3094/3.7740 ms，空 RPC 3.2680/3.7023 ms，两轮回环 HTTP 含一次 read 5.6676/6.1970 ms。
+
+[分支投影 `030bf94`](measurements/m3-context-macos-arm64.json)：ReleaseSmall 661,840 B，ReleaseFast 968,032 B，ReleaseSmall 恢复 1000 条至首个 RPC 应答 P50/P95 9.6250/10.6553 ms。[管理命令 A/B](measurements/m3-context-edit-ab-macos-arm64.json)：临时 37,371,912 B 日志，首条 `omit` 加 190 条各 192 KiB 的 user；`printf null | /usr/bin/time -l rho --session trial --context-edit 0`，每次恢复同一合成输入，交错顺序，预热 5 次、每版 50 次。相较本 PR 初版 `77d2c35`，只构建编辑后投影，进程最大 RSS 中位数从 88,522,752 降至 47,611,904 B，含进程与同步写入的 P50 从 282.4716 降至 190.0858 ms。RSS 包含共享页，不等于私有内存。
