@@ -84,7 +84,11 @@ pub const Decoder = struct {
         if (s.len == 0) return;
         const thinking = field != null;
         const tag: std.meta.Tag(msg.Block) = if (thinking) .thinking else .text;
-        const n = self.blocks.items.len;
+        var n = self.blocks.items.len;
+        // Wire-only metadata is not a visible paragraph boundary. Reuse the published index.
+        if (!thinking) while (n > 0 and self.blocks.items[n - 1] == .thinking and self.blocks.items[n - 1].thinking.thinking.len == 0) {
+            n -= 1;
+        };
         const reuse = n != 0 and self.detail_block != n - 1 and self.blocks.items[n - 1] == tag and (!thinking or std.mem.eql(u8, self.blocks.items[n - 1].thinking.thinkingSignature orelse field.?, field.?));
         const i = if (reuse) n - 1 else try self.add(if (thinking) .{ .thinking = .{ .thinking = "" } } else .{ .text = "" }, null);
         const buf = &self.parts.items[i].bytes;

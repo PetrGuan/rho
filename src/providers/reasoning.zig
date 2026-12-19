@@ -42,14 +42,22 @@ pub fn valid(value: Value) bool {
     return true;
 }
 
-pub fn legacy(a: Allocator, raw: Bytes) !?wire.Raw {
+pub const Legacy = struct { key: Bytes, raw: Bytes };
+pub fn encryptedKey(a: Allocator, v: Value) !?Bytes {
+    if (kind(v, false) != .@"reasoning.encrypted") return null;
+    const id = try wire.str(v, "id") orelse return null;
+    const data = (try wire.str(v, "data")).?;
+    if (id.len == 0 or data.len == 0) return null;
+    return try std.mem.concat(a, u8, &.{ std.mem.asBytes(&id.len), id, data });
+}
+
+pub fn legacy(a: Allocator, raw: Bytes) !?Legacy {
     if (raw.len == 0 or raw[0] != '{') return null;
     const v = wire.parse(a, raw) catch |err| {
         if (err == error.OutOfMemory) return err;
         return null;
     };
-    if (kind(v, false) != .@"reasoning.encrypted" or (try wire.str(v, "id") orelse return null).len == 0 or (try wire.str(v, "data")).?.len == 0) return null;
-    return .{ .bytes = raw };
+    return .{ .key = try encryptedKey(a, v) orelse return null, .raw = raw };
 }
 
 /// Extend one adjacent detail at a time. New metadata is owned by the turn, never the SSE packet.

@@ -343,6 +343,14 @@ class SessionCases:
         p,req,_=self.saved('--session','length')
         self.assertEqual([m['role'] for m in req[0]['messages']],['system','user','user'])
 
+    def test_jsonl_replay_metadata_does_not_split_visible_output(self):
+        answer=stream([dict(content='hel'),dict(reasoning_details=[dict(type='reasoning.summary',summary='internal')],reasoning_opaque='opaque',content='lo'),dict(content='!')])
+        p,_,events=self.replay([answer],['--session-id','joined','-p','question'])
+        self.assertEqual((p.returncode,p.stdout),(0,b'hello!\n'),p.stderr)
+        updates=[e['assistantMessageEvent'] for e in events if e['type']=='message_update']
+        self.assertEqual([u['contentIndex'] for u in updates if u['type']=='text_delta'],[0,0,0])
+        self.assertEqual([u['content'] for u in updates if u['type']=='text_end'],['hello!'])
+
     def test_jsonl_streamed_details_merge_without_becoming_visible_text(self):
         details=[dict(type='reasoning.text',text='a',index=0),dict(type='reasoning.text',text='b',id='r'),
                  dict(type='reasoning.text',signature='signed'),dict(type='reasoning.summary',summary='s'),
@@ -368,13 +376,14 @@ class SessionCases:
         png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
         picture=dict(type='image',data=png,mimeType='image/png')
         mixed=[dict(type='text',text='start'),picture,picture,dict(type='text',text='end')]
-        details=[dict(type='reasoning.encrypted',data='opaque-detail')]
+        details=[dict(type='reasoning.encrypted',id='r1',data='opaque-detail')]
+        legacy=dict(type='reasoning.encrypted',id='r2',data='call-signature')
         thought=dict(type='thinking',thinking='',thinkingSignature=pack(details),redacted=True)
-        call=dict(type='toolCall',id='call|item',name='read',arguments={},thoughtSignature='call-signature')
+        call=dict(type='toolCall',id='call|item',name='read',arguments={},thoughtSignature=pack(legacy))
         more=[dict(type='reasoning.encrypted',data='second')]
         other=dict(thought,thinkingSignature=pack(more))
         messages=[dict(role='user',content=mixed+[picture,dict(type='text',text='Image reading is disabled.')]),
-                  dict(role='assistant',provider='local',api='openai-completions',model='a',stopReason='toolUse',content=[thought,other,call,dict(call,id='extra|2')]),
+                  dict(role='assistant',provider='local',api='openai-completions',model='a',stopReason='toolUse',content=[thought,other,call,dict(call,id='extra|2',thoughtSignature=pack(details[0]))]),
                   dict(role='toolResult',toolName='read',toolCallId=call['id'],content=mixed),
                   dict(role='toolResult',toolName='read',toolCallId='extra|2',content=[picture])]
         rows=[dict(type='session',version=3,id='mixed',cwd=str(self.wd))]
@@ -398,7 +407,7 @@ class SessionCases:
         self.assertEqual(p.returncode,0,p.stderr)
         visible=req[0]['messages']
         self.assertEqual(pack(visible).count(png),6)
-        self.assertEqual(visible[2]['reasoning_details'],details+more)
+        self.assertEqual(visible[2]['reasoning_details'],details+more+[legacy])
         self.assertEqual(visible[3]['tool_call_id'],'call|item')
         self.assertEqual(visible[3]['content'],'start\n[Image 1]\n[Image 2]\nend')
         self.assertEqual(visible[4]['content'],'[Image 3]')

@@ -91,6 +91,12 @@ const Reasoning = struct {
     fields: [3]std.ArrayList(u8) = @splat(.empty),
     hidden: ?Bytes = null,
     details: std.ArrayList(u8) = .empty,
+    encrypted: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn addDetails(self: *Reasoning, a: Allocator, body: Bytes) !void {
+        try limits.append(a, &self.details, if (self.details.items.len == 0) "[" else ",", limits.max.frame);
+        try limits.append(a, &self.details, body, limits.max.frame);
+    }
 
     fn add(self: *Reasoning, a: Allocator, part: msg.Thought) !void {
         const signature = part.thinkingSignature orelse return;
@@ -102,8 +108,10 @@ const Reasoning = struct {
             };
             if (signatures.valid(value)) {
                 const trimmed = std.mem.trimEnd(u8, signature, " \t\r\n");
-                try limits.append(a, &self.details, if (self.details.items.len == 0) "[" else ",", limits.max.frame);
-                try limits.append(a, &self.details, trimmed[1 .. trimmed.len - 1], limits.max.frame);
+                try self.addDetails(a, trimmed[1 .. trimmed.len - 1]);
+                for (value.array.items) |item| {
+                    if (try signatures.encryptedKey(a, item)) |key| try self.encrypted.put(a, key, {});
+                }
                 return;
             }
             const opaque_value = (wire.str(value, "reasoning_opaque") catch return) orelse return;
@@ -118,12 +126,14 @@ const Reasoning = struct {
         const text = &self.fields[@backingInt(key)];
         try limits.append(a, text, part.thinking, limits.max.record);
     }
-    fn apply(self: *Reasoning, a: Allocator, out: *RequestMessage, legacy: []const wire.Raw) !void {
+    fn apply(self: *Reasoning, a: Allocator, out: *RequestMessage, legacy: []const signatures.Legacy) !void {
+        for (legacy) |item| {
+            if ((try self.encrypted.getOrPut(a, item.key)).found_existing) continue;
+            try self.addDetails(a, item.raw);
+        }
         if (self.details.items.len > 0) {
             try limits.append(a, &self.details, "]", limits.max.frame);
             out.reasoning_details = .{ .bytes = self.details.items };
-        } else if (legacy.len > 0) {
-            out.reasoning_details = .{ .bytes = try wire.encode(a, legacy) };
         }
         out.reasoning_opaque = self.hidden;
         inline for (std.enums.values(Field)) |key| {
@@ -174,7 +184,7 @@ const Projection = struct {
         var text: std.ArrayList(u8) = .empty;
         var reasoning: Reasoning = .{};
         var calls: std.ArrayList(RequestCall) = .empty;
-        var legacy: std.ArrayList(wire.Raw) = .empty;
+        var legacy: std.ArrayList(signatures.Legacy) = .empty;
         for (m.content) |part| switch (part) {
             .text => |t| try text.appendSlice(self.a, t),
             .thinking => |t| if (same) try reasoning.add(self.a, t),
