@@ -149,6 +149,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, SearchCase
         self.assertFalse(list(self.wd.iterdir()))
         self.assertNotIn(b'RHO_TEST_SCRIPT', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_RESOURCES_FD',APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_RETRY_SYNC', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_FAIL_CHECKPOINT_SYNC', APP.read_bytes())
         self.assertNotIn(b'ScriptExhausted', APP.read_bytes())

@@ -29,6 +29,7 @@ const Snapshot = struct {
         const cwd = state.cwd;
         const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
         const reserved = if (discover and startup.project_root != null) try dirs.projectResources(a, cwd, startup.user) else null;
+        defer if (reserved) |roots| roots.close();
         const bound = if (reserved != null) startup.project_root else null;
         var system: std.ArrayList(u8) = .empty;
         try system.appendSlice(a, state.preamble);
@@ -48,6 +49,7 @@ const Snapshot = struct {
         const provider = @tagName(options.provider.?);
         self.system = try instructions(a, self.prefix, provider, model, cwd);
         self.default_system = if (options.selected != .rpc or std.mem.eql(u8, model, state.default_model)) self.system else try instructions(a, self.prefix, provider, state.default_model, cwd);
+        if (reserved) |roots| try roots.verify(a, cwd, startup.user);
     }
 };
 

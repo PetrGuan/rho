@@ -159,7 +159,7 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
 }
 
 // An overridden, usable state directory is excluded by identity, never loaded as settings.
-fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
+fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?Directory {
     const value = c.getenv("RHO_CODING_AGENT_DIR") orelse return null;
     const name = resolve(a, cwd, std.mem.span(value)) catch |err| switch (err) {
         error.InvalidAgentDir, error.NoHome => return null,
@@ -171,14 +171,26 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
         error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
         else => return err,
     }) orelse return null;
-    defer dir.close();
-    return try path.stat(dir.root.fd);
+    return dir;
 }
 
 pub const Reserved = struct {
+    held: [2]?Directory = .{ null, null },
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
     pi: ?c.Stat = null,
+    pub fn close(self: Reserved) void {
+        for (self.held) |value| if (value) |dir| dir.close();
+    }
+    fn unchanged(before: ?c.Stat, after: ?c.Stat) bool {
+        if (before == null or after == null) return before == null and after == null;
+        return path.sameFile(before.?, after.?) and std.meta.eql(before.?.ctime(), after.?.ctime());
+    }
+    pub fn verify(self: *const Reserved, a: Allocator, cwd: Bytes, user: ?Location) !void {
+        const latest = try projectResources(a, cwd, user) orelse return error.ResourceRootsChanged;
+        defer latest.close();
+        if (!unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
+    }
     pub fn contains(self: *const Reserved, info: c.Stat) bool {
         for ([_]?c.Stat{ self.agent, self.alternate, self.pi }) |root| {
             if (root) |private| if (path.sameFile(info, private)) return true;
@@ -191,22 +203,27 @@ pub const Reserved = struct {
 pub fn projectResources(a: Allocator, cwd: Bytes, user: ?Location) !?Reserved {
     path.checkModelWrite(cwd) catch return null;
     const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) null else err;
-    const state = if (user) |location| try location.open(false) else null;
-    defer if (state) |dir| dir.close();
-    const agent = if (state) |dir| try path.stat(dir.root.fd) else null;
-    const alternate = try alternateState(a, cwd, user);
-    const reserved = Reserved{ .agent = agent, .alternate = alternate, .pi = pi };
-    if (agent == null and pi == null and alternate == null) return reserved;
+    var reserved = Reserved{ .pi = pi };
+    var keep = false;
+    defer if (!keep) reserved.close();
+    // Hold private roots until publication so a moved directory cannot have its inode recycled.
+    if (user) |location| reserved.held[0] = try location.open(false);
+    reserved.held[1] = try alternateState(a, cwd, user);
+    if (reserved.held[0]) |dir| reserved.agent = try path.stat(dir.root.fd);
+    if (reserved.held[1]) |dir| reserved.alternate = try path.stat(dir.root.fd);
+    if (reserved.agent == null and pi == null and reserved.alternate == null) return reserved;
     // Data-volume firmlinks can give the same directory two unrelated absolute paths.
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
         if (reserved.contains(try path.stat(cur.fd))) return null;
-        const parent = std.fs.path.dirname(cur.cwd) orelse return reserved;
+        const parent = std.fs.path.dirname(cur.cwd) orelse break;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();
         cur = .{ .cwd = parent, .fd = fd };
     }
+    keep = true;
+    return reserved;
 }
 
 /// Even an ignored or overridden default store can become authoritative next run.

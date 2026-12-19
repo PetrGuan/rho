@@ -1,4 +1,5 @@
 """Refresh may change data, never the active authority or a frozen input."""
+import socket
 import subprocess as sp
 from contract import Server,pack,stream,batch
 from instruction_cases import put
@@ -151,6 +152,38 @@ class ReloadCases:
                     self.assertFalse(names(c),source);c.call('rho_reload');self.assertFalse(names(c));ask(c,'test')
                 self.assertNotIn('skills/private',pack(c.trace))
         finally:self.wd=root
+
+    def test_reload_replaced_private_root_cannot_be_published_as_an_ancestor(self):
+        from rpc_cases import Client
+        work=self.wd/'project';work.mkdir();put(self.wd/'.git/HEAD','ref: refs/heads/main')
+        for base in (self.wd/'.agents',self.wd/'next'):
+            base.mkdir(mode=0o700);skill(base/'skills/private','not public');put(base/'settings.json',pack(dict(skills=['-skills/private'])))
+        self.script.write_text(pack(dict(responses=[])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session','--agent-dir',self.wd/'.agents','-a'],cwd=work,
+                env=dict(self.env,RHO_TEST_RESOURCES_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!');self.assertFalse(names(c))
+                key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
+                (self.wd/'.agents').rename(self.wd/'old');(self.wd/'next').rename(self.wd/'.agents');parent.sendall(b'!')
+                response=c.until('response',key);self.assertEqual(response.get('error'),'ResourceRootsChanged',response)
+                self.assertTrue(c.call('get_state')['resourceReloadRequired'])
+                key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                self.assertEqual(c.until('response',key)['data']['count'],0);self.assertFalse(names(c))
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
+    def test_reload_shared_loose_files_are_scoped_to_direct_skill_directories(self):
+        self.resource_home();base=self.wd/'.agents/skills/demo'
+        put(base/'entry.md','---\ndescription: first level\n---\nbody')
+        put(base/'docs/notes.md','---\ndescription: not public\n---\nprivate note')
+        skill(base/'more'/'nested','nested marker')
+        with self.rpc('--no-session','-a',script=dict(responses=[answer('ok')])) as c:
+            self.assertEqual(names(c),['skill:demo','skill:nested']);ask(c,'work')
+        self.assertNotIn('not public',pack(c.trace))
 
     def test_reload_configured_path_cannot_bypass_skill_ignore_markers(self):
         agent=self.resource_home();file=skill(agent/'skills/demo','not public');put(agent/'skills/.ignore','demo/\n')

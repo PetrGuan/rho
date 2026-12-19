@@ -253,7 +253,7 @@ const Scan = struct {
             const info = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
             if (kind == .skill and c.S.ISDIR(info.mode)) {
                 try self.subdir(kind, scope, dir, name, info, depth + 1);
-            } else if ((kind == .prompt or (if (self.shared) depth > 0 else depth == 0)) and std.mem.endsWith(u8, name, ".md")) try self.add(kind, scope, dir, name, info);
+            } else if ((kind == .prompt or (if (self.shared) depth == 1 else depth == 0)) and std.mem.endsWith(u8, name, ".md")) try self.add(kind, scope, dir, name, info);
         }
         try dir.verify();
     }
@@ -403,6 +403,7 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
                 try scan.defaults(dir.root, .user, options, paths.user);
             };
         }
+        if (@hasDecl(@import("root"), "userResourcesLoaded")) @import("root").userResourcesLoaded();
         if (bound) |root| {
             if (!options.no_skills) try scan.ancestors(root, paths.project);
             if (try (try Location.local(tmp, cwd)).open(false)) |dir| {
