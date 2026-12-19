@@ -94,7 +94,6 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
-    if (headless and mode == .interactive) return error.HeadlessRequiresMode;
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
@@ -158,6 +157,7 @@ fn sessionError(err: anyerror, line: usize) anyerror {
 }
 
 fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults) !u8 {
+    if (headless and mode == .interactive) return error.HeadlessRequiresMode;
     const model = options.model orelse if (replay) "mock" else "";
     const provider_id = options.provider.?;
     if (mode != .interactive and mode != .rpc and !replay and ((provider_id == .local and options.base_url == null) or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;

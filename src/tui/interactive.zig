@@ -37,6 +37,8 @@ const Ui = struct {
     completed: bool = false,
     started: bool = false,
     held: bool = false,
+    warned: bool = false,
+    rejected: bool = false,
 
     fn banner(self: *Ui) !void {
         const t = self.term;
@@ -115,6 +117,7 @@ const Ui = struct {
         if (text.len > 4096) try self.term.write(" …");
         try self.newline();
         self.completed = false;
+        self.warned = false;
         self.started = false;
         self.held = false;
         try self.run.start(.{ .role = .user, .content = blocks });
@@ -178,7 +181,12 @@ const Ui = struct {
                 self.term.status_supported = self.term.ansi;
                 return;
             },
+            .bad_paste => return self.rejectEdit(),
             .enter => {
+                if (self.rejected) {
+                    self.rejected = false;
+                    return;
+                }
                 if (self.run.active()) {
                     self.held = true;
                     return;
@@ -187,7 +195,16 @@ const Ui = struct {
             },
             else => {},
         }
-        try self.editor.edit(k);
+        self.editor.edit(k) catch |err| switch (err) {
+            error.LimitExceeded => return self.rejectEdit(),
+            else => return err,
+        };
+        self.rejected = false;
+        self.redraw = true;
+    }
+    fn rejectEdit(self: *Ui) !void {
+        if (!self.rejected) try self.term.write("\r\n[Input invalid or over 8 MiB; edit rejected, draft kept]\r\n");
+        self.rejected = true;
         self.redraw = true;
     }
     fn render(self: *Ui, e: events.Event) !void {
@@ -210,19 +227,24 @@ const Ui = struct {
             .message_end => {
                 const m = e.message.?;
                 if (m.role != .assistant) return;
-                if (self.streamed) try self.newline() else for (m.content) |part| {
+                if (self.streamed) try self.newline();
+                if (self.streamed and e.textReplaced == true) try t.write("[Final text updated]\r\n");
+                if (!self.streamed or e.textReplaced == true) for (m.content) |part| {
                     if (part != .text) continue;
                     try t.write("ρ ");
                     try t.display(part.text, true);
                     try self.newline();
-                }
+                };
                 if (m.stopReason == .@"error") {
                     try t.write("Error: ");
                     try t.display(visible(m.errorMessage orelse "model request failed", 512), false);
                     try self.newline();
                 }
                 if (m.stopReason == .length) try t.write("[Output truncated]\r\n");
-                if (m.requestOutcomeUnknown orelse false) try t.display(modes.request_warning, true);
+                if (m.requestOutcomeUnknown orelse false) {
+                    try t.display(modes.request_warning, true);
+                    self.warned = true;
+                }
                 self.completed = m.stopReason == .stop;
             },
             .tool_execution_start, .tool_execution_end => {
@@ -320,7 +342,10 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     defer self.parser.deinit();
     const result = self.loop(initial, images);
     const stopped = term.stop();
-    if (self.run.deinit()) |err| switch (err) {
+    const worker_error = self.run.deinit();
+    if (out.session.request_sent and !self.warned) os.write(2, modes.request_warning) catch {};
+    out.session.request_sent = false;
+    if (worker_error) |err| switch (err) {
         error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed => return err,
         else => {},
     };

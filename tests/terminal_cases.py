@@ -100,6 +100,10 @@ class HeadlessCases:
     def test_headless_pty_requires_mode_without_querying_terminal(self):
         with terminal(self,status=1,error=b'headless build') as term: pass
         self.assertFalse(term.data)
+        with terminal(self,'--list-sessions') as listing: pass
+        self.assertFalse(listing.data)
+        with terminal(self,'--trust-project','status') as status: pass
+        self.assertEqual(status.data,b'undecided\r\n')
         binary=self.app.read_bytes()
         for token in (ENTER,b'Ctrl+C to cancel',b'CFStringGetRangeOfComposedCharactersAtIndex'):
             self.assertNotIn(token,binary)
@@ -157,17 +161,42 @@ class TerminalCases:
         self.assertEqual(len(self.logs()),1)
 
     def test_pty_abort_can_prompt_again_using_control_byte_or_signal(self):
-        for use_signal in [False,True]:
+        for action in ('byte','signal','modify','kitty'):
             with Server(['',CASES['read'][1]]) as srv,terminal(self,'--no-session','--base-url',srv.url,'--model','m') as t:
                 t.until(READY);t.send(b'wait\r')
                 self.assertTrue(srv.entered.wait(4))
-                if use_signal: t.proc.send_signal(signal.SIGINT)
-                else: t.send(b'\x03')
+                if action=='signal': t.proc.send_signal(signal.SIGINT)
+                else: t.send({'byte':b'\x03','modify':b'\x1b[?1;2c\x1b[27;5;99~','kitty':b'\x1b[?7u\x1b[1089::99;5u'}[action])
                 t.until(b'[Cancelled]');t.until(READY)
                 srv.release.set();t.send(b'next\r')
-                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x1b[27;5;100~' if action=='modify' else b'\x04')
             self.assertEqual(len(srv.requests),2)
             self.assertEqual(srv.requests[1]['messages'][-1]['content'][0]['text'],'next')
+
+    def test_pty_large_paste_is_atomic_and_history_survives(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY);t.send(b'first\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'draft\x1b[200~')
+            t.send(b'x'*(8*1024*1024)+b'\r/quit\r\x04\x1b[201~')
+            t.until(b'edit rejected, draft kept',12);t.until(b'draft')
+            t.send(b'\x1b[13;3uok\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        requests=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(len(requests),2)
+        self.assertEqual([m['content'][0]['text'] for m in requests[1]['messages'] if m['role']=='user'],['first','draft\nok'])
+
+    def test_pty_reports_uncertain_post_on_termination_and_preserves_visible_replacements(self):
+        with Server(['']) as srv, terminal(self,'--base-url',srv.url,'--model','m',status=143,error=b'Check before retrying') as t:
+            t.until(READY);t.send(b'wait\r');self.assertTrue(srv.entered.wait(4));t.proc.terminate()
+        self.assertEqual(len(srv.requests),1)
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]],replacement_text='canonical')) as t:
+            t.until(READY);t.send(b'question\r');t.until(b'[Final text updated]');t.until(b'canonical');t.until(READY);t.send(b'\x04')
+        self.assertEqual(t.data.count(b'canonical'),1)
+
+    def test_pty_repeated_termination_with_stalled_output_restores_kernel_modes(self):
+        with terminal(self,'--no-session',script=dict(responses=[stream([dict(content='X'*(1024*1024))])],chunk=8192),status=143) as t:
+            t.until(READY);t.send(b'\x1b]7501;?\x1b\\large\r');t.until(b'XXXX')
+            t.proc.terminate();t.proc.terminate()
+            self.assertEqual(t.proc.wait(2),143)
 
     def test_pty_suspend_restores_before_stop_and_preserves_draft(self):
         for external in (True,False):

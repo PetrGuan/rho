@@ -102,19 +102,26 @@ pub const Terminal = struct {
     }
     pub fn stop(self: *Terminal) !void {
         if (!self.raw) return;
-        if (self.negotiated) {
-            self.negotiated = false;
-            if (self.status_supported) self.write("\x1b]7501;state=clear:app=rho\x1b\\") catch {};
-            self.status_supported = false;
-            self.pending_attributes = false;
-            self.cursor(true) catch {};
-            self.write(if (self.modify_keys) "\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[0m" else "\x1b[<u\x1b[?2004l\x1b[0m") catch {};
-        }
+        // Restore kernel state before a potentially blocked write. All display cleanup
+        // shares one short deadline, well inside the repeated-termination watchdog.
         try apply(self.fd, &self.saved);
-        // Darwin sets PENDIN on raw -> canonical. Do not pass queued terminal replies to the shell.
-        if (foreground(self.fd)) _ = sys.tcflush(self.fd, sys.TCIFLUSH);
         self.raw = false;
         active = null;
+        if (self.negotiated) {
+            self.negotiated = false;
+            var buf: [128]u8 = undefined;
+            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+                if (self.status_supported) @as(Bytes, "\x1b]7501;state=clear:app=rho\x1b\\") else "",
+                if (self.cursor_hidden) @as(Bytes, "\x1b[?25h") else "",
+                if (self.modify_keys) @as(Bytes, "\x1b[>4;0m") else "",
+            }) catch unreachable;
+            self.output(bytes, 100) catch {};
+            self.status_supported = false;
+            self.cursor_hidden = false;
+            self.pending_attributes = false;
+        }
+        // Darwin sets PENDIN on raw -> canonical. Do not give queued replies to the shell.
+        if (foreground(self.fd)) _ = sys.tcflush(self.fd, sys.TCIFLUSH);
         os.terminal_owned.store(false, .seq_cst);
     }
     pub fn pause(self: *Terminal) !void {
@@ -156,6 +163,9 @@ pub const Terminal = struct {
         }
     }
     pub fn write(self: *const Terminal, bytes: Bytes) !void {
+        return self.output(bytes, 1000);
+    }
+    fn output(self: *const Terminal, bytes: Bytes, budget: i64) !void {
         var rest = bytes;
         var deadline: ?i64 = null;
         while (rest.len > 0) {
@@ -168,7 +178,8 @@ pub const Terminal = struct {
             switch (c.errno(n)) {
                 .INTR => continue,
                 .AGAIN => {
-                    if (deadline == null) deadline = os.nowMs(.MONOTONIC) + 1000;
+                    if (self.raw and os.signalStatus() != 0) return error.Aborted;
+                    if (deadline == null) deadline = os.nowMs(.MONOTONIC) + budget;
                     if (os.nowMs(.MONOTONIC) >= deadline.?) return error.TerminalStalled;
                     var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.OUT, .revents = 0 }};
                     const ready = c.poll(&fds, 1, 50);

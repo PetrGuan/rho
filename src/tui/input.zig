@@ -6,6 +6,7 @@ const Bytes = []const u8;
 pub const Key = union(enum) {
     text: Bytes,
     paste: Bytes,
+    bad_paste,
     enter,
     newline,
     backspace,
@@ -39,6 +40,8 @@ pub const Parser = struct {
     full: bool = false,
     osc: bool = false,
     paste: std.ArrayList(u8) = .empty,
+    matched: usize = 0,
+    dropped: bool = false,
     utf: [4]u8 = undefined,
     used: usize = 0,
     need: usize = 0,
@@ -74,13 +77,14 @@ pub const Parser = struct {
         self.last = now;
         for (input) |byte| {
             if (self.state == .pasting) {
-                try limits.check(self.paste.items.len, 1, limits.max.frame + paste_end.len);
-                try self.paste.append(self.gpa, byte);
-                if (byte == '~' and std.mem.endsWith(u8, self.paste.items, paste_end)) {
+                // Even an over-budget paste owns its input through the closing marker.
+                if (self.paste.items.len == limits.max.frame + paste_end.len) self.dropped = true;
+                if (!self.dropped) try self.paste.append(self.gpa, byte);
+                self.matched = if (byte == paste_end[self.matched]) self.matched + 1 else @intFromBool(byte == paste_end[0]);
+                if (self.matched == paste_end.len) {
                     self.state = .normal;
                     const data = self.paste.items[0 .. self.paste.items.len - paste_end.len];
-                    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
-                    try sink.key(.{ .paste = data });
+                    if (self.dropped or !std.unicode.utf8ValidateSlice(data)) try sink.key(.bad_paste) else try sink.key(.{ .paste = data });
                     self.paste.clearRetainingCapacity();
                 }
                 continue;
@@ -164,12 +168,17 @@ pub const Parser = struct {
         if (final == 'u' and std.mem.startsWith(u8, params, "?")) return sink.key(.kitty);
         if (final == '~' and std.mem.eql(u8, params, "200")) {
             self.state = .pasting;
+            self.matched = 0;
+            self.dropped = false;
             self.paste.clearRetainingCapacity();
             return;
         }
         if (final == 'u') return kitty(params, sink);
         if (final == '~') {
-            if (std.mem.eql(u8, params, "27;2;13")) return sink.key(.newline);
+            if (std.mem.cutPrefix(u8, params, "27;")) |pair| {
+                const args = std.mem.cutScalar(u8, pair, ';') orelse return;
+                return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, sink);
+            }
             const number = decimal(params) orelse return;
             return switch (number) {
                 1, 7 => sink.key(.home),
@@ -225,15 +234,22 @@ fn kitty(params: Bytes, sink: anytype) !void {
     var mods = std.mem.splitScalar(u8, groups.next() orelse "1", ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
-    if (encoded == 0 or (event != 1 and event != 2)) return;
+    if (event != 1 and event != 2) return;
+    try modified(cp, shifted, base, encoded, sink);
+}
+fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, sink: anytype) !void {
+    if (encoded == 0) return;
     const flags = (encoded - 1) & ~@as(u21, 192);
     if (flags == 4) {
         const ch = if (cp > 127) base orelse cp else cp;
-        if (ch >= 'a' and ch <= 'z') if (control(@intCast(ch - 'a' + 1))) |key| try sink.key(key);
+        if (ch > 127) return;
+        const code: u8 = @intCast(ch);
+        const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_') Key.undo else if (code < 32) control(code) else null;
+        if (action) |key| try sink.key(key);
         return;
     }
+    if ((cp == 13 or cp == 57414) and flags <= 3) return sink.key(if (flags != 0) .newline else .enter);
     if (flags > 1) return;
-    if (cp == 13 or cp == 57414) return sink.key(if (flags == 1) .newline else .enter);
     if (cp < 32 or cp == 127) {
         if (control(@intCast(cp))) |k| try sink.key(k);
         return;
@@ -270,6 +286,26 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
         try p.expire(500, &q);
         try std.testing.expectEqual(keys.len, q.index);
     }
+}
+
+test "modifyOtherKeys and CSI-u agree on cancellation, EOF and Alt+Enter" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var q: Probe = .{ .wanted = &.{ .interrupt, .eof, .newline, .newline, .eof, .interrupt } };
+    try p.feed("\x1b[27;5;99~\x1b[27;5;100~\x1b[27;3;13~\x1b[13;3u\x1b[100;5u\x1b[99;5u", 10, &q);
+    try std.testing.expectEqual(q.wanted.len, q.index);
+}
+
+test "oversized paste discards even control characters through a fragmented terminator" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var q: Probe = .{ .wanted = &.{ .bad_paste, .{ .text = "x" } } };
+    try p.feed("\x1b[200~", 0, &q);
+    const part: [65536]u8 = @splat('a');
+    for (0..limits.max.frame / part.len) |_| try p.feed(&part, 1, &q);
+    try p.feed("x\r\n\x03\x04\x1b[20", 2, &q);
+    try p.feed("1~x", 3, &q);
+    try std.testing.expectEqual(q.wanted.len, q.index);
 }
 
 test "a lone escape expires once; resetting cancels the pending key and unterminated paste" {

@@ -299,6 +299,7 @@ pub const Session = struct {
         value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
+        var replaced = false;
         var replacements = std.heap.ArenaAllocator.init(self.gpa);
         defer replacements.deinit();
         if (value.role == .assistant and value.stopReason != .@"error" and value.stopReason != .aborted) if (self.hooks.finalText) |edit| {
@@ -307,6 +308,8 @@ pub const Session = struct {
             var total: usize = 0;
             for (value.content, 0..) |part, i| if (part == .text) {
                 const updated = try edit(self.hooks.ctx, a, part.text) orelse continue;
+                if (std.mem.eql(u8, updated, part.text)) continue;
+                replaced = true;
                 try limits.check(total, updated.len, limits.max.frame);
                 if (!std.unicode.utf8ValidateSlice(updated)) return error.InvalidUtf8;
                 total += updated.len;
@@ -322,7 +325,7 @@ pub const Session = struct {
             q.drop(q.items.orderedRemove(0));
             q.claimed -= 1;
         }
-        try self.sink.emit(.{ .type = .message_end, .message = saved });
+        try self.sink.emit(.{ .type = .message_end, .message = saved, .textReplaced = if (replaced) true else null });
         return saved;
     }
 

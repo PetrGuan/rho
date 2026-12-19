@@ -38,16 +38,20 @@ pub const Editor = struct {
     history: Archive = .{},
     draft: ?Snapshot = null,
     position: usize = 0,
+    boundaries: std.bit_set.Dynamic = .{},
+    indexed: bool = false,
 
     pub fn deinit(self: *Editor) void {
         self.reset();
         self.text.deinit(self.gpa);
+        self.boundaries.deinit(self.gpa);
         self.history.clear(self.gpa);
     }
     pub fn reset(self: *Editor) void {
         if (self.draft) |old| self.gpa.free(old.text);
         self.draft = null;
         self.text.clearRetainingCapacity();
+        self.indexed = false;
         self.cursor = 0;
         self.typing = false;
         self.undo.clear(self.gpa);
@@ -64,6 +68,7 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
+        self.indexed = false;
         self.typing = false;
     }
     fn recall(self: *Editor, previous: bool) !void {
@@ -80,26 +85,36 @@ pub const Editor = struct {
         self.gpa.free(self.draft.?.text);
         self.draft = null;
     }
+    fn index(self: *Editor) !void {
+        if (self.indexed) return;
+        try self.boundaries.resize(self.gpa, self.text.items.len + 1, false);
+        try unicode.markClusters(self.text.items, &self.boundaries);
+        self.indexed = true;
+    }
     fn shift(self: *Editor, left: bool) !usize {
         const text = self.text.items;
-        if (left) {
-            if (self.cursor == 0) return 0;
-            var prev = self.cursor - 1;
-            while (prev > 0 and text[prev] & 0xc0 == 0x80) prev -= 1;
-            return (try unicode.cluster(text, prev)).start;
+        if (left and self.cursor == 0) return 0;
+        if (!left and self.cursor == text.len) return text.len;
+        const pos = if (left) self.cursor - 1 else self.cursor;
+        if (text[pos] < 128 and (pos + 1 == text.len or text[pos + 1] < 128)) return if (left) pos else pos + 1;
+        try self.index();
+        var at = if (left) pos else pos + 1;
+        while (!self.boundaries.isSet(at)) {
+            if (left) at -= 1 else at += 1;
         }
-        if (self.cursor == text.len) return text.len;
-        return (try unicode.cluster(text, self.cursor)).end;
+        return at;
     }
     fn replace(self: *Editor, from: usize, to: usize, bytes: Bytes, typing: bool) !void {
         if (from == to and bytes.len == 0) return;
         try limits.check(self.text.items.len - (to - from), bytes.len, limits.max.frame);
         if (!typing or !self.typing) try self.undo.push(self.gpa, self.capture());
+        const suffix_delete = to == self.text.items.len and bytes.len == 0;
         try self.text.replaceRange(self.gpa, from, to - from, bytes);
+        if (!suffix_delete) self.indexed = false;
         self.cursor = from + bytes.len;
         if (self.cursor < self.text.items.len and self.cursor != 0 and self.text.items[self.cursor] >= 128) {
-            const joined = try unicode.cluster(self.text.items, self.cursor);
-            if (joined.start < self.cursor) self.cursor = joined.end;
+            try self.index();
+            while (!self.boundaries.isSet(self.cursor)) self.cursor += 1;
         }
         self.typing = typing;
     }
