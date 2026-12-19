@@ -66,7 +66,7 @@ fn lf(a: Allocator, s: Bytes) !Bytes {
     return normalized;
 }
 
-fn fuzzy(a: Allocator, s: Bytes) !Bytes {
+fn fuzzy(a: Allocator, s: Bytes, trim_end: bool) !Bytes {
     const text = try unicode.normalize(a, s, .nfkc);
     var it = std.unicode.Utf8View.initUnchecked(text).iterator();
     var out: std.ArrayList(u8) = .empty;
@@ -100,15 +100,18 @@ fn fuzzy(a: Allocator, s: Bytes) !Bytes {
         try out.append(a, replacement);
         start = it.i;
     }
-    const end = space orelse text.len;
+    const end = if (trim_end) space orelse text.len else text.len;
     if (start == 0) return text[0..end];
     try out.appendSlice(a, text[start..end]);
     return out.items;
 }
 
 /// Linear even when the entire file repeats a near-match. Count overlapping occurrences too.
-fn unique(a: Allocator, base: Bytes, needle: Bytes, cancel: *const os.Cancel) !?usize {
+fn unique(a: Allocator, base: Bytes, needle: Bytes, cancel: *const os.Cancel, scanned: *usize) !?usize {
     if (needle.len == 0 or needle.len > base.len) return null;
+    try cancel.check();
+    limits.check(scanned.*, base.len, limits.max.edit_scan) catch return error.EditScanLimitExceeded;
+    scanned.* += base.len;
     if (needle.len == 1) {
         const first = std.mem.findScalar(u8, base, needle[0]) orelse return null;
         if (std.mem.findScalarPos(u8, base, first + 1, needle[0]) != null) return error.AmbiguousOldText;
@@ -190,52 +193,87 @@ fn widen(a: Allocator, base: Bytes, folded: Bytes, changes: []Change) ![]Change 
     return changes[0..n];
 }
 
-fn match(a: Allocator, base: Bytes, edits: []const Edit, cancel: *const os.Cancel) ![]Change {
+/// Project exact ranges, never re-search them in a different spelling. If NFKC composes
+/// across a boundary, normalizing the pieces cannot reproduce the whole: refuse the edit.
+fn project(a: Allocator, base: Bytes, folded: Bytes, exact: []Change, cancel: *const os.Cancel) !void {
+    std.mem.sortUnstable(Change, exact, {}, Change.less);
+    var raw: usize = 0;
+    var pos: usize = 0;
+    for (exact) |*change| {
+        try cancel.check();
+        if (change.start < raw) return error.OverlappingEdits;
+        for ([_]*usize{ &change.start, &change.end }) |edge| {
+            const end = edge.*;
+            const piece = try fuzzy(a, base[raw..end], end == base.len or base[end] == '\n');
+            if (!std.mem.startsWith(u8, folded[pos..], piece)) return error.UnstableEditBoundary;
+            raw = end;
+            pos += piece.len;
+            edge.* = pos;
+        }
+        if (change.start == change.end) return error.UnstableEditBoundary;
+    }
+    if (!std.mem.eql(u8, folded[pos..], try fuzzy(a, base[raw..], true))) return error.UnstableEditBoundary;
+}
+
+fn match(a: Allocator, base: Bytes, edits: []const Edit, cancel: *const os.Cancel, scanned: *usize) ![]Change {
     const changes = try a.alloc(Change, edits.len);
-    const old = try a.alloc(Bytes, edits.len);
-    const folded = try fuzzy(a, base);
+    const folded = try fuzzy(a, base, true);
     const same = std.mem.eql(u8, base, folded);
-    var use_folded = false;
-    for (edits, old, changes) |edit, *needle, *change| {
+    // Keep exact ranges at the front and fuzzy ranges at the back until both use one view.
+    var front: usize = 0;
+    var back = edits.len;
+    for (edits) |edit| {
         try cancel.check();
         if (edit.old.len == 0) return error.EmptyOldText;
-        needle.* = try lf(a, edit.old);
-        change.text = try lf(a, edit.new);
-        const exact = try unique(a, base, needle.*, cancel);
-        if (exact) |start| {
-            change.start = start;
-            change.end = start + needle.len;
-        } else {
-            // No nonempty match can end at zero. Reuse the miss if both views are identical.
-            change.end = 0;
-            use_folded = true;
-        }
-    }
-    for (old, changes) |needle, *change| {
-        try cancel.check();
-        const key = try fuzzy(a, needle);
+        const needle = try lf(a, edit.old);
+        const exact = try unique(a, base, needle, cancel, scanned);
+        const key = try fuzzy(a, needle, true);
         const unchanged = std.mem.eql(u8, needle, key);
-        if (same and unchanged) {
-            if (change.end == 0) return error.OldTextNotFound;
-            continue;
-        }
         // Even an exact occurrence may have an indistinguishable second spelling.
-        const found = try unique(a, folded, key, cancel);
-        if (use_folded) {
-            if (!unchanged) if (try unique(a, folded, needle, cancel)) |at| {
-                change.start = at;
-                change.end = at + needle.len;
-                continue;
-            };
-            change.start = found orelse return error.OldTextNotFound;
-            change.end = change.start + key.len;
+        const found = if (same and unchanged) exact else try unique(a, folded, key, cancel, scanned);
+        const text = try lf(a, edit.new);
+        if (exact) |start| {
+            changes[front] = .{ .start = start, .end = start + needle.len, .text = text };
+            front += 1;
+        } else {
+            const literal = if (same or unchanged) null else try unique(a, folded, needle, cancel, scanned);
+            const start = literal orelse found orelse return error.OldTextNotFound;
+            const len = if (literal != null) needle.len else key.len;
+            back -= 1;
+            changes[back] = .{ .start = start, .end = start + len, .text = text };
         }
     }
+    const use_folded = front != edits.len;
+    if (use_folded and front != 0 and !same) try project(a, base, folded, changes[0..front], cancel);
     std.mem.sortUnstable(Change, changes, {}, Change.less);
     for (changes[1..], changes[0 .. changes.len - 1]) |right, left| {
         if (right.start < left.end) return error.OverlappingEdits;
     }
     return if (use_folded) widen(a, base, folded, changes) else changes;
+}
+
+test "maximum batch stops on the first definitive miss and caps total uniqueness scans" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const text = try a.alloc(u8, limits.max.frame);
+    @memset(text, 'x');
+    var edits: [limits.max.blocks]Edit = undefined;
+    for (&edits, 0..) |*item, i| {
+        const key = try std.fmt.allocPrint(a, "[{d}]", .{i});
+        @memcpy(text[i * 16 ..][0..key.len], key);
+        item.* = .{ .old = key, .new = "y" };
+    }
+    var scanned: usize = 0;
+    const first = edits[0].old;
+    edits[0].old = "absent";
+    try t.expectError(error.OldTextNotFound, match(a, text, &edits, &.{}, &scanned));
+    try t.expectEqual(text.len, scanned);
+    scanned = 0;
+    edits[0].old = first;
+    try t.expectError(error.EditScanLimitExceeded, match(a, text, &edits, &.{}, &scanned));
+    try t.expectEqual(limits.max.edit_scan, scanned);
 }
 
 const Original = struct {
@@ -287,7 +325,8 @@ pub fn plan(a: Allocator, path: Bytes, source: Bytes, edits: []const Edit, cance
     try checkText(source);
     const raw = std.mem.cutPrefix(u8, source, bom) orelse source;
     const base = try lf(a, raw);
-    const changes = try match(a, base, edits, cancel);
+    var scanned: usize = 0;
+    const changes = try match(a, base, edits, cancel, &scanned);
     const result = try splice(a, base, 0, base.len, changes);
     if (std.mem.eql(u8, base, result)) return error.NoChange;
     try cancel.check();

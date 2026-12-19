@@ -60,6 +60,9 @@ test "one fuzzy baseline, merged touched lines, Unicode and repeated nearby cont
     const a = pool.allocator();
     const p = try edit.plan(a, "x", "keep　\r\nＡ，🍏 ‘cafe\u{301}’—light  \r\nuntouched  \nend\r", &.{ change("A,🍏", "月"), change("'café'-", "star"), change("end", "last") }, &.{});
     try t.expectEqualStrings("keep　\r\n月 starlight\r\nuntouched  \nlast\n", p.bytes);
+    try t.expectError(error.UnstableEditBoundary, edit.plan(a, "x", "e\u{301}|ｅ|Ａ", &.{ change("e", "X"), change("A", "Y") }, &.{}));
+    const pinned = try edit.plan(a, "x", "e\u{301}|target|Ａ", &.{ change("A", "Y"), change("target", "X") }, &.{});
+    try t.expectEqualStrings("é|X|Y", pinned.bytes);
     const mixed = try edit.plan(a, "x", "x target y\nＡ\n", &.{ change("target ", "T-"), change("A", "B") }, &.{});
     try t.expectEqualStrings("x T-y\nB\n", mixed.bytes);
     const dup = try edit.plan(a, "x", "replace me   \nafter   \n", &.{change("replace me\n", "after\n")}, &.{});

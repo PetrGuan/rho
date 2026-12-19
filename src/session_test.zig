@@ -257,6 +257,61 @@ test "new steering during next-turn preparation; queued messages own their image
     for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, s.history.entries.items[5 + i].message.content[1].image.data[0]);
 }
 
+test "revocation in prepareNext or an earlier worker group stops later writes" {
+    const Revoke = struct {
+        const later =
+            \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"late","function":{"name":"write","arguments":"{\"path\":\"late\",\"content\":\"bad\"}"}}]},"finish_reason":"tool_calls"}]}
+        ;
+        fn beforeTurn(ctx: ?*anyopaque, s: *Session) !void {
+            s.writes = null;
+            const h = Harness.get(ctx);
+            h.input = later;
+            h.stop = true;
+        }
+        fn afterGroup(ctx: ?*anyopaque, _: tools.Invocation, _: rt.Result) !tools.Patch {
+            const s: *Session = @ptrCast(@alignCast(ctx.?));
+            s.writes = null;
+            return .{};
+        }
+        fn noop(_: tools.Context, _: std.json.Value) !rt.Result {
+            return .{ .text = "ok" };
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(cwd);
+    var scope: tools.WriteScope = .{ .root = .{ .cwd = cwd, .fd = tmp.dir.handle }, .allowed = .initOne(.write) };
+    defer scope.queue.gate.deinit();
+    const one =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"noop","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+    ;
+    const five =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"noop","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"noop","arguments":"{}"}},{"index":2,"id":"c","function":{"name":"noop","arguments":"{}"}},{"index":3,"id":"d","function":{"name":"noop","arguments":"{}"}},{"index":4,"id":"late","function":{"name":"write","arguments":"{\"path\":\"late\",\"content\":\"bad\"}"}}]},"finish_reason":"tool_calls"}]}
+    ;
+    for ([_]bool{ false, true }) |between_turns| {
+        var h: Harness = .{ .mode = .bad, .input = if (between_turns) one else five, .stop = !between_turns };
+        var s = h.make(t.allocator);
+        defer s.deinit();
+        s.cwd = cwd;
+        s.writes = &scope;
+        s.registry = &.{ tools.write, .{ .declaration = .{ .name = "noop", .description = "ok", .parameters = .{ .bytes = "{\"type\":\"object\"}" } }, .execute = Revoke.noop } };
+        if (between_turns) s.hooks.prepareNext = Revoke.beforeTurn else s.tool_hooks = .{ .ctx = &s, .after = Revoke.afterGroup };
+        _ = try s.prompt(prompt);
+        const last = s.history.entries.getLast().message;
+        try t.expectEqualStrings("late", last.toolCallId.?);
+        try t.expect(last.isError.?);
+        try t.expectEqualStrings("WriteNotAuthorized", last.content[0].text);
+        try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "late", .{}));
+        if (between_turns) {
+            var active = try msg.replay(t.allocator, s.history.entries.items);
+            defer active.deinit(t.allocator);
+            try t.expectEqual(1, active.items.len);
+            try t.expectEqualStrings("noop", active.items[0].name);
+        }
+    }
+}
+
 fn twoTurn(a: Allocator) !void {
     const Trace = struct {
         fn encode(ptr: *anyopaque, event: events.Event) !void {

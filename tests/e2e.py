@@ -266,6 +266,23 @@ class Case(unittest.TestCase):
         self.assertEqual(saved['details'], details)
         self.assertEqual(sorted(f.name for f in self.wd.rglob('*')), ['hello.txt', 'src'])
 
+    def test_reverse_first_fragments_use_slots_for_mutation_and_model_history(self):
+        edit = dict(index=1, id='edit', function=dict(name='edit', arguments=pack(dict(path='f', oldText='old', newText='new'))))
+        write = dict(index=0, id='write', function=dict(name='write', arguments=pack(dict(path='f', content='old'))))
+        reply = stream([dict(tool_calls=[edit]), dict(content='middle'), dict(tool_calls=[write])], 'tool_calls')
+        p, requests, events = self.replay([reply, CASES['read'][1]], [*ALLOW, *PROMPT], chunk=1)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.wd/'f').read_bytes(), b'new')
+        messages = requests[1]['messages']
+        self.assertEqual([c['id'] for c in messages[-3]['tool_calls']], ['write','edit'])
+        self.assertEqual([m['tool_call_id'] for m in messages[-2:]], ['write','edit'])
+        deltas = [e['assistantMessageEvent'] for e in events if e['type']=='message_update']
+        self.assertEqual([(e['contentIndex'],e['toolCall']['id']) for e in deltas if e['type']=='toolcall_end'],
+                         [(0,'edit'),(2,'write')])
+        turn = next(e for e in events if e['type']=='turn_end')
+        self.assertEqual([b.get('id',b.get('text')) for b in turn['message']['content']], ['write','middle','edit'])
+        self.assertEqual([m['toolCallId'] for m in turn['toolResults']], ['write','edit'])
+
     def test_write_grants_are_direct_only_and_exclusions_win(self):
         (self.wd/'.rho').mkdir()
         (self.wd/'.rho/settings.json').write_text('{"allowEffects":["write"],"trusted":true}')
@@ -305,6 +322,28 @@ class Case(unittest.TestCase):
             self.assertEqual((p.returncode, len(req)), (1, 1))
             self.assertFalse((self.wd/'not').exists())
 
+    def test_read_scope_rejection_blocks_writes_across_worker_groups(self):
+        (self.wd/'inside').write_text('ok')
+        for count in (0, 3):
+            commands = [('write', dict(path='out',content='never'))] + [('read',dict(path='inside'))]*count
+            commands.append(('read',dict(path='../outside')))
+            p, _, events = self.replay([batch(*commands), CASES['read'][1]], [*ALLOW,*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            results = next(e['toolResults'] for e in events if e['type']=='turn_end')
+            self.assertEqual([r['toolCallId'] for r in results], [f'op-{i}' for i in range(len(commands))])
+            self.assertIn('batch rejected', results[0]['content'][0]['text'])
+            self.assertEqual(results[-1]['content'][0]['text'], 'OutsideWorktree')
+            self.assertFalse((self.wd/'out').exists())
+
+    def test_writing_a_file_or_its_parent_respects_call_order(self):
+        for first, second in [('a/b', 'a'), ('c', 'c/d')]:
+            commands = batch(('write', dict(path=first, content='first')), ('write', dict(path=second, content='second')))
+            p, _, events = self.replay([commands, CASES['read'][1]], [*ALLOW,*PROMPT])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual((self.wd/first).read_text(), 'first')
+            results = next(e['toolResults'] for e in events if e['type']=='turn_end')
+            self.assertEqual([r['isError'] for r in results], [False,True])
+
     def test_failed_edit_releases_the_path_for_later_writers_in_order(self):
         path = self.wd/'file'
         ops = [('write', dict(path='file', content='first')),
@@ -323,6 +362,7 @@ class Case(unittest.TestCase):
         path = self.wd/'f'
         for data, pairs in [(b'abc', [('a','A'), ('A','B')]), (b'abc', [('ab','A'),('bc','B')]),
                             (b'abcabc', [('a','A')]), (b'abc', [('a','a')]), (b'a\xff', [('a','A')]),
+                            ('e\u0301|ｅ|Ａ'.encode(), [('e','X'), ('A','Y')]),
                             (b'a\0', [('a','A')]), (b'a'+b'x'*262144, [('a','A')])]:
             path.write_bytes(data)
             before = path.stat()

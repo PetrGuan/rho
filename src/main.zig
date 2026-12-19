@@ -23,8 +23,9 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.InteractiveNotAvailableUsePrint => "no interactive interface yet; use -p (see --help)",
             error.MissingPrompt => "provide a prompt, @file or piped input",
             error.UnsupportedEffect => "only --allow-effects write is supported; shell access is unavailable",
-            error.WriteOutcomeUnknown => "write outcome unknown; inspect the target and any sibling .rho-* files before retrying",
-            error.AppliedButCleanupFailed => "write applied but the prior file remains; inspect sibling .rho-* files before continuing",
+            error.WriteOutcomeUnknown => "write outcome unknown; inspect the target and sibling .rho-* directories before retrying",
+            error.AppliedButCleanupFailed => "write applied but cleanup failed; inspect sibling .rho-* directories before continuing",
+            error.StagingCleanupFailed => "write not published but staging cleanup failed; inspect sibling .rho-* directories",
             else => @errorName(err),
         }) catch {};
         os.write(2, "\n") catch {};

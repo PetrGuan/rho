@@ -265,9 +265,13 @@ pub const Decoder = struct {
         else
             return error.InvalidFinishReason;
         // Never turn a salvaged preview into executable input. Validate every slot first.
-        for (self.blocks.items, self.parts.items) |*block, part| {
+        var positions: [limits.max.blocks]usize = undefined;
+        var n: usize = 0;
+        for (self.blocks.items, self.parts.items, 0..) |*block, part, i| {
             if (block.* != .call) continue;
             if (part.slot.? >= self.tool_count) return error.MissingToolIndex;
+            positions[n] = i;
+            n += 1;
             if (stop == .length) {
                 block.call.argumentsError = "output truncated";
                 continue;
@@ -279,6 +283,15 @@ pub const Decoder = struct {
             block.call.arguments.bytes = part.bytes.items;
         }
         try self.endBlocks(true);
+        // Streaming indices stay stable through toolcall_end. The completed message, history
+        // and execution batch all use the provider's slot order, leaving prose in place.
+        for (positions[0..n], 0..) |i, slot| {
+            while (self.parts.items[i].slot.? != slot) {
+                const j = positions[self.parts.items[i].slot.?];
+                std.mem.swap(msg.Block, &self.blocks.items[i], &self.blocks.items[j]);
+                std.mem.swap(Part, &self.parts.items[i], &self.parts.items[j]);
+            }
+        }
         return self.snapshot(stop);
     }
 

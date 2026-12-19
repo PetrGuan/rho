@@ -9,9 +9,10 @@ const events = @import("../protocol/events.zig");
 const wire = @import("../protocol/wire.zig");
 const schema = @import("schema.zig");
 const reader = @import("read.zig");
+const Path = @import("path.zig").Path;
 const mutation = @import("mutation.zig");
 pub const WriteScope = mutation.Scope;
-const WriteError = error{ WriteOutcomeUnknown, AppliedButCleanupFailed };
+const WriteError = error{ WriteOutcomeUnknown, AppliedButCleanupFailed, StagingCleanupFailed };
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -23,6 +24,14 @@ pub const Tool = struct {
     ctx: ?*anyopaque = null,
     prepare: ?*const fn (?*anyopaque, Allocator, *Value) anyerror!void = null,
     execute: *const fn (Context, Value) anyerror!rt.Result,
+
+    pub fn checkAccess(self: Tool, cwd: Bytes, writes: ?*WriteScope) !void {
+        if (std.meta.stringToEnum(mutation.Kind, self.declaration.name)) |kind| {
+            if (!std.meta.eql(self, if (kind == .write) write else edit)) return error.ToolIdentityChanged;
+            const scope = writes orelse return error.WriteNotAuthorized;
+            try scope.require(cwd, kind);
+        } else if (self.execute == changeFile) return error.ToolIdentityChanged;
+    }
 };
 
 pub const read: Tool = .{
@@ -135,7 +144,7 @@ const Job = struct {
                     job.oom = true;
                     ctx.mailbox.stop();
                 },
-                error.WriteOutcomeUnknown, error.AppliedButCleanupFailed => |e| {
+                error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => |e| {
                     job.write_error = e;
                     ctx.mailbox.stop();
                 },
@@ -155,9 +164,10 @@ pub fn terminated(results: []const rt.Result) bool {
 
 pub const Runner = struct {
     gpa: Allocator,
-    cwd: Bytes,
-    tools: []const Tool,
-    writes: ?*WriteScope = null,
+    // Borrow owner fields, not snapshots: hooks may revoke a grant between worker groups.
+    cwd: *const Bytes,
+    tools: *const []const Tool,
+    writes: *const ?*WriteScope,
     write_error: ?WriteError = null,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
@@ -166,7 +176,7 @@ pub const Runner = struct {
     clock: rt.Clock = .{},
 
     fn lookup(self: Runner, name: Bytes) ?Tool {
-        for (self.tools) |tool| if (std.mem.eql(u8, tool.declaration.name, name)) return tool;
+        for (self.tools.*) |tool| if (std.mem.eql(u8, tool.declaration.name, name)) return tool;
         return null;
     }
 
@@ -176,10 +186,7 @@ pub const Runner = struct {
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name);
         const tool = self.lookup(job.call.name) orelse return .failure(if (kind != null) "WriteNotAuthorized" else "Tool not found");
         if (parent != null and !tool.callable) return .failure("Tool not callable");
-        if (kind) |k| {
-            if (!std.meta.eql(tool, if (k == .write) write else edit)) return error.ToolIdentityChanged;
-            if (self.writes == null) return error.WriteNotAuthorized;
-        } else if (tool.execute == changeFile) return error.ToolIdentityChanged;
+        try tool.checkAccess(self.cwd.*, self.writes.*);
         const a = job.pool.allocator();
         job.args = try schema.arguments(a, job.call);
         if (tool.prepare) |hook| try hook(tool.ctx, a, &job.args);
@@ -189,7 +196,7 @@ pub const Runner = struct {
             else => return err,
         };
         if (self.hooks.before) |before| {
-            if (kind) |k| _ = try mutation.Request.init(a, self.writes.?, self.cwd, k, job.args);
+            if (kind) |k| _ = try mutation.Request.init(a, self.writes.* orelse return error.WriteNotAuthorized, self.cwd.*, k, job.args);
             const blocked = try before(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = a });
             if (self.cancel.stopped()) return .failure("Operation aborted");
             if (blocked) |r| return .{ .text = r.text, .is_error = true, .terminate = r.terminate };
@@ -202,16 +209,27 @@ pub const Runner = struct {
         return null;
     }
 
+    fn checkCurrent(self: Runner, job: *const Job) !void {
+        const current = self.lookup(job.call.name) orelse return error.ToolIdentityChanged;
+        if (!std.meta.eql(job.tool.?, current)) return error.ToolIdentityChanged;
+        if (job.change) |request| if (self.writes.* != request.scope) return error.WriteNotAuthorized;
+        try current.checkAccess(self.cwd.*, self.writes.*);
+    }
+
     /// Recheck the live registry, grant and rewritten arguments after *all* before hooks.
     fn authorize(self: Runner, job: *Job) !void {
         const tool = job.tool orelse return;
-        if (tool.execute != changeFile) return;
-        if (!std.meta.eql(tool, self.lookup(job.call.name) orelse return error.ToolIdentityChanged)) return error.ToolIdentityChanged;
-        const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
-        const scope = self.writes orelse return error.WriteNotAuthorized;
+        try self.checkCurrent(job);
         const a = job.pool.allocator();
+        if (tool.execute == readFile) {
+            // A lexical scope denial must block sibling writes. Actual I/O stays on the worker.
+            _ = try Path.parse(a, self.cwd.*, try wire.str(job.args, "path") orelse return error.MissingPath);
+        }
+        if (tool.execute != changeFile) return;
+        const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
+        const scope = self.writes.* orelse return error.WriteNotAuthorized;
         const request = try a.create(mutation.Request);
-        request.* = try mutation.Request.init(a, scope, self.cwd, kind, job.args);
+        request.* = try mutation.Request.init(a, scope, self.cwd.*, kind, job.args);
         job.change = request;
     }
 
@@ -224,11 +242,7 @@ pub const Runner = struct {
 
     fn finalize(self: *Runner, job: *Job, parent: ?Bytes, result: rt.Result) !rt.Result {
         if (job.oom) return error.OutOfMemory;
-        if (job.write_error) |err| {
-            self.write_error = err;
-            return result;
-        }
-        if (!job.executed) return result;
+        if (!job.executed or job.write_error != null) return result;
         const after = self.hooks.after orelse return result;
         const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator() }, result) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -261,7 +275,15 @@ pub const Runner = struct {
         self.ticket.operation = try std.math.add(u64, first.operation, jobs.len);
         var box = try rt.Mailbox.init(self.gpa, self.cancel, first, jobs.len);
         defer box.deinit();
-        defer for (jobs) |*job| if (job.thread) |thread| thread.join();
+        // The owner can lose stdout before consuming a terminal packet. Always collect
+        // recovery errors after join, and never downgrade an unknown publication.
+        defer for (jobs) |*job| {
+            if (job.thread) |thread| thread.join();
+            if (job.write_error) |err| {
+                if (self.write_error == null or err == error.WriteOutcomeUnknown or self.write_error.? == error.StagingCleanupFailed)
+                    self.write_error = err;
+            }
+        };
         errdefer box.stop();
         for (jobs, 0..) |*job, i| {
             const key = first.at(i);
@@ -269,7 +291,11 @@ pub const Runner = struct {
                 box.finish(key, r, true);
                 continue;
             }
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change };
+            self.checkCurrent(job) catch |err| {
+                box.finish(key, .failure(@errorName(err)), true);
+                continue;
+            };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.cwd.*, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change };
             if (job.change) |request| request.reserve() catch |err| {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;

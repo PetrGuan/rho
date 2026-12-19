@@ -21,6 +21,9 @@ pub const Scope = struct {
     pub fn open(cwd: Bytes, allow_edit: bool, allow_write: bool) !Scope {
         return .{ .root = try replace.Root.launch(cwd), .allowed = .init(.{ .edit = allow_edit, .write = allow_write }) };
     }
+    pub fn require(self: *const Scope, cwd: Bytes, kind: Kind) !void {
+        if (!self.allowed.contains(kind) or !std.mem.eql(u8, cwd, self.root.cwd)) return error.WriteNotAuthorized;
+    }
     pub fn close(self: *Scope) void {
         self.queue.gate.deinit();
         self.root.close();
@@ -34,7 +37,7 @@ pub const Request = struct {
     action: union(Kind) { edit: []const editor.Edit, write: Bytes },
 
     pub fn init(a: Allocator, scope: *Scope, cwd: Bytes, kind: Kind, args: std.json.Value) !Request {
-        if (!scope.allowed.contains(kind) or !std.mem.eql(u8, cwd, scope.root.cwd)) return error.WriteNotAuthorized;
+        try scope.require(cwd, kind);
         const spelling = try wire.str(args, "path") orelse return error.MissingPath;
         return .{
             .scope = scope,

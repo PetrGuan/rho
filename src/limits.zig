@@ -13,6 +13,7 @@ pub const max = struct {
     pub const image_pixels = 32 * 1024 * 1024;
     pub const blocks = 256;
     pub const diff = 256 * 1024;
+    pub const edit_scan = 256 * 1024 * 1024;
     pub const turns = 64;
 };
 
@@ -31,7 +32,7 @@ pub fn imageSize(width: usize, height: usize) !void {
 }
 
 test "limits include the boundary and never wrap" {
-    inline for (.{ max.frame, max.record, max.history, max.depth, max.tokens, max.tasks, max.events, max.queued_bytes, max.blocks, max.turns }) |limit| {
+    inline for (.{ max.frame, max.record, max.history, max.depth, max.tokens, max.tasks, max.events, max.queued_bytes, max.blocks, max.diff, max.edit_scan, max.turns }) |limit| {
         try check(0, limit - 1, limit);
         try check(limit - 1, 1, limit);
         try std.testing.expectError(error.LimitExceeded, check(limit, 1, limit));

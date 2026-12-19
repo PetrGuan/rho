@@ -206,8 +206,13 @@ pub const Session = struct {
             } else if (allow_follow_up) try self.follow_up.select(arena, &batch, true);
         }
         const decls = try arena.alloc(msg.Declaration, self.registry.len);
-        for (self.registry, decls) |tool, *d| d.* = tool.declaration;
-        try msg.declare(arena, self.history.entries.items, &batch, decls);
+        var count: usize = 0;
+        for (self.registry) |tool| {
+            tool.checkAccess(self.cwd, self.writes) catch continue;
+            decls[count] = tool.declaration;
+            count += 1;
+        }
+        try msg.declare(arena, self.history.entries.items, &batch, decls[0..count]);
         for (batch.items) |m| _ = try self.commit(m);
     }
 
@@ -270,18 +275,25 @@ pub const Session = struct {
         try self.begin(initial == null);
         defer self.settled();
         self.sink.progress = &self.progress;
-        const base = self.history.entries.items.len;
         var runner: tools.Runner = .{
             .gpa = self.gpa,
-            .cwd = self.cwd,
-            .tools = self.registry,
-            .writes = self.writes,
+            .cwd = &self.cwd,
+            .tools = &self.registry,
+            .writes = &self.writes,
             .cancel = &self.cancel,
             .ticket = .{ .generation = self.generation, .run = self.run_id, .operation = 0 },
             .sink = self.sink,
             .hooks = self.tool_hooks,
             .clock = self.clock,
         };
+        const outcome = self.drive(initial, &runner);
+        // File recovery takes precedence even when the event sink or history has failed.
+        if (runner.write_error) |err| return err;
+        return outcome;
+    }
+
+    fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner) !msg.Message {
+        const base = self.history.entries.items.len;
         try self.sink.emit(.{ .type = .agent_start });
         var follow = initial == null and self.history.entries.items[base - 1].message.role == .assistant;
         var last: msg.Message = undefined;
@@ -303,9 +315,7 @@ pub const Session = struct {
                 last = try self.respond(a);
             }
             const first_result = self.history.entries.items.len;
-            runner.tools = self.registry;
-            runner.cwd = self.cwd;
-            const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, &runner, last) else false;
+            const more = if (last.stopReason == .toolUse or last.stopReason == .length) try self.execute(a, runner, last) else false;
             const results = self.history.entries.items[first_result..];
             const next = if (self.hooks.finishTurn) |f| try f(self.hooks.ctx, last, results) else Decision.normal;
             try self.sink.emit(.{ .type = .turn_end, .message = last, .toolResults = results });
@@ -315,7 +325,6 @@ pub const Session = struct {
         }
         try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
         try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
-        if (runner.write_error) |err| return err;
         return last;
     }
 };

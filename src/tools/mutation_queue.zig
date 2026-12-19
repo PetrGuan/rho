@@ -23,6 +23,13 @@ pub fn keys(a: std.mem.Allocator, cwd: Bytes, names: []const Bytes) ![]const Byt
     return result.items;
 }
 
+/// Creating a/b may create the directory a. Sibling names still run independently.
+fn conflict(a: Bytes, b: Bytes) bool {
+    const short, const long = if (a.len < b.len) .{ a, b } else .{ b, a };
+    const tail = std.mem.cutPrefix(u8, long, short) orelse return false;
+    return tail.len == 0 or tail[0] == '/';
+}
+
 pub const Entry = struct { names: ?[]const Bytes = null };
 
 pub const Queue = struct {
@@ -43,7 +50,7 @@ pub const Queue = struct {
             if (prior == entry) return false;
             const before = prior.names orelse return true;
             for (before) |key| {
-                for (entry.names.?) |name| if (std.mem.eql(u8, key, name)) return true;
+                for (entry.names.?) |name| if (conflict(key, name)) return true;
             }
         }
         unreachable;
@@ -75,6 +82,22 @@ pub const Queue = struct {
         unreachable;
     }
 };
+
+test "a target conflicts with its ancestors, not siblings or partial component prefixes" {
+    var q: Queue = .{};
+    defer q.gate.deinit();
+    var first: Entry = .{};
+    var second: Entry = .{ .names = &.{"/work/a"} };
+    try q.reserve(&first);
+    try q.reserve(&second);
+    try std.testing.expect(q.blocked(&second)); // Second resolved before first.
+    first.names = &.{"/work/a/b/c"};
+    try std.testing.expect(q.blocked(&second));
+    std.mem.swap(?[]const Bytes, &first.names, &second.names);
+    try std.testing.expect(q.blocked(&second));
+    first.names = &.{ "/work/a/b/d", "/work/a/bb", "/work/ab" };
+    try std.testing.expect(!q.blocked(&second));
+}
 
 test "cancel does not release a pending mutation; candidate aliases queue, unrelated paths progress" {
     const t = std.testing;
