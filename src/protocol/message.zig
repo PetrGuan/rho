@@ -77,6 +77,7 @@ pub const Usage = struct {
         return total;
     }
 };
+pub const ProviderId = enum { local, openai };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
 
 pub fn validModel(id: Bytes) bool {
@@ -107,6 +108,7 @@ pub const Message = struct {
     api: ?Bytes = null,
     responseId: ?Bytes = null,
     responseModel: ?Bytes = null,
+    requestOutcomeUnknown: ?bool = null,
     thinkingLevel: ?Bytes = null,
     errorMessage: ?Bytes = null,
 

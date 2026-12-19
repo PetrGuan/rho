@@ -7,8 +7,9 @@ const msg = @import("protocol/message.zig");
 const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
 const Bytes = []const u8;
-pub fn instructions(a: std.mem.Allocator, prefix: Bytes, model: Bytes, cwd: Bytes) !Bytes {
-    return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: local).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, cwd });
+pub const request_warning = "The service may already have processed this request. Check before retrying.\n";
+pub fn instructions(a: std.mem.Allocator, prefix: Bytes, provider: Bytes, model: Bytes, cwd: Bytes) !Bytes {
+    return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: {s}).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, provider, cwd });
 }
 
 fn writeText(text: Bytes) !void {
@@ -88,15 +89,15 @@ pub const Output = struct {
     pub fn print(self: *Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
         if (initial.len == 0 and rest.len == 0) return error.MissingPrompt;
         var last: ?msg.Message = null;
+        const blocks = try self.session.gpa.alloc(msg.Block, 1 + images.len);
+        defer self.session.gpa.free(blocks);
+        @memcpy(blocks[1..], images);
         var i: usize = 0;
         while (i <= rest.len) : (i += 1) {
             if (i == 0 and initial.len == 0) continue;
             const text = if (i == 0) initial else rest[i - 1];
-            const blocks = try self.session.gpa.alloc(msg.Block, 1 + if (i == 0) images.len else 0);
-            defer self.session.gpa.free(blocks);
             blocks[0] = .{ .text = text };
-            if (i == 0) @memcpy(blocks[1..], images);
-            last = try self.session.prompt(.{ .role = .user, .content = blocks });
+            last = try self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] });
             if (last.?.stopReason != .stop) break;
         }
         // Pi's JSON consumer takes the model outcome from the terminal event, not exit status.
@@ -105,6 +106,7 @@ pub const Output = struct {
         if (m.stopReason == .@"error" or m.stopReason == .aborted or self.session.cancel.stopped()) {
             try os.write(2, m.errorMessage orelse "Operation aborted");
             try os.write(2, "\n");
+            if (m.requestOutcomeUnknown orelse false) try os.write(2, request_warning);
             return 1;
         }
         for (m.content) |b| {

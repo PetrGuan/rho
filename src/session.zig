@@ -102,6 +102,7 @@ pub const Session = struct {
     boundary_notes: ?*Queue = null,
     generation: u64 = 1,
     run_id: u64 = 0,
+    request_sent: bool = false,
     gate: rt.Gate = .{},
     commits: rt.Gate = .{},
     active: bool = false,
@@ -152,6 +153,7 @@ pub const Session = struct {
             std.mem.swap(Journal, old, journal.?);
         }
         self.generation = generation;
+        self.request_sent = false;
         self.title = if (self.journal) |j| j.saved.title else null;
         std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
@@ -260,6 +262,7 @@ pub const Session = struct {
             if (entries[entries.len - 1].message.role == .assistant and self.steering.items.items.len == 0 and self.follow_up.items.items.len == 0) return error.NoInput;
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
+        self.request_sent = false;
         self.cancel = .{};
         self.initial_steers = self.steering.items.items.len;
         self.active = true;
@@ -386,11 +389,13 @@ pub const Session = struct {
     fn respond(self: *Session, arena: Allocator) !msg.Message {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
         defer decoder.deinit();
+        defer self.request_sent = self.request_sent or decoder.request_sent;
         const start = rt.Timing.begin(self.clock);
         var m = self.invoke(arena, &decoder) catch |err| blk: {
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");
+            if (decoder.request_sent) failed.requestOutcomeUnknown = true;
             failed.errorMessage = if (aborted) "Request aborted" else switch (err) {
                 error.IncompleteStream => "Stream ended without finish_reason",
                 else => @errorName(err),

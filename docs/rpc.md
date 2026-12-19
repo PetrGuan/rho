@@ -31,7 +31,7 @@
 | `abort` | 是 | — | 等待当前操作停止；不撤销已发生的副作用 |
 | `clear_queue` | 是 | — | steering / followUp；清除未取走的文本和图片 |
 | `new_session` | 部分 | parentSession? | cancelled；先结算旧 run 再重绑，不支持 parentSession |
-| `get_state` | 是 | — | sessionId、sessionFile?、sessionName?、本地模型、等级、运行和排队状态 |
+| `get_state` | 是 | — | sessionId、sessionFile?、sessionName?、已选模型、等级、运行和排队状态 |
 | `set_model` | 否 | provider, modelId | — |
 | `cycle_model` | 否 | — | — |
 | `get_available_models` | 否 | — | — |

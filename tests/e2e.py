@@ -23,9 +23,14 @@ from search_cases import SearchCases
 from config_cases import ConfigCases
 from session_cases import SessionCases
 from rpc_cases import RpcCases
+from transport_cases import TransportCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
+TLS_PROBE = None
+if sys.argv[1:2] == ['--tls-probe']:
+    TLS_PROBE = Path(sys.argv[2]).resolve()
+    del sys.argv[1:3]
 PROMPT = ['--no-session', '--system-prompt', SYSTEM, '-p', 'inspect']
 READ = dict(name='read', description='Read a text file within the working directory. Returns at most 2000 lines or 50KB. Use offset (1-based) and limit to continue.',
             parameters=dict(type='object', required=['path'], properties=dict(path=dict(type='string'),
@@ -81,9 +86,10 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, SearchCases, SessionCases, RpcCases, unittest.TestCase):
+class Case(ConfigCases, SearchCases, SessionCases, RpcCases, TransportCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
+    tls_probe = TLS_PROBE
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -154,7 +160,13 @@ class Case(ConfigCases, SearchCases, SessionCases, RpcCases, unittest.TestCase):
                                        input=b'', cwd=self.wd, env=self.env, capture_output=True, timeout=10)
                 self.assertEqual((p.returncode, p.stderr.decode()), (data['json']['exit'], data['json']['stderr']))
                 self.assertEqual(normalized(server.requests, self.wd), expected_requests(data))
-                self.assertEqual(normalized(lines(p.stdout), self.wd), expected_events(data))
+                expected=expected_events(data)
+                if name=='eof':
+                    # Only a real POST can have an unknown remote outcome, not offline replay.
+                    for e in expected:
+                        for m in [e.get('message',{}),*e.get('messages',[])]:
+                            if m.get('role')=='assistant' and m.get('stopReason')=='error': m['requestOutcomeUnknown']=True
+                self.assertEqual(normalized(lines(p.stdout), self.wd), expected)
 
     def test_comparator_rejects_sequence_and_payload_changes(self):
         data = load('read')
@@ -201,11 +213,13 @@ class Case(ConfigCases, SearchCases, SessionCases, RpcCases, unittest.TestCase):
         data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
         (self.wd/'one.bin').write_bytes(base64.b64decode(data))
         (self.wd/'bad.png').write_bytes(b'\x89PNG\r\n\x1a\nbroken')
-        p, req, _ = self.replay([stream([dict(content='ok')])], ['-p','@one.bin','@bad.png','check'])
+        p, req, _ = self.replay([stream([dict(content='ok')])]*2, ['-p','@one.bin','@bad.png','check','second'])
         self.assertEqual(p.returncode,0,p.stderr)
         content = req[0]['messages'][1]['content']
         self.assertEqual(len(content), 2, content)
         self.assertEqual(content[1]['image_url']['url'], 'data:image/png;base64,' + data)
+        self.assertEqual(req[1]['messages'][1]['content'],content)
+        self.assertEqual(req[1]['messages'][-1]['content'],[dict(type='text',text='second')])
         self.assertEqual(content[0]['text'], '<file name="$WORK/one.bin"></file>\n<file name="$WORK/bad.png">[Image omitted: could not be converted to a supported inline image format.]</file>\ncheck')
 
     def test_bmp_converts_without_resizing(self):

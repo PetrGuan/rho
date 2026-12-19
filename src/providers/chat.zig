@@ -34,6 +34,7 @@ pub const Decoder = struct {
     raw: ?Bytes = null,
     response_id: ?Bytes = null,
     response_model: ?Bytes = null,
+    request_sent: bool = false,
     timestamp: i64,
     bytes: usize = 0,
     tool_count: usize = 0,

@@ -166,7 +166,9 @@ test "a closed session log cannot advance memory or issue the next model call" {
     try s.appendStartup(&.{.{ .text = "initial" }});
     const used = s.history.bytes;
     try journal.finish();
+    s.request_sent = true; // A previous prompt's POST must not taint this failed admission.
     try t.expectError(error.SessionClosed, s.prompt(prompt));
+    try t.expect(!s.request_sent);
     try t.expectEqual(1, s.history.entries.items.len);
     try t.expectEqual(used, s.history.bytes);
     try t.expectEqual(0, h.calls);

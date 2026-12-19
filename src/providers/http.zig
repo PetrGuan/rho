@@ -1,0 +1,284 @@
+//! A fresh system libcurl transfer per model turn. No proxy, redirects, implicit
+//! endpoint, redirect authentication or automatic retries. Pi http-dispatcher.ts (MIT).
+const std = @import("std");
+const c = @import("system");
+const os = @import("../platform.zig");
+const chat = @import("chat.zig");
+const msg = @import("../protocol/message.zig");
+const Request = @import("../session.zig").Request;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const fixture = @hasDecl(@import("root"), "rho_tls_fixture");
+const official = "https://api.openai.com/v1/chat/completions";
+const max_key = 4096;
+
+pub const Timeouts = struct {
+    connect: u32 = 5000,
+    headers: u32 = 60000,
+    idle: u32 = 60000,
+    total: u32 = 300000,
+};
+
+/// Rebuild the authority rather than trusting two URL parsers to interpret it identically.
+pub fn loopback(a: Allocator, supplied: Bytes) ![:0]const u8 {
+    const tls = std.mem.startsWith(u8, supplied, "https://");
+    const scheme: Bytes = if (tls) "https://" else "http://";
+    const rest = std.mem.cutPrefix(u8, supplied, scheme) orelse return error.LoopbackOnly;
+    const host_port = std.mem.cutScalar(u8, rest, '/') orelse return error.InvalidBaseUrl;
+    const host = std.mem.cutPrefix(u8, host_port[0], "127.0.0.1:") orelse std.mem.cutPrefix(u8, host_port[0], "localhost:") orelse return error.LoopbackOnly;
+    for (host) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPort;
+    const port = std.fmt.parseInt(u16, host, 10) catch return error.InvalidPort;
+    if (port == 0) return error.InvalidPort;
+    const path = std.mem.trimEnd(u8, host_port[1], "/");
+    for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_/.", ch) == null) return error.InvalidBaseUrl;
+    if (std.mem.find(u8, path, "..") != null) return error.InvalidBaseUrl;
+    const slash: Bytes = if (path.len == 0) "" else "/";
+    return a.printSentinel("{s}127.0.0.1:{d}{s}{s}/chat/completions", .{ scheme, port, slash, path }, 0);
+}
+
+fn validateKey(key: Bytes) !void {
+    if (key.len == 0) return error.MissingOpenAIKey;
+    if (key.len > max_key) return error.InvalidOpenAIKey;
+    for (key) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "-._~+/=", byte) == null) return error.InvalidOpenAIKey;
+}
+
+pub const Http = struct {
+    provider: msg.ProviderId,
+    local_url: ?[:0]const u8 = null,
+    timeouts: Timeouts = .{},
+
+    pub fn init(a: Allocator, provider: msg.ProviderId, base: ?Bytes, timeouts: Timeouts) !Http {
+        if (provider == .openai and base != null) return error.ProviderEndpointConflict;
+        return .{ .provider = provider, .local_url = if (base) |v| try loopback(a, v) else null, .timeouts = timeouts };
+    }
+    fn endpoint(self: *const Http, a: Allocator) ![:0]const u8 {
+        if (self.provider == .local) return self.local_url orelse error.ExpectedModelAndLoopbackBaseUrl;
+        if (self.local_url != null) return error.ProviderEndpointConflict;
+        if (fixture) {
+            const base = std.mem.span(std.c.getenv("RHO_TEST_TLS_BASE") orelse return error.MissingTestServer);
+            if (!std.mem.startsWith(u8, base, "https://")) return error.InvalidBaseUrl;
+            return loopback(a, base);
+        }
+        return official;
+    }
+    pub fn credential(p: *anyopaque, _: Allocator, model: chat.Model) !?Bytes {
+        const self: *const Http = @ptrCast(@alignCast(p));
+        if (!std.mem.eql(u8, @tagName(self.provider), model.provider)) return error.ProviderMismatch;
+        if (self.provider == .local) return null;
+        const name = if (fixture) "RHO_TEST_TLS_KEY" else "OPENAI_API_KEY";
+        const key = std.mem.span(std.c.getenv(name) orelse return error.MissingOpenAIKey);
+        try validateKey(key);
+        return key;
+    }
+    pub fn check(p: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
+        const self: *const Http = @ptrCast(@alignCast(p));
+        try cancel.check();
+        if (model.id.len == 0 or (self.provider == .local and self.local_url == null)) return error.ExpectedModelAndLoopbackBaseUrl;
+        _ = try credential(p, std.heap.c_allocator, model);
+    }
+    pub fn send(p: *anyopaque, request: Request, decoder: *chat.Decoder) !?msg.Message {
+        const self: *const Http = @ptrCast(@alignCast(p));
+        if (!std.mem.eql(u8, @tagName(self.provider), decoder.model.provider) or (self.provider == .openai) != (request.credential != null)) return error.ProviderMismatch;
+        const url = try self.endpoint(decoder.arena);
+        try request.cancel.check();
+        const handle = c.curl_easy_init() orelse return error.HttpSetup;
+        defer c.curl_easy_cleanup(handle);
+        const headers = c.curl_slist_append(null, "Content-Type: application/json");
+        if (headers == null) return error.OutOfMemory;
+        defer c.curl_slist_free_all(headers);
+        if (c.curl_slist_append(headers, "Accept: text/event-stream") == null) return error.OutOfMemory;
+        // Never let a 417 trigger an implicit resubmission of a large POST.
+        if (c.curl_slist_append(headers, "Expect:") == null) return error.OutOfMemory;
+        if (request.credential) |key| {
+            try validateKey(key);
+            var buf: [max_key + 32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buf);
+            const auth = try std.fmt.bufPrintSentinel(&buf, "Authorization: Bearer {s}", .{key}, 0);
+            if (c.curl_slist_append(headers, auth.ptr) == null) return error.OutOfMemory;
+        }
+        var state = State{ .decoder = decoder, .cancel = request.cancel, .handle = handle, .clock = .{ .start = os.nowMs(.MONOTONIC), .limits = self.timeouts } };
+        try set(handle, c.CURLOPT_URL, url.ptr);
+        try set(handle, c.CURLOPT_PROXY, @as([*:0]const u8, ""));
+        try set(handle, c.CURLOPT_NETRC, @as(c_long, c.CURL_NETRC_IGNORED));
+        try set(handle, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 0));
+        try set(handle, c.CURLOPT_NOSIGNAL, @as(c_long, 1));
+        try set(handle, c.CURLOPT_HTTP_VERSION, @as(c_long, c.CURL_HTTP_VERSION_1_1));
+        try set(handle, c.CURLOPT_SSL_VERIFYPEER, @as(c_long, 1));
+        try set(handle, c.CURLOPT_SSL_VERIFYHOST, @as(c_long, 2));
+        try set(handle, c.CURLOPT_SSLVERSION, @as(c_long, c.CURL_SSLVERSION_TLSv1_2));
+        if (fixture) if (std.c.getenv("RHO_TEST_TLS_CA")) |ca| {
+            try set(handle, c.CURLOPT_CAINFO, ca);
+        };
+        try set(handle, c.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, self.timeouts.connect));
+        try set(handle, c.CURLOPT_TIMEOUT_MS, @as(c_long, self.timeouts.total));
+        try set(handle, c.CURLOPT_HTTPHEADER, headers);
+        try set(handle, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(request.body.len)));
+        try set(handle, c.CURLOPT_POSTFIELDS, request.body.ptr);
+        try set(handle, c.CURLOPT_HEADERFUNCTION, @as(c.curl_write_callback, header));
+        try set(handle, c.CURLOPT_HEADERDATA, &state);
+        try set(handle, c.CURLOPT_WRITEFUNCTION, @as(c.curl_write_callback, receive));
+        try set(handle, c.CURLOPT_WRITEDATA, &state);
+        try set(handle, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
+        try set(handle, c.CURLOPT_XFERINFOFUNCTION, @as(c.curl_xferinfo_callback, progress));
+        try set(handle, c.CURLOPT_XFERINFODATA, &state);
+        defer {
+            // Sending bytes and observing a completed protocol response are separate facts.
+            var sent: c_long = 0;
+            const measured = c.curl_easy_getinfo(handle, c.CURLINFO_REQUEST_SIZE, &sent) == c.CURLE_OK;
+            const code = state.status() catch 0;
+            // A redirect can point to the result of an already accepted POST (303).
+            const rejected = switch (code) {
+                400, 401, 403, 404, 405, 413, 415, 417, 422, 429 => true,
+                else => false,
+            };
+            decoder.request_sent = (!measured or sent > 0 or code != 0) and !rejected;
+        }
+        try state.perform();
+        return null;
+    }
+};
+
+fn set(handle: *c.CURL, option: c.CURLoption, value: anytype) !void {
+    if (c.curl_easy_setopt(handle, option, value) != c.CURLE_OK) return error.HttpSetup;
+}
+
+const Clock = struct {
+    start: i64,
+    last: ?i64 = null,
+    limits: Timeouts,
+    fn remaining(self: Clock, now: i64) !c_int {
+        const elapsed = now -| self.start;
+        if (elapsed >= self.limits.total) return error.HttpTimeout;
+        const left = if (self.last) |at| blk: {
+            const idle = now -| at;
+            if (idle >= self.limits.idle) return error.HttpIdleTimeout;
+            break :blk self.limits.idle - idle;
+        } else blk: {
+            if (elapsed >= self.limits.headers) return error.HttpHeadersTimeout;
+            break :blk self.limits.headers - elapsed;
+        };
+        return @intCast(@min(left, self.limits.total - elapsed, 50));
+    }
+};
+
+const State = struct {
+    decoder: *chat.Decoder,
+    cancel: *const os.Cancel,
+    handle: *c.CURL,
+    clock: Clock,
+    failure: ?anyerror = null,
+
+    fn status(self: *State) !c_long {
+        var code: c_long = 0;
+        if (c.curl_easy_getinfo(self.handle, c.CURLINFO_RESPONSE_CODE, &code) != c.CURLE_OK) return error.HttpTransport;
+        return code;
+    }
+    fn check(self: *State) !c_int {
+        try self.cancel.check();
+        if (self.failure) |err| return err;
+        return self.clock.remaining(os.nowMs(.MONOTONIC));
+    }
+    fn perform(self: *State) !void {
+        // Callbacks run synchronously on this request's worker. No shared easy handles,
+        // retained pointers or callbacks can outlive remove_handle and the worker join.
+        const multi = c.curl_multi_init() orelse return error.HttpSetup;
+        defer _ = c.curl_multi_cleanup(multi);
+        if (c.curl_multi_add_handle(multi, self.handle) != c.CURLM_OK) return error.HttpSetup;
+        defer _ = c.curl_multi_remove_handle(multi, self.handle);
+        var running: c_int = 0;
+        while (true) {
+            _ = try self.check();
+            if (c.curl_multi_perform(multi, &running) != c.CURLM_OK) return error.HttpTransport;
+            const wait = try self.check();
+            if (running == 0) break;
+            var ready: c_int = 0;
+            if (c.curl_multi_poll(multi, null, 0, wait, &ready) != c.CURLM_OK) return error.HttpTransport;
+        }
+        var remaining: c_int = 0;
+        const record = c.curl_multi_info_read(multi, &remaining);
+        if (record == null or record.*.msg != c.CURLMSG_DONE or record.*.easy_handle != self.handle) return error.HttpTransport;
+        switch (record.*.data.result) {
+            c.CURLE_OK => try success(try self.status()),
+            c.CURLE_OPERATION_TIMEDOUT => return error.HttpTimeout,
+            c.CURLE_PEER_FAILED_VERIFICATION, c.CURLE_SSL_CACERT_BADFILE => return error.CertificateVerificationFailed,
+            c.CURLE_SSL_CONNECT_ERROR => return error.TlsHandshakeFailed,
+            else => return error.HttpTransport,
+        }
+    }
+    fn stop(self: *State, err: anyerror) usize {
+        if (self.failure == null) self.failure = err;
+        return 0;
+    }
+};
+
+fn success(status: c_long) !void {
+    switch (status) {
+        200...299 => {},
+        300...399 => return error.RedirectRejected,
+        401, 403 => return error.AuthorizationRejected,
+        429 => return error.RateLimited,
+        500...599 => return error.HttpServerError,
+        else => return error.HttpStatus,
+    }
+}
+
+fn header(ptr: [*c]u8, size: usize, count: usize, p: ?*anyopaque) callconv(.c) usize {
+    const s: *State = @ptrCast(@alignCast(p.?));
+    const len = std.math.mul(usize, size, count) catch return s.stop(error.HttpTransport);
+    _ = s.check() catch |err| return s.stop(err);
+    if (s.clock.last == null and (std.mem.eql(u8, ptr[0..len], "\r\n") or std.mem.eql(u8, ptr[0..len], "\n"))) {
+        const code = s.status() catch |err| return s.stop(err);
+        if (code >= 200) {
+            success(code) catch |err| return s.stop(err);
+            s.clock.last = os.nowMs(.MONOTONIC);
+        }
+    }
+    return len;
+}
+fn receive(ptr: [*c]u8, size: usize, count: usize, p: ?*anyopaque) callconv(.c) usize {
+    const s: *State = @ptrCast(@alignCast(p.?));
+    const len = std.math.mul(usize, size, count) catch return s.stop(error.HttpTransport);
+    _ = s.check() catch |err| return s.stop(err);
+    success(s.status() catch |err| return s.stop(err)) catch |err| return s.stop(err);
+    s.decoder.feed(ptr[0..len]) catch |err| return s.stop(err);
+    if (len != 0) s.clock.last = os.nowMs(.MONOTONIC);
+    return len;
+}
+fn progress(p: ?*anyopaque, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t, _: c.curl_off_t) callconv(.c) c_int {
+    const s: *State = @ptrCast(@alignCast(p.?));
+    _ = s.check() catch |err| {
+        _ = s.stop(err);
+        return 1;
+    };
+    return 0;
+}
+
+test "local transport never accepts a public authority or a credential" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try t.expectEqualStrings("http://127.0.0.1:7777/v1/chat/completions", try loopback(a, "http://localhost:7777/v1/"));
+    try t.expectError(error.LoopbackOnly, loopback(a, "http://127.0.0.1.example:80/v1"));
+    try t.expectError(error.InvalidPort, loopback(a, "http://127.0.0.1:80@example/v1"));
+    try t.expectError(error.InvalidBaseUrl, loopback(a, "https://127.0.0.1:80/v1?a"));
+    try t.expectError(error.ProviderEndpointConflict, Http.init(a, .openai, "http://127.0.0.1:80/v1", .{}));
+    const remote = try Http.init(a, .openai, null, .{});
+    try t.expectEqualStrings(official, try remote.endpoint(a));
+    var local = try Http.init(a, .local, "http://localhost:8080/v1", .{});
+    try t.expectError(error.ProviderMismatch, Http.credential(&local, a, .{ .provider = "openai", .id = "m" }));
+    try t.expect(try Http.credential(&local, a, .{ .id = "m" }) == null);
+    try t.expectError(error.InvalidOpenAIKey, validateKey("bad\r\nheader"));
+}
+
+test "headers, idle and overall deadlines are independent; receiving a byte never resets total" {
+    const t = std.testing;
+    var clock: Clock = .{ .start = 100, .limits = .{ .headers = 70, .idle = 30, .total = 200 } };
+    try t.expectEqual(1, try clock.remaining(169));
+    try t.expectError(error.HttpHeadersTimeout, clock.remaining(170));
+    clock.last = 151;
+    try t.expectEqual(1, try clock.remaining(180));
+    try t.expectError(error.HttpIdleTimeout, clock.remaining(181));
+    clock.last = 295;
+    try t.expectError(error.HttpTimeout, clock.remaining(300));
+}

@@ -10,7 +10,7 @@
 
 | 字段 | 规则 |
 |---|---|
-| `defaultProvider`、`defaultModel` | 当前提供方 `local`，模型不猜测。CLI `--model` 优先。 |
+| `defaultProvider`、`defaultModel` | 用户可指定 `local` 或 `openai` 和确切型号，不猜测。CLI `--model` 优先；项目不能选择提供方或远程型号。详见[传输](m2-http.md)。 |
 | `localBaseUrl` | 只取用户层的明确回环地址或 CLI `--base-url`。项目不能把请求转向其他端点。 |
 | `defaultThinkingLevel` | `off`（默认）、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
 | `defaultTools` | 名称数组整体替换；纯 `+名称` / `-名称` 数组按顺序修改上一层。CLI 排除优先。选择不会授予写入或执行命令的权限。 |
