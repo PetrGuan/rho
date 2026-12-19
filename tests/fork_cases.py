@@ -1,5 +1,9 @@
 """Fork a raw parent path and check the new runtime, not just the command response."""
+import json
 from pathlib import Path
+import resource
+import signal
+import subprocess as sp
 
 from contract import CASES, Server, batch, pack
 from context_cases import compact, edit, message
@@ -18,6 +22,69 @@ def ask(c,text):
 
 
 class ForkCases:
+    def test_rpc_fork_pending_input_requires_explicit_consumption_or_clear(self):
+        self.saved('--session-id','old')
+        with self.rpc('--session','old') as c:
+            user,=c.call('get_fork_messages')['messages']
+            c.call('steer',message='one');c.call('follow_up',message='two')
+            for command in ('clone','fork'):
+                self.assertEqual(c.call(command,entryId=user['entryId'],ok=False),'Busy')
+                self.assertEqual(c.call('get_state')['sessionId'],'old')
+            self.assertEqual(c.call('clear_queue'),dict(steering=['one'],followUp=['two']))
+            self.assertEqual(c.call('clone'),dict(cancelled=False))
+        self.assertEqual(len(self.logs()),2)
+
+    def test_rpc_fork_staging_write_failure_replies_and_keeps_source(self):
+        self.saved('--session-id','old')
+        src,=self.logs();before=src.read_bytes()
+        def limit():
+            signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE,(256,256))
+        p=sp.run([self.app,'--session','old','--mode','rpc'],cwd=self.wd,env=self.env,
+                 input=b'{"id":"copy","type":"clone"}\n{"id":"state","type":"get_state"}\n',
+                 preexec_fn=limit,timeout=5,capture_output=True)
+        self.assertEqual((p.returncode,p.stderr),(0,b''))
+        error,state=map(json.loads,p.stdout.splitlines())
+        self.assertEqual(error,dict(type='response',id='copy',command='clone',success=False,error='SessionStageWriteFailed'))
+        self.assertEqual(state['data']['sessionId'],'old')
+        self.assertEqual(src.read_bytes(),before);self.assertEqual(list(src.parent.iterdir()),[src])
+
+    def test_rpc_fork_cannot_split_recorded_length_results(self):
+        op=batch(('read',dict(path='a')),('read',dict(path='b')),finish='length')
+        for flags in [('--no-session',),('--session-id','saved')]:
+            with self.rpc(*flags,script=dict(responses=[op])) as c:
+                ask(c,'test')
+                original=c.call('get_state')
+                rows=c.call('get_entries')['entries']
+                assistant,one,two=rows[-3:]
+                self.assertEqual([r['message']['role'] for r in (assistant,one,two)],['assistant','toolResult','toolResult'])
+                for row in (assistant,one):
+                    self.assertEqual(c.call('fork',entryId=row['id'],position='at',ok=False),'IncompleteSessionTurn')
+                    self.assertEqual(c.call('get_state'),original)
+                self.assertEqual(c.call('fork',entryId=two['id'],position='at'),dict(cancelled=False))
+
+    def test_rpc_fork_large_metadata_prefix_has_a_separate_first_write_budget(self):
+        self.saved('--session-id','long')
+        log,=self.logs();header=file_rows(log)[0]
+        with log.open('wb') as f:
+            f.write(pack(header).encode()+b'\n')
+            for i in range(66):
+                meta=dict(type='custom',id=str(i),parentId=str(i-1) if i else None)
+                f.write(pack(meta).encode()[:-1]+b',"data":"'+b'x'*1048576+b'"}\n')
+            f.write(pack(message('u','59','user','short')).encode()+b'\n')
+        with self.rpc('--session','long',script=dict(responses=[CASES['read'][1]])) as c:
+            self.assertEqual(c.call('get_fork_messages')['messages'],[dict(entryId='u',text='short')])
+            self.assertEqual(c.call('fork',entryId='u'),dict(text='short',cancelled=False))
+            self.assertNotIn('sessionFile',c.call('get_state'))
+            ask(c,'y'*(5*1048576))
+            child=Path(c.call('get_state')['sessionFile'])
+            self.assertGreater(child.stat().st_size,64*1048576)
+            tail=c.call('get_entries',since='59')['entries']
+            self.assertEqual(tail[0]['parentId'],'59')
+            self.assertEqual([r['message']['role'] for r in tail if r['type']=='message'],['system','user','assistant'])
+        with self.rpc('--session',str(child)) as c:
+            self.assertEqual(c.call('get_state')['messageCount'],2)
+
     def test_rpc_fork_before_first_prompt_is_lazy_and_keeps_parent(self):
         log=self.context_log([message('first',None,'user',[dict(type='text',text='A'),dict(type='text',text='月')]),
                               message('answer','first','assistant','B',stopReason='stop'),edit('edit','answer','first','other')])

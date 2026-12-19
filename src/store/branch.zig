@@ -52,12 +52,12 @@ const Copy = struct {
     dest: *Journal,
     bytes: std.ArrayList(u8) = .empty,
 
-    fn append(self: *Copy, kind: records.Kind, id: Bytes, raw: Bytes) !void {
+    fn append(self: *Copy, kind: records.Kind, role: ?msg.Role, id: Bytes, raw: Bytes) !void {
         const j = self.dest;
         const a = j.pool.allocator();
         const index = &j.index;
         try limits.check(0, raw.len, limits.max.record);
-        try index.add(a, .{ .id = try a.dupe(u8, id), .kind = kind, .parent = index.leaf(), .offset = self.bytes.items.len, .len = raw.len, .line = index.lines + 1 });
+        try index.add(a, .{ .id = try a.dupe(u8, id), .kind = kind, .role = role, .parent = index.leaf(), .offset = self.bytes.items.len, .len = raw.len, .line = index.lines + 1 });
         index.lines += 1;
         try limits.append(j.gpa, &self.bytes, raw, limits.max.history);
         try limits.append(j.gpa, &self.bytes, "\n", limits.max.history);
@@ -94,10 +94,26 @@ const Copy = struct {
             const id = try log.freshId(a);
             const index = &self.dest.index;
             const raw = try wire.encode(a, .{ .type = .label, .id = id, .parentId = index.parentValue(index.leaf()), .targetId = try records.string(value, "targetId"), .label = try records.string(value, "label"), .timestamp = try wire.str(value, "timestamp") });
-            try self.append(.label, id, raw);
+            try self.append(.label, null, id, raw);
         }
     }
 };
+
+// Even a truncated batch that needs no further execution must not be split
+// from recorded results. Follow metadata through all child paths, not row i+1.
+fn checkCut(a: Allocator, index: *const records.Index, leaf: usize) !void {
+    const nodes = index.nodes.items[leaf..];
+    if (nodes.len == 1) return;
+    const connected = try a.alloc(bool, nodes.len);
+    connected[0] = true;
+    for (nodes[1..], 1..) |node, i| {
+        connected[i] = false;
+        const parent = node.parent orelse continue;
+        if (parent < leaf or !connected[parent - leaf]) continue;
+        if (node.role == .toolResult) return error.IncompleteSessionTurn;
+        connected[i] = node.kind != .custom_message and (node.kind != .message or node.role == .system);
+    }
+}
 
 /// Only called when idle. The caller owns dest and history even on failure.
 /// Result.text belongs to the command arena and outlives the old session.
@@ -115,7 +131,7 @@ pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection:
         const user = index.nodes.items[entry];
         result.text = try userText(arena, try user.read(row.allocator(), source)) orelse return error.ExpectedUserMessage;
         leaf = user.parent;
-    }
+    } else try checkCut(arena, index, entry);
     const path = try index.branch(arena, leaf);
     // A compaction cut on a removed label means the next retained entry, possibly itself.
     var redirects: std.AutoHashMapUnmanaged(usize, usize) = .empty;
@@ -140,18 +156,14 @@ pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection:
         defer row.deinit();
         const a = row.allocator();
         var raw = try node.raw(a, source);
-        if (node.kind == .message and !result.conversation) {
-            const value = try wire.parseLimited(a, raw, limits.max.record);
-            const role = try records.roleOf(wire.field(value, "message") orelse return error.InvalidSessionRecord, 3);
-            result.conversation = role == .user or role == .assistant;
-        }
+        if (node.role == .user or node.role == .assistant) result.conversation = true;
         if (node.kind == .compaction) {
             const value = try wire.parseLimited(a, raw, limits.max.record);
             const boundary = try @import("context.zig").firstKept(index, value, 3);
             if (redirects.get(boundary)) |next| raw = try change(a, raw, "firstKeptEntryId", index.parentValue(next));
         }
         if (node.parent != parent) raw = try change(a, raw, "parentId", index.parentValue(parent));
-        try copy.append(node.kind, node.id, raw);
+        try copy.append(node.kind, node.role, node.id, raw);
         parent = i;
     }
     try copy.labels(arena, src);

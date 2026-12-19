@@ -194,6 +194,7 @@ pub const Node = struct {
     id: Bytes,
     parent: ?usize,
     kind: Kind,
+    role: ?msg.Role = null,
     offset: usize,
     len: usize,
     line: usize,
@@ -301,7 +302,9 @@ pub const Index = struct {
                 // Requiring an earlier parent rules out forward links and cycles without recursion.
                 break :blk self.ids.get(field.string) orelse return error.MissingOrForwardParent;
             };
-            try self.add(owned, .{ .id = id, .parent = parent, .kind = kind, .offset = row.offset, .len = row.bytes.len, .line = self.lines });
+            // A hint for navigation only; full compatibility and pairing are checked on the chosen path.
+            const role = if (kind == .message) roleOf(wire.field(data, "message") orelse Value.null, header.?.version) catch null else null;
+            try self.add(owned, .{ .id = id, .parent = parent, .kind = kind, .role = role, .offset = row.offset, .len = row.bytes.len, .line = self.lines });
         }
         const result = header orelse return error.NotSession;
         problem.* = 0;

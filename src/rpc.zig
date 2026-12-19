@@ -347,7 +347,7 @@ const Controller = struct {
             .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out) }),
             .fork, .clone => {
                 // Never cut an in-flight batch or run replacement from inside its turn_end.
-                if (self.job.active() or r.busy_generation != null or self.question != null) return error.Busy;
+                if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy;
                 const target: branch.Selection = if (kind == .clone) .{ .entryId = try views.currentId(a, self.out), .position = .at } else .{
                     .entryId = try required(v, "entryId"),
                     .position = if (wire.field(v, "position") != null) std.meta.stringToEnum(branch.Position, try required(v, "position")) orelse return error.InvalidForkPosition else .before,

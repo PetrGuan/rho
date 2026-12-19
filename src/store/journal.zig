@@ -61,11 +61,13 @@ const File = struct {
         try tree.checkReplaceable(info);
         if (info.size < 0 or !tree.sameFile(self.info, info) or self.info.size != info.size or !std.meta.eql(self.info.mtime(), info.mtime()) or !std.meta.eql(self.info.ctime(), info.ctime())) return error.SessionChanged;
     }
-    fn append(self: *File, bytes: Bytes) !void {
+    fn append(self: *File, prefix: Bytes, bytes: Bytes) !void {
         if (self.poisoned) return error.SessionWriteOutcomeUnknown;
         try self.check();
-        const expected = try std.math.add(i64, self.info.size, @intCast(bytes.len));
+        const total = try std.math.add(usize, prefix.len, bytes.len);
+        const expected = try std.math.add(i64, self.info.size, @intCast(total));
         self.poisoned = true;
+        if (prefix.len != 0) os.write(self.fd, prefix) catch return error.SessionWriteOutcomeUnknown;
         try emit(self.fd, bytes, os.write, c.fsync);
         const after = tree.stat(self.fd) catch return error.SessionWriteOutcomeUnknown;
         if (after.size != expected or !tree.sameFile(self.info, after)) return error.SessionWriteOutcomeUnknown;
@@ -380,7 +382,7 @@ pub const Journal = struct {
         try dir.lock();
         const target = try @import("../platform/replace.zig").Target.open(dir.root, self.name, true, cancel);
         defer target.close();
-        try target.createCopy(bytes, cancel);
+        target.createCopy(bytes, cancel) catch |err| return if (err == error.WriteFailed) error.SessionStageWriteFailed else err;
         self.lockCopy(bytes) catch return error.ForkPublishedButNotOpened;
         self.releaseStaged();
     }
@@ -441,14 +443,14 @@ pub const Journal = struct {
             const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .replacement = fields.replacement });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
-            try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
+            try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .role = if (fields.message) |m| m.role else null, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
             try limits.append(self.a, &self.bytes, raw, limits.max.history);
             try limits.append(self.a, &self.bytes, "\n", limits.max.history);
         }
     };
 
     fn flush(self: *Journal, batch: Batch) !void {
-        self.file.?.append(batch.bytes.items) catch |err| {
+        self.file.?.append(self.staged orelse "", batch.bytes.items) catch |err| {
             self.file.?.poisoned = true;
             return err;
         };
@@ -514,10 +516,9 @@ pub const Journal = struct {
         const count = self.index.nodes.items.len;
         errdefer self.index.rollback(count);
         const initial = self.file == null;
-        var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines, .start = if (self.file) |f| @intCast(f.info.size) else 0 };
-        if (self.staged) |prefix| {
-            try batch.bytes.appendSlice(a, prefix);
-        } else if (initial) {
+        // A staged prefix and the new batch have independent budgets, one sync and one commit.
+        var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines, .start = if (self.file) |f| @intCast(f.info.size) else if (self.staged) |staged| staged.len else 0 };
+        if (initial and self.staged == null) {
             try batch.bytes.appendSlice(a, try self.encodeHeader(a));
             try batch.bytes.append(a, '\n');
             batch.line += 1;

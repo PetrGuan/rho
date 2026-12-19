@@ -63,6 +63,12 @@ pub fn currentId(a: Allocator, out: *const Output) !Bytes {
     return memoryId(a, out, items[items.len - 1], items.len);
 }
 
+fn userText(a: Allocator, m: msg.Message) !Bytes {
+    var text: std.ArrayList(u8) = .empty;
+    for (m.content) |part| if (part == .text) try text.appendSlice(a, part.text);
+    return text.items;
+}
+
 pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection, history: *msg.History) !branch.Result {
     const s = out.session;
     var n = try ordinal(out, selection.entryId);
@@ -72,10 +78,8 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
         n -= 1;
         const user = items[n].message;
         if (user.role != .user) return error.ExpectedUserMessage;
-        var text: std.ArrayList(u8) = .empty;
-        for (user.content) |part| if (part == .text) try text.appendSlice(a, part.text);
-        result.text = text.items;
-    }
+        result.text = try userText(a, user);
+    } else if (n < items.len and items[n].message.role == .toolResult) return error.IncompleteSessionTurn;
     var pending: usize = 0;
     for (items[0..n]) |item| {
         const m = item.message;
@@ -92,16 +96,35 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
 
 pub const ForkMessage = struct { entryId: Bytes, text: Bytes };
 pub fn forkMessages(a: Allocator, out: *Output) ![]const ForkMessage {
-    const snapshot = try entries(a, out, null);
+    const s = out.session;
     var list: std.ArrayList(ForkMessage) = .empty;
-    for (snapshot.entries) |row| {
-        var pool = std.heap.ArenaAllocator.init(out.session.gpa);
-        defer pool.deinit();
-        const v = try wire.parseLimited(pool.allocator(), row.bytes, limits.max.record);
-        const text = try branch.userText(a, v) orelse continue;
-        if (text.len == 0) continue;
-        const id = try @import("store/records.zig").string(v, "id");
-        try list.append(a, .{ .entryId = try a.dupe(u8, id), .text = text });
+    var used: usize = 0;
+    if (s.journal) |j| {
+        s.commits.lock();
+        defer s.commits.unlock();
+        try j.check();
+        for (j.index.nodes.items) |node| {
+            if (node.role != .user) continue;
+            var pool = std.heap.ArenaAllocator.init(s.gpa);
+            defer pool.deinit();
+            const row = try node.read(pool.allocator(), j.source());
+            const text = try branch.userText(pool.allocator(), row) orelse return error.InvalidSessionRecord;
+            if (text.len == 0) continue;
+            try limits.check(used, node.id.len + text.len, limits.max.history);
+            used += node.id.len + text.len;
+            try list.append(a, .{ .entryId = node.id, .text = try a.dupe(u8, text) });
+        }
+        try j.check();
+    } else {
+        for (try messages(a, s), 1..) |item, n| {
+            if (item.message.role != .user) continue;
+            const text = try userText(a, item.message);
+            if (text.len == 0) continue;
+            const id = try memoryId(a, out, item, n);
+            try limits.check(used, id.len + text.len, limits.max.history);
+            used += id.len + text.len;
+            try list.append(a, .{ .entryId = id, .text = text });
+        }
     }
     return list.items;
 }
