@@ -155,6 +155,23 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
     return try under(a, actual, cwd) or try under(a, cwd, actual);
 }
 
+// An overridden, usable state directory is excluded by identity, never loaded as settings.
+fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
+    const value = c.getenv("RHO_CODING_AGENT_DIR") orelse return null;
+    const name = resolve(a, cwd, std.mem.span(value)) catch |err| switch (err) {
+        error.InvalidAgentDir, error.NoHome => return null,
+        else => return err,
+    };
+    if (user) |active| if (std.mem.eql(u8, active.name, name)) return null;
+    const z = try std.posix.toPosixPath(name);
+    var info: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, &z, &info, 0) != 0) return switch (c.errno(-1)) {
+        .NOENT, .NOTDIR, .LOOP => null,
+        else => error.StatFailed,
+    };
+    return if (c.S.ISDIR(info.mode)) info else null;
+}
+
 /// Private state and its descendants never act as a project resource layer.
 pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool {
     path.checkModelWrite(cwd) catch return false;
@@ -162,14 +179,16 @@ pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool 
     const state = if (user) |location| try location.open(false) else null;
     defer if (state) |dir| dir.close();
     const agent = if (state) |dir| try path.stat(dir.root.fd) else null;
-    if (agent == null and pi == null) return true;
+    const alternate = try alternateState(a, cwd, user);
+    if (agent == null and pi == null and alternate == null) return true;
     // Data-volume firmlinks can give the same directory two unrelated absolute paths.
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
         const info = try path.stat(cur.fd);
-        if (agent) |private| if (path.sameFile(info, private)) return false;
-        if (pi) |private| if (path.sameFile(info, private)) return false;
+        for ([_]?c.Stat{ agent, alternate, pi }) |state_root| {
+            if (state_root) |private| if (path.sameFile(info, private)) return false;
+        }
         const parent = std.fs.path.dirname(cur.cwd) orelse return true;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();

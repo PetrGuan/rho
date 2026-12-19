@@ -116,6 +116,26 @@ class InstructionCases:
         put(agent/'AGENTS.md','user');put(work/'notes.md','not public');(work/'AGENTS.md').symlink_to('notes.md')
         self.assertEqual(self.instructions(work,'--agent-dir',str(alternate),'--approve'),[(str(alternate/'AGENTS.md'),'user')])
 
+    def test_instructions_overridden_private_store_remains_outside_project_authority(self):
+        home=self.user_home().parent.parent;backup=home/'backup';backup.mkdir(mode=0o700)
+        current=home/'current';current.mkdir(mode=0o700);active=put(current/'AGENTS.md','current')
+        put(backup/'AGENTS.md','inactive');work=backup/'exports';put(work/'notes.md','not public')
+        (work/'AGENTS.md').symlink_to('notes.md')
+        for spelling in ('~/backup','/System/Volumes/Data'+str(backup)):
+            self.env['RHO_CODING_AGENT_DIR']=spelling
+            self.assertEqual(self.instructions(work,'--agent-dir',str(current),'-a'),[(str(active),'current')])
+
+    def test_instructions_directory_spelling_alias_must_match_a_pinned_inode(self):
+        self.user_home();self.manage('--trust-project','yes')
+        cwd=self.wd/'Src';put(cwd/'notes.md','case');alias=cwd/'AGENTS.md';alias.symlink_to('../src/notes.md')
+        other=self.wd/'src'
+        if other.exists():
+            self.assertTrue(os.path.samefile(other,cwd));self.assertEqual(self.instructions(cwd),[(str(alias),'case')])
+        else:
+            put(other/'notes.md','not public');self.instructions(cwd,fail=True)
+        alias.unlink();(self.wd/'shortcut').symlink_to(cwd,target_is_directory=True)
+        alias.symlink_to('../shortcut/notes.md');self.instructions(cwd,fail=True)
+
     def test_instructions_explicit_state_overrides_invalid_environment(self):
         root=self.user_home();root.mkdir(parents=True,mode=0o700);path=put(self.wd/'AGENTS.md','project')
         self.env['RHO_CODING_AGENT_DIR']='/'

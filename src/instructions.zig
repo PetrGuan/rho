@@ -95,6 +95,22 @@ fn readLink(fd: c_int, name: [:0]const u8, buf: []u8) !Bytes {
     return text;
 }
 
+fn pinnedDirectory(scopes: []const Directory, name: Bytes) !Directory {
+    for (scopes) |scope| if (eq(scope.root.cwd, name)) return scope;
+    // A different case spelling is an alias only if the pinned parent resolves
+    // that single non-link component to a directory we already hold.
+    const parent = std.fs.path.dirname(name) orelse return error.InvalidContextFile;
+    const leaf = try std.posix.toPosixPath(std.fs.path.basename(name));
+    for (scopes) |scope| {
+        if (!eq(scope.root.cwd, parent)) continue;
+        const info = try tree.lookup(scope.root.fd, &leaf) orelse break;
+        if (!c.S.ISDIR(info.mode)) break;
+        for (scopes) |held| if (tree.sameFile(info, try tree.stat(held.root.fd))) return held;
+        break;
+    }
+    return error.InvalidContextFile;
+}
+
 fn candidate(a: Allocator, scope: Directory, scopes: []const Directory, user_fd: ?c_int) !?File {
     for (names) |name| {
         const info = try tree.lookup(scope.root.fd, name) orelse continue;
@@ -105,9 +121,7 @@ fn candidate(a: Allocator, scope: Directory, scopes: []const Directory, user_fd:
         const raw = try readLink(scope.root.fd, name, &buf);
         const dest = try localPath(a, scope.root.cwd, raw);
         const directory = std.fs.path.dirname(dest) orelse return error.InvalidContextFile;
-        const parent = for (scopes) |p| {
-            if (eq(p.root.cwd, directory)) break p;
-        } else return error.InvalidContextFile;
+        const parent = try pinnedDirectory(scopes, directory);
         // A project link cannot select a different file in the private agent directory.
         if (parent.root.fd == user_fd and scope.root.fd != user_fd) return error.InvalidContextFile;
         const base = std.fs.path.basename(dest);
