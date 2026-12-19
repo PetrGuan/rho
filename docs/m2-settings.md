@@ -15,6 +15,7 @@
 | `defaultThinkingLevel` | `off`（默认）、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
 | `defaultTools` | 名称数组整体替换；纯 `+名称` / `-名称` 数组按顺序修改上一层。CLI 排除优先。选择不会授予写入或执行命令的权限。 |
 | `images.blockImages` | 为 `true` 或直接给出 `--block-images` 时，请求里的图片块替换成文字。项目层只能进一步限制。不会从日志、事件、RPC 或工具原始数据中移除图片。 |
+| `prompts`、`skills` | 分层资源路径与过滤，见[配置与空闲重载](m3-resources.md#配置与空闲重载)。 |
 | `enableSkillCommands` | 默认 `true`。设为 `false` 后不枚举或展开 `/skill:名称`，项目不能重新开启用户关闭的命令；不影响[模型端发现](m3-resources.md)。 |
 | `steeringMode`、`followUpMode` | `one-at-a-time`（默认）或 `all`。 |
 | `defaultProjectTrust` | 仅用户层：`ask`（默认，无确认通道时拒绝）、`always` 或 `never`。 |

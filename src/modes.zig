@@ -8,9 +8,6 @@ const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
 const Bytes = []const u8;
 pub const request_warning = "The service may already have processed this request. Check before retrying.\n";
-pub fn instructions(a: std.mem.Allocator, prefix: Bytes, provider: Bytes, model: Bytes, cwd: Bytes) !Bytes {
-    return a.print("{s}\n\n<model>\nYou are powered by the model {s} (provider: {s}).\n</model>\n\n<cwd>\n{s}\n</cwd>", .{ prefix, model, provider, cwd });
-}
 
 fn writeText(text: Bytes) !void {
     if (std.c.isatty(1) == 0) return os.write(1, text);
@@ -56,7 +53,7 @@ fn drain(w: *std.Io.Writer, data: []const Bytes, splat: usize) std.Io.Writer.Err
 
 pub const Output = struct {
     mode: cli.Mode,
-    catalog: @import("resources.zig").Catalog = .{},
+    sources: ?*@import("resource_state.zig").State = null,
     session: *Session,
     listeners: []const events.Listener,
     id: [32]u8 = undefined,
@@ -105,8 +102,12 @@ pub const Output = struct {
         try self.session.bind(.{ .listeners = self.listeners });
     }
 
+    pub fn ready(self: *const Output) bool {
+        return if (self.sources) |source| source.ready else true;
+    }
     pub fn prepareInput(self: *const Output, a: std.mem.Allocator, text: Bytes, blocks: []msg.Block, expand: bool) !msg.Message {
-        const result = if (expand) try self.catalog.expand(a, text) else text;
+        if (!self.ready()) return error.ResourceReloadRequired;
+        const result = if (expand and self.sources != null) try self.sources.?.current.catalog.expand(a, text) else text;
         if (result.len == 0 and blocks.len == 1) return error.MissingPrompt;
         blocks[0] = .{ .text = result };
         const input = msg.Message{ .role = .user, .content = blocks, .timestamp = os.nowMs(.REALTIME) };

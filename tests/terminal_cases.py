@@ -328,6 +328,18 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_reload_swaps_only_idle_resources_and_fails_closed(self):
+        from instruction_cases import put
+        agent=self.resource_home();put(agent/'prompts/item.md','old prompt')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY);t.send(b'/item\r');t.until('done:月'.encode());t.until(READY)
+            bad=put(agent/'settings.json','{');t.send(b'/reload\r');t.until(b'Reload failed: InvalidUserSettings');t.until(READY)
+            t.send(b'/item\r');t.until(b'Resources unavailable');t.until(READY);t.send(b'\x15')
+            put(bad,'{}');put(agent/'prompts/item.md','new prompt');t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(READY)
+            t.send(b'/item\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual([r['body']['messages'][-1]['content'][0]['text'] for r in t.trace if r['type']=='request'],['old prompt','new prompt'])
+        self.assertFalse(self.logs())
+
     def test_pty_resource_input_expands_once_without_registering_explicit_paths(self):
         from resource_cases import skill
         from instruction_cases import put

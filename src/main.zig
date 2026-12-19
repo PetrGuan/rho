@@ -109,8 +109,11 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     const edit_input = if (options.context_edit != null) try piped(a, tty) else "";
     if (options.context_edit != null and edit_input.len == 0) return error.ExpectedContextEditJson;
     const explicit_model = options.model != null;
-    const startup = try config.start(a, gpa, cwd, &options, null);
+    const launch = options;
+    var startup = try config.start(a, gpa, cwd, &options, null);
+    defer startup.close();
     if (startup.handled) return 0;
+    const configured = options;
     const defaults: rpc.Defaults = .{ .model = options.model orelse if (replay) "mock" else "", .thinking = @tagName(options.thinking), .explicit_model = explicit_model, .explicit_thinking = options.explicit_thinking };
     var history: msg.History = .{};
     defer history.deinit(gpa);
@@ -166,7 +169,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             }
         } else if (choice != null) return error.NoUserState;
     }
-    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults, startup);
+    const outcome = runAgent(a, gpa, replay, mode, tty, cwd, options, &history, if (journal) |*book| book else null, defaults, &startup, &launch, &configured);
     if (journal) |*book| try book.finish();
     return outcome;
 }
@@ -179,7 +182,7 @@ fn sessionError(err: anyerror, line: usize) anyerror {
     return err;
 }
 
-fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults, startup: config.Startup) !u8 {
+fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool, mode: cli.Mode, tty: bool, cwd: Bytes, options: cli.Options, history: *msg.History, journal: ?*store.Journal, defaults: rpc.Defaults, startup: *config.Startup, launch: *const cli.Options, configured: *const cli.Options) !u8 {
     if (headless and mode == .interactive) return error.HeadlessRequiresMode;
     const model = options.model orelse if (replay) "mock" else "";
     const provider_id = options.provider.?;
@@ -231,25 +234,11 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         try system.appendSlice(a, part);
     }
 
-    // Management commands never need discovery. Keep resource scope separate from settings.
-    const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
-    const bound = if (discover and startup.project_root != null and try @import("store/directory.zig").projectResourcesAllowed(a, cwd, startup.user)) startup.project_root else null;
-    if (!options.no_context_files) @import("instructions.zig").append(a, gpa, &system, cwd, startup.user, bound) catch |err| switch (err) {
-        error.Aborted, error.OutOfMemory => return err,
-        else => return error.InvalidContextFile,
-    };
-    const catalog = try @import("resources.zig").load(a, gpa, cwd, &options, startup.user, bound != null);
-    if (catalog.warnings.len != 0) try os.write(2, catalog.warnings);
-    var snapshots: @import("tools/read.zig").Snapshots = .empty;
-    if (options.tools.contains(.read)) {
-        for (catalog.commands) |cmd| if (cmd.source == .skill and !cmd.document.manual) {
-            try snapshots.put(a, cmd.sourceInfo.path, cmd.document.raw);
-        };
-        if (snapshots.count() != 0) {
-            registry[0].ctx = &snapshots;
-            try catalog.appendSkills(a, &system);
-        }
-    }
+    var sources = try @import("resource_state.zig").State.init(gpa, cwd, system.items, defaults.model, launch, configured, startup, model);
+    defer sources.deinit();
+    startup.close();
+    if (sources.current.catalog.warnings.len != 0) try os.write(2, sources.current.catalog.warnings);
+    if (options.tools.contains(.read)) registry[0].ctx = &sources.current.readable;
 
     var agent: session.Session = .{
         .gpa = gpa,
@@ -260,7 +249,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .explicit_model = defaults.explicit_model,
         .compaction = options.compaction,
         .retry_policy = options.retry,
-        .system = try modes.instructions(a, system.items, @tagName(provider_id), model, cwd),
+        .system = sources.current.system,
         .model = .{ .id = model, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check, .credential = if (replay) null else Transport.credential },
         .registry = registry[0..count],
@@ -274,7 +263,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     errdefer if (agent.request_uncertain) {
         diagnostic(modes.request_warning);
     };
-    var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{}, .catalog = catalog };
+    var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{}, .sources = &sources };
     var listeners: [2]events.Listener = undefined;
     listeners[0] = .{ .ctx = &out, .notify = Output.notify };
     if (replay) {
@@ -283,8 +272,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     }
     out.listeners = listeners[0..if (replay) 2 else 1];
     if (mode == .rpc) {
-        const base_system = if (std.mem.eql(u8, model, defaults.model)) agent.system else try modes.instructions(a, system.items, @tagName(provider_id), defaults.model, cwd);
-        try rpc.serve(&out, .{ .defaults = defaults, .base_system = base_system, .prefix = system.items, .hooks = if (replay) provider.rpcHooks() else .{} });
+        try rpc.serve(&out, .{ .defaults = defaults, .hooks = if (replay) provider.rpcHooks() else .{} });
         return 0;
     }
     const stdin = try piped(a, tty);
@@ -310,6 +298,7 @@ test {
     _ = @import("recovery.zig");
     _ = @import("templates.zig");
     _ = @import("frontmatter.zig");
+    _ = @import("resource_rules.zig");
     _ = rpc;
     _ = @import("rpc_client.zig");
     _ = http;

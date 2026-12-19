@@ -238,6 +238,15 @@ pub const History = struct {
     bytes: usize = 0,
     excluded: usize = 0,
     checkpoint: ?usize = null,
+    system_floor: usize = 0,
+
+    // A memory fork before a reload must not revive a superseded authority snapshot.
+    pub fn invalidateSystem(self: *History, end: usize) void {
+        for (self.entries.items[self.system_floor..end], self.system_floor..) |item, i| {
+            if (item.message.role == .system) self.hide(i);
+        }
+        self.system_floor = end;
+    }
 
     /// Like transcript.Turns: a truncated call's error result remains raw, not projected.
     pub const Retained = struct {

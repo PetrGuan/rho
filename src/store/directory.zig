@@ -8,6 +8,10 @@ const unicode = @import("../platform/unicode.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
+fn unsafeParent(info: c.Stat) bool {
+    return (info.uid != 0 and info.uid != c.geteuid()) or (info.mode & 0o022 != 0 and info.mode & 0o1000 == 0);
+}
+
 pub const Location = struct {
     name: Bytes,
     project: bool = false,
@@ -53,8 +57,8 @@ pub const Location = struct {
             const parent = try path.stat(fd);
             if (self.pi) |pi| if (path.sameFile(parent, pi)) return error.PiStateIsReadOnly;
             if (!self.project) {
-                if (path.sameFile(parent, launch)) return error.AgentDirInProject;
-                if ((parent.uid != 0 and parent.uid != c.geteuid()) or (parent.mode & 0o022 != 0 and parent.mode & 0o1000 == 0)) return error.UnsafeStateDirectory;
+                if (purpose != .compare and path.sameFile(parent, launch)) return error.AgentDirInProject;
+                if (unsafeParent(parent)) return error.UnsafeStateDirectory;
             }
             const leaf = try std.posix.toPosixPath(part);
             const next = std.posix.openatZ(fd, &leaf, os.search_dir, 0) catch |err| blk: {
@@ -159,44 +163,171 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
 }
 
 // An overridden, usable state directory is excluded by identity, never loaded as settings.
-fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
+fn alternateState(a: Allocator, cwd: Bytes, user: ?Location, reserved: *Reserved) !?Directory {
     const value = c.getenv("RHO_CODING_AGENT_DIR") orelse return null;
     const name = resolve(a, cwd, std.mem.span(value)) catch |err| switch (err) {
         error.InvalidAgentDir, error.NoHome => return null,
         else => return err,
     };
     if (user) |active| if (std.mem.eql(u8, active.name, name)) return null;
-    const location = Location{ .name = name };
-    const dir = (location.openFor(.compare) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
+    const absolute = canonical(a, name) catch |err| switch (err) {
+        error.InvalidAgentDir, error.NameTooLong => name,
         else => return err,
-    }) orelse return null;
-    defer dir.close();
-    return try path.stat(dir.root.fd);
+    };
+    // Even a missing or ineligible directory can be briefly replaced by a private restore.
+    reserved.keys[1] = name;
+    if (!std.mem.eql(u8, name, absolute) and absolute.len < std.posix.PATH_MAX) reserved.keys[2] = absolute;
+    return privateDirectory(absolute);
 }
 
-/// Private state and its descendants never act as a project resource layer.
-pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool {
-    path.checkModelWrite(cwd) catch return false;
-    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) false else err;
-    const state = if (user) |location| try location.open(false) else null;
-    defer if (state) |dir| dir.close();
-    const agent = if (state) |dir| try path.stat(dir.root.fd) else null;
-    const alternate = try alternateState(a, cwd, user);
-    if (agent == null and pi == null and alternate == null) return true;
+fn privateDirectory(name: Bytes) !?Directory {
+    const location = Location{ .name = name };
+    return location.openFor(.compare) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => null,
+        else => return err,
+    };
+}
+
+fn identity(name: Bytes, alternate: bool) !?c.Stat {
+    const z = try std.posix.toPosixPath(name);
+    var current: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) return current;
+    return switch (c.errno(-1)) {
+        .NOENT, .NOTDIR => null,
+        .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate) null else error.StatFailed,
+        else => error.StatFailed,
+    };
+}
+
+pub const Reserved = struct {
+    project: bool = false,
+    held: [2]?Directory = .{ null, null },
+    keys: [5]Bytes = @splat(""),
+    agent: ?c.Stat = null,
+    alternate: ?c.Stat = null,
+    pi: ?c.Stat = null,
+    decisions: std.ArrayList(c.Stat) = .empty,
+    pub fn close(self: Reserved) void {
+        for (self.held) |value| if (value) |dir| dir.close();
+    }
+    fn unchanged(before: ?c.Stat, after: ?c.Stat) bool {
+        if (before == null or after == null) return before == null and after == null;
+        return path.sameFile(before.?, after.?) and std.meta.eql(before.?.ctime(), after.?.ctime());
+    }
+    pub fn verify(self: *const Reserved, a: Allocator, cwd: Bytes, user: ?Location) !void {
+        const latest = try resourceRoots(a, cwd, user, self.project);
+        defer latest.close();
+        for (self.keys, latest.keys) |old, new| if (!std.mem.eql(u8, old, new)) return error.ResourceRootsChanged;
+        if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
+        if (self.decisions.items.len != latest.decisions.items.len) return error.ResourceRootsChanged;
+        for (self.decisions.items, latest.decisions.items) |old, new| if (!unchanged(old, new)) return error.ResourceRootsChanged;
+    }
+    // realpath loses link retargets, missing names and temporary changes to a parent's
+    // state eligibility. Observe versions only; these paths never authorize file reads.
+    fn observe(self: *Reserved, a: Allocator, configured: Bytes) !void {
+        var name = configured;
+        for (0..32) |_| {
+            if (name.len == 0 or name.len >= std.posix.PATH_MAX) return;
+            var parts = std.mem.tokenizeScalar(u8, name, '/');
+            while (parts.next()) |_| {
+                const prefix = name[0..parts.index];
+                const z = try std.posix.toPosixPath(prefix);
+                var info: c.Stat = undefined;
+                if (c.fstatat(c.AT.FDCWD, &z, &info, c.AT.SYMLINK_NOFOLLOW) != 0) switch (c.errno(-1)) {
+                    .NOENT => {
+                        // A missing entry can be created and removed even in a root-owned sticky parent.
+                        const parent = std.fs.path.dirname(prefix) orelse return error.ResourceRootsChanged;
+                        try self.decisions.append(a, try identity(parent, false) orelse return error.ResourceRootsChanged);
+                        return;
+                    },
+                    .NOTDIR, .ACCES, .PERM, .NAMETOOLONG, .LOOP => return,
+                    else => return error.StatFailed,
+                };
+                if (!c.S.ISLNK(info.mode)) {
+                    if (info.uid == c.geteuid() or unsafeParent(info)) try self.decisions.append(a, info);
+                    continue;
+                }
+                try self.decisions.append(a, info);
+                var buf: [std.posix.PATH_MAX]u8 = undefined;
+                const n = c.readlink(&z, &buf, buf.len);
+                if (n <= 0 or n >= buf.len) return error.ResourceRootsChanged;
+                const target = buf[0..@intCast(n)];
+                const base = if (std.fs.path.isAbsolute(target)) "" else prefix[0 .. prefix.len - std.fs.path.basename(prefix).len];
+                name = try std.mem.concat(a, u8, &.{ base, target, name[parts.index..] });
+                break;
+            } else return;
+        }
+    }
+    pub fn hasOverrides(self: *const Reserved) bool {
+        return self.keys[1].len != 0 or self.keys[3].len != 0;
+    }
+    pub fn excluded(self: *const Reserved, name: Bytes, info: c.Stat) !bool {
+        if (self.contains(info)) return true;
+        // Reserve both the configured name and the link destination even if absent.
+        // Let the volume resolve case and Data aliases against the directory actually observed.
+        for (self.keys, 0..) |private, i| {
+            if (private.len == 0) continue;
+            const alternate_key = i == 1 or i == 2;
+            if (!std.mem.eql(u8, name, private)) {
+                const current = try identity(private, alternate_key) orelse continue;
+                if (!path.sameFile(info, current)) continue;
+            }
+            if (alternate_key and self.alternate == null) {
+                // Test the observed path, including its parents, not just its leaf mode.
+                const dir = try privateDirectory(name) orelse continue;
+                defer dir.close();
+                if (!path.sameFile(info, try path.stat(dir.root.fd))) return error.ResourceRootsChanged;
+            }
+            return true;
+        }
+        return false;
+    }
+    fn contains(self: *const Reserved, info: c.Stat) bool {
+        for ([_]?c.Stat{ self.agent, self.alternate, self.pi }) |root| {
+            if (root) |private| if (path.sameFile(info, private)) return true;
+        }
+        return false;
+    }
+};
+
+/// Exclusions apply to user discovery as well as approved project roots.
+pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) !Reserved {
+    var reserved = Reserved{};
+    errdefer reserved.close();
+    if (user) |location| {
+        reserved.pi = try protectPi(a, cwd, location.name);
+        if (!Reserved.unchanged(location.pi, reserved.pi)) return error.ResourceRootsChanged;
+        reserved.keys[0] = location.name;
+        reserved.held[0] = try location.open(false);
+    }
+    reserved.held[1] = try alternateState(a, cwd, user, &reserved);
+    if (c.getenv("PI_CODING_AGENT_DIR")) |raw| if (raw[0] != 0) {
+        const pi_dir = try resolve(a, cwd, std.mem.span(raw));
+        reserved.keys[3] = pi_dir;
+        const target = try canonical(a, pi_dir);
+        if (!std.mem.eql(u8, pi_dir, target)) reserved.keys[4] = target;
+    };
+    if (reserved.held[0]) |dir| reserved.agent = try path.stat(dir.root.fd);
+    if (reserved.held[1]) |dir| reserved.alternate = try path.stat(dir.root.fd);
+    try reserved.observe(a, reserved.keys[1]);
+    try reserved.observe(a, reserved.keys[3]);
+    if (!approved) return reserved;
+    path.checkModelWrite(cwd) catch return reserved;
+    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) reserved else err;
+    if (user != null and !Reserved.unchanged(pi, reserved.pi)) return error.ResourceRootsChanged;
+    reserved.pi = pi;
     // Data-volume firmlinks can give the same directory two unrelated absolute paths.
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
-        const info = try path.stat(cur.fd);
-        for ([_]?c.Stat{ agent, alternate, pi }) |state_root| {
-            if (state_root) |private| if (path.sameFile(info, private)) return false;
-        }
-        const parent = std.fs.path.dirname(cur.cwd) orelse return true;
+        if (reserved.contains(try path.stat(cur.fd))) return reserved;
+        const parent = std.fs.path.dirname(cur.cwd) orelse break;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();
         cur = .{ .cwd = parent, .fd = fd };
     }
+    reserved.project = true;
+    return reserved;
 }
 
 /// Even an ignored or overridden default store can become authoritative next run.
@@ -247,6 +378,14 @@ pub const Directory = struct {
 
     pub fn read(self: Directory, a: Allocator, name: [:0]const u8) !?Bytes {
         const info = try path.lookup(self.root.fd, name.ptr) orelse return null;
+        return try self.readVersion(a, name, info);
+    }
+
+    pub fn sameVersion(info: c.Stat, actual: c.Stat) bool {
+        return path.sameFile(info, actual) and info.size == actual.size and std.meta.eql(info.mtime(), actual.mtime()) and std.meta.eql(info.ctime(), actual.ctime());
+    }
+
+    pub fn readVersion(self: Directory, a: Allocator, name: [:0]const u8, info: c.Stat) !Bytes {
         try self.validate(info);
         if (info.size < 0 or info.size > limits.max.frame) return error.LimitExceeded;
         const fd = try std.posix.openatZ(self.root.fd, name.ptr, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
@@ -254,7 +393,7 @@ pub const Directory = struct {
         const actual = try path.stat(fd);
         try self.validate(actual);
         if (self.private) try os.requireNoAcl(fd);
-        if (!path.sameFile(info, actual) or actual.size != info.size) return error.FileChanged;
+        if (!sameVersion(info, actual)) return error.FileChanged;
         const data = try a.alloc(u8, @intCast(actual.size));
         var pos: usize = 0;
         while (pos < data.len) {
@@ -263,7 +402,7 @@ pub const Directory = struct {
             pos += n;
         }
         const end = try path.stat(fd);
-        if (end.size != actual.size or !std.meta.eql(end.mtime(), actual.mtime())) return error.FileChanged;
+        if (!sameVersion(info, end)) return error.FileChanged;
         return data;
     }
 };
