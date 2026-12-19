@@ -135,6 +135,8 @@ pub const Reports = struct {
         const opts = self.options;
         // Inline prompts could be private. Never silently resume without restrictions.
         if (opts.system != null or opts.append.items.len != 0) return error.Unreportable;
+        // An omitted endpoint could pick up a different service from future settings.
+        if (opts.provider == .local and opts.base_url == null) return error.Unreportable;
         var path: [std.posix.PATH_MAX:0]u8 = undefined;
         var path_len: u32 = path.len;
         if (c._NSGetExecutablePath(&path, &path_len) != 0) return error.Unreportable;

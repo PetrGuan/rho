@@ -184,7 +184,8 @@ class TerminalCases:
         self.env['OSC7577_TOKEN']=token
         self.env['RHO_PROGRAM_STATUS']='1'
         flags=['-t','read,bash','-xt','bash','--block-images','-na','-nc']
-        with terminal(self,'--session-id','work','--allow-effects','write,shell','--approve',*flags,script=dict(responses=[CASES['read'][1]])) as t:
+        with terminal(self,'--session-id','work','--base-url','http://127.0.0.1:8001/v1',
+                      '--allow-effects','write,shell','--approve',*flags,script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);self.assertNotIn(b'7577;',t.data)
             t.send(b'private prompt\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertNotIn(token.encode(),t.data)
@@ -212,7 +213,8 @@ class TerminalCases:
         png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
         (self.wd/'one.png').write_bytes(base64.b64decode(png))
         limits=['--request-timeout-ms','5000','--header-timeout-ms','3500','--idle-timeout-ms','2000']
-        with terminal(self,'--approve',*limits,'@one.png','check',controlling=True,script=dict(responses=[CASES['read'][1]])) as t:
+        with terminal(self,'--base-url','http://127.0.0.1:8001/v1','--approve',*limits,
+                      '@one.png','check',controlling=True,script=dict(responses=[CASES['read'][1]])) as t:
             t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         _,argv=commands(t,token)[-2]
         self.assertNotIn('--approve',argv)
@@ -261,8 +263,9 @@ class TerminalCases:
     def test_pty_resume_clear_when_constraints_cannot_be_reported(self):
         token='synthetic-terminal-key'
         self.env['OSC7577_TOKEN']=token
-        for flags in (['--system-prompt','sensitive instructions'],['--no-tools']*65):
-            with terminal(self,*flags,script=dict(responses=[CASES['read'][1]])) as t:
+        for flags in (['--system-prompt','sensitive instructions'],['--no-tools']*65,
+                      ['--base-url','http://127.0.0.1:8001/'+'a'*1400],['--tools','\tread']):
+            with terminal(self,'--base-url','http://127.0.0.1:8001/v1',*flags,script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'test\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(commands(t,token),[None])
         self.env['RHO_PROGRAM_STATUS']='1'
@@ -272,10 +275,30 @@ class TerminalCases:
             self.assertNotIn(b'\x1b]',p.stdout+p.stderr)
             self.assertNotIn(token.encode(),p.stdout+p.stderr)
 
+    def test_pty_no_local_endpoint_does_not_register_an_unbound_resume(self):
+        token='synthetic-terminal-key'
+        self.env.update(OSC7577_TOKEN=token,RHO_PROGRAM_STATUS='1')
+        base='http://127.0.0.1:8001/v1'
+        self.saved('--session-id','local','--model','m','--base-url',base)
+        with terminal(self,'--session','local') as t:
+            t.until(READY);t.send(b'question\r');t.until(b'ExpectedModelAndLoopbackBaseUrl');t.until(READY);t.send(b'\x04')
+        self.assertEqual([r['state'] for r in statuses(t)],['idle','working','error','clear'])
+        self.assertEqual(commands(t,token),[None])
+        self.manage('--set-settings',pack(dict(localBaseUrl=base)))
+        with terminal(self,'--session','local') as t:
+            t.until(READY);t.send(b'\x1a');t.stopped();t.proc.send_signal(signal.SIGCONT)
+            t.until(ENTER);t.until(READY);t.send(b'\x04')
+        first,again,clear=commands(t,token)
+        self.assertEqual(first,again);self.assertIsNone(clear)
+        _,argv=first
+        self.assertEqual(argv[argv.index('--base-url')+1],base)
+        self.assertEqual([r['state'] for r in statuses(t)],['idle','clear','idle','clear'])
+
     def test_pty_custom_directory_resume_and_exit_policy(self):
         token='synthetic-resume-key'
         self.env['OSC7577_TOKEN']=token
         custom=self.wd.parent/'custom agent'
+        self.manage('--agent-dir',str(custom),'--set-settings',pack(dict(localBaseUrl='http://127.0.0.1:8001/v1')))
         self.saved('--agent-dir',str(custom),'--session-id','other')
         log,=custom.glob('sessions/*/*.jsonl')
         for sig in [signal.SIGTERM,signal.SIGHUP]:
@@ -451,6 +474,7 @@ class TerminalCases:
         self.assertEqual(len(self.logs()),1)
 
     def test_pty_abort_can_prompt_again_using_control_byte_or_signal(self):
+        self.env['RHO_PROGRAM_STATUS']='1'
         for action in ('byte','signal','modify','kitty'):
             with Server(['',CASES['read'][1]]) as srv,terminal(self,'--no-session','--base-url',srv.url,'--model','m') as t:
                 t.until(READY);t.send(b'wait\r')
@@ -460,6 +484,7 @@ class TerminalCases:
                 t.until(b'[Cancelled]');t.until(READY)
                 srv.release.set();t.send(b'next\r')
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x1b[27;5;100~' if action=='modify' else b'\x04')
+            self.assertEqual([r['state'] for r in statuses(t)],['idle','working','idle','working','done','clear'])
             self.assertEqual(len(srv.requests),2)
             self.assertEqual(srv.requests[1]['messages'][-1]['content'][0]['text'],'next')
 
