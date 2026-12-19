@@ -9,6 +9,7 @@ const document = @import("store/document.zig");
 const trust = @import("store/trust.zig");
 const Location = @import("store/directory.zig").Location;
 const http = @import("providers/http.zig");
+const rules = @import("resource_rules.zig");
 const ProviderId = @import("protocol/message.zig").ProviderId;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -102,6 +103,7 @@ const View = struct {
     thinking: cli.Thinking = .off,
     block_images: bool = false,
     skill_commands: bool = true,
+    resources: rules.Settings = .{},
     compaction: @import("recovery.zig").Policy = .{},
     retry: @import("retry.zig").Policy = .{},
     tools: cli.Tools = cli.defaults,
@@ -110,6 +112,8 @@ const View = struct {
     policy: trust.Policy = .ask,
 
     fn apply(self: *View, a: Allocator, data: Value, project: bool) !void {
+        const paths = try rules.Layer.from(a, data);
+        if (project) self.resources.project = paths else self.resources.user = paths;
         if (!project and data.object.contains("retry")) {
             const policy = try child(data, "retry");
             if (wire.field(policy, "enabled")) |v| {
@@ -221,7 +225,7 @@ fn manageTrust(a: Allocator, user: ?Location, cwd: Bytes, command: cli.TrustComm
     try os.write(1, if (decision) |allow| (if (allow) "trusted\n" else "denied\n") else "undecided\n");
 }
 
-pub const Startup = struct { user: ?Location, project_root: ?Bytes = null, handled: bool = false };
+pub const Startup = struct { user: ?Location, project_root: ?Bytes = null, resources: rules.Settings = .{}, handled: bool = false };
 
 pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options, ui: ?trust.Handler) !Startup {
     const user = try Location.agent(owned, cwd, options.agent_dir);
@@ -251,7 +255,8 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     const needs = options.management != null or (try tree.lookup(std.c.AT.FDCWD, ".rho")) != null;
     // Context files may be present without .rho. Decide trust before probing their names.
-    const project_root = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = needs or !options.no_context_files, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
+    const discover = needs or !options.no_context_files or !options.no_skills;
+    const project_root = trust.resolve(a, user, cwd, .{ .explicit = options.trust, .policy = view.policy, .needs_trust = discover, .ui = ui }) catch |err| return source(err, error.InvalidTrustStore);
     const trusted = project_root != null;
     if (options.management) |cmd| {
         if (!trusted) return error.ProjectNotTrusted;
@@ -287,7 +292,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     }
     options.steering = view.steering;
     options.follow_up = view.follow_up;
-    return .{ .user = user, .project_root = if (needs or !options.no_context_files) project_root else null };
+    return .{ .user = user, .project_root = if (discover) project_root else null, .resources = .{ .user = try view.resources.user.own(owned), .project = try view.resources.project.own(owned) } };
 }
 
 test "migration is idempotent; nested patches retain unknown, unrelated and explicitly set keys" {

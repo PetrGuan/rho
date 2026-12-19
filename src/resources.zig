@@ -12,7 +12,9 @@ const limits = @import("limits.zig");
 const Location = @import("store/directory.zig").Location;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
-const Kind = enum { prompt, skill };
+const rules = @import("resource_rules.zig");
+const unicode = @import("platform/unicode.zig");
+const Kind = rules.Kind;
 const Scope = enum { user, project, temporary };
 const Source = struct { path: Bytes, source: enum { local } = .local, scope: Scope, origin: enum { @"top-level" } = .@"top-level", baseDir: Bytes };
 const skill_prefix = "skill:";
@@ -121,6 +123,10 @@ const Scan = struct {
     muted: bool = false,
     visited: usize = 0,
     bytes: usize = 0,
+    base: Bytes = "",
+    filters: []const Bytes = &.{},
+    fold: bool = false,
+    shared: bool = false,
 
     fn warn(self: *Scan, err: anyerror, path: Bytes) !void {
         // stderr can be an undrained pipe at startup. Do not print resource contents.
@@ -132,6 +138,11 @@ const Scan = struct {
 
     fn add(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat) !void {
         const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
+        if (self.filters.len != 0) {
+            const relative = try tree.relative(self.base, path);
+            const key = try unicode.normalize(self.scratch, relative, if (self.fold) .path_key else .nfd);
+            if (!rules.enabled(self.filters, key)) return;
+        }
         if (!c.S.ISREG(info.mode)) return self.warn(error.UnsafeResource, path);
         for (self.commands.items) |cmd| if (cmd.source == kind and tree.sameFile(cmd.file, info)) return;
         if (info.size < 0 or info.size > 1024 * 1024) return error.ResourceTooLarge;
@@ -230,7 +241,7 @@ const Scan = struct {
             const info = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
             if (kind == .skill and c.S.ISDIR(info.mode)) {
                 try self.subdir(kind, scope, dir, name, info, depth + 1);
-            } else if ((kind == .prompt or depth == 0) and std.mem.endsWith(u8, name, ".md")) try self.add(kind, scope, dir, name, info);
+            } else if ((kind == .prompt or (if (self.shared) depth > 0 else depth == 0)) and std.mem.endsWith(u8, name, ".md")) try self.add(kind, scope, dir, name, info);
         }
         try dir.verify();
     }
@@ -245,15 +256,91 @@ const Scan = struct {
         try self.scan(kind, scope, .{ .cwd = path, .fd = fd }, depth);
     }
 
-    fn defaults(self: *Scan, dir: tree.Root, scope: Scope, options: *const cli.Options) !void {
-        try dir.verify();
-        const prompts = if (options.no_templates) null else try tree.lookup(dir.fd, "prompts");
-        const skills = if (options.no_skills) null else try tree.lookup(dir.fd, "skills");
-        if (prompts == null and skills == null) return;
+    fn extra(self: *Scan, kind: Kind, scope: Scope, root: tree.Root, relative: Bytes) anyerror!void {
+        var dir = root;
+        defer if (dir.fd != root.fd) dir.close();
+        var it = std.mem.splitScalar(u8, relative, '/');
+        while (it.next()) |part| {
+            const name = try self.scratch.dupeSentinel(u8, part, 0);
+            const info = try tree.lookup(dir.fd, name) orelse return;
+            if (it.index == null) {
+                if (c.S.ISDIR(info.mode)) return self.subdir(kind, scope, dir, name, info, 0);
+                if (!std.mem.endsWith(u8, part, ".md")) return error.InvalidResourcePath;
+                return self.add(kind, scope, dir, name, info);
+            }
+            const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, part });
+            const next = try std.posix.openatZ(dir.fd, name, os.search_dir, 0);
+            if (dir.fd != root.fd) dir.close();
+            dir = .{ .cwd = path, .fd = next };
+            const actual = try tree.stat(next);
+            if (!tree.sameFile(info, actual) or !instructions.trustedDirectory(next, actual)) return error.UnsafeResourceDirectory;
+            try dir.verify();
+        }
+    }
+
+    fn layer(self: *Scan, dir: tree.Root, scope: Scope, kind: Kind, paths: []const Bytes) !void {
+        const name: [:0]const u8 = if (kind == .skill) "skills" else "prompts";
+        const info = try tree.lookup(dir.fd, name);
+        if (info == null and paths.len == 0) return;
         if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
-        if (prompts) |info| try self.subdir(.prompt, scope, dir, "prompts", info, 0);
-        if (skills) |info| try self.subdir(.skill, scope, dir, "skills", info, 0);
+        try rules.validate(paths);
+        self.base = dir.cwd;
+        const sys = @import("system");
+        self.fold = sys.fpathconf(dir.fd, sys._PC_CASE_SENSITIVE) != 1;
+        var filters: std.ArrayList(Bytes) = .empty;
+        for (paths) |entry| if (rules.pattern(entry)) {
+            try filters.append(self.scratch, try unicode.normalize(self.scratch, entry, if (self.fold) .path_key else .nfd));
+        };
+        self.filters = filters.items;
+        defer self.filters = &.{};
+        if (info) |existing| try self.subdir(kind, scope, dir, name, existing, 0);
+        if (!self.shared) for (paths) |entry| {
+            if (rules.pattern(entry)) continue;
+            const first = std.mem.sliceTo(entry, '/');
+            if (std.ascii.eqlIgnoreCase(first, "agent") or std.ascii.eqlIgnoreCase(first, "sessions")) return error.InvalidResourcePath;
+            try self.extra(kind, scope, dir, entry);
+        };
         try dir.verify();
+    }
+
+    fn defaults(self: *Scan, dir: tree.Root, scope: Scope, options: *const cli.Options, paths: rules.Layer) !void {
+        try dir.verify();
+        if (!options.no_templates) try self.layer(dir, scope, .prompt, paths.prompts);
+        if (!options.no_skills) try self.layer(dir, scope, .skill, paths.skills);
+    }
+
+    fn ancestors(self: *Scan, bound: Bytes, paths: rules.Layer) !void {
+        var chain: std.ArrayList(instructions.Directory) = .empty;
+        defer for (chain.items) |item| item.root.close();
+        try instructions.ancestors(self.scratch, &chain, self.cwd, bound);
+        // An ordinary repo bounds shared skills, not AGENTS.md. A one-shot grant
+        // with no repo marker covers the launch directory only for shared skills.
+        var end = if (bound.len == 1) @min(chain.items.len, 1) else chain.items.len;
+        for (chain.items, 0..) |item, i| {
+            if (try tree.lookup(item.root.fd, ".git") != null) {
+                end = i + 1;
+                break;
+            }
+        }
+        self.shared = true;
+        defer self.shared = false;
+        var it = std.mem.reverseIterator(chain.items[0..end]);
+        while (it.next()) |item| {
+            const root = item.root;
+            const info = try tree.lookup(root.fd, ".agents") orelse continue;
+            if (c.getenv("HOME")) |home| {
+                var stat: c.Stat = undefined;
+                if (c.fstatat(c.AT.FDCWD, home, &stat, 0) == 0 and tree.sameFile(stat, try tree.stat(root.fd))) continue;
+            }
+            if (!c.S.ISDIR(info.mode)) continue;
+            const path = try std.fs.path.join(self.scratch, &.{ root.cwd, ".agents" });
+            const dir = tree.Root{ .cwd = path, .fd = try std.posix.openat(root.fd, ".agents", os.search_dir, 0) };
+            defer dir.close();
+            if (!tree.sameFile(info, try tree.stat(dir.fd))) return error.FileChanged;
+            try dir.verify();
+            try self.layer(dir, .project, .skill, paths.skills);
+            try root.verify();
+        }
     }
 
     fn explicit(self: *Scan, kind: Kind, raw: Bytes) !void {
@@ -284,7 +371,7 @@ const Scan = struct {
 };
 
 /// Explicit files win over default files; user commands cannot be replaced by project data.
-pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?Location, project: bool) !Catalog {
+pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options, user: ?Location, bound: ?Bytes, paths: rules.Settings) !Catalog {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const tmp = pool.allocator();
@@ -297,13 +384,16 @@ pub fn load(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
             const name = try std.posix.toPosixPath(location.name);
             if (try tree.lookup(c.AT.FDCWD, &name) != null) if (try location.open(false)) |dir| {
                 defer dir.close();
-                try scan.defaults(dir.root, .user, options);
+                try scan.defaults(dir.root, .user, options, paths.user);
             };
         }
-        if (project) if (try (try Location.local(tmp, cwd)).open(false)) |dir| {
-            defer dir.close();
-            try scan.defaults(dir.root, .project, options);
-        };
+        if (bound) |root| {
+            if (!options.no_skills) try scan.ancestors(root, paths.project);
+            if (try (try Location.local(tmp, cwd)).open(false)) |dir| {
+                defer dir.close();
+                try scan.defaults(dir.root, .project, options, paths.project);
+            }
+        }
     }
     std.mem.sort(Command, scan.commands.items, {}, struct {
         fn before(_: void, l: Command, r: Command) bool {

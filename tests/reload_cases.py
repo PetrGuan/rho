@@ -1,0 +1,152 @@
+"""Refresh may change data, never the active authority or a frozen input."""
+from contract import Server,pack,stream,batch
+from instruction_cases import put
+from resource_cases import skill
+from fork_cases import ask
+
+
+def names(c):return [row['name'] for row in c.call('get_commands')['commands']]
+
+def answer(text):return stream([dict(content=text)])
+
+
+class ReloadCases:
+    def test_reload_settings_reread_exclusions_custom_paths_and_cli_precedence(self):
+        agent=self.resource_home();proj=self.wd/'.rho'
+        put(agent/'prompts/test.md','was present');put(agent/'extra/a.md','new $@');put(agent/'extra/b.md','excluded')
+        put(agent/'commands.md','extra one');put(proj/'prompts/project.md','local')
+        skill(agent/'skills/one','one');skill(agent/'skills/two','two');skill(proj/'skills/three','three')
+        self.manage('--trust-project','yes')
+        with self.rpc('--no-session',script={}) as c:
+            self.assertEqual(names(c),['test','project','skill:one','skill:two','skill:three'])
+            self.manage('--set-settings',pack(dict(prompts=['-prompts/test.md','extra','!extra/*','+extra/a.md','commands.md'],skills=['!skills/**','+skills/two'])))
+            self.manage('--set-project-settings',pack(dict(prompts=['-prompts/project.md'],skills=['-skills/three'])))
+            self.assertIn('test',names(c));r=c.call('rho_reload');self.assertEqual(r,dict(count=3,warnings=''))
+            self.assertEqual(names(c),['a','commands','skill:two'])
+            c.call('steer',message='/test');c.call('follow_up',message='/a value')
+            self.assertEqual(c.call('clear_queue'),dict(steering=['/test'],followUp=['new value']))
+            self.manage('--set-settings',pack(dict(enableSkillCommands=False)))
+            c.call('rho_reload');self.assertEqual(names(c),['a','commands'])
+        self.assertFalse(self.logs());self.assertFalse([r for r in c.trace if r['type']=='request'])
+        with self.rpc('--no-session','-nc','-ns','-np','--prompt-template',str(agent/'prompts/test.md'),script={}) as c:
+            self.assertEqual(names(c),['test']);c.call('rho_reload');self.assertEqual(names(c),['test'])
+
+    def test_reload_shared_skill_ancestor_order_boundaries_and_no_trust(self):
+        self.resource_home();outer=self.wd;root=outer/'repo';work=root/'src'/'app'
+        skill(outer/'.agents/skills/above','above');put(root/'.git/HEAD','ref: refs/heads/main')
+        skill(root/'.agents/skills/parent','parent');skill(work.parent/'.agents/skills/nested','nested')
+        skill(work/'.agents/skills/here','inside');skill(work/'.rho/skills/local','local')
+        put(work/'.agents/skills/ignored.md','---\ndescription: top level\n---\nignored')
+        previous=self.wd;self.wd=work
+        try:
+            with self.rpc('--no-session',script={}) as c:
+                self.assertEqual(names(c),[])
+                self.manage('--trust-project','yes',directory=outer)
+                c.call('rho_reload');self.assertEqual(names(c),['skill:parent','skill:nested','skill:here','skill:local'])
+                self.manage('--trust-project','yes',directory=work.parent)
+                c.call('rho_reload');self.assertEqual(names(c),['skill:nested','skill:here','skill:local'])
+                self.manage('--trust-project','no');c.call('rho_reload');self.assertEqual(names(c),[])
+            with self.rpc('--no-session','--approve','--no-context-files',script={}) as c:
+                self.assertEqual(names(c),['skill:parent','skill:nested','skill:here','skill:local'])
+            with self.rpc('--no-session','--approve','-ns',script={}) as c:self.assertEqual(names(c),[])
+        finally:self.wd=previous
+        self.assertFalse(self.logs())
+
+    def test_reload_drops_old_system_and_snapshot_authority_across_fork_clone_and_switch(self):
+        agent=self.resource_home();path=skill(agent/'skills'/'demo','old snapshot')
+        project=put(self.wd/'AGENTS.md','private project guidance');self.manage('--trust-project','yes')
+        for n,flags in enumerate((('--no-session',),('--session-id','durable'))):
+            self.manage('--trust-project','yes');put(project,'private project guidance');skill(path.parent,'old snapshot')
+            with self.rpc(*flags,'--model','m',script=dict(responses=[answer('one'),batch(('read',dict(path=str(path)))),answer('two'),answer('three'),answer('four')])) as c:
+                ask(c,'original');before=c.call('get_entries');old_id=before['leafId']
+                self.assertIn('private project guidance',pack(before));self.assertIn('private project guidance',pack(c.call('get_messages')))
+                self.manage('--trust-project','no');skill(path.parent,'new snapshot');c.call('rho_reload')
+                self.assertEqual(c.call('get_entries'),before);self.assertNotIn('private project guidance',pack(c.call('get_messages')))
+                self.assertEqual(c.call('clone'),dict(cancelled=False));self.assertNotIn('private project guidance',pack(c.call('get_messages')))
+                ask(c,'more');self.assertIn('new snapshot',pack(c.call('get_messages')))
+                self.assertEqual(c.call('fork',entryId=old_id,position='at'),dict(cancelled=False))
+                ask(c,'after fork');c.call('new_session');ask(c,'new')
+            req=[r['body'] for r in c.trace if r['type']=='request']
+            self.assertEqual(len(req),5);self.assertIn('private project guidance',pack(req[0]))
+            self.assertNotIn('private project guidance',pack(req[1:]));self.assertIn('new snapshot',pack(req[2]));self.assertNotIn('old snapshot',pack(req))
+            for body in req:self.assertEqual(sum(m['role']=='system' for m in body['messages']),1)
+            if n==0:self.assertFalse(self.logs())
+
+    def test_reload_failure_blocks_stale_prompts_and_summary_until_success(self):
+        agent=self.resource_home();skill(agent/'skills/demo','instructions');put(self.wd/'AGENTS.md','old guidance')
+        self.manage('--trust-project','yes')
+        with self.rpc('--no-session','--model','m',script=dict(responses=[answer('before'),answer('after')])) as c:
+            ask(c,'question');raw=c.call('get_entries');settings=put(agent/'settings.json','{')
+            self.assertEqual(c.call('rho_reload',ok=False),'InvalidUserSettings')
+            self.assertTrue(c.call('get_state')['resourceReloadRequired']);self.assertEqual(c.call('get_entries'),raw)
+            self.assertNotIn('old guidance',pack(c.call('get_messages')))
+            for kind in ('get_commands','prompt','steer','follow_up','compact','new_session','clone'):
+                self.assertEqual(c.call(kind,ok=False,message='rejected'),'ResourceReloadRequired')
+            put(settings,pack(dict(images=dict(blockImages=True))))
+            self.assertEqual(c.call('rho_reload',ok=False),'RestartRequired')
+            put(settings,pack(dict(skills=['../escape'])))
+            self.assertEqual(c.call('rho_reload',ok=False),'InvalidResourcePath')
+            put(settings,'{}');self.manage('--trust-project','no');c.call('rho_reload')
+            self.assertNotIn('resourceReloadRequired',c.call('get_state'));ask(c,'second')
+        requests=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual(len(requests),2);self.assertNotIn('old guidance',pack(requests[-1]));self.assertNotIn('rejected',pack(requests))
+        self.assertFalse(self.logs())
+
+    def test_reload_rebuilds_default_and_switched_model_system_snapshots(self):
+        agent=self.resource_home();note=put(agent/'AGENTS.md','startup-note')
+        for name in ('alpha','beta'):self.saved('--session-id',name,'--model',name)
+        with self.rpc('--session','alpha',script=dict(responses=[answer('ok')]*4)) as c:
+            put(note,'one-note');c.call('rho_reload');ask(c,'first')
+            c.call('switch_session',sessionPath='beta');ask(c,'second')
+            put(note,'two-note');c.call('rho_reload');c.call('new_session');ask(c,'third')
+            c.call('switch_session',sessionPath='alpha');ask(c,'last')
+        bodies=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual([r['model'] for r in bodies],['alpha','beta','mock','alpha'])
+        for i,r in enumerate(bodies):
+            system=r['messages'][0]['content'];self.assertIn('one-note' if i<2 else 'two-note',system)
+            self.assertIn('model '+r['model']+' (provider: local)',system)
+            self.assertNotIn('startup-note',pack(r))
+
+    def test_reload_patterns_cannot_open_untrusted_or_out_of_layer_paths(self):
+        self.resource_home();project=self.wd/'.rho';other=self.wd/'elsewhere'
+        put(other/'outside.md','not public');settings=put(project/'settings.json','{}');(project/'link').symlink_to(other,target_is_directory=True)
+        with self.rpc('--no-session',script={}) as c:
+            put(settings,pack(dict(prompts=['../elsewhere'])))
+            c.call('rho_reload');self.assertFalse(names(c))
+            self.manage('--trust-project','yes');self.assertEqual(c.call('rho_reload',ok=False),'InvalidResourcePath')
+            put(settings,pack(dict(prompts=['link'])))
+            self.assertEqual(c.call('rho_reload',ok=False),'InvalidResourcePath')
+            put(settings,pack(dict(prompts=['agent/private.md'])))
+            self.assertEqual(c.call('rho_reload',ok=False),'InvalidResourcePath')
+            put(settings,'{}');c.call('rho_reload');self.assertFalse(names(c))
+        self.assertFalse(self.logs())
+
+    def test_reload_busy_guards_active_question_and_pending_queue(self):
+        agent=self.resource_home();put(agent/'prompts/x.md','old')
+        with self.rpc('--no-session',script=dict(rpc_hooks=True)) as c:
+            c.call('steer',message='/x');put(agent/'prompts/x.md','new')
+            self.assertEqual(c.call('rho_reload',ok=False),'Busy');self.assertEqual(c.call('clear_queue')['steering'],['old'])
+            key=c.send('prompt',message='/confirm');question=c.until('extension_ui_request')
+            self.assertEqual(c.call('rho_reload',ok=False),'Busy')
+            c.send('extension_ui_response',id=question['id'],confirmed=True);self.assertTrue(c.until('response',key)['success'])
+            c.call('rho_reload');c.call('steer',message='/x');self.assertEqual(c.call('clear_queue')['steering'],['new'])
+        with Server(['']) as peer,self.rpc('--no-session','--model','m','--base-url',peer.url) as c:
+            c.call('prompt',message='/x');self.assertTrue(peer.entered.wait(4))
+            self.assertEqual(c.call('rho_reload',ok=False),'Busy');c.call('abort');peer.release.set()
+            self.assertNotIn('resourceReloadRequired',c.call('get_state'));c.call('rho_reload')
+        self.assertEqual(len(peer.requests),1)
+
+    def test_reload_initially_empty_read_map_and_multiple_replacements(self):
+        agent=self.resource_home();file=agent/'skills/demo/SKILL.md';calls=[]
+        for n in range(6):calls.extend([batch(('read',dict(path=str(file)))),answer('ok')])
+        with self.rpc('--no-session',script=dict(responses=calls)) as c:
+            self.assertEqual(names(c),[])
+            for n in range(6):
+                if n%2==0:skill(file.parent,'doc-'+str(n))
+                else:file.unlink()
+                c.call('rho_reload');ask(c,'request-'+str(n))
+                last=[m for m in c.call('get_messages')['messages'] if m['role']=='toolResult'][-1]
+                self.assertIn('doc-'+str(n) if n%2==0 else 'OutsideWorktree',pack(last))
+        req=[r['body'] for r in c.trace if r['type']=='request'];self.assertEqual(len(req),12)
+        for n in range(6):self.assertEqual('skill>' in req[2*n]['messages'][0]['content'],n%2==0)
+        self.assertFalse(self.logs())

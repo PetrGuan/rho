@@ -104,7 +104,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 
 `get_tree` 空闲时返回 `tree`（根节点数组）和 `leafId`。节点包含原始 `entry`、`children` 及当前有效的 `label`、`labelTimestamp`。根按日志顺序，子节点按 UTC 时间、同一时间按写入顺序排列；无有效时间的子节点排在最后。读取预算同 `get_entries`。深树采用迭代输出；客户端若有 JSON 嵌套上限，请用扁平的 `get_entries` 和 `parentId`。
 
-Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
+Rho 的扩展命令不计入 Pi 的 33 条。下例在同一份日志内移动：
 
 ```json
 {"id":"go","type":"rho_navigate_tree","entryId":"ENTRY_ID","label":"checkpoint"}
@@ -134,7 +134,11 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 
 `python3 -B tests/compare_fork.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 比较 64 组原始树、父链、标签、保留边界和投影。`tests/bench.py` 的 `clone_1000` 从向已就绪的 RPC 写入命令计时到收到完整应答，另核对副本正文和来源路径。[实测样本 `44f2ca7`](measurements/m3-fork-macos-arm64.json)：Apple M5、macOS arm64、Zig 0.17.1，交错各 50 次。ReleaseSmall 664,832 B，启动并恢复 1000 条至首次 `get_state` P50/P95 9.4893/9.8605 ms，随后单独复制耗时 4.6808/4.9010 ms；ReleaseFast 1,000,864 B，复制 2.8693/3.1023 ms。
 
-### 运行和轮次边界
+### 资源重载
+
+`{"id":"refresh","type":"rho_reload"}` 是 Rho 扩展，ID 上限 4096 字节。空闲时重新读取[资源与信任](m3-resources.md#配置与空闲重载)，返回 `data:{count,warnings}`；`count` 为可列出的命令数。活动运行、排队、切换、确认未完成时返回 `Busy`。实际重载失败后 `get_state.resourceReloadRequired:true`，旧资源失效；`get_messages`、`get_entries`、状态与清队等仍可用，新提问和切换返回 `ResourceReloadRequired`。修正配置后可重新发起重载。不会自动重复已发出的操作。
+
+## 运行和轮次边界
 
 [技能与模板](m3-resources.md)在输入处理后、提问或入队前展开一次。`prompt`、`steer`、`follow_up` 还接受 Rho 扩展字段 `expandPromptTemplates:false` 同时禁用两种展开。`queue_update` 与 `clear_queue` 处理的是准备好的文本，恢复时不要作为新命令再次展开。`get_commands` 不返回文件正文。提交前校验含附件、时间戳在内的用户消息事件。入队前为两条队列（含正在预检、可能归还的条目）留足整个 `queue_update` 和原生客户端最长 `req_<u64>` ID 的 `clear_queue` 应答空间；清除前再按实际请求 ID 检查完整应答。若超过 8 MiB 或解析额度，返回 `LimitExceeded`，不改变队列。
 

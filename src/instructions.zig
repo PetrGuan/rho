@@ -16,7 +16,7 @@ fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Directory = struct {
+pub const Directory = struct {
     root: tree.Root,
     markdown: bool,
     selected: ?File = null,
@@ -84,7 +84,7 @@ fn addDirectory(a: Allocator, list: *std.ArrayList(Directory), root: tree.Root, 
     return true;
 }
 
-fn ancestors(a: Allocator, list: *std.ArrayList(Directory), cwd: Bytes, bound: Bytes) !void {
+pub fn ancestors(a: Allocator, list: *std.ArrayList(Directory), cwd: Bytes, bound: Bytes) !void {
     var root = try tree.Root.launch(cwd);
     while (try addDirectory(a, list, root, bound.len > 1 or eq(root.cwd, cwd))) {
         if (eq(root.cwd, bound)) break;

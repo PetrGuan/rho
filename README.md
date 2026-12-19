@@ -44,7 +44,7 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 
 用户目录及受信任项目里的 [AGENTS.md / CLAUDE.md](docs/m2-settings.md#指令文件) 会成为系统提示的一部分，发往所选服务，也会出现在事件和会话日志中。`--no-context-files`（`-nc`）禁用两层指令发现，`--no-tools` 不影响这项设置。
 
-支持 `/skill:名称` 和 `/模板名 参数`，包括引号、位置参数、切片和默认值。`--no-skills` 与 `--no-prompt-templates` 分别禁用默认发现。**可见技能的描述和路径会发给模型，模型可按精确绝对路径读取这份 Markdown 快照**，不能借此读取所在目录的其他文件。见[资源范围和调用示例](docs/m3-resources.md)。
+支持 `/skill:名称` 和 `/模板名 参数`，包括引号、位置参数、切片和默认值。空闲时可用 `/reload` 或 RPC `rho_reload` 重新读取指令、技能、模板与信任决定。`--no-skills` 与 `--no-prompt-templates` 分别禁用默认发现。**可见技能的描述和路径会发给模型，模型可按精确绝对路径读取这份 Markdown 快照**，不能借此读取所在目录的其他文件。见[资源范围和调用示例](docs/m3-resources.md)。
 
 ```sh
 ./zig-out/bin/rho --set-settings '{"defaultModel":"MODEL_ID","localBaseUrl":"http://127.0.0.1:8080/v1"}'

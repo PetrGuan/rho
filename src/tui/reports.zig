@@ -91,6 +91,7 @@ pub const Reports = struct {
     s: *Session,
     term: *Terminal,
     options: *const cli.Options,
+    resources_ok: bool = true,
     token: ?[]u8 = null,
     reported: ?u64 = null,
     last_leaf: ?usize = null,
@@ -99,7 +100,7 @@ pub const Reports = struct {
     last: ?State = null,
 
     pub fn init(s: *Session, term: *Terminal, options: *const cli.Options) !Reports {
-        var self: Reports = .{ .s = s, .term = term, .options = options };
+        var self: Reports = .{ .s = s, .term = term, .options = options, .resources_ok = options.skill_commands or options.no_skills };
         if (c.getenv("OSC7577_TOKEN")) |raw| {
             const value = std.mem.span(raw);
             if (term.ansi and value.len > 0 and value.len <= 4096 and std.unicode.utf8ValidateSlice(value)) self.token = try s.gpa.dupe(u8, value);
@@ -135,7 +136,7 @@ pub const Reports = struct {
         const opts = self.options;
         // Inline prompts could be private. Never silently resume without restrictions.
         if (opts.system != null or opts.append.items.len != 0 or opts.skill_paths.items.len != 0 or opts.prompt_paths.items.len != 0) return error.Unreportable;
-        if (!opts.skill_commands and !opts.no_skills) return error.Unreportable;
+        if (!self.resources_ok) return error.Unreportable;
         // An omitted endpoint could pick up a different service from future settings.
         if (opts.provider == .local and opts.base_url == null) return error.Unreportable;
         var path: [std.posix.PATH_MAX:0]u8 = undefined;

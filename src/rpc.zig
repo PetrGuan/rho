@@ -37,11 +37,9 @@ pub const Hooks = struct {
 pub const Defaults = struct { model: Bytes, thinking: Bytes, explicit_model: bool, explicit_thinking: bool };
 pub const Options = struct {
     defaults: Defaults,
-    base_system: Bytes,
-    prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -377,7 +375,8 @@ const Controller = struct {
         const defaults = self.options.defaults;
         var model = defaults.model;
         var thinking = defaults.thinking;
-        var system = self.options.base_system;
+        const sources = &self.out.sources.?.current;
+        var system = sources.default_system;
         var forked: branch.Result = .{};
         if (selection) |target| {
             if (next) |*j| {
@@ -399,7 +398,7 @@ const Controller = struct {
             if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
                 thinking = @tagName(level);
             };
-            if (!eq(model, defaults.model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, self.s.model.provider, model, self.s.cwd);
+            if (!eq(model, defaults.model)) system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, model, self.s.cwd);
         }
         if (os.signalStatus() != 0) return error.Aborted;
         try self.abort();
@@ -426,6 +425,10 @@ const Controller = struct {
     }
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
+        if (!self.out.ready()) switch (kind) {
+            .get_state, .get_messages, .get_entries, .get_last_assistant_text, .abort, .clear_queue, .rho_reload => {},
+            else => return error.ResourceReloadRequired,
+        };
         if (self.change != null) switch (kind) {
             .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
             else => return error.Busy,
@@ -433,7 +436,7 @@ const Controller = struct {
         // Full tree reads and branch changes must not delay a question, drop
         // accepted input or take effect from a command overtaken by cancellation.
         switch (kind) {
-            .compact, .get_tree, .set_session_name, .rho_navigate_tree, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            .compact, .get_tree, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
             else => {},
         }
         switch (kind) {
@@ -507,8 +510,15 @@ const Controller = struct {
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
+            .rho_reload => {
+                if (r.id) |id| if (id.len > 4096) return error.InvalidReloadId;
+                const sources = self.out.sources.?;
+                try sources.reload(self.s);
+                const catalog = sources.current.catalog;
+                try r.success(.{ .count = catalog.invocations().len, .warnings = catalog.warnings });
+            },
             .get_commands => {
-                const data = .{ .commands = self.out.catalog.invocations() };
+                const data = .{ .commands = self.out.sources.?.current.catalog.invocations() };
                 try r.checkData(data);
                 try r.success(data);
             },

@@ -111,6 +111,7 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
     }
     if (pending != 0) return error.IncompleteSessionTurn;
     if (checkpoint) |i| history.applyCheckpoint(i);
+    history.invalidateSystem(@min(n, s.history.system_floor));
     return result;
 }
 
@@ -225,6 +226,7 @@ pub const State = struct {
     isPreflighting: ?bool = null,
     isNavigating: ?bool = null,
     isRetrying: ?bool = null,
+    resourceReloadRequired: ?bool = null,
     autoRetryEnabled: ?bool = null,
     isCompacting: bool = false,
     autoCompactionEnabled: bool = false,
@@ -251,6 +253,7 @@ pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
         .isRetrying = if (waiting) true else null,
         .autoRetryEnabled = if (s.retry_policy.enabled) true else null,
         .autoCompactionEnabled = s.compaction.enabled,
+        .resourceReloadRequired = if (out.ready()) null else true,
         .messageCount = s.history.count(),
         .pendingMessageCount = pending,
         .thinkingLevel = s.model.thinking,

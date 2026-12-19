@@ -30,12 +30,22 @@ disable-model-invocation: true
 
 ## 发现与权限
 
-- 本次显式给出的 `--skill PATH`、`--prompt-template PATH`（可重复，单个 `.md` 文件或目录）优先，再取用户目录，最后是已授权的当前目录 `.rho/`。同名保留先到者并报告冲突，同一个实际文件只注册一次。相对路径基于启动目录。显式文件或目录本身是本次读取授权，不授信整个项目，也不放入终端恢复命令。`--no-skills` / `-ns`、`--no-prompt-templates` / `-np` 关闭相应的默认发现，不取消显式参数。`--no-context-files` 独立控制 [AGENTS.md](m2-settings.md#指令文件)。
+- 本次显式给出的 `--skill PATH`、`--prompt-template PATH`（可重复，单个 `.md` 文件或目录）优先，再取用户目录、已授权的祖先和当前目录 `.agents/skills/`，最后是已授权的当前目录 `.rho/`。同名保留先到者并报告冲突，同一个实际文件只注册一次。相对路径基于启动目录。显式文件或目录本身是本次读取授权，不授信整个项目，也不放入终端恢复命令。`--no-skills` / `-ns`、`--no-prompt-templates` / `-np` 关闭相应的默认发现，不取消显式参数。`--no-context-files` 独立控制 [AGENTS.md](m2-settings.md#指令文件)。
 - `prompts/` 只取直接子文件。`skills/` 取顶层 Markdown 并递归寻找 `SKILL.md`，遇到它即停止下钻；跳过隐藏项、`node_modules` 和链接。目录不超过 24 层，枚举上限 8192 项，最多 256 个命令。单文件上限 1 MiB，总计 8 MiB。读取时要求本地、实行所有权的可写卷，检查目录、文件权限、ACL、链接和身份。不能确认安全的文件或目录可能阻止启动。
-- 当前不读取 Pi 的用户目录，不自动加载 npm、扩展、脚本或外部共享目录。不尝试部分解释 Git ignore 规则：技能目录存在 `.gitignore`、`.ignore` 或 `.fdignore` 时整棵子树跳过，发出 `UnsupportedResourceIgnore`。这是比 Pi 更窄的支持范围。
+- 祖先技能与 [AGENTS.md](m2-settings.md#指令文件) 的边界不同：在获准目录内只查到最近的 `.git`，从外向内注册。没有仓库标记时，持久授权查到授信目录；一次性 `--approve` 或全局 `always` 只查当前目录。`.agents/skills/` 默认只取技能目录而不是顶层松散 Markdown，不自动加载 `~/.agents/skills/`。不读取 Pi 的用户目录，不自动加载 npm、扩展或脚本。不尝试部分解释 Git ignore 规则：技能目录存在 `.gitignore`、`.ignore` 或 `.fdignore` 时整棵子树跳过，发出 `UnsupportedResourceIgnore`。这是比 Pi 更窄的支持范围。
 - `enableSkillCommands:false`（也识别原 `skills.enableSkillCommands`）同时关闭 `/skill:名称` 的命令枚举与展开。它不关闭模型端的技能发现。受信项目可以收窄但不能重新打开用户已关闭的命令。与只隐藏交互菜单的做法不同，此限制对 RPC 和 print 也生效。
 - 仅启用 `read` 时才把可见技能的名称、描述和位置加入系统提示。**`read` 可使用这些精确绝对路径读取启动时注册的 Markdown 快照，包括工作目录外的技能。** 不给相邻文件、模板或目录增加访问权。`disable-model-invocation: true` 的技能不列入系统提示、不提供这项额外读取；不影响已有工作树访问权或用户显式调用。不要把密钥放入资源。`--no-tools` 不禁止用户使用斜线命令。
-- 启动快照包含规范化后的正文，不因文件被替换而悄悄改变。新进程重新发现，单次运行中的 fork、clone、切换会话和压缩不重读命令文件。RPC `get_commands` 只返回名称、描述、种类和 `sourceInfo`，不包含快照正文。用户提示的展开结果与普通消息一样可能进入请求、事件和会话日志。
+- 启动快照包含规范化后的正文，不因文件被替换而悄悄改变。新进程或成功重载后重新发现，单次运行中的 fork、clone、切换会话和压缩不重读命令文件。RPC `get_commands` 只返回名称、描述、种类和 `sourceInfo`，不包含快照正文。用户提示的展开结果与普通消息一样可能进入请求、事件和会话日志。
+
+## 配置与空闲重载
+
+`settings.json` 的 `prompts`、`skills` 为本层资源路径列表。比如 `{"prompts":["-prompts/example.md","extra"],"skills":["!skills/**","+skills/demo"]}` 会禁用默认 example 模板、额外扫描本层 `extra/` 中的模板，在默认技能下只启用 demo。用户路径相对用户目录，项目路径相对 `.rho/`；项目过滤也应用到每个共享技能层。规则仅作用于所在层，不扩大项目授权。显式命令行路径不受默认发现选择器影响。
+
+- `!路径` 排除文件或目录，末尾 `/*`、`/**` 表示整棵子树。`+路径` 重新包含，`-路径` 强制排除，后者优先，与数组中的位置无关。按卷大小写及 Unicode 规范形式比较。其他通配语法、绝对路径、隐藏分量及 `..` 不支持；层外文件需在命令行显式传入。此子集不是完整的 Pi 包模式匹配。
+- 在交互终端用 `/reload`；RPC 用 `{"type":"rho_reload"}`。仅空闲且无待发输入或待答问题时替换，不发模型请求。先用原始启动参数重新读取设置和信任，再构建指令、命令、供 `read` 使用的快照和新系统提示。一次性 `--approve` / `--no-approve` 仍对整个进程有效。成功后切换整批资源，不保留旧的系统提示；此前的原始记录、已发送的用户内容或工具结果不会被删除或脱敏。
+- 重载不会切换提供方、模型、端点、工具范围或运行策略。非资源设置变化需要重启（`RestartRequired`）。失败时不退回可能失去授权的旧版本；可检查原始记录和状态，修正后再次重载，或退出重启。普通 `prompt` 传入的 `/reload` 和模板生成的 `/reload` 不会执行管理操作。
+
+[Pi 重读设置](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/resource-loader.ts#L555-L571) · [祖先目录](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/package-manager.ts#L538-L555)。`python3 -B tests/compare_reload.py <固定 Pi 检出> zig-out/ReleaseSmall/bin/rho` 核对 16 次持续运行中的命令集合和模板展开结果。与 Pi CLI 项目同名可覆盖用户的规则不同，Rho 不允许项目替换同名用户命令。
 
 ## 解析和调用顺序
 

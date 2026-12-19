@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -219,6 +219,27 @@ const Ui = struct {
             self.stopping = true;
             return;
         }
+        if (std.mem.eql(u8, command, "/reload")) {
+            self.editor.reset();
+            try self.newline();
+            const sources = self.out.sources.?;
+            sources.reload(self.out.session) catch |err| {
+                if (!sources.ready) {
+                    self.reporter.resources_ok = false;
+                    try self.reporter.clear();
+                }
+                if (err == error.OutOfMemory or err == error.Aborted) return err;
+                try self.term.write("[Reload failed: ");
+                try self.term.write(@errorName(err));
+                return self.term.write("]\r\n");
+            };
+            const catalog = sources.current.catalog;
+            self.reporter.resources_ok = catalog.skill_commands or self.reporter.options.no_skills;
+            try self.reporter.sync(true);
+            try self.term.display(catalog.warnings, true);
+            return self.term.write("[Resources reloaded]\r\n");
+        }
+        if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
             try self.newline();
             self.warned = false;
