@@ -9,6 +9,7 @@ const events = @import("../protocol/events.zig");
 const wire = @import("../protocol/wire.zig");
 const schema = @import("schema.zig");
 const reader = @import("read.zig");
+pub const search = @import("search.zig");
 const Path = @import("path.zig").Path;
 const mutation = @import("mutation.zig");
 const Command = @import("shell.zig").Command;
@@ -63,6 +64,15 @@ pub const Tool = struct {
         } else if (self.execute == changeFile) return error.ToolIdentityChanged;
     }
 };
+
+pub fn searchTool(program: *search.Program) Tool {
+    return .{ .declaration = search.declaration(program.kind), .execute = runSearch, .ctx = program };
+}
+
+fn runSearch(ctx: Context, args: Value) !rt.Result {
+    const program: *const search.Program = @ptrCast(@alignCast(ctx.ctx.?));
+    return program.run(ctx.arena, ctx.mailbox.gpa, args, ctx.cwd, ctx.cancel);
+}
 
 pub const read: Tool = .{
     .declaration = .{
@@ -276,6 +286,10 @@ pub const Runner = struct {
         if (tool.execute == readFile) {
             const path = try Path.parse(a, self.binding.cwd, try wire.str(job.args, "path") orelse return error.MissingPath);
             if (siblings) if (self.binding.writes) |scope| try path.preflight(a, scope.root, .read, self.cancel);
+        }
+        if (tool.execute == runSearch) {
+            const program: *const search.Program = @ptrCast(@alignCast(tool.ctx.?));
+            try program.preflight(a, job.args, self.binding.cwd, self.cancel);
         }
         if (tool.execute == runShell) job.command = try Command.parse(self.binding.writes.?.root, job.args);
         if (tool.execute != changeFile) return;

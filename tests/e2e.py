@@ -19,6 +19,7 @@ import threading
 import unittest
 
 from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream
+from search_cases import SearchCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -77,7 +78,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(unittest.TestCase):
+class Case(SearchCases, unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -293,7 +294,7 @@ class Case(unittest.TestCase):
         self.env['RHO_ALLOW_EFFECTS'] = 'write'
         request = batch(('write', dict(path='out', content='never')))
         for flags, selected in [([], ['read']), (['-t','write'], []), (['--no-tools', *ALLOW], []),
-                                ([*ALLOW,'-t','read'], ['read']), (['-xt','write',*ALLOW,'-t','*'], ['read','edit']),
+                                ([*ALLOW,'-t','read'], ['read']), (['-xt','write',*ALLOW,'-t','read,edit,write,bash'], ['read','edit']),
                                 (['--', *ALLOW], ['read'])]:
             with self.subTest(flags=flags):
                 replies = [CASES['read'][1]] * (3 if flags[:1] == ['--'] else 1)

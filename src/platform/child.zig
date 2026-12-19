@@ -6,6 +6,7 @@ const sys = @import("system");
 const os = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Argv = [*:null]const ?[*:0]const u8;
+pub var test_spawns: std.atomic.Value(usize) = .init(0);
 
 pub const Result = struct {
     reason: enum { exited, aborted, timeout, inherited },
@@ -16,12 +17,23 @@ pub const Result = struct {
     cleanup_unknown: bool,
 };
 
-fn spawn(a: Allocator, dir: c_int, argv: Argv, writer: c_int, cancel: *const os.Cancel) !c.pid_t {
+pub const Spec = struct {
+    dir: c_int,
+    argv: Argv,
+    timeout_ms: ?i64 = null,
+    search: bool = false,
+    input: ?c_int = null,
+};
+
+fn spawn(a: Allocator, spec: Spec, writer: c_int, cancel: *const os.Cancel) !c.pid_t {
     // No provider credentials, startup hooks (BASH_ENV), or protocol/test descriptors.
     const names = [_][:0]const u8{ "PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM" };
     var env: [names.len:null]?[*:0]const u8 = @splat(null);
     var count: usize = 0;
-    for (names) |name| {
+    if (spec.search) {
+        env[0] = "HOME=/var/empty";
+        env[1] = "LANG=en_US.UTF-8";
+    } else for (names) |name| {
         const val = c.getenv(name) orelse continue;
         env[count] = (try a.printSentinel("{s}={s}", .{ name, std.mem.span(val) }, 0)).ptr;
         count += 1;
@@ -29,11 +41,15 @@ fn spawn(a: Allocator, dir: c_int, argv: Argv, writer: c_int, cancel: *const os.
     var actions: c.posix_spawn_file_actions_t = undefined;
     if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SpawnSetupFailed;
     defer _ = c.posix_spawn_file_actions_destroy(&actions);
-    // A shared pipe preserves the order of writes and cannot deadlock on the other stream.
-    if (sys.posix_spawn_file_actions_addfchdir(@ptrCast(&actions), dir) != 0 or
-        c.posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", sys.O_RDONLY, 0) != 0 or
-        c.posix_spawn_file_actions_adddup2(&actions, writer, 1) != 0 or
-        c.posix_spawn_file_actions_adddup2(&actions, writer, 2) != 0) return error.SpawnSetupFailed;
+    if (sys.posix_spawn_file_actions_addfchdir(@ptrCast(&actions), spec.dir) != 0) return error.SpawnSetupFailed;
+    if (spec.input) |fd| {
+        if (c.posix_spawn_file_actions_adddup2(&actions, fd, 0) != 0) return error.SpawnSetupFailed;
+    } else if (c.posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", sys.O_RDONLY, 0) != 0) return error.SpawnSetupFailed;
+    if (c.posix_spawn_file_actions_adddup2(&actions, writer, 1) != 0) return error.SpawnSetupFailed;
+    // Shell streams share one pipe. Diagnostics must never become search protocol records.
+    if (spec.search) {
+        if (c.posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", sys.O_WRONLY, 0) != 0) return error.SpawnSetupFailed;
+    } else if (c.posix_spawn_file_actions_adddup2(&actions, writer, 2) != 0) return error.SpawnSetupFailed;
     var attr: c.posix_spawnattr_t = undefined;
     if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnSetupFailed;
     defer _ = c.posix_spawnattr_destroy(&attr);
@@ -45,7 +61,8 @@ fn spawn(a: Allocator, dir: c_int, argv: Argv, writer: c_int, cancel: *const os.
         c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true, .SETSIGMASK = true, .SETSIGDEF = true }) != 0) return error.SpawnSetupFailed;
     try cancel.check();
     var pid: c.pid_t = undefined;
-    if (c.posix_spawn(&pid, argv[0].?, &actions, &attr, argv, &env) != 0) return error.SpawnFailed;
+    if (@import("builtin").is_test) _ = test_spawns.fetchAdd(1, .monotonic);
+    if (c.posix_spawn(&pid, spec.argv[0].?, &actions, &attr, spec.argv, &env) != 0) return error.SpawnFailed;
     return pid;
 }
 
@@ -152,7 +169,7 @@ const Child = struct {
     }
 };
 
-pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *const os.Cancel, capture: anytype) !Result {
+pub fn run(a: Allocator, spec: Spec, cancel: *const os.Cancel, capture: anytype) !Result {
     try cancel.check();
     const start = try now();
     var fds: [2]c_int = undefined;
@@ -161,10 +178,10 @@ pub fn run(a: Allocator, dir: c_int, argv: Argv, timeout_ms: ?i64, cancel: *cons
     const pid = blk: {
         defer _ = c.close(fds[1]);
         if (fds[0] < 3 or fds[1] < 3 or c.fcntl(fds[0], sys.F_SETFL, @as(c_int, sys.O_NONBLOCK)) < 0) return error.PipeFailed;
-        break :blk try spawn(a, dir, argv, fds[1], cancel);
+        break :blk try spawn(a, spec, fds[1], cancel);
     };
     var child: Child = .{ .pid = pid, .pipe = fds[0], .start = start };
-    const outcome = child.watch(timeout_ms, cancel, capture);
+    const outcome = child.watch(spec.timeout_ms, cancel, capture);
     const code = try child.reap();
     const reason = try outcome;
     // Drain what was already in the pipe, but do not wait forever on a detached process.
@@ -202,7 +219,8 @@ test "pre-cancel and spawn failure never masquerade as an exit code" {
     var sink: Sink = .{};
     const argv = [_:null]?[*:0]const u8{"/no-such-rho-test-program"};
     var cancel: os.Cancel = .{};
-    try t.expectError(error.SpawnFailed, run(pool.allocator(), root.dir.handle, &argv, null, &cancel, &sink));
+    const spec: Spec = .{ .dir = root.dir.handle, .argv = &argv };
+    try t.expectError(error.SpawnFailed, run(pool.allocator(), spec, &cancel, &sink));
     cancel.stop();
-    try t.expectError(error.Aborted, run(pool.allocator(), root.dir.handle, &argv, null, &cancel, &sink));
+    try t.expectError(error.Aborted, run(pool.allocator(), spec, &cancel, &sink));
 }
