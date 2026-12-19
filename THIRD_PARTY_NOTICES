@@ -13,6 +13,7 @@ message streams, agent loop, session event boundaries, nested tool usage,
 tool and validation pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command and session replacement contracts, output modes and interactive
-terminal keyboard negotiation, input framing, history and lifecycle. tests/fixtures contains normalized output from the
+terminal keyboard negotiation, input framing, history, program status and
+resume reporting, and terminal lifecycle. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
 indexes the upstream repository; an index entry does not imply redistribution.

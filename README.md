@@ -26,7 +26,7 @@ zig build test
 
 ### 交互终端
 
-stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。可传初始提示；`Ctrl+C` 取消当前运行后继续，`Ctrl+D` 在空输入时退出，`/help` 查看按键。未指定模型时仍可打开终端，不自动联网。`zig build -Dheadless=true -Doptimize=ReleaseSmall` 可移除交互入口，保留 print、JSON 和 RPC。详见[终端与验证](docs/m2-terminal.md)。
+stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。可传初始提示；`Ctrl+C` 取消当前运行后继续，`Ctrl+D` 在空输入时退出，`/help` 查看按键。未指定模型时仍可打开终端，不自动联网。支持的宿主可接收[状态和会话恢复命令](docs/m2-terminal.md#终端宿主报告)，不继承写入或 Shell 预授权。`zig build -Dheadless=true -Doptimize=ReleaseSmall` 可移除交互入口，保留 print、JSON 和 RPC。详见[终端与验证](docs/m2-terminal.md)。
 
 ### 选择 OpenAI（可选，可能产生费用）
 

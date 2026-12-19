@@ -1,5 +1,7 @@
 """Black-box macOS PTYs. The parent's terminal is never changed."""
+import base64
 import contextlib
+import hashlib
 import fcntl
 import json
 import os
@@ -134,7 +136,226 @@ class HeadlessCases:
         self.assertEqual(term.data,'done:月\r\n'.encode())
 
 
+def statuses(t):
+    values=re.findall(rb'\x1b\]7501;([^\x1b]+)\x1b\\',t.data)
+    return [dict(pair.split('=',1) for pair in body.decode().split(':')) for body in values if body!=b'?']
+
+
+def commands(t,token):
+    result=[]
+    for body,mac in re.findall(rb'\x1b\]7577;([^\x1b]+):mac=([0-9a-f]{64})\x1b\\',t.data):
+        assert len(body)+len(mac)+len(b'\x1b]7577;:mac=\x1b\\')<=2048
+        assert hashlib.sha256(body+b':'+token.encode()).hexdigest()==mac.decode()
+        fields=dict(part.split('=',1) for part in body.decode().split(':'))
+        assert int(fields['pid'])==t.proc.pid and abs(time.time()-int(fields['time']))<60
+        if 'clear' in fields:
+            assert fields['clear']=='1'
+            result.append(None)
+        else:
+            result.append((base64.b64decode(fields['cwd']).decode(),[base64.b64decode(s).decode() for s in fields['argv'].split(',')]))
+    return result
+
+
 class TerminalCases:
+    def test_pty_status_capability_blocking_and_safe_labels(self):
+        title='a\x1b\n'+'月'*1000
+        op=batch(('write',dict(path='never',content='not-for-status')))
+        with terminal(self,'--no-session','--name',title,script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
+            t.until(READY)
+            self.assertEqual(statuses(t),[])
+            t.send(b'\x1b[?1;2c')
+            t.until(b'\x1b[>4;2m')
+            t.send(b'\x1b]7501;?\x1b\\')
+            t.until(b'state=idle:app=rho');t.send(b'private prompt\r');t.challenge();t.send(b'\r')
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        rows=statuses(t)
+        self.assertEqual([r['state'] for r in rows],['idle','working','blocked','working','done','clear'])
+        self.assertEqual([r['kind'] for r in rows if 'kind' in r],['permission'])
+        for row in rows:
+            self.assertEqual(row['app'],'rho')
+            text=base64.b64decode(row.get('msg',''))
+            self.assertLessEqual(len(text),2048)
+            if row['state'] in ('working','done'): self.assertEqual(text.decode(),'a  '+'月'*681)
+            for private in (b'private prompt',b'not-for-status',b'\x1b',b'\n',b'never',b'done:'): self.assertNotIn(private,text)
+        self.assertFalse((self.wd/'never').exists())
+
+    def test_pty_resume_withheld_until_all_tools_have_results(self):
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        op=batch(('write',dict(path='never',content='not-for-status')),('read',dict(path='missing')))
+        with terminal(self,'--base-url','http://127.0.0.1:8001/v1',script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
+            t.until(READY);t.send(b'change\r');t.challenge()
+            self.assertIsNone(commands(t,token)[-1])
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        rows=[json.loads(s) for s in self.logs()[0].read_bytes().splitlines()]
+        messages=[r for r in rows if r['type']=='message' and r['message']['role']!='system']
+        self.assertEqual([r['message']['role'] for r in messages],['user','assistant','toolResult','toolResult','assistant'])
+        ids=[r['id'] for r in messages]
+        def leaf(record):
+            if record is None: return None
+            _,args=record
+            return args[args.index('--expect-leaf')+1]
+        self.assertEqual(list(map(leaf,commands(t,token))),[ids[0],None,ids[3],ids[4],None])
+        self.assertFalse((self.wd/'never').exists())
+
+    def test_pty_termination_during_approval_does_not_restore_incomplete_work(self):
+        token='synthetic-key'
+        self.env['OSC7577_TOKEN']=token
+        op=batch(('write',dict(path='never',content='not approved')))
+        with terminal(self,'--session-id','check','--base-url','http://127.0.0.1:8001/v1',
+                      script=dict(responses=[op]),controlling=True,status=143) as t:
+            t.until(READY);t.send(b'change\r');t.challenge();t.proc.terminate()
+        self.assertIsNone(commands(t,token)[-1])
+        self.assertFalse((self.wd/'never').exists())
+        log,=self.logs()
+        result=json.loads(log.read_bytes().splitlines()[-1])['message']
+        self.assertEqual((result['role'],result['isError']),('toolResult',True))
+        self.manage('--session','check','--mode','rpc')
+
+    def test_pty_resume_is_authenticated_and_excludes_effect_grants_and_prompts(self):
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        self.env['RHO_PROGRAM_STATUS']='1'
+        flags=['-t','read,bash','-xt','bash','--block-images','-na','-nc']
+        with terminal(self,'--session-id','work','--base-url','http://127.0.0.1:8001/v1',
+                      '--allow-effects','write,shell','--approve',*flags,script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);self.assertNotIn(b'7577;',t.data)
+            t.send(b'private prompt\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertNotIn(token.encode(),t.data)
+        records=commands(t,token)
+        self.assertEqual(len(records),3)
+        report,clear=records[-2:]
+        self.assertIsNone(clear)
+        cwd,argv=report
+        self.assertEqual(cwd,str(self.wd))
+        self.assertEqual(argv[0],str(self.replay_app))
+        self.assertEqual(argv[argv.index('--session')+1],str(self.logs()[0]))
+        self.assertEqual(argv[-len(flags):],flags)
+        self.assertNotIn('--allow-effects',argv);self.assertNotIn('--approve',argv)
+        self.assertNotIn('private prompt',argv)
+        check=sp.run([*argv,'--mode','rpc'],cwd=cwd,env=self.env,capture_output=True,input=b'{"type":"get_state"}\n',timeout=5)
+        self.assertEqual(check.returncode,0,check.stderr)
+        self.assertEqual(json.loads(check.stdout)['data']['sessionId'],'work')
+        self.assertNotIn(b'\x1b]',check.stdout)
+        self.assertEqual([r['state'] for r in statuses(t)],['idle','working','done','clear'])
+
+    def test_pty_resume_keeps_effective_project_restrictions_without_regranting_trust(self):
+        token='synthetic-resume-key'
+        self.env['OSC7577_TOKEN']=token
+        self.manage('--approve','--set-project-settings',pack(dict(images=dict(blockImages=True),defaultTools=['read'])))
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        (self.wd/'one.png').write_bytes(base64.b64decode(png))
+        limits=['--request-timeout-ms','5000','--header-timeout-ms','3500','--idle-timeout-ms','2000']
+        with terminal(self,'--base-url','http://127.0.0.1:8001/v1','--approve',*limits,
+                      '@one.png','check',controlling=True,script=dict(responses=[CASES['read'][1]])) as t:
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        _,argv=commands(t,token)[-2]
+        self.assertNotIn('--approve',argv)
+        self.assertIn('--block-images',argv)
+        self.assertEqual(argv[-len(limits):],limits)
+        self.manage('--set-settings',pack(dict(defaultTools=['read','ls'])))
+        p,req,_=self.saved(*argv[1:])
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual([tool['function']['name'] for tool in req[0]['tools']],['read'])
+        self.assertNotIn(png,pack(req))
+        self.assertIn('Image reading is disabled.',pack(req))
+
+    def test_pty_new_leaf_invalidates_older_same_model_route_and_flags_do_not_grow(self):
+        token='synthetic-key'
+        self.env['OSC7577_TOKEN']=token
+        with terminal(self,'--model','m','--base-url','http://127.0.0.1:8001/v1','--block-images',
+                      '--exclude-tools','read','--session-id','local-id',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'check\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        records=commands(t,token)
+        self.assertNotEqual(records[0],records[1])
+        _,argv=records[-2]
+        self.assertEqual(argv[argv.index('--expect-leaf')+1],json.loads(self.logs()[0].read_bytes().splitlines()[-1])['id'])
+        for _ in range(3):
+            with terminal(self,*argv[1:],script={}) as again:
+                again.until(READY);again.send(b'\x04')
+            _,next_args=commands(again,token)[0]
+            self.assertEqual(next_args,argv)
+        self.saved('--session','local-id','--model','m','--base-url','http://127.0.0.1:8002/v1',prompt='private')
+        self.assertIn('session advanced',self.manage(*argv[1:],'--mode','rpc',fail=True))
+
+    def test_pty_stale_route_is_not_an_explicit_model_override(self):
+        token='synthetic-resume-key'
+        self.env['OSC7577_TOKEN']=token
+        with terminal(self,'--model','openai/old','--session-id','shared',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'cloud\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        _,argv=commands(t,token)[-2]
+        self.assertIn('--expect-model',argv)
+        self.assertNotIn('--model',argv)
+        self.assertEqual(self.saved(*argv[1:])[0].returncode,0)
+        for route in ['openai/different','local/old']:
+            self.assertEqual(self.saved('--session','shared','--model',route,prompt='private')[0].returncode,0)
+            log,=self.logs();before=log.read_bytes()
+            self.assertIn('explicitly choose',self.manage(*argv[1:],'--mode','rpc',fail=True))
+            self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_resume_clear_when_constraints_cannot_be_reported(self):
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        for flags in (['--system-prompt','sensitive instructions'],['--no-tools']*65,
+                      ['--base-url','http://127.0.0.1:8001/'+'a'*1400],['--tools','\tread']):
+            with terminal(self,'--base-url','http://127.0.0.1:8001/v1',*flags,script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'test\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(commands(t,token),[None])
+        self.env['RHO_PROGRAM_STATUS']='1'
+        for flags in (['--mode','rpc'],['--mode','json','-p','test'],['-p','test']):
+            p,_,_=self.replay([CASES['read'][1]],flags,stdin=b'{"type":"get_state"}\n' if 'rpc' in flags else b'')
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertNotIn(b'\x1b]',p.stdout+p.stderr)
+            self.assertNotIn(token.encode(),p.stdout+p.stderr)
+
+    def test_pty_no_local_endpoint_does_not_register_an_unbound_resume(self):
+        token='synthetic-terminal-key'
+        self.env.update(OSC7577_TOKEN=token,RHO_PROGRAM_STATUS='1')
+        base='http://127.0.0.1:8001/v1'
+        self.saved('--session-id','local','--model','m','--base-url',base)
+        with terminal(self,'--session','local') as t:
+            t.until(READY);t.send(b'question\r');t.until(b'ExpectedModelAndLoopbackBaseUrl');t.until(READY);t.send(b'\x04')
+        self.assertEqual([r['state'] for r in statuses(t)],['idle','working','error','clear'])
+        self.assertEqual(commands(t,token),[None])
+        self.manage('--set-settings',pack(dict(localBaseUrl=base)))
+        with terminal(self,'--session','local') as t:
+            t.until(READY);t.send(b'\x1a');t.stopped();t.proc.send_signal(signal.SIGCONT)
+            t.until(ENTER);t.until(READY);t.send(b'\x04')
+        first,again,clear=commands(t,token)
+        self.assertEqual(first,again);self.assertIsNone(clear)
+        _,argv=first
+        self.assertEqual(argv[argv.index('--base-url')+1],base)
+        self.assertEqual([r['state'] for r in statuses(t)],['idle','clear','idle','clear'])
+
+    def test_pty_custom_directory_resume_and_exit_policy(self):
+        token='synthetic-resume-key'
+        self.env['OSC7577_TOKEN']=token
+        custom=self.wd.parent/'custom agent'
+        self.manage('--agent-dir',str(custom),'--set-settings',pack(dict(localBaseUrl='http://127.0.0.1:8001/v1')))
+        self.saved('--agent-dir',str(custom),'--session-id','other')
+        log,=custom.glob('sessions/*/*.jsonl')
+        reopen=['--agent-dir',str(custom),'--session',str(log),'--thinking','high','-n','private draft title']
+        before=log.read_bytes()
+        for sig in [signal.SIGTERM,signal.SIGHUP]:
+            with terminal(self,*reopen,status=128+sig) as t:
+                t.until(READY);t.proc.send_signal(sig)
+            report,=commands(t,token)
+            cwd,argv=report
+            self.assertNotIn('private draft title',argv)
+            self.assertEqual(argv[argv.index('--agent-dir')+1],str(custom))
+            self.assertEqual(argv[argv.index('--session')+1],str(log))
+            check=sp.run([*argv,'--mode','rpc'],cwd=cwd,env=self.env,capture_output=True,input=b'{"type":"get_state"}\n',timeout=5)
+            state=json.loads(check.stdout)['data']
+            self.assertEqual((state['sessionFile'],state['thinkingLevel']),(str(log),'high'))
+            self.assertEqual(log.read_bytes(),before)
+        with terminal(self,*reopen) as t:
+            t.until(READY);t.send(b'/new\r');t.until(b'New session');t.until(READY);t.send(b'\x04')
+        self.assertEqual(commands(t,token),[report,None])
+        self.env['RHO_PROGRAM_STATUS']='0'
+        with terminal(self,'--no-session') as t:
+            t.until(READY);t.send(b'\x1b]7501;?\x1b\\\x04')
+        self.assertFalse(commands(t,token));self.assertNotIn(b'\x1b]7501;',t.data)
+
     def test_pty_effect_consent_is_one_call_not_one_path_or_one_load(self):
         first=('write',dict(path='中文.md',content='one'))
         second=('write',dict(path='中文.md',content='two'))
@@ -291,6 +512,7 @@ class TerminalCases:
         self.assertEqual(len(self.logs()),1)
 
     def test_pty_abort_can_prompt_again_using_control_byte_or_signal(self):
+        self.env['RHO_PROGRAM_STATUS']='1'
         for action in ('byte','signal','modify','kitty'):
             with Server(['',CASES['read'][1]]) as srv,terminal(self,'--no-session','--base-url',srv.url,'--model','m') as t:
                 t.until(READY);t.send(b'wait\r')
@@ -300,6 +522,7 @@ class TerminalCases:
                 t.until(b'[Cancelled]');t.until(READY)
                 srv.release.set();t.send(b'next\r')
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x1b[27;5;100~' if action=='modify' else b'\x04')
+            self.assertEqual([r['state'] for r in statuses(t)],['idle','working','idle','working','done','clear'])
             self.assertEqual(len(srv.requests),2)
             self.assertEqual(srv.requests[1]['messages'][-1]['content'][0]['text'],'next')
 

@@ -36,6 +36,7 @@ pub const help =
     \\      --no-session       In-memory only; otherwise save private per-project JSONL
     \\  -c, --continue         Resume this project's most recently modified session
     \\      --session ID|PATH  Open a saved Rho session in this project
+    \\      --expect-model ID --expect-leaf ID  Resume only an unchanged route and leaf
     \\      --session-id ID    Create a new session with this ID (never overwrite)
     \\  -n, --name NAME        Session title; saved with the next prompt
     \\      --list-sessions    List saved IDs in this project and exit
@@ -53,7 +54,7 @@ pub const help =
 
 pub const Mode = enum { interactive, text, json, rpc };
 pub const Thinking = @import("protocol/message.zig").Thinking;
-const Tool = enum { read, bash, edit, write, ls, find, grep };
+pub const Tool = enum { read, bash, edit, write, ls, find, grep };
 pub const Tools = std.EnumSet(Tool);
 pub const defaults = Tools.initMany(&.{ .read, .bash, .edit, .write });
 const Option = struct { name: Bytes, value: ?Bytes };
@@ -72,6 +73,8 @@ pub const Options = struct {
     model: ?Bytes = null,
     provider: ?@import("protocol/message.zig").ProviderId = null,
     openai_shorthand: bool = false,
+    expected_model: ?Bytes = null,
+    expected_leaf: ?Bytes = null,
     timeouts: @import("providers/http.zig").Timeouts = .{},
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
@@ -212,6 +215,14 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             const ms = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidTimeout;
             if (ms == 0 or ms > 3600000) return error.InvalidTimeout;
             if (eql(arg, "--request-timeout-ms")) o.timeouts.total = ms else if (eql(arg, "--header-timeout-ms")) o.timeouts.headers = ms else o.timeouts.idle = ms;
+            remember = true;
+        } else if (eql(arg, "--expect-leaf")) {
+            const id = try take(argv, &i);
+            if (id.len == 0 or id.len > 1024) return error.InvalidEntryId;
+            o.expected_leaf = id;
+        } else if (eql(arg, "--expect-model")) {
+            o.expected_model = try take(argv, &i);
+            if (!@import("protocol/message.zig").validModel(o.expected_model.?)) return error.InvalidModel;
         } else if (eql(arg, "--model")) {
             o.model = try take(argv, &i);
             if (!@import("protocol/message.zig").validModel(o.model.?)) return error.InvalidModel;
@@ -219,11 +230,13 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             o.base_url = try take(argv, &i);
         } else if (eql(arg, "--block-images")) {
             o.block_images = true;
+            remember = true;
         } else if (eql(arg, "--thinking")) {
             const level = try take(argv, &i);
             if (std.meta.stringToEnum(Thinking, level)) |t| {
                 o.thinking = t;
                 o.explicit_thinking = true;
+                remember = true;
             } else o.invalid_thinking = true;
         } else if (eql(arg, "--system-prompt")) {
             o.system = try take(argv, &i);
@@ -253,6 +266,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (o.trust == null) o.trust = true;
         } else if (eql(arg, "--no-approve") or eql(arg, "-na")) {
             o.trust = false;
+            remember = true;
         } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc" })) {
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
@@ -283,6 +297,8 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
         } else try o.positional(arena, arg);
         if (remember) try o.resume_flags.appendSlice(arena, argv[start .. i + 1]);
     }
+    if ((o.expected_model == null) != (o.expected_leaf == null)) return error.InvalidModelExpectation;
+    if (o.expected_model != null and (o.provider == null or o.model != null or o.session == null or o.session.? != .open)) return error.InvalidModelExpectation;
     // Interpret provider shorthand only on direct argv. A project model string is never a route.
     if (o.model) |name| {
         if (o.provider == null) {
@@ -369,7 +385,8 @@ test "tool selection cannot grant writes, exclusions win, resume cannot inherit 
     try t.expectEqual(0, (try parse(a, &.{ "--no-tools", "-t", "*", "--allow-effects", "write" })).tools.count());
     try t.expectError(error.UnsupportedToolList, parse(a, &.{ "-t", "read,+write" }));
     const approval = try parse(a, &.{ "--approve", "--no-approve", "--approve", "--agent-dir", "other" });
-    try t.expect(!approval.trust.? and approval.resume_flags.items.len == 0);
+    try t.expect(!approval.trust.?);
+    try t.expectEqualDeep(@as([]const Bytes, &.{"--no-approve"}), approval.resume_flags.items);
     const both = try parse(a, &.{ "--allow-effects", "shell,write", "-t", "bash" });
     try t.expect(both.allow_shell and both.allow_write and both.tools.count() == 1);
     try t.expect(!(try parse(a, both.resume_flags.items)).allow_shell);
