@@ -105,11 +105,14 @@ pub const Output = struct {
         try self.session.bind(.{ .listeners = self.listeners });
     }
 
-    pub fn prepareText(self: *const Output, a: std.mem.Allocator, text: Bytes, images: bool, expand: bool) !Bytes {
+    pub fn prepareInput(self: *const Output, a: std.mem.Allocator, text: Bytes, blocks: []msg.Block, expand: bool) !msg.Message {
         const result = if (expand) try self.catalog.expand(a, text) else text;
-        if (result.len == 0 and !images) return error.MissingPrompt;
-        if (result.ptr != text.ptr and result.len > @import("limits.zig").max.tokens / 6) try @import("protocol/wire.zig").checkFrame(self.session.gpa, result);
-        return result;
+        if (result.len == 0 and blocks.len == 1) return error.MissingPrompt;
+        blocks[0] = .{ .text = result };
+        const input = msg.Message{ .role = .user, .content = blocks, .timestamp = os.nowMs(.REALTIME) };
+        // User message_end is the same payload with a shorter type name.
+        if (self.mode == .rpc or result.ptr != text.ptr) try @import("protocol/wire.zig").checkFrame(self.session.gpa, events.Event{ .type = .message_start, .message = input });
+        return input;
     }
 
     pub fn print(self: *Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
@@ -124,8 +127,8 @@ pub const Output = struct {
             const text = if (i == 0) initial else rest[i - 1];
             var input = std.heap.ArenaAllocator.init(self.session.gpa);
             defer input.deinit();
-            blocks[0] = .{ .text = try self.prepareText(input.allocator(), text, i == 0 and images.len != 0, true) };
-            last = self.session.prompt(.{ .role = .user, .content = if (i == 0) blocks else blocks[0..1] }) catch |err| {
+            const message = try self.prepareInput(input.allocator(), text, if (i == 0) blocks else blocks[0..1], true);
+            last = self.session.prompt(message) catch |err| {
                 // RPC has its own worker-failure path. JSON must close the accepted
                 // run once, but must never append to a broken protocol frame.
                 if (self.json_run_open and !self.broken) {

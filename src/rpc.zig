@@ -350,8 +350,7 @@ const Controller = struct {
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
         const start_now = kind == .prompt and !self.job.active() and r.busy_generation == null;
         if (kind == .prompt and !start_now and behavior == null) return error.Busy;
-        parts[0] = .{ .text = try self.out.prepareText(a, text, parts.len > 1, expand.bool) };
-        const m = msg.Message{ .role = .user, .content = parts, .timestamp = os.nowMs(.REALTIME) };
+        const m = try self.out.prepareInput(a, text, parts, expand.bool);
         if (start_now) return self.start(r, m);
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
         try r.checkData(.{ .disposition = .queued });
@@ -557,7 +556,10 @@ const Controller = struct {
             if (err == error.OutOfMemory) return err;
             return reply.fail("Invalid JSON command");
         };
-        reply.id = wire.str(v, "id") catch return reply.fail("Invalid id");
+        reply.id = @import("rpc_io.zig").replyId(self.s.gpa, v) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return reply.fail("Invalid id");
+        };
         reply.command = required(v, "type") catch return reply.fail("Missing command type");
         if (retry_cancelled) return reply.success(@as(?bool, null));
         if (eq(reply.command, "extension_ui_response")) return self.ui(reply.id, v);

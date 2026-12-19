@@ -137,6 +137,19 @@ class ResourceCases:
             self.assertEqual(req['messages'][-1]['content'][0]['text'],'/skill:unlisted a b')
         self.assertFalse(self.logs())
 
+    def test_resource_rpc_expanded_message_envelope_and_unreplyable_id_are_rejected_before_dispatch(self):
+        agent=self.resource_home();put(agent/'prompts'/'expand.md','$1'*8)
+        with self.rpc('--no-session',script=dict(responses=[stream([dict(content='ok')])])) as c:
+            c.call('steer',message='saved')
+            text='/expand '+'a'*1048575
+            self.assertEqual(c.call('prompt',message=text,ok=False),'LimitExceeded')
+            self.assertEqual(c.call('steer',message=text,ok=False),'LimitExceeded')
+            c.write(pack(dict(id='x'*(8388608-40),type='clear_queue')).encode()+b'\n')
+            error=c.until('response');self.assertNotIn('id',error);self.assertEqual(error['error'],'Invalid id')
+            self.assertEqual(c.call('clear_queue'),dict(steering=['saved'],followUp=[]))
+            self.assertFalse(any(e['type']=='agent_start' for e in c.seen));ask(c,'plain')
+        self.assertEqual(sum(e['type']=='request' for e in c.trace),1)
+
     def test_resource_rpc_limits_encoded_queue_and_clear_reply_before_mutation(self):
         agent=self.resource_home();put(agent/'prompts'/'repeat.md','$1'*50)
         with self.rpc('--no-session',script={}) as c:
@@ -157,7 +170,7 @@ class ResourceCases:
     def test_resource_disabled_skill_commands_keep_model_visibility_separate(self):
         agent=self.resource_home();path=skill(agent/'skills'/'demo','explicit body')
         self.manage('--approve','--set-project-settings',pack(dict(enableSkillCommands=True)))
-        for setting in (dict(enableSkillCommands=False),dict(skills=dict(enableSkillCommands=False))):
+        for setting in (dict(enableSkillCommands=False),dict(skills=dict(enableSkillCommands=False)),dict(skills=dict(enableSkillCommands=False,futureOption=True))):
             put(agent/'settings.json',pack(setting))
             with self.rpc('--no-session','--approve',script=dict(responses=[stream([dict(content='ok')])])) as c:
                 self.assertEqual(c.call('get_commands')['commands'],[])
@@ -165,6 +178,8 @@ class ResourceCases:
             req,=[e['body'] for e in c.trace if e['type']=='request']
             self.assertIn(str(path),req['messages'][0]['content']);self.assertNotIn('explicit body',pack(req))
         self.assertIn('settings',self.manage('--set-settings','{"enableSkillCommands":1}',fail=True))
+        put(agent/'settings.json',pack(dict(skills=dict(enableSkillCommands='no',unknown=True))))
+        self.assertIn('settings',self.manage('--mode','rpc',fail=True))
 
     def test_resource_empty_expansion_requires_an_image_even_after_rewrite(self):
         agent=self.resource_home();put(agent/'prompts'/'empty.md','$1')
@@ -185,6 +200,7 @@ class ResourceCases:
 
     def test_resource_unreadable_template_diagnostic_is_actionable_and_body_free(self):
         agent=self.resource_home();file=put(agent/'prompts'/'unsafe.md','not public');file.chmod(0o660)
+        for i in range(80):put(agent/'prompts'/f'bad-{i}.md','---\ndescription: *alias\n---\nnot public')
         error=self.manage('--mode','rpc',fail=True)
         self.assertIn('--no-prompt-templates',error);self.assertIn('unsafe.md',error)
         self.assertNotIn('--no-context-files',error);self.assertNotIn('not public',error)

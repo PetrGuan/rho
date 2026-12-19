@@ -126,8 +126,8 @@ const Ui = struct {
         defer a.free(blocks);
         var input_pool = std.heap.ArenaAllocator.init(a);
         defer input_pool.deinit();
-        blocks[0] = .{ .text = try self.out.prepareText(input_pool.allocator(), text, images.len != 0, true) };
         @memcpy(blocks[1..], images);
+        const message = try self.out.prepareInput(input_pool.allocator(), text, blocks, true);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
         try self.term.draft(visible(text, 4096), true);
@@ -138,7 +138,7 @@ const Ui = struct {
         self.started = false;
         self.held = false;
         try self.reporter.set(.working);
-        try self.run.start(.{ .role = .user, .content = blocks });
+        try self.run.start(message);
     }
     fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
         const t = self.term;

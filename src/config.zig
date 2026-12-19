@@ -132,7 +132,9 @@ const View = struct {
         if (try field(data, "defaultThinkingLevel")) |level| self.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSetting;
         if (try field(data, "steeringMode")) |mode| self.steering = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
         if (try field(data, "followUpMode")) |mode| self.follow_up = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
-        if (wire.field(data, "enableSkillCommands")) |flag| {
+        // Unknown legacy fields prevent a destructive migration, not a read of the user's opt-out.
+        const skill_commands = wire.field(data, "enableSkillCommands") orelse wire.field(wire.field(data, "skills") orelse Value.null, "enableSkillCommands");
+        if (skill_commands) |flag| {
             if (flag != .bool) return error.InvalidSetting;
             self.skill_commands = self.skill_commands and flag.bool;
         }

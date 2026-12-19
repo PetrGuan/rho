@@ -144,7 +144,14 @@ const Scan = struct {
         const raw = instructions.readMarkdown(tmp, dir.fd, name, info, 1024 * 1024) catch |err| switch (err) {
             error.Aborted, error.OutOfMemory => return err,
             else => {
+                // A fatal path is more useful than a full buffer of previous warnings.
+                self.warnings.clearRetainingCapacity();
+                self.muted = false;
                 try self.warn(err, path);
+                if (self.muted) {
+                    self.muted = false;
+                    try self.warn(err, name);
+                }
                 return if (kind == .skill) error.InvalidSkillFile else error.InvalidTemplateFile;
             },
         };
