@@ -89,17 +89,18 @@ pub const Listing = struct {
     }
 };
 
-fn inspect(dir: dirs.Directory, row: Listing, cwd: Bytes, gpa: Allocator) !bool {
+fn inspect(dir: dirs.Directory, row: Listing, cwd: Bytes, gpa: Allocator, selecting: bool) !bool {
     const item = try tree.lookup(dir.root.fd, row.name.ptr) orelse return error.SessionChanged;
     try dir.validate(item);
     if (!std.meta.eql(item.mtime(), row.modified)) return error.SessionChanged;
-    if (item.size <= 0) return false;
-    const fd = try std.posix.openatZ(dir.root.fd, row.name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true }, 0);
+    // An exclusive creator can own a visible, still-empty log. Do not skip it as non-session.
+    const fd = std.posix.openatZ(dir.root.fd, row.name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true, .SHLOCK = selecting }, 0) catch |err| return if (err == error.WouldBlock) error.SessionBusy else err;
     defer _ = c.close(fd);
     const now = try tree.stat(fd);
-    if (!tree.sameFile(item, now) or item.size != now.size) return error.SessionChanged;
+    if (!tree.sameFile(item, now) or item.size != now.size or !std.meta.eql(item.mtime(), now.mtime())) return error.SessionChanged;
     try dir.validate(now);
     try os.requireNoAcl(fd);
+    if (now.size <= 0) return false;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const header = try records.discover(pool.allocator(), gpa, fd, @intCast(item.size)) orelse return false;
@@ -114,7 +115,7 @@ pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) !
     const rows = try candidates(a, dir, "");
     var used: usize = 0;
     for (rows) |row| {
-        const ok = inspect(dir, row, cwd, gpa) catch |err| switch (err) {
+        const ok = inspect(dir, row, cwd, gpa, false) catch |err| switch (err) {
             error.OutOfMemory, error.Aborted, error.SessionReadFailed => return err,
             else => continue,
         };
@@ -228,7 +229,7 @@ pub const Journal = struct {
         defer root.close();
         var hit: ?Bytes = null;
         for (try candidates(a, root, s)) |row| {
-            if (!try inspect(root, row, self.cwd, self.gpa)) continue;
+            if (!try inspect(root, row, self.cwd, self.gpa, true)) continue;
             if (hit != null) return error.AmbiguousSessionId;
             hit = row.id;
         }
@@ -249,7 +250,7 @@ pub const Journal = struct {
         defer dir.close();
         var rejected: ?anyerror = null;
         for (try candidates(a, dir, "")) |row| {
-            if (!try inspect(dir, row, self.cwd, self.gpa)) continue;
+            if (!try inspect(dir, row, self.cwd, self.gpa, true)) continue;
             var candidate = try init(self.gpa, self.location, self.cwd, row.id);
             const saved = candidate.load(history) catch |err| {
                 defer candidate.deinit();

@@ -1,5 +1,6 @@
 """Exercise on-disk state using only private, disposable HOME and project directories."""
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -252,6 +253,34 @@ class SessionCases:
         self.assertEqual(p.returncode,0,p.stderr)
         self.assertEqual(req[0]['messages'][1]['content'][0]['text'],'new')
         self.assertIn(inactive,file_rows(log))
+        old.chmod(0o644)
+        os.utime(old,(1,1))
+        self.assertEqual(self.manage('-c','--mode','rpc'),'')
+
+    def test_jsonl_continue_checks_writer_before_empty_or_damaged_header(self):
+        self.saved('--session-id','older')
+        old,=self.logs()
+        before=old.read_bytes()
+        newer=old.with_name('newer.jsonl')
+        with open(newer,'xb') as log:
+            newer.chmod(0o600)
+            fcntl.flock(log,fcntl.LOCK_EX)
+            for fragment in (b'',b'{"type":"ses'):
+                log.write(fragment)
+                log.flush()
+                with Server([]) as peer:
+                    self.assertIn('another process',self.manage('-c','--base-url',peer.url,'--model','m','-p','never',fail=True))
+                    self.assertEqual(peer.requests,[])
+                self.assertEqual(old.read_bytes(),before)
+        rows=file_rows(old)
+        rows[0]['id']='newer'
+        rows[-1]['message'].update(stopReason='length',content=[dict(type='toolCall',id='a',arguments={})])
+        newer.write_text('\n'.join(map(pack,rows)))
+        p,req,_=self.saved('-c')
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(len(req),1)
+        self.assertIn(b'skipping invalid session newer',p.stderr)
+        self.assertNotIn(b'unfinished',p.stderr)
 
     def test_jsonl_inline_images_use_the_attachment_limits_on_import_and_restore(self):
         def png(w,h):

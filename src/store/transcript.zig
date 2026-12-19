@@ -165,8 +165,8 @@ const Turns = struct {
             if (!self.truncated and reason != .toolUse) return error.InvalidToolResult;
             if (self.count == 0) _ = self.pool.reset(.free_all);
             try limits.check(self.count, 1, self.pending.len);
-            const id = string(part, "id") catch return error.IncompleteSessionTurn;
-            const name = string(part, "name") catch return error.IncompleteSessionTurn;
+            const id = string(part, "id") catch |err| return if (self.truncated) err else error.IncompleteSessionTurn;
+            const name = string(part, "name") catch |err| return if (self.truncated) err else error.IncompleteSessionTurn;
             for (self.pending[0..self.count]) |prior| if (std.mem.eql(u8, prior.id, id)) return error.DuplicateToolId;
             self.pending[self.count] = .{ .id = try self.pool.allocator().dupe(u8, id), .name = try self.pool.allocator().dupe(u8, name) };
             self.count += 1;
