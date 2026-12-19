@@ -20,8 +20,8 @@
 ### 历史与模型请求
 
 - 历史是已发生的事件。请求另做投影：自定义消息作为 user，系统指令折叠到请求开头，不截断工具配对。遇到下一条 user、assistant 或输入末尾，只为当前批次确实缺失的 ID 补 `No result provided`。它只可能来自调用方过滤后的请求视图；磁盘恢复仍拒绝未配齐的可执行批次。绝不把补出的结果写回或触发执行。跨模型的组合调用 ID 与结果引用一起映射；同批映射冲突报错。
-- 仅 provider、api、model 三者相同才重放思考块。保留 `reasoning_content`、`reasoning`、`reasoning_text` 的来源，核对带空文本的 `reasoning_opaque` 或结构化 `reasoning_details`；不把思考或签名转成可见文本。实际响应型号不同时在 `responseModel` 单列。支持这些字段不等于验证过具体云端适配器。
-- `--block-images` 和 `images.blockImages` 只影响内联图片的请求投影。混合工具结果保留原顺序；允许发送时，Chat Completions 在整批工具结果后另加一条图片消息。事件、历史、磁盘和显式文件操作不因此脱敏。空文件的 read 结果仍按原字节给出空字符串，不替换成 `(no tool output)`。
+- 仅 provider、api、model 三者相同才重放思考块。保留 `reasoning_content`、`reasoning`、`reasoning_text` 的来源，核对带空文本的 `reasoning_opaque` 或结构化 `reasoning_details`；不把思考或签名转成可见文本。实际响应型号不同时在 `responseModel` 单列。与 [Pi 的 Chat 适配器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/openai-completions.ts#L1309-L1319) 一致，只有推理而无正文、无工具调用的 assistant 留在日志，不发空 `content:null` 消息。与 Pi 的差异：相邻明细的 ID、签名或格式冲突时不拼接，独立字段和多组明细分别保留。支持这些字段不等于验证过具体云端适配器。
+- `--block-images` 和 `images.blockImages` 只影响内联图片的请求投影。混合工具结果保留原顺序；允许发送时，Chat Completions 在整批工具结果后另加一条图片消息，以批内编号和映射后调用 ID 标明图片归属。只合并相邻图片产生的占位符，不去掉同文的真实输入。事件、历史、磁盘和显式文件操作不因此脱敏。空文件的 read 结果仍按原字节给出空字符串，不替换成 `(no tool output)`。
 
 ## 故障恢复
 

@@ -60,10 +60,20 @@ pub const Stream = struct {
     last: ?Kind = null,
     index: ?u64 = null,
 
+    fn compatible(self: *const Stream, delta: Value) !bool {
+        const prior = self.items.getLast();
+        for ([_]Bytes{ "id", "format", "signature" }) |key| {
+            const left = try wire.str(prior, key) orelse continue;
+            const right = try wire.str(delta, key) orelse continue;
+            if (left.len != 0 and right.len != 0 and !eq(left, right)) return false;
+        }
+        return true;
+    }
+
     pub fn add(self: *Stream, a: Allocator, scratch: Allocator, delta: Value) !void {
         const which = kind(delta, true) orelse return;
         const index = try wire.number(delta, "index");
-        const merge = self.last == which and which != .@"reasoning.encrypted" and (self.index == null or index == null or self.index == index);
+        const merge = self.last == which and which != .@"reasoning.encrypted" and (self.index == null or index == null or self.index == index) and try self.compatible(delta);
         const key = which.key();
         const body = try wire.str(delta, key) orelse "";
         if (merge) {
@@ -71,7 +81,7 @@ pub const Stream = struct {
             inline for (.{ "id", "format", "signature" }) |field| {
                 const present = try wire.str(previous.*, field);
                 const update = try wire.str(delta, field);
-                if ((present == null or (!eq(field, "id") and present.?.len == 0)) and update != null and update.?.len != 0) {
+                if ((present == null or present.?.len == 0) and update != null and update.?.len != 0) {
                     try limits.check(self.bytes, update.?.len, limits.max.frame);
                     self.bytes += update.?.len;
                     try previous.object.put(a, field, .{ .string = try a.dupe(u8, update.?) });

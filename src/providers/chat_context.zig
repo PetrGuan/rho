@@ -86,49 +86,54 @@ fn normalize(a: Allocator, id: Bytes, openai: bool) !Bytes {
     return std.mem.concat(a, u8, &.{ short[0..@min(prefix, 39 - count)], "_", hash[0..count] });
 }
 
-fn reasoningField(name: Bytes) bool {
-    return eq(name, "reasoning_content") or eq(name, "reasoning") or eq(name, "reasoning_text");
-}
-
 const Reasoning = struct {
-    text: std.ArrayList(u8) = .empty,
-    field: ?Bytes = null,
+    const Field = enum { reasoning_content, reasoning, reasoning_text };
+    fields: [3]std.ArrayList(u8) = @splat(.empty),
     hidden: ?Bytes = null,
-    details: ?wire.Raw = null,
+    details: std.ArrayList(u8) = .empty,
 
     fn add(self: *Reasoning, a: Allocator, part: msg.Thought) !void {
-        if (self.details != null) return;
-        const signature = part.thinkingSignature orelse "";
+        const signature = part.thinkingSignature orelse return;
+        var field: Bytes = signature;
         if (signature.len > 0 and (signature[0] == '[' or signature[0] == '{')) {
             const value = wire.parse(a, signature) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 return;
             };
             if (signatures.valid(value)) {
-                self.details = .{ .bytes = signature };
+                const trimmed = std.mem.trimEnd(u8, signature, " \t\r\n");
+                try limits.append(a, &self.details, if (self.details.items.len == 0) "[" else ",", limits.max.frame);
+                try limits.append(a, &self.details, trimmed[1 .. trimmed.len - 1], limits.max.frame);
                 return;
             }
             const opaque_value = (wire.str(value, "reasoning_opaque") catch return) orelse return;
             if (opaque_value.len == 0) return;
-            const field = wire.str(value, "field") catch return;
-            if (field) |name| if (!reasoningField(name)) return;
+            const name = wire.str(value, "field") catch return;
+            if (name != null and std.meta.stringToEnum(Field, name.?) == null) return;
             self.hidden = opaque_value;
-            self.field = field;
-        } else if (reasoningField(signature) and self.field == null and self.hidden == null) self.field = signature;
+            field = name orelse return;
+        }
         if (part.redacted orelse false) return;
+        const key = std.meta.stringToEnum(Field, field) orelse return;
+        const text = &self.fields[@backingInt(key)];
         if (std.mem.trim(u8, part.thinking, " \t\r\n").len != 0) {
-            if (self.text.items.len != 0) try limits.append(a, &self.text, "\n", limits.max.record);
-            try limits.append(a, &self.text, part.thinking, limits.max.record);
+            if (text.items.len != 0) try limits.append(a, text, "\n", limits.max.record);
+            try limits.append(a, text, part.thinking, limits.max.record);
         }
     }
-    fn apply(self: *const Reasoning, out: *RequestMessage) void {
-        if (self.details) |details| {
-            out.reasoning_details = details;
-            return;
+    fn apply(self: *Reasoning, a: Allocator, out: *RequestMessage, legacy: []const wire.Raw) !void {
+        if (self.details.items.len > 0) {
+            try limits.append(a, &self.details, "]", limits.max.frame);
+            out.reasoning_details = .{ .bytes = self.details.items };
+        } else if (legacy.len > 0) {
+            out.reasoning_details = .{ .bytes = try wire.encode(a, legacy) };
+        } else {
+            out.reasoning_opaque = self.hidden;
+            inline for (std.enums.values(Field)) |key| {
+                const text = self.fields[@backingInt(key)].items;
+                if (text.len != 0) @field(out, @tagName(key)) = text;
+            }
         }
-        out.reasoning_opaque = self.hidden;
-        const field = self.field orelse return;
-        if (eq(field, "reasoning_content")) out.reasoning_content = self.text.items else if (eq(field, "reasoning")) out.reasoning = self.text.items else out.reasoning_text = self.text.items;
     }
 };
 
@@ -145,7 +150,7 @@ fn blocks(a: Allocator, model: Model, m: msg.Message) ![]const msg.Block {
     var out: std.ArrayList(msg.Block) = .empty;
     var previous = false;
     for (m.content) |part| {
-        const placeholder = part == .image or (part == .text and eq(part.text, note));
+        const placeholder = part == .image;
         if (!placeholder or !previous) try out.append(a, if (placeholder) .{ .text = note } else part);
         previous = placeholder;
     }
@@ -158,6 +163,7 @@ const Projection = struct {
     messages: std.ArrayList(RequestMessage) = .empty,
     pending: std.ArrayList(struct { source: Bytes, mapped: Bytes, answered: bool = false }) = .empty,
     images: std.ArrayList(Input) = .empty,
+    image_number: usize = 0,
 
     fn addCall(self: *Projection, c: msg.Call, same: bool) !RequestCall {
         try limits.check(self.pending.items.len, 1, limits.max.blocks);
@@ -184,10 +190,10 @@ const Projection = struct {
             },
             .image => return error.InvalidAssistantBlock,
         };
+        // Chat Completions requires assistant content or calls, even with reasoning metadata.
         if (text.items.len == 0 and calls.items.len == 0) return;
         var out: RequestMessage = .{ .role = .assistant, .content = .{ .bytes = if (text.items.len == 0) "null" else try wire.encode(self.a, text.items) }, .tool_calls = if (calls.items.len != 0) calls.items else null };
-        if (reasoning.details == null and legacy.items.len > 0) reasoning.details = .{ .bytes = try wire.encode(self.a, legacy.items) };
-        reasoning.apply(&out);
+        try reasoning.apply(self.a, &out, legacy.items);
         try self.messages.append(self.a, out);
     }
     fn user(self: *Projection, m: msg.Message) !void {
@@ -208,7 +214,7 @@ const Projection = struct {
             break p.mapped;
         } else return;
         var text: std.ArrayList(u8) = .empty;
-        const before = self.images.items.len;
+        const before = self.image_number;
         for (try blocks(self.a, self.model, m)) |part| switch (part) {
             .text => |t| {
                 if (text.items.len != 0) try text.append(self.a, '\n');
@@ -216,12 +222,17 @@ const Projection = struct {
             },
             .image => |img| {
                 if (self.images.items.len == 0) try self.images.append(self.a, .{ .type = .text, .text = "Attached image(s) from tool result:" });
+                if (self.image_number == before) try self.images.append(self.a, .{ .type = .text, .text = try self.a.print("Tool call {s}:", .{try wire.encode(self.a, id)}) });
+                self.image_number += 1;
+                const label = try self.a.print("[Image {d}]", .{self.image_number});
+                if (text.items.len != 0) try text.append(self.a, '\n');
+                try text.appendSlice(self.a, label);
+                try self.images.append(self.a, .{ .type = .text, .text = label });
                 try self.images.append(self.a, try image(self.a, img));
             },
             else => return error.InvalidToolResult,
         };
-        const shown: Bytes = if (text.items.len == 0 and before != self.images.items.len) "(see attached image)" else text.items;
-        try self.messages.append(self.a, .{ .role = .tool, .tool_call_id = id, .content = .{ .bytes = try wire.encode(self.a, shown) } });
+        try self.messages.append(self.a, .{ .role = .tool, .tool_call_id = id, .content = .{ .bytes = try wire.encode(self.a, text.items) } });
     }
     fn finish(self: *Projection) !void {
         for (self.pending.items) |call| if (!call.answered) {
@@ -231,6 +242,7 @@ const Projection = struct {
         if (self.images.items.len != 0) {
             try self.messages.append(self.a, .{ .role = .user, .content = .{ .bytes = try wire.encode(self.a, self.images.items) } });
             self.images.clearRetainingCapacity();
+            self.image_number = 0;
         }
     }
 };

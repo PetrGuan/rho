@@ -84,7 +84,8 @@ pub const Decoder = struct {
         const thinking = field != null;
         const tag: std.meta.Tag(msg.Block) = if (thinking) .thinking else .text;
         const n = self.blocks.items.len;
-        const i = if (n != 0 and self.blocks.items[n - 1] == tag) n - 1 else try self.add(if (thinking) .{ .thinking = .{ .thinking = "" } } else .{ .text = "" }, null);
+        const reuse = n != 0 and self.blocks.items[n - 1] == tag and (!thinking or std.mem.eql(u8, self.blocks.items[n - 1].thinking.thinkingSignature orelse field.?, field.?));
+        const i = if (reuse) n - 1 else try self.add(if (thinking) .{ .thinking = .{ .thinking = "" } } else .{ .text = "" }, null);
         const buf = &self.parts.items[i].bytes;
         try limits.append(self.arena, buf, s, limits.max.frame);
         if (thinking) {

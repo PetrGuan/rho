@@ -327,16 +327,33 @@ class SessionCases:
                 self.assertEqual(value in pack(req[0]),model=='alias')
             self.assertNotIn('duplicate',pack(req[0]))
 
+    def test_jsonl_different_thinking_sources_and_thought_only_length(self):
+        answer=stream([dict(reasoning='A'),dict(reasoning_text='B'),dict(reasoning_content='C'),dict(content='ok')])
+        p,_,_=self.replay([answer],['--session-id','split','-p','first'])
+        self.assertEqual(p.returncode,0,p.stderr)
+        p,req,_=self.saved('--session','split')
+        prior=req[0]['messages'][2]
+        self.assertEqual((prior['reasoning'],prior['reasoning_text'],prior['reasoning_content']),('A','B','C'))
+        log,=self.logs()
+        parts=next(r['message'] for r in file_rows(log) if r.get('message',{}).get('role')=='assistant')['content']
+        self.assertEqual([b['thinkingSignature'] for b in parts[:-1]],['reasoning','reasoning_text','reasoning_content'])
+        p,_,_=self.replay([stream([dict(reasoning='unfinished')],'length')],['--session-id','length','-p','ask'])
+        self.assertEqual(p.returncode,1)
+        self.assertIn('unfinished',(log.parent/'length.jsonl').read_text())
+        p,req,_=self.saved('--session','length')
+        self.assertEqual([m['role'] for m in req[0]['messages']],['system','user','user'])
+
     def test_jsonl_streamed_details_merge_without_becoming_visible_text(self):
         details=[dict(type='reasoning.text',text='a',index=0),dict(type='reasoning.text',text='b',id='r'),
                  dict(type='reasoning.text',signature='signed'),dict(type='reasoning.summary',summary='s'),
                  dict(type='reasoning.summary',index=2,summary='t'),dict(type='reasoning.encrypted',data='encrypted'),
-                 dict(type='reasoning.encrypted',data='distinct')]
+                 dict(type='reasoning.encrypted',data='distinct'),dict(type='reasoning.text',text='one',id='r1'),
+                 dict(type='reasoning.text',text='two',id='r2')]
         call=dict(index=0,id='id',function=dict(name='read',arguments=pack(dict(path='absent'))))
         script=stream([dict(reasoning_details=[d]) for d in details]+[dict(tool_calls=[call])],'tool_calls')
         p,req,events=self.replay([script,CASES['read'][1]],['--session-id','details','-p','check'],chunk=1)
         self.assertEqual((p.returncode,p.stdout),(0,'done:月\n'.encode()),p.stderr)
-        merged=[dict(type='reasoning.text',text='ab',id='r',signature='signed',index=0),dict(type='reasoning.summary',summary='st',index=2),*details[-2:]]
+        merged=[dict(type='reasoning.text',text='ab',id='r',signature='signed',index=0),dict(type='reasoning.summary',summary='st',index=2),*details[-4:]]
         self.assertEqual(req[1]['messages'][-2]['reasoning_details'],merged)
         self.assertNotIn('encrypted',pack([e for e in events if e['type']=='message_update']))
         p,restored,_=self.saved('--session','details')
@@ -350,8 +367,12 @@ class SessionCases:
         details=[dict(type='reasoning.encrypted',data='opaque-detail')]
         thought=dict(type='thinking',thinking='',thinkingSignature=pack(details),redacted=True)
         call=dict(type='toolCall',id='call|item',name='read',arguments={},thoughtSignature='call-signature')
-        messages=[dict(role='user',content=mixed),dict(role='assistant',provider='local',api='openai-completions',model='a',stopReason='toolUse',content=[thought,call]),
-                  dict(role='toolResult',toolName='read',toolCallId=call['id'],content=mixed)]
+        more=[dict(type='reasoning.encrypted',data='second')]
+        other=dict(thought,thinkingSignature=pack(more))
+        messages=[dict(role='user',content=mixed+[picture,dict(type='text',text='Image reading is disabled.')]),
+                  dict(role='assistant',provider='local',api='openai-completions',model='a',stopReason='toolUse',content=[thought,other,call,dict(call,id='extra|2')]),
+                  dict(role='toolResult',toolName='read',toolCallId=call['id'],content=mixed),
+                  dict(role='toolResult',toolName='read',toolCallId='extra|2',content=[picture])]
         rows=[dict(type='session',version=3,id='mixed',cwd=str(self.wd))]
         for i,m in enumerate(messages): rows.append(dict(type='message',id=str(i),parentId=str(i-1) if i else None,message=m))
         source=self.wd/'mixed.jsonl'
@@ -366,16 +387,19 @@ class SessionCases:
         self.assertNotIn('opaque-detail',pack(req[0]))
         self.assertNotIn('call-signature',pack(req[0]))
         user,reply,result=req[0]['messages'][1:4]
-        self.assertEqual([b['text'] for b in user['content']],['start','Image reading is disabled.','end'])
+        self.assertEqual([b['text'] for b in user['content']],['start','Image reading is disabled.','end','Image reading is disabled.','Image reading is disabled.'])
         self.assertEqual(result['content'],'start\nImage reading is disabled.\nend')
         self.assertEqual((reply['tool_calls'][0]['id'],result['tool_call_id']),('call_item','call_item'))
         p,req,_=self.saved('--session','mixed','--model','a')
         self.assertEqual(p.returncode,0,p.stderr)
         visible=req[0]['messages']
-        self.assertEqual(pack(visible).count(png),4)
-        self.assertEqual(visible[2]['reasoning_details'],details)
+        self.assertEqual(pack(visible).count(png),6)
+        self.assertEqual(visible[2]['reasoning_details'],details+more)
         self.assertEqual(visible[3]['tool_call_id'],'call|item')
-        self.assertEqual(visible[4]['content'][0]['text'],'Attached image(s) from tool result:')
+        self.assertEqual(visible[3]['content'],'start\n[Image 1]\n[Image 2]\nend')
+        self.assertEqual(visible[4]['content'],'[Image 3]')
+        self.assertEqual([part['text'] for part in visible[5]['content'] if part['type']=='text'],
+                         ['Attached image(s) from tool result:','Tool call "call|item":','[Image 1]','[Image 2]','Tool call "extra|2":','[Image 3]'])
         self.manage('--set-settings',pack(dict(images=dict(blockImages=True))))
         self.manage('--approve','--set-project-settings',pack(dict(images=dict(blockImages=False))))
         p,req,_=self.saved('--session','mixed','--approve','--model','a')
