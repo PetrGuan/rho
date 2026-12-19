@@ -303,9 +303,19 @@ pub const Journal = struct {
         if (!std.mem.eql(u8, header.id, self.id)) return error.SessionIdentityMismatch;
         var projected: msg.History = .{};
         errdefer projected.deinit(self.gpa);
-        const saved = transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, &projected, &self.problem) catch |err| {
+        const saved = transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, &projected, &self.problem, null) catch |err| {
             try file.check();
             self.can_fallback = transcript.malformed(err);
+            // Projection planning can reject an edit before all of its raw tool pairs were read.
+            var cursor = self.index.leaf();
+            while (cursor) |i| {
+                const node = self.index.nodes.items[i];
+                if (node.kind == .compaction or node.kind == .context_edit or node.kind == .branch_summary) {
+                    self.can_fallback = false;
+                    break;
+                }
+                cursor = node.parent;
+            }
             return err;
         };
         try file.check();
@@ -371,11 +381,11 @@ pub const Journal = struct {
         start: usize,
         line: usize,
 
-        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null }) !void {
+        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
             const parent = self.index.leaf();
             const id = try freshId(self.owned);
             var buf: [32]u8 = undefined;
-            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name });
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .replacement = fields.replacement });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
             try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
@@ -384,7 +394,42 @@ pub const Journal = struct {
         }
     };
 
-    pub fn record(self: *Journal, entries: []const msg.Entry, model: @import("../providers/chat.zig").Model, title: ?Bytes) !void {
+    fn flush(self: *Journal, batch: Batch) !void {
+        self.file.?.append(batch.bytes.items) catch |err| {
+            self.file.?.poisoned = true;
+            return err;
+        };
+        self.index.lines = batch.line;
+        self.index.needs_lf = false;
+    }
+
+    /// Append to a locked log only after the complete edited view fits and validates.
+    /// The returned ID borrows this journal. No model, tool or session hooks run.
+    pub fn edit(self: *Journal, target: Bytes, input: Bytes, history: *msg.History) !Bytes {
+        try self.check();
+        const file = self.file orelse return error.SessionNotFound;
+        const idx = self.index.ids.get(target) orelse return error.EntryNotFound;
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const owned = self.pool.allocator();
+        const value = try @import("context.zig").replacement(a, self.index.nodes.items[idx], file.fd, input);
+        const count = self.index.nodes.items.len;
+        errdefer self.index.rollback(count);
+        var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        try batch.add(.context_edit, .{ .targetId = target, .replacement = value });
+        const node = self.index.nodes.items[count];
+        const draft = batch.bytes.items[node.offset - batch.start ..][0..node.len];
+        var projected: msg.History = .{};
+        defer projected.deinit(self.gpa);
+        _ = try transcript.restore(self.gpa, a, &self.index, file.fd, 3, &projected, &self.problem, draft);
+        try self.flush(batch);
+        std.mem.swap(msg.History, history, &projected);
+        return node.id;
+    }
+
+    pub fn record(self: *Journal, entries: []msg.Entry, model: @import("../providers/chat.zig").Model, title: ?Bytes) !void {
         if (self.closed) return error.SessionClosed;
         const last = entries[entries.len - 1].message;
         if (self.file == null and last.role != .user and last.role != .assistant) return;
@@ -432,13 +477,9 @@ pub const Journal = struct {
             try limits.check(self.index.id_bytes, results * 32, limits.max.frame);
         }
         if (initial) self.file = try File.open(self.location, self.name, true);
-        self.file.?.append(batch.bytes.items) catch |err| {
-            self.file.?.poisoned = true;
-            return err;
-        };
+        try self.flush(batch);
         self.saved = next;
-        self.index.lines = batch.line;
-        self.index.needs_lf = false;
+        for (pending, self.index.nodes.items.len - pending.len..) |*entry, i| entry.source = i;
     }
 };
 
@@ -512,6 +553,17 @@ test "failed append rolls back metadata, IDs and leaf; only a verified reopen ca
     defer pool.deinit();
     const first = try reopened.index.nodes.items[1].read(pool.allocator(), file);
     try t.expectEqualStrings("first", try records.string(first, "parentId"));
+    const source = history.entries.items[0].source.?;
+    const id = reopened.index.nodes.items[source].id;
+    const before_edit = (try tree.stat(file)).size;
+    try t.expectError(error.InvalidContent, reopened.edit(id, "{\"content\":[{\"type\":\"text\"}]}", &history));
+    try t.expectEqual(source, reopened.index.leaf().?);
+    try t.expectEqual(before_edit, (try tree.stat(file)).size);
+    _ = try reopened.edit(id, "null", &history);
+    try t.expectEqual(0, history.entries.items.len);
+    _ = try reopened.edit(id, "{\"content\":\"restored\"}", &history);
+    try t.expectEqual(source, history.entries.items[0].source.?);
+    try t.expectEqualStrings("restored", history.entries.items[0].message.content[0].text);
     const before_call = reopened.index.nodes.items.len;
     const size = (try tree.stat(file)).size;
     reopened.index.id_bytes = limits.max.frame - 32;

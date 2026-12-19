@@ -103,6 +103,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    const edit_input = if (options.context_edit != null) try piped(a, tty) else "";
+    if (options.context_edit != null and edit_input.len == 0) return error.ExpectedContextEditJson;
     const explicit_model = options.model != null;
     const startup = try config.start(a, gpa, cwd, &options, null);
     if (startup.handled) return 0;
@@ -138,6 +140,15 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
                 const book = &journal.?;
                 const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
                 try book.warnDamaged();
+                if (options.context_edit) |target| {
+                    const id = try book.checkChoice(a, choice.?.open) orelse choice.?.open;
+                    if (!std.mem.eql(u8, id, book.id)) return error.ExactSessionRequired;
+                    const entry = try book.edit(target, edit_input, &history);
+                    try book.finish();
+                    try os.write(1, entry);
+                    try os.write(1, "\n");
+                    return 0;
+                }
                 if (options.session_name == null) options.session_name = prior.title;
                 if (options.expected_model) |expected| {
                     if (prior.provider != options.provider or prior.model == null or !std.mem.eql(u8, prior.model.?, expected)) return error.ExplicitModelRequired;

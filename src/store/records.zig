@@ -128,7 +128,10 @@ pub fn discover(a: Allocator, gpa: Allocator, fd: c_int, size: usize) !?Header {
 pub fn roleOf(v: Value, version: u64) !msg.Role {
     const tag = try string(v, "role");
     if (version < 3 and std.mem.eql(u8, tag, "hookMessage")) return .custom;
-    return std.meta.stringToEnum(msg.Role, tag) orelse error.UnsupportedSessionRole;
+    const role = std.meta.stringToEnum(msg.Role, tag) orelse return error.UnsupportedSessionRole;
+    // Summary roles are synthesized from their own records, not executable message rows.
+    if (role == .compactionSummary or role == .branchSummary) return error.UnsupportedSessionRole;
+    return role;
 }
 
 // Establish compatibility before classifying any error in the same record as recoverable.
@@ -169,6 +172,7 @@ pub fn inert(gpa: Allocator, fd: c_int, size: usize) !bool {
         }
         const kind = std.meta.stringToEnum(Kind, try string(value, "type")) orelse return false;
         try compatible(kind, value, 3);
+        if (kind == .compaction or kind == .context_edit or kind == .branch_summary) return false;
         if (kind != .message) continue;
         const body = wire.field(value, "message") orelse return false;
         const role = try string(body, "role");
@@ -184,7 +188,7 @@ pub fn readRange(fd: c_int, buf: []u8, offset: usize) !void {
     while (n < buf.len) n += try readAt(fd, buf[n..], offset + n);
 }
 
-pub const Kind = enum { message, model_change, thinking_level_change, session_info, label, usage, custom, custom_message };
+pub const Kind = enum { message, model_change, thinking_level_change, session_info, label, usage, custom, custom_message, context_edit, compaction, branch_summary };
 pub const Node = struct {
     id: Bytes,
     parent: ?usize,

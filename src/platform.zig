@@ -80,6 +80,28 @@ pub fn timestampMs(buf: *[32]u8, value: i64) ![]const u8 {
     });
 }
 
+/// Inverse of timestampMs for Pi/Rho UTC timestamps. timegm normalizes invalid dates.
+pub fn parseTimestamp(text: []const u8) !i64 {
+    if (text.len != 24) return error.InvalidTimestamp;
+    var tm: sys.struct_tm = .{};
+    var z: [24:0]u8 = undefined;
+    @memcpy(&z, text);
+    if (sys.strptime(&z, "%Y-%m-%dT%H:%M:%S.", &tm) == null) return error.InvalidTimestamp;
+    const millis = std.fmt.parseInt(u16, text[20..23], 10) catch return error.InvalidTimestamp;
+    if (tm.tm_year < 70 or tm.tm_year > 8099) return error.InvalidTimestamp;
+    const value = sys.timegm(&tm) * 1000 + millis;
+    var buf: [32]u8 = undefined;
+    if (!std.mem.eql(u8, try timestampMs(&buf, value), text)) return error.InvalidTimestamp;
+    return value;
+}
+
+test "UTC session timestamps reject normalized dates" {
+    const t = std.testing;
+    var buf: [32]u8 = undefined;
+    for ([_]i64{ 0, 1, 946684800000, 1709164800123, 253402300799999 }) |ms| try t.expectEqual(ms, try parseTimestamp(try timestampMs(&buf, ms)));
+    try t.expectError(error.InvalidTimestamp, parseTimestamp("2025-02-29T00:00:00.000Z"));
+}
+
 pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
     const path = c.getcwd(buf, buf.len) orelse return error.WorkingDirectoryUnavailable;
     return std.mem.sliceTo(path[0..buf.len], 0);
