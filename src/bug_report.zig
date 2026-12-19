@@ -169,7 +169,7 @@ pub const Report = struct {
             const failure = if (reason.len != 0) reason else text(row, "error");
             const source: Source = if (eq(kind, "agent_settled")) .runtime else if (eq(kind, "compaction_end")) .compaction else .branch_summary;
             // A fatal settlement can also set aborted; never hide a session write failure.
-            if (source != .runtime and flag(row, "aborted")) {
+            if (flag(row, "aborted") and (source != .runtime or eq(failure, "Aborted"))) {
                 self.diagnostics.add(source, .warning, .aborted);
             } else if (failure.len != 0) self.diagnostics.add(source, .@"error", classify(failure));
         }
@@ -221,6 +221,8 @@ const Input = struct {
             total += n;
             try stream.feed(buf[0..n], self);
         }
+        // Without LF even a final CR belongs to the record budget.
+        try limits.check(0, stream.line.items.len, limits.max.record);
         try stream.end(self);
     }
 };
