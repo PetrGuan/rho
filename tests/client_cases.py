@@ -36,6 +36,15 @@ if mode.startswith('prompt'):
         if mode!='prompt_timeout':send(dict(type='agent_settled'))
         send(reply(one,disposition='started'))
     sys.stdin.buffer.read();sys.exit(0)
+if mode.startswith('tail_'):
+    if mode=='tail_run':send(reply(one,disposition='started'));send(dict(type='agent_start'))
+    send(dict(type='ready'));time.sleep(.35)
+    tail=sys.stdin.buffer.read()
+    assert tail and b'\n' not in tail
+    send(dict(type='response',success=False,command='parse',error='Invalid JSON command'))
+    if mode=='tail_run':send(dict(type='message_end'));send(dict(type='agent_settled',aborted=True))
+    else:send(reply(one,active=False))
+    sys.exit(0)
 if mode=='half':
     os.close(0);send(dict(type='ready'));time.sleep(.22);send(reply(one,done=True));sys.exit(0)
 two=read()
@@ -112,6 +121,18 @@ class ClientCases:
         ack,=[r for r in rows if r.get('id')==ids['one']]
         self.assertEqual((ack['reply'],json.loads(ack['data'])),('get_state',dict(done=True)))
         self.assertEqual(len((self.wd/'requests').read_text().splitlines()),1)
+
+    def test_client_partial_eof_parse_failure_does_not_hide_an_older_response_or_settlement(self):
+        for mode in ('tail_ack','tail_run'):
+            rows=self.drive_client(mode)
+            ids=next(r for r in rows if 'one' in r)
+            self.assertIn(dict(id=ids['two'],failed='timeout'),rows)
+            first,=[r for r in rows if r.get('id')==ids['one']]
+            self.assertTrue(first.get('ok'),rows)
+            self.assertFalse(any('step_error' in r for r in rows))
+            self.assertEqual(rows[-1],dict(exit=0))
+            if mode=='tail_run':
+                self.assertEqual([r['event'] for r in rows if 'event' in r],['agent_start','ready','message_end','agent_settled'])
 
     def test_client_partial_frame_timeout_does_not_append_the_next_command(self):
         rows=self.drive_client('partial')

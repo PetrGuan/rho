@@ -55,6 +55,7 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
     const handler: rpc.Handler = .{ .ctx = &state, .complete = State.response };
     const listener: rpc.Listener = .{ .ctx = &state, .notify = State.event, .rejected = State.rejected };
     state.once = try client.subscribe(.{ .ctx = &state, .notify = State.first });
+    const tail = std.mem.startsWith(u8, kind, "tail_");
     if (std.mem.startsWith(u8, kind, "prompt")) {
         const disposition = client.promptAndWait("hello", listener, if (eq(kind, "prompt_timeout")) 300 else 4000) catch |err| {
             row(.{ .prompt_error = @errorName(err) });
@@ -80,15 +81,19 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
             const large = try a.alloc(u8, 1024 * 1024);
             @memset(large, 'x');
             break :blk try client.send(.{ .type = .prompt, .message = large }, handler, 200);
-        } else try client.send(.{ .type = .get_state }, handler, if (eq(kind, "late")) 150 else 3000);
-        if (eq(kind, "half")) while (!state.ready) {
+        } else if (eq(kind, "tail_run")) try client.send(.{ .type = .prompt, .message = "one" }, handler, 3000) else try client.send(.{ .type = .get_state }, handler, if (eq(kind, "late")) 150 else 3000);
+        if (eq(kind, "half") or tail) while (!state.ready) {
             if (!try client.step(100)) return error.MissingReady;
         };
-        const two = try client.send(.{ .type = .clear_queue }, handler, 3000);
+        const two = if (tail) blk: {
+            const large = try a.alloc(u8, 1024 * 1024);
+            @memset(large, 'x');
+            break :blk try client.send(.{ .type = .get_state, .padding = large }, handler, 200);
+        } else try client.send(.{ .type = .clear_queue }, handler, 3000);
         row(.{ .one = one, .two = two });
         if (eq(kind, "close")) return;
     }
-    while (client.pendingCount() != 0) {
+    while (client.pendingCount() != 0 or tail) {
         const active = client.step(100) catch |err| {
             row(.{ .step_error = @errorName(err) });
             break;

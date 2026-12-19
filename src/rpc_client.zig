@@ -107,7 +107,8 @@ pub const Client = struct {
     listeners: std.ArrayList(Subscription) = .empty,
     pumping: bool = false,
     ended: ?Failure = null,
-    write_failed: bool = false,
+    write_failed_at: ?i64 = null,
+    partial_eof: bool = false,
     eof_at: ?i64 = null,
     closed: bool = false,
     can_wait: bool = true,
@@ -119,7 +120,7 @@ pub const Client = struct {
         defer pool.deinit();
         for (options.args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.BadArgument;
         const args = try @import("cli.zig").parse(pool.allocator(), options.args);
-        if ((args.selected != null and args.selected != .rpc) or args.show_help or args.show_version or args.print or args.context_edit != null or args.management != null or args.messages.items.len != 0 or args.files.items.len != 0 or (args.session != null and (args.session.? == .list or args.session.? == .import))) return error.InvalidRpcArguments;
+        if ((args.selected != null and args.selected != .rpc) or args.show_help or args.show_version or args.context_edit != null or args.management != null or args.messages.items.len != 0 or args.files.items.len != 0 or (args.session != null and (args.session.? == .list or args.session.? == .import))) return error.InvalidRpcArguments;
         try args.resolveFlags(&.{});
         return .{ .gpa = gpa, .child = try process.Child.spawn(gpa, options), .reader = .{ .kind = .jsonl, .allocator = gpa, .jsonl_limit = limits.max.history } };
     }
@@ -134,7 +135,7 @@ pub const Client = struct {
         return self.serial;
     }
     fn connected(self: *const Client) !void {
-        if (self.closed or self.ended != null or self.write_failed or self.eof_at != null or self.child.status != null) return error.Disconnected;
+        if (self.closed or self.ended != null or self.write_failed_at != null or self.eof_at != null or self.child.status != null) return error.Disconnected;
     }
     /// Listener contexts must live through the current dispatch, even if unsubscribed in it.
     pub fn subscribe(self: *Client, listener: Listener) !u64 {
@@ -226,8 +227,8 @@ pub const Client = struct {
         while (self.frames.items.len != 0) self.drop(self.frames.items.len - 1);
         while (self.pending.pop()) |p| p.complete(.{ .failed = why });
     }
-    fn stopWriting(self: *Client) void {
-        self.write_failed = true;
+    fn stopWriting(self: *Client, now: i64) void {
+        self.write_failed_at = now;
         self.child.closeInput();
         while (self.frames.items.len != 0) self.drop(self.frames.items.len - 1);
         var i: usize = 0;
@@ -236,9 +237,9 @@ pub const Client = struct {
                 i += 1;
                 continue;
             }
-            self.pending.swapRemove(i).complete(.{ .failed = .write_failed });
+            const p = self.pending.swapRemove(i);
+            p.complete(.{ .failed = if (now >= p.deadline) .timeout else .write_failed });
         }
-        if (self.pending.items.len == 0) self.fail(.write_failed);
     }
     fn expire(self: *Client, now: i64) void {
         var i: usize = 0;
@@ -257,7 +258,11 @@ pub const Client = struct {
             };
             p.complete(.{ .failed = .timeout });
             // Never splice another command onto a partial JSON line or resend its prefix.
-            if (partial) return self.stopWriting();
+            if (partial) {
+                self.partial_eof = true;
+                self.stopWriting(now);
+                i = 0; // stopWriting can swap another overdue, fully sent waiter into any slot.
+            }
         }
     }
     pub fn onFrame(self: *Client, _: Bytes, raw: Bytes) !void {
@@ -272,6 +277,14 @@ pub const Client = struct {
         const meta = try decode(Envelope, a, raw);
         const kind = meta.type.text;
         if (eq(kind, "response")) {
+            // Rho consumes a final, unterminated JSONL row on EOF. The single
+            // parse error for a timed-out prefix has no ID and no other waiter.
+            if (self.partial_eof and meta.id.bytes.len == 0) {
+                const tail = try decode(struct { command: String, success: bool, @"error": String }, a, raw);
+                if (tail.success or !eq(tail.command.text, "parse")) return error.InvalidRpcRecord;
+                self.partial_eof = false;
+                return;
+            }
             const parsed = try decode(Reply, a, raw);
             const id = ticket(parsed.id.text) orelse return;
             const i = self.find(id) orelse return; // Late or duplicate replies are not events.
@@ -299,7 +312,7 @@ pub const Client = struct {
         if (n < 0 and (c.errno(n) == .INTR or c.errno(n) == .AGAIN)) return;
         if (n <= 0) {
             if (try self.child.observe()) return self.drain(.process_exited);
-            return self.stopWriting();
+            return self.stopWriting(try process.now());
         }
         f.pos += @intCast(n);
         if (f.pos == f.bytes.len) {
@@ -336,9 +349,15 @@ pub const Client = struct {
         self.expire(now);
         if (self.ended != null) return;
         if (try self.child.observe()) return self.drain(.process_exited);
-        if (self.write_failed and self.pending.items.len == 0) return self.fail(.write_failed);
         var delay: i64 = @min(max_wait_ms, 25);
-        for (self.pending.items) |p| delay = @min(delay, p.deadline - now);
+        // A prompt acknowledgement is not agent_settled. Even when there are
+        // no command waiters keep the output direction open for late events.
+        if (self.write_failed_at) |lost| if (self.pending.items.len == 0) {
+            const grace = 1000 - (now - lost);
+            if (grace <= 0) return self.drain(.write_failed);
+            delay = @min(delay, grace);
+        };
+        for (self.pending.items) |p| delay = @min(delay, @max(0, p.deadline - now));
         if (self.eof_at) |eof| {
             if (now - eof >= 100) return self.fail(.output_closed);
             delay = @min(delay, 5);
@@ -477,6 +496,36 @@ test "RPC mode cannot be overridden but an option may literally contain --mode" 
         try t.expectError(error.InvalidRpcArguments, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = args }));
     }
     try t.expectError(error.SpawnFailed, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = &.{ "--system-prompt", "--mode" } }));
+    try t.expectError(error.SpawnFailed, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = &.{"-p"} }));
+}
+
+test "partial timeout also expires a sent waiter swapped behind it" {
+    const t = std.testing;
+    const Counter = struct {
+        fn complete(p: *anyopaque, _: u64, outcome: Outcome) void {
+            if (outcome != .failed or outcome.failed != .timeout) unreachable;
+            const count: *usize = @ptrCast(@alignCast(p));
+            count.* += 1;
+        }
+    };
+    var count: usize = 0;
+    var client: Client = .{ .gpa = t.allocator, .child = .{ .pid = -1, .input = -1, .output = -1 }, .reader = .{ .allocator = t.allocator, .kind = .jsonl } };
+    defer {
+        client.child.status = .{ .code = 0 };
+        _ = client.close() catch unreachable;
+    }
+    for (0..3) |_| _ = try client.send(.{ .type = .get_state }, .{ .ctx = &count, .complete = Counter.complete }, 100);
+    for (client.pending.items[0..2]) |*p| {
+        p.sent = true;
+        client.drop(0);
+    }
+    _ = client.pending.swapRemove(0);
+    client.frames.items[0].pos = 1;
+    for (client.pending.items) |*p| p.deadline = 100;
+    client.expire(101);
+    try t.expectEqual(0, client.pendingCount());
+    try t.expectEqual(2, count);
+    try t.expect(client.partial_eof and client.ended == null);
 }
 
 test "registration and frame allocation succeed or leave no pending callback" {
