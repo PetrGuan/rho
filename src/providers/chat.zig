@@ -38,6 +38,7 @@ pub const Decoder = struct {
     bytes: usize = 0,
     tool_count: usize = 0,
     last_thought: ?usize = null,
+    detail_block: ?usize = null,
     reasoning_opaque: ?Bytes = null,
     reasoning_details: @import("reasoning.zig").Stream = .{},
 
@@ -84,7 +85,7 @@ pub const Decoder = struct {
         const thinking = field != null;
         const tag: std.meta.Tag(msg.Block) = if (thinking) .thinking else .text;
         const n = self.blocks.items.len;
-        const reuse = n != 0 and self.blocks.items[n - 1] == tag and (!thinking or std.mem.eql(u8, self.blocks.items[n - 1].thinking.thinkingSignature orelse field.?, field.?));
+        const reuse = n != 0 and self.detail_block != n - 1 and self.blocks.items[n - 1] == tag and (!thinking or std.mem.eql(u8, self.blocks.items[n - 1].thinking.thinkingSignature orelse field.?, field.?));
         const i = if (reuse) n - 1 else try self.add(if (thinking) .{ .thinking = .{ .thinking = "" } } else .{ .text = "" }, null);
         const buf = &self.parts.items[i].bytes;
         try limits.append(self.arena, buf, s, limits.max.frame);
@@ -182,7 +183,7 @@ pub const Decoder = struct {
             };
             if (wire.field(d, "reasoning_details")) |details| if (details == .array) {
                 for (details.array.items) |delta| try self.reasoning_details.add(self.arena, pool.allocator(), delta);
-                if (self.reasoning_details.items.items.len > 0 and self.last_thought == null) self.last_thought = try self.add(.{ .thinking = .{ .thinking = "" } }, null);
+                if (self.reasoning_details.items.items.len > 0 and self.detail_block == null) self.detail_block = try self.add(.{ .thinking = .{ .thinking = "" } }, null);
             };
             try self.prose(null, try wire.str(d, "content"));
             if (wire.field(d, "tool_calls")) |calls| if (calls != .null) {
@@ -229,9 +230,8 @@ pub const Decoder = struct {
             if (obj != .object) return error.InvalidArguments;
             block.call.arguments.bytes = part.bytes.items;
         }
-        if (self.reasoning_details.items.items.len != 0) {
-            self.blocks.items[self.last_thought.?].thinking.thinkingSignature = try self.reasoning_details.signature(self.arena);
-        } else if (self.reasoning_opaque) |hidden| {
+        if (self.detail_block) |index| self.blocks.items[index].thinking.thinkingSignature = try self.reasoning_details.signature(self.arena);
+        if (self.reasoning_opaque) |hidden| {
             const thought = &self.blocks.items[self.last_thought.?].thinking;
             const signature = try wire.encode(self.arena, .{ .field = thought.thinkingSignature, .reasoning_opaque = hidden });
             try limits.check(0, signature.len, limits.max.frame);

@@ -328,15 +328,15 @@ class SessionCases:
             self.assertNotIn('duplicate',pack(req[0]))
 
     def test_jsonl_different_thinking_sources_and_thought_only_length(self):
-        answer=stream([dict(reasoning='A'),dict(reasoning_text='B'),dict(reasoning_content='C'),dict(content='ok')])
+        answer=stream([dict(reasoning='A'),dict(reasoning_text='B'),dict(reasoning='C'),dict(reasoning_content=' '),dict(reasoning_text='D'),dict(content='ok')])
         p,_,_=self.replay([answer],['--session-id','split','-p','first'])
         self.assertEqual(p.returncode,0,p.stderr)
         p,req,_=self.saved('--session','split')
         prior=req[0]['messages'][2]
-        self.assertEqual((prior['reasoning'],prior['reasoning_text'],prior['reasoning_content']),('A','B','C'))
+        self.assertEqual((prior['reasoning'],prior['reasoning_text'],prior['reasoning_content']),('AC','BD',' '))
         log,=self.logs()
         parts=next(r['message'] for r in file_rows(log) if r.get('message',{}).get('role')=='assistant')['content']
-        self.assertEqual([b['thinkingSignature'] for b in parts[:-1]],['reasoning','reasoning_text','reasoning_content'])
+        self.assertEqual([b['thinkingSignature'] for b in parts[:-1]],['reasoning','reasoning_text','reasoning','reasoning_content','reasoning_text'])
         p,_,_=self.replay([stream([dict(reasoning='unfinished')],'length')],['--session-id','length','-p','ask'])
         self.assertEqual(p.returncode,1)
         self.assertIn('unfinished',(log.parent/'length.jsonl').read_text())
@@ -350,15 +350,19 @@ class SessionCases:
                  dict(type='reasoning.encrypted',data='distinct'),dict(type='reasoning.text',text='one',id='r1'),
                  dict(type='reasoning.text',text='two',id='r2')]
         call=dict(index=0,id='id',function=dict(name='read',arguments=pack(dict(path='absent'))))
-        script=stream([dict(reasoning_details=[d]) for d in details]+[dict(tool_calls=[call])],'tool_calls')
+        script=stream([dict(reasoning_content='计划')]+[dict(reasoning_details=[d]) for d in details]+[dict(reasoning_content=' A',reasoning_opaque='latest',tool_calls=[call])],'tool_calls')
         p,req,events=self.replay([script,CASES['read'][1]],['--session-id','details','-p','check'],chunk=1)
         self.assertEqual((p.returncode,p.stdout),(0,'done:月\n'.encode()),p.stderr)
         merged=[dict(type='reasoning.text',text='ab',id='r',signature='signed',index=0),dict(type='reasoning.summary',summary='st',index=2),*details[-4:]]
         self.assertEqual(req[1]['messages'][-2]['reasoning_details'],merged)
+        self.assertEqual(req[1]['messages'][-2]['reasoning_content'],'计划 A')
+        self.assertEqual(req[1]['messages'][-2]['reasoning_opaque'],'latest')
         self.assertNotIn('encrypted',pack([e for e in events if e['type']=='message_update']))
         p,restored,_=self.saved('--session','details')
         self.assertEqual(p.returncode,0,p.stderr)
         self.assertEqual(restored[0]['messages'][2]['reasoning_details'],merged)
+        self.assertEqual(restored[0]['messages'][2]['reasoning_content'],'计划 A')
+        self.assertEqual(restored[0]['messages'][2]['reasoning_opaque'],'latest')
 
     def test_jsonl_mixed_tool_images_and_signed_empty_thought_are_request_only(self):
         png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='

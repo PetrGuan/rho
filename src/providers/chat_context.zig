@@ -116,10 +116,7 @@ const Reasoning = struct {
         if (part.redacted orelse false) return;
         const key = std.meta.stringToEnum(Field, field) orelse return;
         const text = &self.fields[@backingInt(key)];
-        if (std.mem.trim(u8, part.thinking, " \t\r\n").len != 0) {
-            if (text.items.len != 0) try limits.append(a, text, "\n", limits.max.record);
-            try limits.append(a, text, part.thinking, limits.max.record);
-        }
+        try limits.append(a, text, part.thinking, limits.max.record);
     }
     fn apply(self: *Reasoning, a: Allocator, out: *RequestMessage, legacy: []const wire.Raw) !void {
         if (self.details.items.len > 0) {
@@ -127,12 +124,11 @@ const Reasoning = struct {
             out.reasoning_details = .{ .bytes = self.details.items };
         } else if (legacy.len > 0) {
             out.reasoning_details = .{ .bytes = try wire.encode(a, legacy) };
-        } else {
-            out.reasoning_opaque = self.hidden;
-            inline for (std.enums.values(Field)) |key| {
-                const text = self.fields[@backingInt(key)].items;
-                if (text.len != 0) @field(out, @tagName(key)) = text;
-            }
+        }
+        out.reasoning_opaque = self.hidden;
+        inline for (std.enums.values(Field)) |key| {
+            const text = self.fields[@backingInt(key)].items;
+            if (text.len != 0) @field(out, @tagName(key)) = text;
         }
     }
 };
