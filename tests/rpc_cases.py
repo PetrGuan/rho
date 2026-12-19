@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import select
 import signal
 import subprocess as sp
 import tempfile
@@ -315,6 +316,89 @@ class RpcCases:
             self.assertEqual(c.until('agent_settled')['aborted'],False)
             self.assertEqual(c.proc.wait(4),0)
         self.assertEqual(sum(r['type']=='request' for r in c.trace),2)
+
+    def test_rpc_recoverable_history_failure_keeps_prior_messages_available(self):
+        with self.rpc('--no-session',script=dict(append_on_bind=True,history_room=16384,responses=[stream([dict(content='after')])])) as c:
+            self.assertEqual(c.next()['type'],'entry_appended')
+            self.assertEqual(c.call('prompt',message='x'*65536),dict(disposition='started'))
+            self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
+            messages=c.call('get_messages')['messages']
+            self.assertEqual(messages[0]['content'][0]['text'],'bound')
+            self.assertFalse(any(m['role']=='user' for m in messages))
+            self.assertEqual(len(c.call('get_entries')['entries']),len(messages))
+            c.call('new_session')
+            c.call('prompt',message='again')
+            self.assertFalse(c.until('agent_settled')['aborted'])
+        self.assertEqual([r['type'] for r in c.trace].count('request'),1)
+
+    def test_rpc_slow_frame_does_not_block_stopping_an_active_child(self):
+        source=self.wd/'large.jsonl'
+        rows=[dict(type='session',version=3,id='large',cwd=str(self.wd)),
+              dict(type='message',id='big',parentId=None,message=dict(role='user',content='x'*(2*1024*1024)))]
+        source.write_text('\n'.join(map(pack,rows)))
+        command='echo $$ > pid; echo ready; sleep 30'
+        for eof in (False,True):
+            ident=self.manage('--import-session',str(source)).strip()
+            with Server([batch(('bash',dict(command=command)))]) as peer, sp.Popen([self.app,'--mode','rpc','--model','m',
+                     '--base-url',peer.url,'--session',ident,'--allow-effects','shell'],cwd=self.wd,env=self.env,
+                     stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                try:
+                    proc.stdin.write(b'{"type":"prompt","message":"inspect"}\n')
+                    proc.stdin.flush()
+                    seen=b''
+                    while b'"type":"tool_execution_update"' not in seen:
+                        self.assertTrue(select.select([proc.stdout],[],[],5)[0])
+                        piece=os.read(proc.stdout.fileno(),16384)
+                        self.assertTrue(piece)
+                        seen+=piece
+                    pid=int((self.wd/'pid').read_text())
+                    proc.stdin.write(b'{"type":"get_messages","id":"big"}\n')
+                    proc.stdin.flush()
+                    while b'"id":"big"' not in seen:
+                        self.assertTrue(select.select([proc.stdout],[],[],5)[0])
+                        piece=os.read(proc.stdout.fileno(),1024)
+                        self.assertTrue(piece)
+                        seen+=piece
+                    if eof:
+                        proc.stdin.close()
+                        proc.stdin=None
+                    else:
+                        proc.stdin.write(b'{"type":"abort","id":"a"}\n')
+                        proc.stdin.flush()
+                    # Wait for real process termination before letting the response finish.
+                    deadline=time.monotonic()+3
+                    while time.monotonic()<deadline:
+                        try: os.kill(pid,0)
+                        except ProcessLookupError: break
+                        time.sleep(.01)
+                    else: self.fail('child still active behind response backpressure')
+                    rest,err=proc.communicate(timeout=6)
+                    self.assertEqual((proc.returncode,err),(0,b''))
+                    events=list(map(json.loads,(seen+rest).splitlines()))
+                    big,=[r for r in events if r.get('id')=='big']
+                    self.assertEqual(len(big['data']['messages'][0]['content'][0]['text']),2*1024*1024)
+                    self.assertEqual(sum(r.get('id')=='a' for r in events),int(not eof))
+                    self.assertEqual(sum(r['type']=='agent_settled' and r['aborted'] for r in events),1)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.communicate(timeout=6)
+
+    def test_rpc_switch_uses_launch_defaults_and_reports_skipped_records(self):
+        self.manage('--set-settings',pack(dict(defaultModel='configured',defaultThinkingLevel='low')))
+        self.saved('--session-id','first','--model','old','--thinking','high')
+        source=self.wd/'other.jsonl'
+        source.write_text(pack(dict(type='session',id='other',version=3,cwd=str(self.wd)))+'\ninvalid\n')
+        self.assertEqual(self.manage('--import-session',str(source)),'other\n')
+        with self.rpc('--session','first',script={'responses':[stream([dict(content='ok')])]},stderr=b'last at line 2') as c:
+            self.assertEqual(c.call('get_state')['model']['id'],'old')
+            c.call('switch_session',sessionPath='other')
+            state=c.call('get_state')
+            self.assertEqual((state['model']['id'],state['thinkingLevel']),('configured','low'))
+            c.call('prompt',message='hi')
+            c.until('agent_settled')
+        req,=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertIn('model configured',req['messages'][0]['content'])
 
     def test_rpc_signal_and_eof_join_once_and_release_pending_ui(self):
         for sig in (None,signal.SIGTERM,signal.SIGHUP):

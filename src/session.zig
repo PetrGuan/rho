@@ -236,7 +236,10 @@ pub const Session = struct {
         // Snapshot readers never hold this lock across a listener or a stdout write.
         self.commits.lock();
         defer self.commits.unlock();
-        const saved = try self.history.append(self.gpa, m);
+        const saved = self.history.append(self.gpa, m) catch |err| {
+            if (err == error.LimitExceeded and m.role != .toolResult) return error.HistoryLimitExceeded;
+            return err;
+        };
         errdefer self.history.undoAppend();
         if (m.role == .assistant) try self.history.checkResults(m);
         if (self.journal) |journal| try journal.record(self.history.entries.items, self.model, self.title);

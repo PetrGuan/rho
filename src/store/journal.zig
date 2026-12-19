@@ -193,6 +193,12 @@ pub const Journal = struct {
         self.finish() catch {};
         self.pool.deinit();
     }
+    pub fn warnDamaged(self: *const Journal) !void {
+        if (self.index.damaged == 0) return;
+        var buf: [160]u8 = undefined;
+        try os.write(2, try std.fmt.bufPrint(&buf, "rho: warning: ignored malformed session rows ({d}, last at line {d}); original bytes retained\n", .{ self.index.damaged, self.index.last_damaged }));
+    }
+
     pub fn filePath(self: *const Journal, a: Allocator) !Bytes {
         return std.fs.path.join(a, &.{ self.location.name, self.name });
     }

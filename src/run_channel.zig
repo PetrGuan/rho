@@ -25,7 +25,7 @@ pub const Run = struct {
     pub fn active(self: *const Run) bool {
         return self.thread != null;
     }
-    pub fn deinit(self: *Run) void {
+    pub fn deinit(self: *Run) ?anyerror {
         if (self.active()) {
             self.session.abort();
             self.gate.lock();
@@ -38,6 +38,7 @@ pub const Run = struct {
             _ = c.close(fd);
         };
         self.gate.deinit();
+        return self.failed;
     }
     fn initPipe(self: *Run) !void {
         if (self.fds[0] >= 0) return;
@@ -124,12 +125,35 @@ pub const Run = struct {
         self.gate.wake();
     }
 
+    test "detaching a broken writer joins before reading a late effect failure" {
+        const t = std.testing;
+        const Stub = struct {
+            fn send(_: *anyopaque, _: @import("session.zig").Request, _: *@import("providers/chat.zig").Decoder) anyerror!?msg.Message {
+                unreachable;
+            }
+            fn done(r: *Run) void {
+                r.gate.lock();
+                defer r.gate.unlock();
+                while (!r.detached) r.gate.wait();
+                r.failed = error.WriteOutcomeUnknown;
+            }
+        };
+        var ctx: u8 = 0;
+        var s: Session = .{ .gpa = t.allocator, .model = .{ .id = "m" }, .system = "", .cwd = "/", .provider = .{ .ctx = &ctx, .send = Stub.send } };
+        defer s.deinit();
+        var run: Run = .{ .session = &s, .input = try msg.Entry.init(t.allocator, .{ .role = .user }) };
+        run.thread = try std.Thread.spawn(.{}, Stub.done, .{&run});
+        try t.expect(run.deinit().? == error.WriteOutcomeUnknown);
+        try t.expect(!run.active());
+    }
+
     pub const Ready = enum { input, event, stop };
-    pub fn wait(self: *Run, fd: c_int) !Ready {
+    pub fn wait(self: *Run, fd: c_int, buffered: bool) !Ready {
         var fds = [_]c.pollfd{ .{ .fd = fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.active()) self.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
         while (os.signalStatus() == 0) {
             // A signal can be delivered to a different thread; do not sleep past shutdown.
-            const n = c.poll(&fds, fds.len, 200);
+            if (buffered and (!self.active() or !self.event_first)) return .input;
+            const n = c.poll(&fds, fds.len, if (buffered) 0 else 200);
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
                 return error.InputFailed;
@@ -138,7 +162,7 @@ pub const Run = struct {
                 self.event_first = false;
                 return .event;
             }
-            if (fds[0].revents != 0) {
+            if (buffered or fds[0].revents != 0) {
                 self.event_first = true;
                 return .input;
             }

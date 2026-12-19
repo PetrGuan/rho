@@ -4,6 +4,7 @@ const cli = @import("cli.zig");
 const os = @import("platform.zig");
 const events = @import("protocol/events.zig");
 const msg = @import("protocol/message.zig");
+const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
 const Bytes = []const u8;
 pub fn instructions(a: std.mem.Allocator, prefix: Bytes, model: Bytes, cwd: Bytes) !Bytes {
@@ -30,13 +31,23 @@ fn writeText(text: Bytes) !void {
 
 // Use one fixed buffer, including for agent_end which can contain many complete messages.
 // Only the owner writes stdout. A slow reader blocks this producer, not an unbounded queue.
+const Line = struct {
+    stream: ?*Stream,
+    writer: std.Io.Writer,
+    fn write(self: *Line, data: Bytes) std.Io.Writer.Error!void {
+        if (self.stream) |stream| {
+            stream.write(data) catch return error.WriteFailed;
+        } else os.write(1, data) catch return error.WriteFailed;
+    }
+};
 fn drain(w: *std.Io.Writer, data: []const Bytes, splat: usize) std.Io.Writer.Error!usize {
-    os.write(1, w.buffered()) catch return error.WriteFailed;
+    const dest: *Line = @fieldParentPtr("writer", w);
+    try dest.write(w.buffered());
     w.end = 0;
     var written: usize = 0;
     for (data, 0..) |slice, i| {
         const repeat = if (i + 1 == data.len) splat else 1;
-        for (0..repeat) |_| os.write(1, slice) catch return error.WriteFailed;
+        for (0..repeat) |_| try dest.write(slice);
         written += slice.len * repeat;
     }
     return written;
@@ -48,12 +59,13 @@ pub const Output = struct {
     listeners: []const events.Listener,
     id: [32]u8 = undefined,
 
-    pub fn line(_: *Output, value: anytype) !void {
+    stream: ?*Stream = null,
+    pub fn line(self: *Output, value: anytype) !void {
         var buffer: [8192]u8 = undefined;
-        var writer: std.Io.Writer = .{ .buffer = &buffer, .vtable = &.{ .drain = drain } };
-        try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &writer);
-        try writer.writeByte('\n');
-        try writer.flush();
+        var dest: Line = .{ .stream = self.stream, .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = drain } } };
+        try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &dest.writer);
+        try dest.writer.writeByte('\n');
+        try dest.writer.flush();
     }
     pub fn notify(ctx: *anyopaque, event: events.Event) !void {
         const self: *Output = @ptrCast(@alignCast(ctx));

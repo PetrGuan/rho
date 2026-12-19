@@ -1,0 +1,146 @@
+//! Backpressure on an RPC response must not strand an active command. Framing and
+//! output stay on the owner. Only cancellation can take effect before the current LF.
+const std = @import("std");
+const c = std.c;
+const os = @import("platform.zig");
+const Session = @import("session.zig").Session;
+const wire = @import("protocol/wire.zig");
+const limits = @import("limits.zig");
+const Bytes = []const u8;
+
+pub const Stream = struct {
+    session: *Session,
+    framer: wire.Framer,
+    buffer: [16384]u8 = undefined,
+    rest: Bytes = "",
+    frames: [limits.max.events][]u8 = undefined,
+    first: usize = 0,
+    count: usize = 0,
+    checked: usize = 0,
+    bytes: usize = 0,
+    eof: bool = false,
+
+    pub fn init(session: *Session) Stream {
+        return .{ .session = session, .framer = .{ .allocator = session.gpa, .kind = .jsonl, .recover_jsonl = true } };
+    }
+    pub fn deinit(self: *Stream) void {
+        while (self.pop()) |payload| self.session.gpa.free(payload);
+        self.framer.deinit();
+    }
+    pub fn onFrame(self: *Stream, _: Bytes, payload: Bytes) !void {
+        try limits.check(self.count, 1, self.frames.len);
+        try limits.check(self.bytes, payload.len, limits.max.queued_bytes);
+        self.frames[(self.first + self.count) % self.frames.len] = try self.session.gpa.dupe(u8, payload);
+        self.bytes += payload.len;
+        self.count += 1;
+    }
+    pub fn pop(self: *Stream) ?[]u8 {
+        if (self.count == 0) return null;
+        const payload = self.frames[self.first];
+        self.first = (self.first + 1) % self.frames.len;
+        self.count -= 1;
+        self.checked -|= 1;
+        self.bytes -= payload.len;
+        return payload;
+    }
+    pub fn buffered(self: *const Stream) bool {
+        return self.eof or self.count != 0 or self.rest.len != 0;
+    }
+    fn room(self: *const Stream) bool {
+        return !self.eof and self.count < self.frames.len and (self.count == 0 or self.bytes + self.framer.size < limits.max.queued_bytes);
+    }
+    /// Consume the current read buffer before requesting another one. Never re-enter a command.
+    pub fn receive(self: *Stream) !void {
+        if (self.rest.len == 0 and self.room()) {
+            const n = try os.read(0, &self.buffer);
+            if (n == 0) {
+                self.eof = true;
+                try self.framer.end(self);
+                return;
+            }
+            self.rest = self.buffer[0..n];
+        }
+        while (self.rest.len != 0 and self.room()) {
+            const bytes = if (self.count == 0) self.rest.len else @min(self.rest.len, limits.max.queued_bytes - self.bytes - self.framer.size);
+            const part = self.rest[0..bytes];
+            const n = if (std.mem.findScalar(u8, part, '\n')) |i| i + 1 else part.len;
+            try self.framer.feed(part[0..n], self);
+            self.rest = self.rest[n..];
+        }
+    }
+    fn controls(self: *Stream) !void {
+        if (self.eof or os.signalStatus() != 0) {
+            self.session.abort();
+            return;
+        }
+        // Do not apply an abort for a future prompt to the current generation.
+        while (self.checked < self.count) {
+            const raw = self.frames[(self.first + self.checked) % self.frames.len];
+            var pool = std.heap.ArenaAllocator.init(self.session.gpa);
+            defer pool.deinit();
+            const v = wire.parse(pool.allocator(), raw) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                self.checked += 1;
+                continue;
+            };
+            const kind = wire.str(v, "type") catch null;
+            if (kind) |k| {
+                if (std.mem.eql(u8, k, "prompt") or std.mem.eql(u8, k, "switch_session") or std.mem.eql(u8, k, "new_session")) return;
+                if (std.mem.eql(u8, k, "abort")) {
+                    _ = wire.str(v, "id") catch {
+                        self.checked += 1;
+                        continue;
+                    };
+                    self.session.abort();
+                }
+            }
+            self.checked += 1;
+        }
+    }
+    fn waitWritable(self: *Stream, last: i64) !void {
+        const running = self.session.busy();
+        while (true) {
+            if (running) {
+                if (self.rest.len != 0 and self.room()) try self.receive();
+                try self.controls();
+            }
+            const left = 5000 - (os.nowMs(.MONOTONIC) -| last);
+            if (left <= 0) return error.OutputStalled;
+            const read_input = running and self.room() and os.signalStatus() == 0;
+            var fds = [_]c.pollfd{ .{ .fd = 1, .events = c.POLL.OUT, .revents = 0 }, .{ .fd = if (read_input) 0 else -1, .events = c.POLL.IN, .revents = 0 } };
+            const n = c.poll(&fds, fds.len, @intCast(@min(left, 5000)));
+            if (n < 0) {
+                if (c.errno(n) == .INTR) continue;
+                return error.WriteFailed;
+            }
+            if (n == 0) return error.OutputStalled;
+            if (read_input and fds[1].revents != 0) {
+                try self.receive();
+                try self.controls();
+            }
+            if (fds[0].revents != 0) return;
+        }
+    }
+    pub fn write(self: *Stream, data: Bytes) !void {
+        var rest = data;
+        var blocked: ?i64 = null;
+        while (rest.len > 0) {
+            const n = c.write(1, rest.ptr, rest.len);
+            if (n > 0) {
+                rest = rest[@intCast(n)..];
+                blocked = null;
+                if (rest.len != 0) try self.waitWritable(os.nowMs(.MONOTONIC));
+                continue;
+            }
+            if (n == 0) return error.WriteFailed;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {
+                    if (blocked == null) blocked = os.nowMs(.MONOTONIC);
+                    try self.waitWritable(blocked.?);
+                },
+                else => return error.WriteFailed,
+            }
+        }
+    }
+};

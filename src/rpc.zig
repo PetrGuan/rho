@@ -32,10 +32,11 @@ pub const Hooks = struct {
     diagnostics: ?*const fn (*anyopaque) []const Diagnostic = null,
     shutdown_on_bind: bool = false,
 };
+pub const Defaults = struct { model: Bytes, thinking: Bytes, explicit_model: bool, explicit_thinking: bool };
 pub const Options = struct {
     can_send: bool,
-    explicit_model: bool,
-    explicit_thinking: bool,
+    defaults: Defaults,
+    base_system: Bytes,
     prefix: Bytes,
     hooks: Hooks,
 };
@@ -82,9 +83,6 @@ const Controller = struct {
     s: *Session,
     job: Run,
     options: Options,
-    initial_model: Bytes,
-    initial_thinking: Bytes,
-    initial_system: Bytes,
     queued: usize = 0,
     settled: bool = true,
     fatal: bool = false,
@@ -121,8 +119,11 @@ const Controller = struct {
     }
     fn take(self: *Controller) !?events.Event {
         return self.job.take() catch |err| {
-            self.fatal = true;
+            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err) });
+            self.settled = true;
+            if (recoverable) return null;
+            self.fatal = true;
             return err;
         };
     }
@@ -230,25 +231,30 @@ const Controller = struct {
         const hooks = self.options.hooks;
         if (hooks.beforeSwitch) |before| if (!before(hooks.ctx.?)) return r.success(.{ .cancelled = true });
         if (self.s.journal == null and path != null) return error.InMemorySession;
+        const root = try @import("platform/path.zig").Root.launch(self.s.cwd);
+        defer root.close();
         var next = if (self.s.journal) |old| try Journal.init(self.s.gpa, old.location, old.cwd, null) else null;
         defer if (next) |*j| j.deinit();
         var history: msg.History = .{};
         defer history.deinit(self.s.gpa);
-        var model = self.initial_model;
-        var thinking = self.initial_thinking;
-        var system = self.initial_system;
+        const defaults = self.options.defaults;
+        var model = defaults.model;
+        var thinking = defaults.thinking;
+        var system = self.options.base_system;
         if (path) |target| {
             if (target.len == 0 or std.mem.findScalar(u8, target, 0) != null) return error.InvalidSessionId;
             const j = &next.?;
             const saved = try j.restore(target, &history);
-            if (!self.options.explicit_model) model = saved.model orelse model;
-            if (!self.options.explicit_thinking) if (saved.thinking) |level| {
+            try j.warnDamaged();
+            if (!defaults.explicit_model) model = saved.model orelse model;
+            if (!defaults.explicit_thinking) if (saved.thinking) |level| {
                 thinking = @tagName(level);
             };
-            if (!eq(model, self.initial_model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, model, self.s.cwd);
+            if (!eq(model, defaults.model)) system = try modes.instructions(j.pool.allocator(), self.options.prefix, model, self.s.cwd);
         }
         if (os.signalStatus() != 0) return error.Aborted;
         try self.abort();
+        try root.verify();
         if (next) |*j| try j.check();
         if (os.signalStatus() != 0) return error.Aborted;
         // From here on the old runtime cannot be used to recover a failed binding.
@@ -341,30 +347,44 @@ pub fn serve(out: *modes.Output, options: Options) !void {
         _ = std.c.fcntl(1, sys.F_SETFL, flags);
     };
     const s = out.session;
-    var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options, .initial_model = s.model.id, .initial_thinking = s.model.thinking, .initial_system = s.system };
+    var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
     defer self.finishQuestion(null, false) catch {};
-    defer self.job.deinit();
-    var framer: wire.Framer = .{ .allocator = s.gpa, .kind = .jsonl, .recover_jsonl = true };
-    defer framer.deinit();
+    const outcome = drive(&self);
+    if (self.job.deinit()) |err| switch (err) {
+        error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed => return err,
+        else => {},
+    };
+    return outcome;
+}
+
+fn drive(self: *Controller) !void {
+    const Stream = @import("rpc_io.zig").Stream;
+    var io = Stream.init(self.s);
+    defer io.deinit();
+    self.out.stream = &io;
+    defer self.out.stream = null;
     try self.bind();
-    var buf: [16384]u8 = undefined;
     while (!self.closing or self.job.active() or self.question != null) {
-        switch (try self.job.wait(0)) {
+        switch (try self.job.wait(0, io.buffered())) {
             .event => try self.pump(),
             .stop => break,
             .input => {
-                const n = os.read(0, &buf) catch |err| {
+                if (io.count == 0 and !io.eof) io.receive() catch |err| {
                     if (err == error.Aborted) break;
                     return err;
                 };
-                if (n == 0) {
-                    try framer.end(&self);
-                    break;
-                }
-                try framer.feed(buf[0..n], &self);
+                if (io.pop()) |payload| {
+                    defer self.s.gpa.free(payload);
+                    try self.onFrame("", payload);
+                } else if (io.eof) break;
             },
         }
     }
     try self.abort();
+}
+
+test {
+    _ = views;
+    _ = @import("run_channel.zig");
 }

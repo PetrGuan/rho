@@ -42,18 +42,26 @@ pub fn entries(a: Allocator, out: *Output, since: ?Bytes) !Journal.Snapshot {
         return j.entriesSince(a, since);
     }
     // In-memory histories have no disk offsets. Scope stable ordinals to one session ID.
-    const rows = try messages(a, s);
-    const prefix = try a.print("{s}-", .{out.sessionId()});
+    var buf_id: [129]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&buf_id, "{s}-", .{out.sessionId()});
     var start: usize = 0;
     if (since) |id| {
         const tail = std.mem.cutPrefix(u8, id, prefix) orelse return error.EntryNotFound;
+        if (tail.len == 0 or tail[0] == '0') return error.EntryNotFound;
+        for (tail) |digit| if (!std.ascii.isDigit(digit)) return error.EntryNotFound;
         start = std.fmt.parseInt(usize, tail, 10) catch return error.EntryNotFound;
-        if (start == 0 or start > rows.len or !std.mem.eql(u8, tail, try a.print("{d}", .{start}))) return error.EntryNotFound;
     }
+    const rows = blk: {
+        s.commits.lock();
+        defer s.commits.unlock();
+        const items = s.history.entries.items;
+        if (start > items.len) return error.EntryNotFound;
+        break :blk try a.dupe(msg.Entry, items[start..]);
+    };
     var leaf: std.json.Value = if (since) |id| .{ .string = id } else .null;
-    const raw = try a.alloc(wire.Raw, rows.len - start);
+    const raw = try a.alloc(wire.Raw, rows.len);
     var total: usize = 0;
-    for (rows[start..], raw, start + 1..) |item, *dest, i| {
+    for (rows, raw, start + 1..) |item, *dest, i| {
         const id = try a.print("{s}{d}", .{ prefix, i });
         var buf: [32]u8 = undefined;
         const data = try wire.encode(a, .{ .type = .message, .id = id, .parentId = leaf, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message });
@@ -63,6 +71,24 @@ pub fn entries(a: Allocator, out: *Output, since: ?Bytes) !Journal.Snapshot {
         leaf = .{ .string = id };
     }
     return .{ .entries = raw, .leafId = leaf };
+}
+
+test "an empty memory delta needs space only for the cursor" {
+    const t = std.testing;
+    const Stub = struct {
+        fn send(_: *anyopaque, _: @import("session.zig").Request, _: *@import("providers/chat.zig").Decoder) anyerror!?msg.Message {
+            unreachable;
+        }
+    };
+    var ctx: u8 = 0;
+    var s: Session = .{ .gpa = t.allocator, .model = .{ .id = "m" }, .system = "", .cwd = "/", .provider = .{ .ctx = &ctx, .send = Stub.send } };
+    defer s.deinit();
+    for (0..1000) |_| _ = try s.history.append(t.allocator, .{ .role = .user });
+    var out: Output = .{ .mode = .rpc, .session = &s, .listeners = &.{}, .id = @splat('a') };
+    var bytes: [128]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&bytes);
+    const result = try entries(fixed.allocator(), &out, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1000");
+    try t.expectEqual(0, result.entries.len);
 }
 
 pub const State = struct {

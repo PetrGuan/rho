@@ -21,6 +21,7 @@ const Script = struct {
     rpc_hooks: bool = false,
     shutdown_on_bind: bool = false,
     fail_on_bind: ?usize = null,
+    history_room: ?usize = null,
     veto_switch: bool = false,
     diagnostics: []const rpc.Diagnostic = &.{},
     replacement_diagnostics: ?[]const rpc.Diagnostic = null,
@@ -81,6 +82,10 @@ pub const Replay = struct {
         try self.trace(.{ .type = .bound });
         if (self.script.fail_on_bind == self.binds) return error.ScriptedBindFailure;
         if (self.script.append_on_bind) try s.appendStartup(&.{.{ .text = "bound" }});
+        if (self.binds == 1) if (self.script.history_room) |room| {
+            try limits.check(s.history.bytes, room, limits.max.history);
+            s.history.bytes = limits.max.history - room;
+        };
     }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
         if (!self.script.rpc_hooks) return .{};
