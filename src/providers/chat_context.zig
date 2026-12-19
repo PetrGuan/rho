@@ -10,9 +10,14 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const api = "openai-completions";
-const checkpoint_prefix = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
-const checkpoint_suffix = "\n</summary>";
-pub const checkpoint_tokens = (checkpoint_prefix.len + checkpoint_suffix.len + 3) / 4;
+// Pi coding-agent/core/messages.ts (MIT, Earendil Inc.). Stored summaries are user data.
+pub fn summaryFrame(role: msg.Role) struct { prefix: Bytes, suffix: Bytes } {
+    return switch (role) {
+        .compactionSummary => .{ .prefix = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n", .suffix = "\n</summary>" },
+        .branchSummary => .{ .prefix = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n", .suffix = "</summary>" },
+        else => unreachable,
+    };
+}
 pub const Model = struct {
     id: Bytes,
     provider: Bytes = "local",
@@ -320,10 +325,8 @@ pub fn project(arena: Allocator, model: Model, history: []const msg.Entry, usage
             },
             .user, .custom => try projection.user(m),
             .compactionSummary, .branchSummary => {
-                // Pi coding-agent/core/messages.ts (MIT, Earendil Inc.). Never install stored system instructions.
-                const fmt: Bytes = if (m.role == .compactionSummary) checkpoint_prefix else "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
-                const suffix: Bytes = if (m.role == .compactionSummary) checkpoint_suffix else "</summary>";
-                const body = try std.mem.concat(arena, u8, &.{ fmt, m.summary orelse return error.InvalidSummary, suffix });
+                const frame = summaryFrame(m.role);
+                const body = try std.mem.concat(arena, u8, &.{ frame.prefix, m.summary orelse return error.InvalidSummary, frame.suffix });
                 try projection.user(try msg.Message.text(arena, .user, body));
             },
             .assistant => try projection.assistant(m),

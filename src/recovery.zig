@@ -81,10 +81,7 @@ fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !v
     const cp = try inputs.finish(change.s, change.pool.allocator(), &change.move.history, &change.usage);
     if (recovering) {
         // Omission invalidated prior usage; both sides now use the same estimator.
-        const wrapper = @import("providers/chat_context.zig").checkpoint_tokens;
-        const before = inputs.plan.tokensBefore + @as(u64, if (inputs.plan.previous != null) wrapper else 0);
-        const after = cp.estimated_after + wrapper;
-        if (after >= before or after >= change.s.compaction.contextWindow) return error.ContextNotReduced;
+        if (cp.estimated_after >= inputs.plan.tokensBefore or cp.estimated_after >= change.s.compaction.contextWindow) return error.ContextNotReduced;
     }
     defer change.finishWrite();
     try change.publish(cp);

@@ -199,12 +199,11 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize) !Inputs
     const history = try summaryRequest(s, a, plan.history, previous, focus, history_focus);
     const prefix = try summaryRequest(s, a, plan.prefix, null, focus, prefix_focus);
     if (history == null and prefix == null) return error.NothingToCompact;
-    return .{ .plan = plan, .system = system.tokens, .previous = previous, .history = history, .prefix = prefix };
+    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix };
 }
 
 pub const Inputs = struct {
     plan: planning.Plan,
-    system: u64,
     previous: ?Bytes,
     history: ?Bytes,
     prefix: ?Bytes,
@@ -222,7 +221,7 @@ pub const Inputs = struct {
         }
         try result.files(self.plan.details);
         try s.cancel.check();
-        return j.previewCheckpoint(a, self.plan, result.bytes.items, usage.*, self.system, projected, &s.cancel);
+        return j.previewCheckpoint(a, self.plan, result.bytes.items, usage.*, projected, &s.cancel);
     }
 };
 

@@ -18,6 +18,7 @@ const chars = std.unicode.calcUtf16LeLen;
 pub const Details = struct { readFiles: []const Bytes, modifiedFiles: []const Bytes };
 pub const Plan = struct {
     model: Model,
+    system: System,
     firstKeptEntryId: Bytes,
     tokensBefore: u64,
     history: []const Entry,
@@ -31,9 +32,14 @@ pub fn includesCall(reason: ?msg.Stop, part: msg.Block) bool {
     return reason == .toolUse and part == .call and part.call.argumentsError == null;
 }
 
-fn estimate(a: Allocator, model: Model, m: msg.Message) !u64 {
+fn estimate(a: Allocator, model: Model, m: msg.Message, projected: bool) !u64 {
     if (m.role == .assistant) return (try context.assistantChars(a, model, m) + 3) / 4;
     var count: u64 = if (m.summary) |s| try chars(s) else 0;
+    // Manual Pi estimates count the summary alone. Auto limits include the request wrapper.
+    if (projected and (m.role == .compactionSummary or m.role == .branchSummary)) {
+        const frame = context.summaryFrame(m.role);
+        count += try chars(frame.prefix) + try chars(frame.suffix);
+    }
     for (try context.blocks(a, model, m)) |part| count += switch (part) {
         .text => |s| try chars(s),
         .image => 4800,
@@ -85,7 +91,7 @@ pub fn tokens(a: Allocator, items: []const msg.Entry, model: Model, system: Syst
         const measured = usage(item.message, model, images, system.key);
         if (measured != 0 and (last_change == null or (item.source != null and item.source.? > last_change.?))) {
             total = measured;
-        } else total +|= try estimate(a, model, item.message);
+        } else total +|= try estimate(a, model, item.message, system.key != null);
     }
     return @min(total, std.math.maxInt(i64));
 }
@@ -197,7 +203,7 @@ fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *con
 }
 
 const Cut = struct { physical: usize, starts_turn: bool };
-fn boundary(a: Allocator, model: Model, j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
+fn boundary(a: Allocator, model: Model, projected: bool, j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
     var accumulated: u64 = 0;
     var candidate: ?usize = null;
     var pos = rows.len;
@@ -206,7 +212,7 @@ fn boundary(a: Allocator, model: Model, j: *const Journal, rows: []const Row, ke
         try cancel.check();
         const item = rows[pos].item orelse continue;
         if (item.message.role != .toolResult) candidate = pos;
-        accumulated +|= try estimate(a, model, item.message);
+        accumulated +|= try estimate(a, model, item.message, projected);
         if (accumulated >= keep and candidate != null) break;
     }
     var cut = candidate orelse return error.NothingToCompact;
@@ -283,7 +289,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
-    const point = try boundary(a, model, j, rows, keep, protect, cancel);
+    const point = try boundary(a, model, system.key != null, j, rows, keep, protect, cancel);
     const cut = point.physical;
     if (cut == 0 or cut >= rows.len) return error.NothingToCompact;
     var split = cut;
@@ -301,7 +307,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     }
     if (history.items.len == 0 and prefix.items.len == 0) return error.NothingToCompact;
     try j.check();
-    return .{ .model = model, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system, change), .details = try files.finish(a) };
+    return .{ .model = model, .system = system, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system, change), .details = try files.finish(a) };
 }
 
 // Both paths are strictly decreasing in physical index. Merge back to the

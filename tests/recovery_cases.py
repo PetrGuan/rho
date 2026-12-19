@@ -396,6 +396,22 @@ class RecoveryCases:
                 self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
             self.assertNotIn('unsent-marker',pack([r['body'] for r in c.trace if r['type']=='request'][0]))
 
+    def test_auto_reestimate_counts_checkpoint_and_branch_wrappers_before_the_next_prompt(self):
+        self.auto_settings(contextWindow=4096,reserveTokens=512)
+        system=f's\n\n<model>\nYou are powered by the model m (provider: local).\n</model>\n\n<cwd>\n{self.wd}\n</cwd>'
+        # Exactly 3570 without the wrapper; either serialized wrapper crosses 3584.
+        text='s'*((3570-(len(system)+3)//4-16)*4)
+        stamp='2024-02-29T00:00:00.123Z'
+        for key,first in [('checkpoint',compact('cp',None,'cp',text)),
+                          ('branch',dict(type='branch_summary',id='cp',parentId=None,fromId=None,summary=text,timestamp=stamp))]:
+            self.context_log([first,message('old','cp','user','x'*32),message('tail','old','user','t'*32)],key)
+            with self.rpc('--session',key,'--model','m','--no-tools','--system-prompt','s',script=dict(responses=[summary('memo'),summary('done')])) as c:
+                c.call('prompt',message='n'*2020);c.until('agent_settled')
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+                self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],3584)
+            short,after=[r['body'] for r in c.trace if r['type']=='request']
+            self.assertNotIn('n'*2020,pack(short));self.assertEqual(after['messages'][-1]['content'][0]['text'],'n'*2020)
+
     def test_auto_cache_only_legacy_report_is_not_a_context_total(self):
         self.auto_settings(contextWindow=4096,reserveTokens=512)
         usage=dict(input=0,output=0,cacheRead=100,totalTokens=0)
