@@ -244,6 +244,32 @@ class ReloadCases:
                 agent.chmod(0o700)
                 if proc.poll() is None:proc.kill()
 
+    def test_reload_private_exclusions_revalidated_without_any_project_layer(self):
+        from rpc_cases import Client
+        agent=self.resource_home();(agent/'skills').mkdir();pi=agent/'skills/restored'
+        self.script.write_text(pack(dict(responses=[answer('ok')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--no-session','-na'],cwd=self.wd,
+                env=dict(self.env,PI_CODING_AGENT_DIR=str(pi),RHO_TEST_SETTINGS_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!');self.assertFalse(names(c))
+                key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
+                skill(pi,'not public');parent.sendall(b'!')
+                self.assertEqual(c.until('response',key).get('error'),'ResourceRootsChanged')
+                key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                self.assertEqual(c.until('response',key)['data']['count'],0);self.assertFalse(names(c))
+                ask(c,'test');self.assertNotIn('restored/SKILL.md',pack(c.seen))
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
+    def test_reload_subtree_suffix_works_for_all_three_prefixes(self):
+        agent=self.resource_home();skill(agent/'skills/archive','no');skill(agent/'skills/live','yes')
+        self.manage('--set-settings',pack(dict(skills=['!skills/*','+skills/live/**','-skills/archive/**'])))
+        with self.rpc('--no-session',script={}) as c:self.assertEqual(names(c),['skill:live'])
+
     def test_reload_shared_loose_files_are_scoped_to_direct_skill_directories(self):
         self.resource_home();base=self.wd/'.agents/skills/demo'
         put(base/'entry.md','---\ndescription: first level\n---\nbody')

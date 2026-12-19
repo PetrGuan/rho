@@ -53,7 +53,7 @@ pub fn pattern(value: Bytes) bool {
 pub fn validate(paths: []const Bytes) !void {
     for (paths) |entry| {
         var name = if (pattern(entry)) entry[1..] else entry;
-        if (entry[0] == '!') name = std.mem.cutSuffix(u8, name, "/**") orelse std.mem.cutSuffix(u8, name, "/*") orelse name;
+        if (pattern(entry)) name = std.mem.cutSuffix(u8, name, "/**") orelse std.mem.cutSuffix(u8, name, "/*") orelse name;
         if (name.len == 0 or name[0] == '~' or std.mem.findAny(u8, name, "*?[]\\") != null) return error.InvalidResourcePath;
         const first = std.mem.sliceTo(name, '/');
         if (!pattern(entry) and (std.ascii.eqlIgnoreCase(first, "agent") or std.ascii.eqlIgnoreCase(first, "sessions"))) return error.InvalidResourcePath;

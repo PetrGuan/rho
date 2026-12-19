@@ -175,6 +175,7 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?Directory {
 }
 
 pub const Reserved = struct {
+    project: bool = false,
     held: [2]?Directory = .{ null, null },
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
@@ -187,9 +188,9 @@ pub const Reserved = struct {
         return path.sameFile(before.?, after.?) and std.meta.eql(before.?.ctime(), after.?.ctime());
     }
     pub fn verify(self: *const Reserved, a: Allocator, cwd: Bytes, user: ?Location) !void {
-        const latest = try projectResources(a, cwd, user) orelse return error.ResourceRootsChanged;
+        const latest = try resourceRoots(a, cwd, user, self.project);
         defer latest.close();
-        if (!unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
+        if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
     }
     pub fn contains(self: *const Reserved, info: c.Stat) bool {
         for ([_]?c.Stat{ self.agent, self.alternate, self.pi }) |root| {
@@ -199,30 +200,34 @@ pub const Reserved = struct {
     }
 };
 
-/// Check the launch chain, then keep the same exclusions for project roots below it.
-pub fn projectResources(a: Allocator, cwd: Bytes, user: ?Location) !?Reserved {
-    path.checkModelWrite(cwd) catch return null;
-    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) null else err;
-    var reserved = Reserved{ .pi = pi };
-    var keep = false;
-    defer if (!keep) reserved.close();
-    // Hold private roots until publication so a moved directory cannot have its inode recycled.
-    if (user) |location| reserved.held[0] = try location.open(false);
+/// Exclusions apply to user discovery as well as approved project roots.
+pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) !Reserved {
+    var reserved = Reserved{};
+    errdefer reserved.close();
+    if (user) |location| {
+        reserved.pi = try protectPi(a, cwd, location.name);
+        if (!Reserved.unchanged(location.pi, reserved.pi)) return error.ResourceRootsChanged;
+        reserved.held[0] = try location.open(false);
+    }
     reserved.held[1] = try alternateState(a, cwd, user);
     if (reserved.held[0]) |dir| reserved.agent = try path.stat(dir.root.fd);
     if (reserved.held[1]) |dir| reserved.alternate = try path.stat(dir.root.fd);
-    if (reserved.agent == null and pi == null and reserved.alternate == null) return reserved;
+    if (!approved) return reserved;
+    path.checkModelWrite(cwd) catch return reserved;
+    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) reserved else err;
+    if (user != null and !Reserved.unchanged(pi, reserved.pi)) return error.ResourceRootsChanged;
+    reserved.pi = pi;
     // Data-volume firmlinks can give the same directory two unrelated absolute paths.
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
-        if (reserved.contains(try path.stat(cur.fd))) return null;
+        if (reserved.contains(try path.stat(cur.fd))) return reserved;
         const parent = std.fs.path.dirname(cur.cwd) orelse break;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();
         cur = .{ .cwd = parent, .fd = fd };
     }
-    keep = true;
+    reserved.project = true;
     return reserved;
 }
 

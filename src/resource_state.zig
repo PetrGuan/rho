@@ -30,17 +30,17 @@ const Snapshot = struct {
         if (@hasDecl(@import("root"), "settingsLoaded")) @import("root").settingsLoaded();
         try startup.verify();
         const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
-        const reserved = if (discover and startup.project_root != null) try dirs.projectResources(a, cwd, startup.user) else null;
-        defer if (reserved) |roots| roots.close();
-        const bound = if (reserved != null) startup.project_root else null;
+        const check_roots = discover and (startup.project_root != null or startup.global.dir != null);
+        const reserved = if (check_roots) try dirs.resourceRoots(a, cwd, startup.user, startup.project_root != null) else dirs.Reserved{};
+        defer reserved.close();
+        const bound = if (reserved.project) startup.project_root else null;
         var system: std.ArrayList(u8) = .empty;
         try system.appendSlice(a, state.preamble);
         if (!options.no_context_files) @import("instructions.zig").append(a, state.gpa, &system, cwd, startup.global.root(), bound) catch |err| switch (err) {
             error.Aborted, error.OutOfMemory => return err,
             else => return error.InvalidContextFile,
         };
-        const excluded = reserved orelse dirs.Reserved{ .pi = if (startup.user) |u| u.pi else null };
-        try resources.load(&self.catalog, a, state.gpa, cwd, options, startup.global.root(), startup.local.root(), bound, startup.resources, excluded);
+        try resources.load(&self.catalog, a, state.gpa, cwd, options, startup.global.root(), startup.local.root(), bound, startup.resources, reserved);
         if (options.tools.contains(.read)) {
             for (self.catalog.commands) |cmd| if (cmd.source == .skill and !cmd.document.manual) {
                 try self.readable.put(a, cmd.sourceInfo.path, cmd.document.raw);
@@ -51,7 +51,7 @@ const Snapshot = struct {
         const provider = @tagName(options.provider.?);
         self.system = try instructions(a, self.prefix, provider, model, cwd);
         self.default_system = if (options.selected != .rpc or std.mem.eql(u8, model, state.default_model)) self.system else try instructions(a, self.prefix, provider, state.default_model, cwd);
-        if (reserved) |roots| try roots.verify(a, cwd, startup.user);
+        if (check_roots) try reserved.verify(a, cwd, startup.user);
         try startup.verify();
     }
 };
