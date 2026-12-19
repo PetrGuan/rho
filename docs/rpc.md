@@ -73,6 +73,8 @@ Rho 单独提供一个扩展命令，不计入 Pi 的 33 条：
 
 `set_session_name` 仅在空闲时接受非空标题，去空白后上限 4096 字节。已建档时追加 `session_info`；未建档时等待首次对话，纯内存模式只更新状态。标题对整个会话生效，不是条目标签。
 
+[树导航实测 `dbb2e4d`](measurements/m3-tree-macos-arm64.json) · [首帧和两档就绪时间](measurements/m3-tree-headless-macos-arm64.json)。ReleaseSmall 标准版 684,256 B、headless 645,296 B。Apple M5、macOS arm64、Zig 0.17.1，预热 5 次、各 50 次，标准版首帧 P50/P95 4.4646/4.8558 ms，首次 `get_state` 标准版 3.4428/3.6980 ms、headless 3.3712/3.5535 ms。标准版带 1000 条记录启动到状态应答 9.6945/10.1848 ms。`tests/tree_cases.py` 另验证 3000 层单链输出，不等于任意客户端都支持此嵌套深度。
+
 ### 从历史分出新会话
 
 ```json
