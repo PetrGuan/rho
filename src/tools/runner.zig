@@ -455,6 +455,13 @@ pub const Runner = struct {
         }
     }
 
+    fn verify(self: *Runner, job: *Job, siblings: bool) !void {
+        self.authorize(job, siblings) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            job.immediate = .failure(@errorName(err));
+        };
+    }
+
     /// Preparation is ordered; execution may finish out of order. Borrowed calls must outlive dispatch.
     /// Returned results are copied into arena in source order, never worker completion order.
     pub fn dispatch(self: *Runner, arena: Allocator, calls: []const msg.Call, parent: ?Bytes) ![]rt.Result {
@@ -489,10 +496,7 @@ pub const Runner = struct {
             }
             if (mutating or nested_effects) {
                 for (jobs) |*job| {
-                    self.authorize(job, jobs.len > 1 or nested_effects) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        job.immediate = .failure(@errorName(err));
-                    };
+                    try self.verify(job, jobs.len > 1 or nested_effects);
                     if (job.immediate != null) self.effects_blocked = true;
                 }
                 if (self.effects_blocked) for (jobs) |*job| {
@@ -500,10 +504,15 @@ pub const Runner = struct {
                 };
             }
         }
-        if (!whole_batch) self.effects_blocked = true;
+        var denied = inherited;
         while (i < calls.len) {
             const end = @min(calls.len, i + if (serial) @as(usize, 1) else limits.max.tasks);
-            if (!whole_batch) try self.start(&jobs[i], parent);
+            if (!whole_batch) {
+                try self.start(&jobs[i], parent);
+                if (nested_effects) try self.verify(&jobs[i], true);
+                denied = denied or jobs[i].immediate != null;
+                self.effects_blocked = denied or end < calls.len;
+            }
             try self.group(arena, jobs[i..end], results[i..end], parent);
             for (jobs[i..end]) |job| job.pool.deinit();
             i = end;

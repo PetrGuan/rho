@@ -215,7 +215,7 @@ test "a denied outer effect batch cannot be reintroduced by a sibling's nested r
             return null;
         }
         fn after(_: ?*anyopaque, inv: tools.Invocation, _: rt.Result) !tools.Patch {
-            if (inv.parent == null and std.mem.eql(u8, inv.call.name, "probe")) {
+            if (inv.parent == null and std.mem.eql(u8, inv.call.name, "probe") and !std.mem.eql(u8, inv.call.id, "plain")) {
                 const result = try inv.child(child);
                 return .{ .text = result.text, .is_error = result.is_error };
             }
@@ -254,8 +254,13 @@ test "a denied outer effect batch cannot be reintroduced by a sibling's nested r
     serial.hooks = r.hooks;
     const guarded = try serial.dispatch(a, &.{ example, outside }, null);
     try t.expectEqualStrings("Mutation batch rejected before execution", guarded[0].text);
+    const late = try serial.dispatch(a, &.{ outside, example }, null);
+    try t.expectEqualStrings("Mutation batch rejected before execution", late[1].text);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "hidden", .{}));
-    try t.expect(!(try r.dispatch(a, &.{example}, null))[0].is_error);
+    var plain = example;
+    plain.id = "plain";
+    const allowed = try serial.dispatch(a, &.{ plain, example }, null);
+    try t.expect(!allowed[0].is_error and !allowed[1].is_error);
     try t.expectEqualStrings("unexpected", try tmp.dir.readFileAlloc(t.io, "hidden", a, .limited(32)));
 }
 
