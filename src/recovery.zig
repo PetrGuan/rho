@@ -93,24 +93,49 @@ fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !v
 
 pub const Point = union(enum) {
     before: msg.Message,
-    after: struct { answer: usize, protect: ?usize },
+    after: struct { answer: usize, protect: ?usize, forced: bool },
 };
 
-fn memoryReserve(s: *Session, a: Allocator, point: Point) !usize {
-    if (s.journal != null or (point == .after and point.after.protect == null)) return 0;
+/// Resolve the same queue prefix at admission and again under the publication lock.
+pub const Reservation = struct {
+    base: usize = 0,
+    mode: enum { none, initial, steer, pending, forced } = .none,
+
+    pub fn bytesLocked(self: Reservation, s: *Session) usize {
+        if (self.mode == .none) return self.base;
+        const follow = self.mode == .pending or self.mode == .forced;
+        const q = if (follow and s.steering.items.items.len == 0) &s.follow_up else &s.steering;
+        const n = if (self.mode == .initial) s.initial_steers else q.items.items.len;
+        if (self.mode == .pending and n == 0) return 0;
+        var bytes = self.base;
+        for (q.items.items[0..if (q.mode == .one) @min(n, 1) else n]) |item| bytes +|= @sizeOf(msg.Entry) + item.pool.queryCapacity();
+        return bytes;
+    }
+    fn initialBytes(self: Reservation, s: *Session) usize {
+        if (self.mode == .none) return self.base;
+        s.gate.lock();
+        defer s.gate.unlock();
+        return self.bytesLocked(s);
+    }
+};
+
+fn memoryReserve(s: *Session, a: Allocator, action: Action, point: Point) !Reservation {
+    if (s.journal != null) return .{};
+    var result: Reservation = .{};
+    if (point == .before) {
+        result.mode = .initial;
+    } else if (action != .recover) {
+        if (point.after.protect != null) result.mode = .steer else if (s.history.entries.items[point.after.answer].message.stopReason == .stop) {
+            result.mode = if (point.after.forced) .forced else .pending;
+        } else return .{};
+    }
     const binding = @import("tools/runner.zig").Binding.pin(&s.cwd, &s.writes);
     var batch: std.ArrayList(msg.Message) = .empty;
     try batch.append(a, try msg.Message.text(a, .system, s.system));
     try msg.declare(a, &.{}, &batch, try s.declarations(a, binding));
     if (point == .before) try batch.append(a, point.before);
-    var needed = try s.batchBytes(batch.items);
-    if (point == .before) {
-        s.gate.lock();
-        defer s.gate.unlock();
-        const n = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
-        for (s.steering.items.items[0..n]) |item| needed +|= @sizeOf(msg.Entry) + item.pool.queryCapacity();
-    }
-    return needed;
+    result.base = try s.batchBytes(batch.items);
+    return result;
 }
 
 /// Run inside the prompt's reservation. The response event is also a reader fence:
@@ -121,7 +146,8 @@ pub fn compact(s: *Session, action: Action, point: Point) !Outcome {
     defer change.dispose();
     const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
     const a = change.pool.allocator();
-    const inputs = summary.prepare(s, a, "", protect, try memoryReserve(s, a, point)) catch |err| switch (err) {
+    change.reservation = try memoryReserve(s, a, action, point);
+    const inputs = summary.prepare(s, a, "", protect, change.reservation.initialBytes(s)) catch |err| switch (err) {
         error.AlreadyCompacted, error.NothingToCompact => return .nothing,
         error.LimitExceeded, error.HistoryLimitExceeded => {
             try s.sink.emit(.{ .type = .compaction_start, .reason = reason });

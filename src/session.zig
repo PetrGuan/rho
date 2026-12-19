@@ -230,6 +230,7 @@ pub const Session = struct {
         pool: std.heap.ArenaAllocator,
         action: Action,
         publication: ?Journal.Publication = null,
+        reservation: recovery.Reservation = .{},
         usage: ?msg.Usage = null,
         reply: ChangeResult = .{},
         previous: ?usize,
@@ -302,6 +303,7 @@ pub const Session = struct {
                 defer s.commits.unlock();
                 try self.checkCurrent();
                 if (s.journal == null) {
+                    try @import("store/memory.zig").require(s.history.bytes, self.move.history.bytes, self.reservation.bytesLocked(s));
                     try @import("store/memory.zig").publish(s.gpa, &s.history, &self.move.history, &s.cancel);
                     return;
                 }
@@ -874,7 +876,7 @@ pub const Session = struct {
                         try self.omitAttempt(a, first_result - 1);
                     }
                     _ = pool.reset(.free_all);
-                    const outcome = try recovery.compact(self, kind, .{ .after = .{ .answer = first_result - 1, .protect = if (kind == .recover) trigger else tool_source } });
+                    const outcome = try recovery.compact(self, kind, .{ .after = .{ .answer = first_result - 1, .protect = if (kind == .recover) trigger else tool_source, .forced = next == .again } });
                     if (continuing and outcome == .failed and !self.cancel.stopped()) return error.AutoCompactionFailed;
                     const again = if (kind == .recover) outcome == .committed else continuing or (last.stopReason == .stop and (self.pendingCount() != 0 or next == .again));
                     if (!again or self.cancel.stopped() or outcome == .failed) return self.settleAnswer(last);

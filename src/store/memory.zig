@@ -34,14 +34,14 @@ pub fn require(used: usize, checkpoint: usize, reserve: usize) !void {
 }
 
 /// Stage just the new entry; old arenas stay owned by history even after the cut.
-pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, reserve: usize, cancel: *const os.Cancel) !Journal.Checkpoint {
+pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, cancel: *const os.Cancel) !Journal.Checkpoint {
     const items = history.entries.items;
     if (plan.first >= items.len) return error.MissingSource;
     _ = stage.append(gpa, .{ .role = .compactionSummary, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
     const entry = &stage.entries.items[0];
     entry.source = items.len;
     entry.memory = .{ .keep = plan.first };
-    try require(history.bytes, stage.bytes, reserve);
+    try require(history.bytes, stage.bytes, 0);
     var filter: msg.History.Retained = .{};
     const retained = try a.alloc(msg.Entry, 1 + @min(history.count(), items.len - plan.first));
     retained[0] = entry.*;

@@ -209,7 +209,7 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve
         const cost = try msg.Entry.ownedSize(s.gpa, .{ .role = .compactionSummary, .summary = minimum.bytes.items, .details = .{ .bytes = try wire.encode(a, plan.details) } });
         try memory.require(s.history.bytes, cost, reserve);
     }
-    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix, .reserve = reserve };
+    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix };
 }
 
 pub const Inputs = struct {
@@ -217,7 +217,6 @@ pub const Inputs = struct {
     previous: ?Bytes,
     history: ?Bytes,
     prefix: ?Bytes,
-    reserve: usize,
 
     pub fn finish(self: Inputs, s: *Session, a: Allocator, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
         if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
@@ -230,7 +229,7 @@ pub const Inputs = struct {
         try result.files(self.plan.details);
         try s.cancel.check();
         if (s.journal) |j| return j.previewCheckpoint(a, self.plan, result.bytes.items, usage.*, projected, &s.cancel);
-        return memory.preview(s.gpa, a, &s.history, s.memory_id, self.plan, result.bytes.items, usage.*, projected, self.reserve, &s.cancel);
+        return memory.preview(s.gpa, a, &s.history, s.memory_id, self.plan, result.bytes.items, usage.*, projected, &s.cancel);
     }
 };
 

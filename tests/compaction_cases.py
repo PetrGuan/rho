@@ -88,6 +88,23 @@ class CompactionCases:
         self.assertEqual(requests[3]['messages'][-1],requests[1]['messages'][-1]);self.assertEqual(requests[4]['messages'][-1]['content'],'from example\n')
         self.assertFalse((self.wd/'never').exists());self.assertFalse(self.logs())
 
+    def test_compact_memory_fork_between_omissions_keeps_reused_tool_ids_separate(self):
+        self.auto_settings(keepRecentTokens=1,maxTokens=1024)
+        (self.wd/'sample').write_text('ok')
+        script=dict(responses=[batch(('read',dict(path='sample'))),batch(('read',dict(path='never')),finish='length'),
+                               summary('memo'),summary('finished'),summary('resumed')])
+        with self.rpc('--no-session','--model','m',script=script) as c:
+            ask(c,'history '*300);rows=c.call('get_entries')['entries']
+            first,second=[r for r in rows if r['type']=='context_edit']
+            self.assertEqual(first['id'],second['parentId']);prefix=rows[:rows.index(first)+1]
+            c.call('fork',entryId=first['id'],position='at')
+            self.assertEqual(c.call('get_entries')['entries'],prefix)
+            self.assertEqual([m['content'][0]['text'] for m in c.call('get_messages')['messages'] if m['role']=='toolResult'],['ok'])
+            ask(c,'new question');self.assertEqual(c.call('get_last_assistant_text')['text'],'resumed')
+        last=[r['body'] for r in c.trace if r['type']=='request'][-1]
+        self.assertEqual([m['tool_call_id'] for m in last['messages'] if m['role']=='tool'],['op-0'])
+        self.assertFalse(self.logs())
+
     def test_compact_memory_truncated_results_stay_raw_but_are_not_in_the_retained_view(self):
         self.auto_settings(enabled=False,keepRecentTokens=1)
         for flags in (('--no-session',),('--session-id','disk')):

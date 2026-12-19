@@ -97,7 +97,10 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
             .none => {},
             .omit => |target| {
                 if (target >= at) return error.MissingSource;
-                history.hide(target);
+                // A fork can end between the assistant omission and its result omissions.
+                if (items[target].message.role == .assistant) {
+                    for (try @import("retry.zig").targets(a, history.entries.items, target)) |i| history.hide(i);
+                } else history.hide(target);
                 history.hide(at);
             },
             .keep => |first| {

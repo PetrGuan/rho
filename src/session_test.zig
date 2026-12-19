@@ -228,6 +228,51 @@ test "memory checkpoint admission covers the smallest owned row and the actual r
     try t.expectEqual(msg.Role.user, s.history.lastRole().?);
 }
 
+test "an automatic memory checkpoint cannot crowd out an accepted follow-up or erase a good answer" {
+    const summary: [8192]u8 = @splat('S');
+    const Peer = struct {
+        s: *Session = undefined,
+        calls: usize = 0,
+        room: usize,
+        late: bool,
+        failed: bool = false,
+        fn observe(ctx: *anyopaque, e: events.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (e.type == .turn_end and self.calls == 2) self.s.history.bytes = @import("limits.zig").max.history - self.room;
+            if (self.calls == 2 and (if (self.late) e.type == .compaction_start else e.type == .turn_end)) try self.s.queue(.follow_up, prompt);
+            if (e.type == .compaction_end) {
+                try t.expect(!e.willRetry.? and e.result == null);
+                try t.expectEqualStrings("HistoryLimitExceeded", e.errorMessage.?);
+                self.failed = true;
+            }
+        }
+        fn send(ctx: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            try d.feed(switch (self.calls) {
+                2 => "data: {\"choices\":[{\"delta\":{\"content\":\"good\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":8000}}\n\n",
+                3 => "data: {\"choices\":[{\"delta\":{\"content\":\"" ++ &summary ++ "\"},\"finish_reason\":\"stop\"}]}\n\n",
+                else => text_response,
+            });
+            return null;
+        }
+    };
+    const room = try msg.Entry.ownedSize(t.allocator, .{ .role = .compactionSummary, .summary = &summary, .details = .{ .bytes = "{\"readFiles\":[],\"modifiedFiles\":[]}" } });
+    for ([_]bool{ false, true }) |late| {
+        var peer: Peer = .{ .room = room, .late = late };
+        var s: Session = .{ .gpa = t.allocator, .cwd = "/", .model = .{ .id = "m" }, .system = "s", .compaction = .{ .enabled = true, .contextWindow = 8192, .reserveTokens = 1024, .keepRecentTokens = 2 }, .provider = .{ .ctx = &peer, .send = Peer.send } };
+        defer s.deinit();
+        peer.s = &s;
+        const listeners = [_]events.Listener{.{ .ctx = &peer, .notify = Peer.observe }};
+        try s.bind(.{ .listeners = &listeners });
+        _ = try s.prompt(prompt);
+        const answer = try s.prompt(prompt);
+        try t.expectEqualStrings("good", answer.content[0].text);
+        try t.expect(peer.failed and s.history.checkpoint == null and s.pendingCount() == 1);
+        try t.expectEqual(3, peer.calls);
+    }
+}
+
 test "known result budget exhaustion stops before assistant commit and dispatch" {
     var h: Harness = .{ .mode = .bad, .input = read_response };
     var s = h.make(t.allocator);
