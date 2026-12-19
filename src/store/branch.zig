@@ -21,6 +21,10 @@ pub fn userText(a: Allocator, row: Value) !?Bytes {
     if (!std.mem.eql(u8, try records.string(row, "type"), "message")) return null;
     const m = wire.field(row, "message") orelse return error.InvalidSessionRecord;
     if (!std.mem.eql(u8, try records.string(m, "role"), "user")) return null;
+    return try textContent(a, m);
+}
+
+pub fn textContent(a: Allocator, m: Value) !Bytes {
     const body = wire.field(m, "content") orelse return error.InvalidContent;
     if (body == .string) return try a.dupe(u8, body.string);
     if (body != .array) return error.InvalidContent;

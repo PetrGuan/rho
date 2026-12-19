@@ -21,6 +21,8 @@ def sample(i):
     rows.insert(-1,label('other','root','root','off-path rename'))
     rows.insert(-1,label('extra','other','u','keep'))
     if i%2: rows.insert(-1,label('gone','extra','root'))
+    for n,row in enumerate(rows):
+        row.setdefault('timestamp',f'2026-01-01T00:00:{(i+n*7)%23:02d}.000Z')
     return rows
 
 
@@ -38,8 +40,9 @@ def main(pi,app):
     const {paths,dir,cwd}=JSON.parse(readFileSync(0,'utf8'));
     const results=paths.map(path=>{
         const manager=SessionManager.open(path,dir,cwd);
+        const tree=manager.getTree();
         manager.createBranchedSession(manager.getLeafId());
-        return {rows:manager.getEntries(),messages:manager.buildSessionProjection().messages};
+        return {tree,rows:manager.getEntries(),messages:manager.buildSessionProjection().messages};
     });console.log(JSON.stringify(results));'''
     with tempfile.TemporaryDirectory() as root:
         home=Path(root).resolve();cwd=home/'work';directory=home/'pi-forks';env=isolated(home)
@@ -52,18 +55,19 @@ def main(pi,app):
         args=pack(dict(paths=paths,dir=str(directory),cwd=str(cwd))).encode()
         expected=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',source],input=args,cwd=pi,env=env,timeout=30))
         assert len(expected)==len(paths)
-        raw=b'{"type":"clone"}\n{"type":"get_entries"}\n{"type":"get_messages"}\n'
+        raw=b'{"type":"get_tree"}\n{"type":"clone"}\n{"type":"get_entries"}\n{"type":"get_messages"}\n'
         for path,want in zip(paths,expected):
             key=sp.check_output([app,'--import-session',path],cwd=cwd,env=env,timeout=5).decode().strip()
             p=sp.run([app,'--session',key,'--mode','rpc'],input=raw,env=env,cwd=cwd,capture_output=True,timeout=5)
             assert not p.returncode and not p.stderr,(key,p.stderr)
-            reply,entries,visible=map(json.loads,p.stdout.splitlines())
+            tree,reply,entries,visible=map(json.loads,p.stdout.splitlines())
+            assert tree['data']==dict(tree=want['tree'],leafId='tail'),key
             assert reply['data']==dict(cancelled=False),reply
             got=entries['data']['entries']
             assert entries['data']['leafId']==got[-1]['id']
             assert stable(got)==stable(want['rows']),(key,got,want['rows'])
             assert visible['data']['messages']==want['messages'],key
-        print(f'{PI_SHA}: {len(paths)} fork paths, labels, compaction cuts and projected messages matched')
+        print(f'{PI_SHA}: {len(paths)} trees, fork paths, labels, compaction cuts and projected messages matched')
 
 
 if __name__=='__main__': main(*sys.argv[1:])

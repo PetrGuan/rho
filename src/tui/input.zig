@@ -49,11 +49,13 @@ pub const Parser = struct {
     used: usize = 0,
     need: usize = 0,
     last: i64 = 0,
+    stale: bool = false,
 
     pub fn deinit(self: *Parser) void {
         self.paste.deinit(self.gpa);
     }
     pub fn reset(self: *Parser) void {
+        self.stale = false;
         self.state = .normal;
         self.used = 0;
         self.prefix = 0;
@@ -88,12 +90,68 @@ pub const Parser = struct {
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
-        if (self.state == .esc and now - self.last >= 35) {
+        if (now - self.last < 35) return;
+        // Only an ESC received after handoff can still be in control_esc here.
+        if (self.stale and self.state == .control_esc) {
+            self.stale = false;
+            self.begin(.esc);
+        }
+        if (!self.stale and self.state == .esc) {
             self.interrupt();
             try sink.key(.escape);
         }
     }
+    // The next read can finish an old key (ESC + CR, CSI-u, even a paste).
+    // Resetting here could turn its suffix into a fresh submit.
+    pub fn discardPartial(self: *Parser) void {
+        // In an unfinished OSC, an ESC already seen belongs to the old stream.
+        // Its ST or key suffix must be discarded. An ESC read later starts a new key.
+        if (self.state == .control_esc) self.begin(.esc);
+        self.trackStale();
+    }
+    fn trackStale(self: *Parser) void {
+        self.stale = self.state != .normal or self.used != 0 or self.prefix != 0;
+        if (self.state == .pasting) self.dropped = true;
+    }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
+        const Ignore = struct {
+            pub fn key(_: @This(), _: Key) !void {}
+        };
+        var start: usize = 0;
+        while (self.stale and start < input.len) : (start += 1) {
+            const byte = input[start];
+            // Editing controls can clear the draft even while an old OSC is
+            // incomplete. Its text, CR and LF remain quarantined until ST/BEL or a new key.
+            if (self.state == .control) if (control(byte)) |key| switch (key) {
+                .enter, .newline, .escape, .pause => {}, // payload, introducer or SUB
+                else => try sink.key(key),
+            };
+            // A new ESC or editing control delimits a fresh key, not a suffix
+            // of the old key. Never break an unfinished bracketed paste here.
+            if (self.state == .control_esc) {
+                try self.expire(now, sink);
+                if (!self.stale) break;
+            }
+            if (self.state == .control_esc and byte != '\\') {
+                self.reset();
+                self.begin(.esc);
+                // Two fresh control keys are distinct; ESC+Enter alone is Alt+Enter.
+                if (self.state == .esc and control(byte) != null and byte != '\r' and byte != '\n') {
+                    self.reset();
+                    try sink.key(.escape);
+                }
+                break;
+            }
+            if (self.state != .pasting and self.state != .control and byte != '\r' and byte != '\n' and (control(byte) != null or (self.used != 0 and byte & 0xc0 != 0x80))) {
+                self.reset();
+                break;
+            }
+            try self.parse(input[start..][0..1], now, Ignore{});
+            self.trackStale();
+        }
+        if (start < input.len) try self.parse(input[start..], now, sink);
+    }
+    fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
             if (self.prefix != 0) {
@@ -319,6 +377,78 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
         } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
         try p.expire(500, &q);
         try std.testing.expectEqual(keys.len, q.index);
+    }
+}
+
+test "draft handoff drops only the incomplete key across every byte boundary" {
+    for ([_]Bytes{ "\x1b\r", "\x1b[13u", "\x1b[27;2;13~", "月", "\x1b[200~old\r/quit\r\x1b[201~" }) |sequence| {
+        for (1..sequence.len) |cut| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = &.{ .{ .text = "x" }, .enter } };
+            try p.feed(sequence[0..cut], 0, &q);
+            p.discardPartial();
+            try p.expire(200, &q);
+            try p.feed(sequence[cut..], 201, &q);
+            try p.feed("x\r", 202, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
+    }
+}
+
+test "an ESC before the handoff still owns its suffix after an unterminated OSC" {
+    for ([_]Bytes{ "[13u", "[27;1;13~", "\r", "\\" }) |suffix| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{.{ .text = "x" }} };
+        try p.feed("\x1b]7501;?\x1b", 0, &q);
+        p.discardPartial();
+        try p.expire(40, &q);
+        for (suffix) |byte| try p.feed(&.{byte}, 50, &q);
+        try p.feed("x", 70, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
+}
+
+test "only editing controls cross an incomplete OSC, not payload, CR or LF" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var q: Probe = .{ .wanted = &.{ .up, .down, .clear, .undo, .home, .eof, .backspace, .kill, .interrupt, .{ .text = "x" } } };
+    try p.feed("\x1b]7501;?", 0, &q);
+    p.discardPartial();
+    try p.feed("\x10\x0e\x15\x1f\x01\x04\x7f\x0b\x03junk\r\n\x07x", 42, &q);
+    try std.testing.expectEqual(q.wanted.len, q.index);
+}
+
+test "a fresh ESC after a stale OSC admits ST only inside the key deadline" {
+    for ([_]i64{ 34, 35, 36 }) |delay| {
+        for ([_]bool{ false, true }) |poll| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = if (delay < 35) &.{.{ .text = "x" }} else &.{ .escape, .{ .text = "\\" }, .{ .text = "x" } } };
+            try p.feed("\x1b]7501;?", 0, &q);
+            p.discardPartial();
+            try p.feed("\x1b", 100, &q);
+            if (poll) try p.expire(100 + delay, &q);
+            try p.feed("\\x", 100 + delay, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
+    }
+}
+
+test "a new clear is not the terminator of a stale key" {
+    for ([_]Bytes{ "\x1b", "\x1b[117;", "\x1bO", "\xe6\x9c", "\x1b]7501;?" }) |prefix| {
+        for ([_]Bytes{ "\x1b[117;5u", "\x1b[27;5;117~", "\x15" }) |clear| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = &.{ .clear, .enter } };
+            try p.feed(prefix, 0, &q);
+            p.discardPartial();
+            for (clear) |byte| try p.feed(&.{byte}, 100, &q);
+            if (std.mem.startsWith(u8, prefix, "\x1b]") and clear.len == 1) try p.feed("old payload\r\x07", 100, &q);
+            try p.feed("\r", 101, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
     }
 }
 

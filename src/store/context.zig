@@ -66,12 +66,13 @@ pub const Plan = struct {
         return index.nodes.items[i].raw(a, source);
     }
 
-    pub fn init(gpa: Allocator, arena: Allocator, index: *const records.Index, source: records.Source, version: u64, chain: []const usize, history: *msg.History, problem: *usize, draft: ?Bytes) !Plan {
+    pub fn init(gpa: Allocator, arena: Allocator, index: *const records.Index, source: records.Source, version: u64, chain: []const usize, history: *msg.History, problem: *usize, draft: ?Bytes, cancel: *const os.Cancel) !Plan {
         var plan: Plan = .{ .draft = draft };
         var checkpoint = false;
         var editing: ?usize = null;
         var pos = chain.len;
         while (pos > 0) {
+            try cancel.check();
             pos -= 1;
             const i = chain[pos];
             if (i < plan.first) break;

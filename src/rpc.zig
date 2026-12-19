@@ -41,7 +41,7 @@ pub const Options = struct {
     prefix: Bytes,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, get_state, get_messages, get_entries, get_last_assistant_text, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -100,6 +100,7 @@ const Controller = struct {
     closing: bool = false,
     question: ?Question = null,
     preflight: ?Reply = null,
+    navigation: ?Reply = null,
     reported: std.ArrayList(Diagnostic) = .empty,
 
     fn bind(self: *Controller) !void {
@@ -178,7 +179,22 @@ const Controller = struct {
         if (event.type == .agent_settled) self.settled = true;
         self.job.release();
     }
+    fn finishNavigation(self: *Controller) !void {
+        var reply = self.navigation.?;
+        self.navigation = null;
+        defer reply.release();
+        var pool = std.heap.ArenaAllocator.init(self.s.gpa);
+        defer pool.deinit();
+        const draft = self.job.finishNavigation(pool.allocator()) catch |err| {
+            if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
+            try reply.fail(@errorName(err));
+            if (self.job.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
+            return;
+        };
+        try reply.success(.{ .cancelled = false, .editorText = draft });
+    }
     fn pump(self: *Controller) !void {
+        if (self.navigation != null) return self.finishNavigation();
         // Do not admit another prompt between the last continuation decision and settlement.
         while (try self.take()) |e| {
             try self.deliver(e);
@@ -327,6 +343,16 @@ const Controller = struct {
     }
     fn execute(self: *Controller, a: Allocator, r: *Reply, kind: Kind, v: Value) !void {
         if (self.closing and kind != .abort) return error.ShuttingDown;
+        if (self.navigation != null) switch (kind) {
+            .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
+            else => return error.Busy,
+        };
+        // Full tree reads and branch changes must not delay a question, drop
+        // accepted input or take effect from a command overtaken by cancellation.
+        switch (kind) {
+            .get_tree, .set_session_name, .rho_navigate_tree, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            else => {},
+        }
         switch (kind) {
             .prompt, .steer, .follow_up => try self.submit(a, r, kind, v),
             .abort => {
@@ -338,7 +364,25 @@ const Controller = struct {
                 try self.queueEvent(false);
                 try r.success(removed);
             },
-            .get_state => try r.success(try views.state(a, self.out, self.job.active(), self.preflight != null)),
+            .get_state => {
+                var state = try views.state(a, self.out, self.job.active() and self.navigation == null, self.preflight != null);
+                if (self.navigation != null) state.isNavigating = true;
+                try r.success(state);
+            },
+            .get_tree => try r.success(try @import("rpc_tree.zig").build(a, self.out)),
+            .set_session_name => {
+                try self.s.rename(try cli.trimPipe(try required(v, "name")));
+                try r.success(@as(?bool, null));
+            },
+            .rho_navigate_tree => {
+                if (wire.field(v, "summarize")) |flag| if (flag != .bool or flag.bool) return error.SummarizationUnsupported;
+                const label = if (wire.field(v, "label") != null) try cli.trimPipe(try required(v, "label")) else null;
+                const pending = try r.hold();
+                errdefer pending.release();
+                try self.job.navigate(try required(v, "entryId"), label);
+                self.navigation = pending;
+                self.out.stream.?.started();
+            },
             .get_messages => try r.success(.{ .messages = try views.messages(a, self.s) }),
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
@@ -346,8 +390,6 @@ const Controller = struct {
             .new_session, .switch_session => try self.replace(a, r, try @import("rpc_io.zig").target(a, v, kind == .new_session, self.s), null),
             .get_fork_messages => try r.success(.{ .messages = try views.forkMessages(a, self.out, self.job.active()) }),
             .fork, .clone => {
-                // Never cut an in-flight batch or run replacement from inside its turn_end.
-                if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy;
                 const target: branch.Selection = if (kind == .clone) .{ .entryId = try views.currentId(a, self.out), .position = .at } else .{
                     .entryId = try required(v, "entryId"),
                     .position = if (wire.field(v, "position") != null) std.meta.stringToEnum(branch.Position, try required(v, "position")) orelse return error.InvalidForkPosition else .before,
@@ -397,7 +439,7 @@ const Controller = struct {
         self.execute(a, &reply, kind, v) catch |err| {
             if (err == error.WriteFailed or reply.answered) return err;
             try reply.fail(@errorName(err));
-            if (self.fatal or err == error.OutOfMemory) return err;
+            if (self.fatal or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
         };
     }
 };
@@ -416,6 +458,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
     var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
     defer if (self.preflight) |r| r.release();
+    defer if (self.navigation) |r| r.release();
     defer self.finishQuestion(null, false) catch {};
     const outcome = drive(&self);
     if (self.job.deinit()) |err| switch (err) {

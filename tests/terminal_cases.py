@@ -157,6 +157,118 @@ def commands(t,token):
 
 
 class TerminalCases:
+    def test_pty_tree_selects_a_draft_without_submission_and_replaces_resume_after_commit(self):
+        from context_cases import message
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        rows=[message('user',None,'user','old draft'),message('reply','user','assistant','other',provider='local',model='m',stopReason='stop')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with terminal(self,'--session','context','--base-url','http://127.0.0.1:8001/v1',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);self.assertIsNotNone(commands(t,token)[0])
+            t.send(b'/tree\r');t.until(b'* reply  assistant  <- user');t.until(READY)
+            t.send(b'/tree missing\r');t.until(b'Tree: EntryNotFound');t.until(READY)
+            t.send(b'/tree user\r\r');t.until(b'Draft restored');t.until(b'> old draft')
+            self.assertEqual(src.read_bytes(),before);self.assertIsNone(commands(t,token)[-1])
+            t.send(b' changed\r');t.until('done:月'.encode());t.until(READY)
+            self.assertIsNotNone(commands(t,token)[-1]);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual([m['content'][0]['text'] for m in request['messages'] if m['role']=='user'],['old draft changed'])
+        self.assertTrue(src.read_bytes().startswith(before))
+        self.assertIsNone(json.loads(src.read_bytes()[len(before):].splitlines()[0])['parentId'])
+
+    def test_pty_tree_interrupt_and_queued_enter_across_reads_preserve_original_crlf(self):
+        from context_cases import message
+        rows=[dict(type='custom',id='meta',parentId=None,data='x'*(12*1048576)),
+              message('draft','meta','user','a\r\nb'),message('answer',None,'assistant','prior',stopReason='stop')]
+        src=self.context_log(rows);before=src.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/tree draft\r');t.until(b'[Selecting branch');t.send(b'\x03')
+            t.until(b'[Cancelled]');t.until(READY);t.send(b'/tree\r');t.until(b'* answer  assistant');t.until(READY)
+            t.send(b'/tree draft\r');t.until(b'[Selecting branch');t.send(b'\r\x1b[13u')
+            t.until(b'Draft restored');t.until(READY);t.until('a↵b'.encode())
+            t.size(6);t.until(READY);t.until('↵b'.encode())
+            t.send(b'\x01');t.until(READY);t.until('a↵'.encode())
+            self.assertNotIn('a?↵'.encode(),t.data)
+            while t.read(.06): pass
+            self.assertEqual(src.read_bytes(),before)
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'a\r\nb')
+
+    def test_pty_tree_alt_enter_split_around_display_cannot_submit(self):
+        from context_cases import message
+        log=self.context_log([message('u',None,'user','draft'),message('a','u','assistant','done',stopReason='stop')])
+        before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/tree u\r\x1b');t.until(b'Draft restored');t.until(b'> draft')
+            time.sleep(.08);t.send(b'\r')
+            while t.read(.08): pass
+            self.assertEqual(log.read_bytes(),before)
+            t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        req,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(req['messages'][-1]['content'][0]['text'],'draft!')
+
+    def test_pty_tree_escape_after_an_unfinished_osc_stays_on_its_own_side_of_handoff(self):
+        from context_cases import message
+        log=self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
+        before=log.read_bytes()
+        for prefix,tail in [(b'\x1b]7501;?\x1b',b'[13u'),(b'\x1b]7501;?',b'\x1b[117;5u\r')]:
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree u\r'+prefix);t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(tail)
+                while t.read(.05): pass
+                self.assertEqual(log.read_bytes(),before);t.send(b'\x03\x04')
+            self.assertFalse([e for e in t.trace if e['type']=='request'])
+
+    def test_pty_tree_fresh_escape_after_osc_expires_before_new_text(self):
+        from context_cases import message
+        self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
+        for fresh in ('double','expired','control','backslash'):
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06)
+                if fresh=='double': t.send(b'\x1b\x1b[Cx\r')
+                elif fresh=='control': t.send(b'\x1b\x01x\r')
+                else: t.send(b'\x1b');time.sleep(.1);t.send(b'\\alpha\r' if fresh=='backslash' else b'x\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            req,=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual(req['messages'][-1]['content'][0]['text'],r'\alpha' if fresh=='backslash' else 'x')
+
+    def test_pty_tree_edit_controls_do_not_expose_an_old_osc_body(self):
+        from context_cases import message
+        self.context_log([message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')])
+        for clear in (b'\x15',b'\x03',b'\x01\x0b'):
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(clear+b'old body\r\x1b[200~x\x1b[201~\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            req,=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual(req['messages'][-1]['content'][0]['text'],'x')
+
+    def test_pty_tree_history_and_undo_after_old_osc_use_the_visible_draft(self):
+        from context_cases import message
+        self.context_log([message('u',None,'user','private draft')])
+        for keys,want in [(b'\x10','publicx'),(b'\x10\x0e','private draftx'),(b'\x15\x1f','private draftx')]:
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]]*2)) as t:
+                t.until(READY);t.send(b'public\r');t.until('done:月'.encode());t.until(READY)
+                t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(keys+b'old body\r\x1b[200~x\x1b[201~\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            requests=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in requests],['public',want])
+
+    def test_pty_tree_stale_sequence_cannot_swallow_a_new_clear(self):
+        from context_cases import message
+        rows=[message('u',None,'user','private draft'),message('a','u','assistant','other',stopReason='stop')]
+        log=self.context_log(rows);before=log.read_bytes()
+        for suffix,key in [(b'\x1b',b'\x1b[117;5u'),(b'\x1b',b'\x15'),(b'\x1b[13;',b'\x1b[27;5;117~')]:
+            with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree u\r'+suffix);t.until(b'Draft restored');t.until(b'> private draft')
+                time.sleep(.06);t.send(key+b'\r');t.until(READY)
+                while t.read(.05): pass
+                self.assertEqual(log.read_bytes(),before);t.send(b'\x04')
+            self.assertFalse([e for e in t.trace if e['type']=='request'])
+
     def test_pty_status_capability_blocking_and_safe_labels(self):
         title='a\x1b\n'+'月'*1000
         op=batch(('write',dict(path='never',content='not-for-status')))

@@ -16,12 +16,13 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
     var end = max;
     while (end != 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    if (end > 0 and text[end] == '\n' and text[end - 1] == '\r') end -= 1;
     return text[0..end];
 }
 
@@ -50,6 +51,7 @@ const Ui = struct {
     held: bool = false,
     warned: bool = false,
     rejected: bool = false,
+    restoring: bool = false,
     dialog: ?Dialog = null,
 
     fn banner(self: *Ui) !void {
@@ -81,7 +83,7 @@ const Ui = struct {
         if (!t.ansi) {
             if (text.len > 0) try t.write("\r\n");
             try t.write("> ");
-            return t.display(visible(text, 4096), false);
+            return t.draft(visible(text, 4096), false);
         }
         try t.write("\r\x1b[2K");
         const cols = t.columns();
@@ -97,20 +99,21 @@ const Ui = struct {
             while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
             const cells: usize = if (text[i] < 128 and text[i] != '\n') 1 else 2;
             if (cells > room) break;
-            start = i;
+            start = if (i > 0 and text[i] == '\n' and text[i - 1] == '\r') i - 1 else i;
             room -= cells;
         }
-        try t.display(text[start..cursor], false);
+        try t.draft(text[start..cursor], false);
         if (cursor < text.len and room > 0) {
             var end = cursor;
             while (end < text.len) {
-                const cells: usize = if (text[end] < 128 and text[end] != '\n') 1 else 2;
+                const pair = std.mem.startsWith(u8, text[end..], "\r\n");
+                const cells: usize = if (!pair and text[end] < 128 and text[end] != '\n') 1 else 2;
                 if (cells > room) break;
                 room -= cells;
-                end += try std.unicode.utf8ByteSequenceLength(text[end]);
+                end += if (pair) @as(usize, 2) else try std.unicode.utf8ByteSequenceLength(text[end]);
             }
             try t.write("\x1b7");
-            try t.display(text[cursor..end], false);
+            try t.draft(text[cursor..end], false);
             try t.write("\x1b8");
         }
     }
@@ -125,7 +128,7 @@ const Ui = struct {
         @memcpy(blocks[1..], images);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
-        try self.term.display(visible(text, 4096), true);
+        try self.term.draft(visible(text, 4096), true);
         if (text.len > 4096) try self.term.write(" …");
         try self.newline();
         self.completed = false;
@@ -134,6 +137,51 @@ const Ui = struct {
         self.held = false;
         try self.reporter.set(.working);
         try self.run.start(.{ .role = .user, .content = blocks });
+    }
+    fn tree(self: *Ui, id: Bytes) !void {
+        const t = self.term;
+        const s = self.out.session;
+        const j = s.journal orelse return error.InMemorySession;
+        if (j.file == null) return error.UnsavedSession;
+        if (id.len == 0) {
+            try j.check();
+            const nodes = j.index.nodes.items;
+            try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
+            const start = nodes.len -| 48;
+            for (nodes[start..], start..) |node, i| {
+                try t.write(if (i == j.index.leaf()) "* " else "  ");
+                try t.display(node.id, false);
+                try t.write("  ");
+                try t.write(if (node.role) |role| @tagName(role) else @tagName(node.kind));
+                if (node.parent) |p| {
+                    try t.write("  <- ");
+                    try t.display(nodes[p].id, false);
+                }
+                try self.newline();
+            }
+            return;
+        }
+        try self.run.navigate(id, null);
+        try self.reporter.set(.working);
+        try t.write("[Selecting branch · Ctrl+C to cancel]\r\n");
+    }
+    fn finishTree(self: *Ui) !void {
+        var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
+        defer pool.deinit();
+        self.redraw = true;
+        self.restoring = true;
+        const draft = self.run.finishNavigation(pool.allocator()) catch |err| {
+            if (self.run.active() or err == error.OutOfMemory) return err;
+            try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
+            if (err == error.Aborted) return self.term.write("[Cancelled]\r\n");
+            try self.term.write("[Tree: ");
+            try self.term.write(@errorName(err));
+            return self.term.write("]\r\n");
+        };
+        try self.reporter.sync(false);
+        try self.reporter.set(.idle);
+        if (draft) |text| try self.editor.loadDraft(text);
+        try self.term.write(if (draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
         const text = self.editor.text.items;
@@ -145,6 +193,20 @@ const Ui = struct {
         }
         if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
             self.stopping = true;
+            return;
+        }
+        if (std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
+            try self.newline();
+            const id = try cli.trimPipe(command[5..]);
+            self.tree(id) catch |err| switch (err) {
+                error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
+                else => {
+                    try self.term.write("[Tree: ");
+                    try self.term.write(@errorName(err));
+                    try self.term.write("]\r\n");
+                },
+            };
+            self.editor.reset();
             return;
         }
         if (std.mem.eql(u8, command, "/help")) {
@@ -239,6 +301,10 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
+        if (self.run.navigation != null or self.restoring) switch (k) {
+            .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
+            else => return,
+        };
         switch (k) {
             .interrupt, .escape => return self.cancel(),
             .pause => {
@@ -349,6 +415,7 @@ const Ui = struct {
         }
     }
     fn event(self: *Ui) !void {
+        if (self.run.navigation != null) return self.finishTree();
         const e = self.run.next() catch |err| blk: {
             if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected)) return err;
             self.completed = false;
@@ -415,6 +482,19 @@ const Ui = struct {
             if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
             try self.term.cursor(!self.run.active() or self.dialog != null);
             try self.draw();
+            // A delayed Enter can be in a later read. Keep parsing (especially
+            // bracketed paste) without submitting until the displayed draft owns fresh input.
+            if (self.restoring and !self.stopping and !self.pause) {
+                const got = c.read(self.term.fd, &buf, buf.len);
+                if (got > 0) {
+                    try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
+                    continue;
+                }
+                if (got < 0 and c.errno(got) == .INTR) continue;
+                if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
+                self.parser.discardPartial();
+                self.restoring = false;
+            }
             var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
             const n = c.poll(&fds, fds.len, 50);
             if (n < 0) {

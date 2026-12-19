@@ -5,6 +5,7 @@ const wire = @import("../protocol/wire.zig");
 const limits = @import("../limits.zig");
 const records = @import("records.zig");
 const context = @import("context.zig");
+const Cancel = @import("../platform.zig").Cancel;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -230,7 +231,7 @@ const Cut = struct {
 
     // A truncated batch may have no results, but a fork must not split off
     // actual matches. Labels and system rows on either side do not end a batch.
-    fn check(self: Cut, gpa: Allocator, turns: *const Turns) !void {
+    fn check(self: Cut, gpa: Allocator, turns: *const Turns, cancel: *const Cancel) !void {
         var leaf = self.leaf;
         while (metadata(self.index.nodes.items[leaf])) leaf = self.index.nodes.items[leaf].parent orelse return;
         const nodes = self.index.nodes.items[leaf..];
@@ -239,6 +240,7 @@ const Cut = struct {
         defer gpa.free(connected);
         connected[0] = true;
         for (nodes[1..], 1..) |node, i| {
+            try cancel.check();
             connected[i] = false;
             const parent = node.parent orelse continue;
             if (parent < leaf or !connected[parent - leaf]) continue;
@@ -257,7 +259,7 @@ const Cut = struct {
     }
 };
 
-pub const Options = struct { draft: ?Bytes = null, cut: ?Cut = null };
+pub const Options = struct { draft: ?Bytes = null, cut: ?Cut = null, cancel: *const Cancel = &.{} };
 
 /// A torn assistant/tool pair is not a request to finish previously issued side effects.
 pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, source: records.Source, version: u64, history: *msg.History, problem: *usize, options: Options) !Saved {
@@ -271,9 +273,10 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
     var rejected: ?anyerror = null;
     var bad_line: usize = 0;
     const chain = try index.branch(pool.allocator(), index.leaf());
-    const plan = try context.Plan.init(gpa, pool.allocator(), index, source, version, chain, history, problem, draft);
+    const plan = try context.Plan.init(gpa, pool.allocator(), index, source, version, chain, history, problem, draft, options.cancel);
     var detached = false;
     for (chain) |i| {
+        try options.cancel.check();
         const node = index.nodes.items[i];
         problem.* = node.line;
         if (turns.count != 0 and !turns.truncated and (i == plan.first or node.kind == .compaction or node.kind == .branch_summary)) return error.IncompleteSessionTurn;
@@ -337,7 +340,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
         problem.* = bad_line;
         return err;
     }
-    if (turns.count != 0) if (options.cut) |cut| try cut.check(gpa, &turns);
+    if (turns.count != 0) if (options.cut) |cut| try cut.check(gpa, &turns, options.cancel);
     selected.title = try latestTitle(gpa, owned, index, source, problem);
     if (selected.model) |id| selected.model = try owned.dupe(u8, id);
     problem.* = 0;

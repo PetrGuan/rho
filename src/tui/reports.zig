@@ -184,7 +184,7 @@ pub const Reports = struct {
     pub fn sync(self: *Reports, force: bool) !void {
         if (self.token == null) return;
         const j = self.s.journal orelse return self.clear();
-        if (j.file == null or j.saved.provider == null or j.saved.model == null or !std.mem.eql(u8, @tagName(j.saved.provider.?), self.s.model.provider) or !std.mem.eql(u8, j.saved.model.?, self.s.model.id)) return self.clear();
+        if (j.file == null or !j.index.atEnd() or j.saved.provider == null or j.saved.model == null or !std.mem.eql(u8, @tagName(j.saved.provider.?), self.s.model.provider) or !std.mem.eql(u8, j.saved.model.?, self.s.model.id)) return self.clear();
         if (!force and self.reported == self.s.generation and self.last_leaf == j.index.leaf()) return;
         var buf: [limit]u8 = undefined;
         var valid = true;

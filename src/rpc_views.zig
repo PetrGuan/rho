@@ -197,6 +197,7 @@ pub const State = struct {
     model: ?struct { id: Bytes, provider: Bytes, api: enum { @"openai-completions" } = .@"openai-completions" },
     isStreaming: bool,
     isPreflighting: ?bool = null,
+    isNavigating: ?bool = null,
     isCompacting: bool = false,
     autoCompactionEnabled: bool = false,
     messageCount: usize,

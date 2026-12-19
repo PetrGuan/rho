@@ -18,6 +18,7 @@ pub const Run = struct {
     fds: [2]c_int = .{ -1, -1 },
     gate: Gate = .{},
     input: msg.Entry = undefined,
+    navigation: ?Session.Navigation = null,
     listener: [1]events.Listener = undefined,
     previous: events.Sink = .{},
     pending: ?Packet = null,
@@ -37,6 +38,7 @@ pub const Run = struct {
             self.gate.unlock();
             self.join();
         }
+        self.releaseNavigation();
         if (self.fds[0] >= 0) for (self.fds) |fd| {
             _ = c.close(fd);
         };
@@ -65,9 +67,31 @@ pub const Run = struct {
         errdefer self.session.sink = self.previous;
         self.thread = try self.session.startWorker(self.input.message, self, done);
     }
+    pub fn navigate(self: *Run, id: []const u8, label: ?[]const u8) !void {
+        if (self.active()) return error.Busy;
+        try self.initPipe();
+        self.failed = null;
+        self.navigation = try Session.Navigation.init(self.session, id, label);
+        errdefer self.releaseNavigation();
+        self.thread = try std.Thread.spawn(.{}, buildTree, .{self});
+    }
+    fn buildTree(self: *Run) void {
+        self.navigation.?.prepare() catch |err| return done(self, err);
+        done(self, null);
+    }
+    fn releaseNavigation(self: *Run) void {
+        if (self.navigation) |*nav| nav.deinit();
+        self.navigation = null;
+    }
+    pub fn finishNavigation(self: *Run, a: std.mem.Allocator) !?[]const u8 {
+        defer if (!self.active()) self.releaseNavigation();
+        if (try self.next() != null) return error.UnexpectedNavigationEvent;
+        return self.navigation.?.apply(a);
+    }
     fn join(self: *Run) void {
         self.thread.?.join();
         self.thread = null;
+        if (self.navigation != null) return;
         self.session.sink = self.previous;
         self.input.pool.deinit();
     }
