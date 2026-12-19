@@ -543,7 +543,7 @@ pub const Journal = struct {
         self.saved.thinking = move.saved.thinking;
     }
 
-    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
+    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
 
     /// Preview against a private node table. The new cut always names an existing
     /// entry, so the read-only ID map can stay shared until the final append.
@@ -568,7 +568,7 @@ pub const Journal = struct {
         const after = try @import("compaction.zig").tokens(history.entries.items, null, system_tokens, count);
         const result = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .estimatedTokensAfter = after, .usage = usage, .details = plan.details });
         try wire.validate(a, result, limits.max.record);
-        return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result };
+        return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result, .estimated_after = after };
     }
 
     /// A private stat snapshot borrows the locked descriptor. No observable

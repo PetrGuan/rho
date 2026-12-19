@@ -28,7 +28,7 @@ class RecoveryCases:
         self.manage('--set-settings',pack(dict(compaction={**policy,**options})))
 
     def recovery_log(self,name='context',tail=()):
-        return self.context_log([message('old',None,'user','old material'),answer('a','old','prior reply'),
+        return self.context_log([message('old',None,'user','old material '*40),answer('a','old','prior reply'),
                                  message('tail','a','user','retained text '*6),*tail],name)
 
     def test_auto_settings_scoped_off_by_default_and_rpc_switch_does_not_persist(self):
@@ -307,6 +307,69 @@ class RecoveryCases:
         with self.rpc('--no-tools','--model','m',script=dict(responses=[completion('done')])) as c:
             c.call('prompt',message='hello');c.until('agent_settled')
         req,=[r['body'] for r in c.trace if r['type']=='request'];self.assertEqual(req['max_tokens'],1024)
+
+    def test_auto_larger_summary_never_retries_the_same_oversized_context(self):
+        self.auto_settings();log=self.recovery_log()
+        def respond(p,i):
+            if not i:p.reply(REFUSED,400)
+            else:p.reply(summary('even larger '*400))
+        with endpoint(respond) as srv,self.rpc('--session','context','--model','m','--base-url',srv.url) as c:
+            c.call('prompt',message='original');c.until('agent_settled')
+            end,=events(c,'compaction_end');self.assertFalse(end['willRetry'])
+            self.assertEqual(end['errorMessage'],'ContextNotReduced')
+            self.assertEqual(file_rows(log)[-1]['type'],'context_edit')
+        self.assertEqual(len(srv.requests),2)
+
+    def test_auto_legacy_zero_input_and_null_input_cannot_anchor_estimates(self):
+        self.auto_settings()
+        for i,usage in enumerate((dict(input=0,output=10,totalTokens=10),dict(input=None,output=10))):
+            key='legacy'+str(i)
+            self.recovery_log(key,[message('large','tail','user','x'*38000),answer('last','large','done',usage=usage)])
+            with self.rpc('--session',key,'--model','m',script=dict(responses=[summary('memo'),summary('ok')])) as c:
+                c.call('prompt',message='unsent-marker');c.until('agent_settled')
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+                self.assertGreater(events(c,'compaction_end')[0]['result']['tokensBefore'],9500)
+            self.assertNotIn('unsent-marker',pack([r['body'] for r in c.trace if r['type']=='request'][0]))
+
+    def test_auto_recovery_does_not_consume_new_steering_on_resubmission(self):
+        self.auto_settings();self.retry_settings()
+        for code in (200,429):
+            key='steer-'+str(code);self.recovery_log(key)
+            def respond(p,n):
+                if n==0:p.reply(REFUSED,400)
+                elif n==1:self.assertTrue(p.server.release.wait(5));p.reply(summary('memo'))
+                elif n==2:p.reply(summary('done'),code)
+                else:p.reply(summary('next'))
+            with endpoint(respond) as srv,self.rpc('--session',key,'--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='first');c.until('compaction_start');c.call('steer',message='second')
+                srv.release.set();c.until('agent_settled')
+                self.assertNotIn('second',pack(srv.requests[2]))
+                self.assertEqual(c.call('clear_queue')['steering'],[] if code==200 else ['second'])
+                self.assertEqual(len(srv.requests),4 if code==200 else 3)
+                if code==200:self.assertEqual(srv.requests[3]['messages'][-1]['content'][0]['text'],'second')
+
+    def test_auto_abort_after_pre_prompt_sync_never_commits_trigger_or_consumes_steer(self):
+        self.auto_settings()
+        for queued in (False,True):self.pre_prompt_abort(queued)
+
+    def pre_prompt_abort(self,queued):
+        key='sync-'+str(queued);log=self.recovery_log(key,[answer('last','tail','answer',usage=dict(totalTokens=9500))])
+        self.script.write_text(pack(dict(responses=[summary('memo')])))
+        parent,child=socket.socketpair()
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--session',key,'--model','m'],cwd=self.wd,
+                 env=dict(self.env,RHO_TEST_CHECKPOINT_FD=str(child.fileno())),pass_fds=(child.fileno(),),
+                 stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                if queued:c.call('steer',message='queued steer')
+                c.call('prompt',message='not sent');c.until('compaction_start')
+                self.assertEqual(parent.recv(1),b'!');stop=c.send('abort');self.assertTrue(c.call('get_state')['isCompacting'])
+                parent.sendall(b'!');self.assertTrue(c.until('agent_settled')['aborted']);self.assertTrue(c.until('response',stop)['success'])
+                self.assertEqual(c.call('clear_queue')['steering'],['queued steer'] if queued else [])
+                self.assertEqual(file_rows(log)[-1]['type'],'compaction');self.assertNotIn('not sent',log.read_text())
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
 
     def test_auto_abort_after_sync_publishes_checkpoint_but_never_retries(self):
         self.auto_settings();log=self.recovery_log()

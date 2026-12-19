@@ -111,7 +111,9 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
             if (flag != .bool) return error.InvalidUsage;
             totals.contextIncomplete = flag.bool;
         }
-        if (totals.totalTokens == 0 and (wire.field(usage, "input") == null or wire.field(usage, "output") == null)) totals.contextIncomplete = true;
+        // Older logs sometimes promoted completion-only reports to an apparent total.
+        if (totals.totalTokens == 0 and (try wire.number(usage, "input") == null or try wire.number(usage, "output") == null)) totals.contextIncomplete = true;
+        if (totals.contextIncomplete == null and totals.ambiguousTotal()) totals.contextIncomplete = true;
         m.usage = totals;
     };
     return m;

@@ -59,6 +59,10 @@ pub const Usage = struct {
     overflowed: ?bool = null,
     contextIncomplete: ?bool = null,
 
+    pub fn ambiguousTotal(self: Usage) bool {
+        return self.input == 0 and self.cacheRead == 0 and self.cacheWrite == 0 and self.output != 0 and self.totalTokens == self.output;
+    }
+
     // Tokens on disk must round-trip through JSON's signed integer representation.
     fn sum(x: u64, y: u64, overflow: *?bool) u64 {
         const cap = std.math.maxInt(i64);
@@ -73,7 +77,7 @@ pub const Usage = struct {
         const x = left orelse Usage{};
         const y = right orelse Usage{};
         var total: Usage = .{ .overflowed = if ((x.overflowed orelse false) or (y.overflowed orelse false)) true else null };
-        if ((x.contextIncomplete orelse false) or (y.contextIncomplete orelse false)) total.contextIncomplete = true;
+        if (x.contextIncomplete != null or y.contextIncomplete != null) total.contextIncomplete = (x.contextIncomplete orelse false) or (y.contextIncomplete orelse false);
         inline for (.{ "input", "output", "cacheRead", "cacheWrite", "totalTokens" }) |key| @field(total, key) = sum(@field(x, key), @field(y, key), &total.overflowed);
         if (x.reasoning != null or y.reasoning != null) total.reasoning = sum(x.reasoning orelse 0, y.reasoning orelse 0, &total.overflowed);
         return total;

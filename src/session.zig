@@ -524,7 +524,7 @@ pub const Session = struct {
         return saved;
     }
 
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, allow_follow_up: bool, binding: tools.Binding) !void {
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding) !void {
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
             if (entry.message.role == .system) break;
@@ -535,7 +535,8 @@ pub const Session = struct {
         const source: ?*Queue = blk: {
             self.gate.lock();
             defer self.gate.unlock();
-            const q = if (self.steering.items.items.len != 0) &self.steering else if (allow_follow_up) &self.follow_up else break :blk null;
+            if (delivery == null) break :blk null;
+            const q = if (self.steering.items.items.len != 0) &self.steering else if (delivery == .follow_up) &self.follow_up else break :blk null;
             const first = batch.items.len;
             // Input accepted during a slow preflight belongs to the next turn, never this prompt.
             try q.select(arena, &batch, if (initial != null) self.initial_steers else limits.max.events);
@@ -762,10 +763,9 @@ pub const Session = struct {
             var check = std.heap.ArenaAllocator.init(self.gpa);
             defer check.deinit();
             if (try recovery.threshold(self, check.allocator())) {
-                if (try recovery.compact(self, .threshold, null, null) == .failed) {
-                    try self.cancel.check();
-                    return error.AutoCompactionFailed;
-                }
+                const outcome = try recovery.compact(self, .threshold, null, null);
+                try self.cancel.check();
+                if (outcome == .failed) return error.AutoCompactionFailed;
             }
         }
         var base = self.history.entries.items.len;
@@ -795,7 +795,10 @@ pub const Session = struct {
                 // A refused request has already committed its inputs and previous tools.
                 if (restart != .refusal) {
                     const start = self.history.entries.items.len;
-                    try self.prepare(a, if (turns == 0) initial else null, follow, runner.binding);
+                    if (resubmitting or restart == .continuation) try self.cancel.check();
+                    // A recovery rebuilds system/tool declarations only; new steering waits.
+                    const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
+                    try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding);
                     if (self.autoEnabled() and trigger == null) for (self.history.entries.items[start..]) |entry| {
                         if (entry.message.role == .system) continue;
                         trigger = entry.source;

@@ -77,8 +77,15 @@ pub fn exhausted(s: *Session) !void {
     try s.sink.emit(.{ .type = .compaction_end, .reason = .overflow, .aborted = false, .willRetry = false, .errorMessage = "Context recovery failed after one compact-and-retry attempt" });
 }
 
-fn publish(change: *Session.Change, inputs: summary.Inputs) !void {
+fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !void {
     const cp = try inputs.finish(change.s, change.pool.allocator(), &change.move.history, &change.usage);
+    if (recovering) {
+        // Omission invalidated prior usage; both sides now use the same estimator.
+        const wrapper = @import("providers/chat_context.zig").checkpoint_tokens;
+        const before = inputs.plan.tokensBefore + @as(u64, if (inputs.plan.previous != null) wrapper else 0);
+        const after = cp.estimated_after + wrapper;
+        if (after >= before or after >= change.s.compaction.contextWindow) return error.ContextNotReduced;
+    }
     defer change.finishWrite();
     try change.publish(cp);
 }
@@ -102,7 +109,7 @@ pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Ou
     // Checkpoint, restored system and at least one new answer for continuation.
     if (protect != null) try j.requireRows(3);
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
-    publish(&change, inputs) catch |err| {
+    publish(&change, inputs, action == .recover) catch |err| {
         const fatal = switch (err) {
             error.OutOfMemory, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed, error.SessionChanged, error.SessionClosed => true,
             else => false,

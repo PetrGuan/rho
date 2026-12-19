@@ -186,7 +186,7 @@ pub const Decoder = struct {
                     self.usage.totalTokens = prompt +| self.usage.output;
                     self.reported_total = false;
                 }
-                self.usage.contextIncomplete = if (self.reported_total or (self.input_known and self.output_known)) null else true;
+                self.usage.contextIncomplete = if (!self.reported_total and !(self.input_known and self.output_known)) true else if (self.usage.ambiguousTotal()) false else null;
                 self.usage.reasoning = reasoning orelse self.usage.reasoning orelse 0;
                 self.has_usage = true;
             }

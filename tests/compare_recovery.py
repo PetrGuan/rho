@@ -43,7 +43,7 @@ def main(pi,app):
             if limit and 'maxTokens' not in policy:
                 policy['maxTokens']=case['desired'];run('--set-settings',pack(dict(compaction=policy)))
             key=f'compare-{i}'
-            rows=[dict(type='session',version=3,id=key,cwd=str(work)),message('o',None,'user','old text'),
+            rows=[dict(type='session',version=3,id=key,cwd=str(work)),message('o',None,'user','old text '*50),
                   message('a','o','assistant','prior',provider='local',model='m',stopReason='stop',usage=dict(totalTokens=5000)),
                   message('t','a','user','recent')]
             (work/'source').write_text('\n'.join(map(pack,rows))+'\n');run('--import-session','source')
