@@ -6,3 +6,5 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <termios.h>
+#include <sys/ioctl.h>

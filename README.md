@@ -2,7 +2,7 @@
 
 **A native coding agent CLI in Zig, inspired by [Pi](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent).** Use a local streaming Chat Completions server or explicitly select OpenAI to inspect a project and, with permission, change files. No Node.js or Bun runtime required.
 
-**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；不含交互式 TUI、OAuth 登录或完整 RPC。
+**M2 开发中 · 0.1.0-dev** — 默认只读。支持 `-p`、JSON 事件、`@file`、多轮工具调用、会话保存与恢复和显式授权的 `edit` / `write` / `bash`。当前仅验证 macOS arm64；已有基础交互终端和可选 headless 构建，不含 OAuth 登录或完整 RPC。
 
 ## 构建与使用
 
@@ -23,6 +23,10 @@ zig build test
 
 - `-p` 只打印最后的回答。`--mode json` 输出逐行事件；以 `message_end`、`agent_settled` 和终止原因判断结果，不能只看退出码。`--mode rpc` 支持异步提问、排队、取消、查询和切换会话。[命令表与示例](docs/rpc.md)。
 - **提示、上下文和工具结果会交给所选服务**。默认 `read` 可读取启动目录树内的普通文件（含隐藏文件，拒绝 `..` 和符号链接），请在合适的目录运行。`--no-tools` 禁用模型工具；显式 `@文件` 仍会发送该文件，包括工作目录外的文件。`--block-images` 将请求中的内联图片块替换为文字，不会从历史或事件中删除图片。
+
+### 交互终端
+
+stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。可传初始提示；`Ctrl+C` 取消当前运行后继续，`Ctrl+D` 在空输入时退出，`/help` 查看按键。未指定模型时仍可打开终端，不自动联网。`zig build -Dheadless=true -Doptimize=ReleaseSmall` 可移除交互入口，保留 print、JSON 和 RPC。详见[终端与验证](docs/m2-terminal.md)。
 
 ### 选择 OpenAI（可选，可能产生费用）
 

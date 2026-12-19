@@ -45,7 +45,7 @@ pub const help =
     \\      --system-prompt S  Replace the default instructions
     \\  -h, --help             Show this help
     \\  -v, --version          Show version
-    \\No TUI. Not a sandbox. @file attaches that file even outside the working directory.
+    \\Not a sandbox. @file attaches that file even outside the working directory.
     \\--no-session does not prevent file changes. Project settings cannot authorize tools.
     \\
 ;

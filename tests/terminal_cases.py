@@ -1,0 +1,290 @@
+"""Black-box macOS PTYs. The parent's terminal is never changed."""
+import contextlib
+import fcntl
+import json
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess as sp
+import tempfile
+import termios
+import time
+
+from contract import CASES,Server,batch,pack,stream
+
+READY=b'\r\x1b[2K> '
+ENTER=b'\x1b[?2004h'
+LEAVE=b'\x1b[?2004l'
+
+
+class Screen:
+    def __init__(self,master,slave,proc):
+        self.master,self.slave,self.proc=master,slave,proc
+        self.data=bytearray()
+        self.mark=0
+
+    def send(self,raw):
+        while raw:
+            assert select.select([],[self.master],[],4)[1]
+            raw=raw[os.write(self.master,raw):]
+
+    def read(self,timeout=0):
+        if not select.select([self.master],[],[],timeout)[0]: return False
+        data=os.read(self.master,65536)
+        if not data: return False
+        self.data.extend(data)
+        return True
+
+    def until(self,marker,timeout=5):
+        end=time.monotonic()+timeout
+        while self.data.find(marker,self.mark)<0:
+            if time.monotonic()>=end or not self.read(max(0,end-time.monotonic())):
+                raise AssertionError((marker,self.data[-400:],self.proc.poll()))
+        self.mark=self.data.find(marker,self.mark)+len(marker)
+
+    def size(self,cols,rows=24):
+        fcntl.ioctl(self.slave,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
+        self.proc.send_signal(signal.SIGWINCH)
+
+    def stopped(self):
+        end=time.monotonic()+5
+        while time.monotonic()<end:
+            pid,status=os.waitpid(self.proc.pid,os.WUNTRACED|os.WNOHANG)
+            if pid:
+                assert os.WIFSTOPPED(status), status
+                return
+            time.sleep(.01)
+        raise AssertionError('did not release terminal and stop')
+
+
+@contextlib.contextmanager
+def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None):
+    master,slave=pty.openpty()
+    try:
+        fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',24,80,0,0))
+        before=termios.tcgetattr(slave)
+        with tempfile.TemporaryFile() as trace, tempfile.TemporaryFile() as err:
+            env=dict(case.env,TERM=term)
+            exe=case.app
+            if script is not None:
+                case.script.write_text(pack({'responses':[],**script}))
+                exe=case.replay_app
+                env['RHO_TEST_TRACE_FD']=str(trace.fileno())
+            with sp.Popen([exe,*args],stdin=slave,stdout=slave,stderr=err,env=env,cwd=case.wd,
+                          pass_fds=(trace.fileno(),)) as proc:
+                screen=Screen(master,slave,proc)
+                screen.original=before
+                try:
+                    yield screen
+                    code=proc.wait(5)
+                    while screen.read(): pass
+                    err.seek(0);errors=err.read();screen.errors=errors
+                    case.assertEqual(code,status,(errors,screen.data[-500:]))
+                    if error: case.assertIn(error,errors)
+                    elif status==0: case.assertFalse(errors)
+                    case.assertEqual(termios.tcgetattr(slave),before)
+                    trace.seek(0);screen.trace=list(map(json.loads,trace))
+                finally:
+                    if proc.poll() is None:
+                        proc.send_signal(signal.SIGCONT)
+                        proc.terminate()
+                        try: proc.wait(3)
+                        except sp.TimeoutExpired: proc.kill()
+    finally:
+        os.close(master);os.close(slave)
+
+
+class HeadlessCases:
+    def test_headless_pty_requires_mode_without_querying_terminal(self):
+        with terminal(self,status=1,error=b'headless build') as term: pass
+        self.assertFalse(term.data)
+        with terminal(self,'--list-sessions') as listing: pass
+        self.assertFalse(listing.data)
+        with terminal(self,'--trust-project','status') as status: pass
+        self.assertEqual(status.data,b'undecided\r\n')
+        binary=self.app.read_bytes()
+        for token in (ENTER,b'Ctrl+C to cancel',b'CFStringGetRangeOfComposedCharactersAtIndex'):
+            self.assertNotIn(token,binary)
+        with terminal(self,'--no-session','-p','test',script=dict(responses=[CASES['read'][1]])) as term: pass
+        self.assertEqual(term.data,'done:月\r\n'.encode())
+
+
+class TerminalCases:
+    def test_pty_two_prompts_deltas_tool_rows_and_control_sanitizing(self):
+        (self.wd/'example.txt').write_text('sample-123\n')
+        injected='test\x1b]52;c;ZG8=\x07\x1b[2J\x9b31m\u202esafe'
+        with terminal(self,'--no-session',script=dict(responses=[*CASES['read'],stream([dict(content='second '),dict(content=injected)])])) as t:
+            t.until(READY)
+            attrs=termios.tcgetattr(t.slave)
+            self.assertFalse(attrs[3] & (termios.ICANON|termios.ECHO|termios.ISIG))
+            t.send(b'\x1b[?7u\x1b[?1;2cinspect\r')
+            t.until(b'[tool read running]');t.until(b'[tool read done]');t.until('done:月'.encode());t.until(READY)
+            t.send(b'again\r');t.until(b'second test');t.until(READY)
+            t.send(b'\x04')
+        self.assertEqual(t.data.count(ENTER),1)
+        self.assertEqual(t.data.count(LEAVE),1)
+        self.assertEqual(t.data.count(b'\x1b[>7u'),1)
+        self.assertEqual(t.data.count(b'\x1b[<u'),1)
+        self.assertEqual(t.data.count(b'\x1b[?25h'),3)
+        self.assertEqual(t.data.count(b'\x1b[?25l'),3)
+        for forbidden in [b'\x1b]52;',b'\x07',b'\x1b[2J','\x9b'.encode(),'\u202e'.encode()]:
+            self.assertNotIn(forbidden,t.data)
+        requests=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(len(requests),3)
+        self.assertEqual([m['content'][0]['text'] for m in requests[-1]['messages'] if m['role']=='user'],['inspect','again'])
+        self.assertEqual(next(m for m in requests[-1]['messages'] if m['role']=='tool')['content'],'sample-123\n')
+        self.assertFalse(self.logs())
+
+    def test_pty_paste_shift_enter_cjk_history_undo_and_resize(self):
+        with terminal(self,script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY)
+            t.send(b'\x1b[?1;2c')
+            t.until(b'\x1b[>4;2m')
+            text='a中e\u0301👩‍💻'.encode()
+            for b in text: t.send(bytes([b]))
+            t.until(text)
+            t.send(b'\x7f\x1b[D\x1b[3~\x1b[13;2u')
+            t.send(b'\x1b[200');t.send(b'~b\r\nc\x1b[20');t.send(b'1~')
+            t.until('a中↵b↵c'.encode())
+            self.assertFalse(self.logs())
+            t.size(9);t.until(READY)
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY)
+            t.size(80);t.until(READY)
+            t.send(b'\x1b[A\x7f\x1f!\r')
+            t.until('done:月'.encode());t.until(READY)
+            t.send(b'/quit\r')
+        self.assertEqual(t.data.count(b'\x1b[>4;0m'),1)
+        requests=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in requests],['a中\nb\nc','a中\nb\nc!'])
+        self.assertEqual(len(self.logs()),1)
+
+    def test_pty_abort_can_prompt_again_using_control_byte_or_signal(self):
+        for action in ('byte','signal','modify','kitty'):
+            with Server(['',CASES['read'][1]]) as srv,terminal(self,'--no-session','--base-url',srv.url,'--model','m') as t:
+                t.until(READY);t.send(b'wait\r')
+                self.assertTrue(srv.entered.wait(4))
+                if action=='signal': t.proc.send_signal(signal.SIGINT)
+                else: t.send({'byte':b'\x03','modify':b'\x1b[?1;2c\x1b[27;5;99~','kitty':b'\x1b[?7u\x1b[1089::99;5u'}[action])
+                t.until(b'[Cancelled]');t.until(READY)
+                srv.release.set();t.send(b'next\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x1b[27;5;100~' if action=='modify' else b'\x04')
+            self.assertEqual(len(srv.requests),2)
+            self.assertEqual(srv.requests[1]['messages'][-1]['content'][0]['text'],'next')
+
+    def test_pty_large_paste_is_atomic_and_history_survives(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY);t.send(b'first\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'draft\x1b[200~')
+            t.send(b'x'*(8*1024*1024)+b'\r/quit\r\x04\x1b[201~')
+            t.until(b'edit rejected, draft kept',12);t.until(b'draft')
+            t.send(b'\x1b[13;3uok\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        requests=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(len(requests),2)
+        self.assertEqual([m['content'][0]['text'] for m in requests[1]['messages'] if m['role']=='user'],['first','draft\nok'])
+
+    def test_pty_external_interrupt_discards_the_remainder_of_paste(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY)
+            start=b'\x1b[200~'
+            for cut in range(1,len(start)+1):
+                t.send(b'draft'+start[:cut]);t.until(b'draft')
+                t.proc.send_signal(signal.SIGINT);t.until(READY)
+                t.send(start[cut:]+b'do not send\r/quit\r\x1b[201~');t.until(b'edit rejected');t.until(READY)
+            t.send(b'only this\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'only this')
+
+    def test_pty_resume_does_not_wait_for_a_marker_from_the_previous_stream(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'draft\x1b[200~old');t.until(b'draft')
+            t.proc.send_signal(signal.SIGTSTP);t.stopped()
+            self.assertEqual(t.original,termios.tcgetattr(t.slave))
+            t.send(b'tail\x1b[201~')  # stale bytes arriving while the shell owns the tty
+            t.proc.send_signal(signal.SIGCONT);t.until(ENTER);t.until(b'draft')
+            t.send(b' fresh\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'draft fresh')
+
+    def test_pty_confirmed_tool_turn_does_not_report_unknown_post_on_exit(self):
+        command='echo $$ > running; sleep 30'
+        with Server([batch(('bash',dict(command=command)))]) as peer,terminal(self,'--no-session','--allow-effects','shell',
+                    '--base-url',peer.url,'--model','m',status=143) as t:
+            t.until(READY);t.send(b'run\r');t.until(b'[tool bash running]')
+            until=time.monotonic()+4
+            while not (self.wd/'running').exists() and time.monotonic()<until: time.sleep(.01)
+            self.assertTrue((self.wd/'running').exists())
+            t.proc.terminate()
+        self.assertNotIn(b'Check before retrying',t.errors)
+
+    def test_pty_full_terminal_with_shared_stderr_has_bounded_exit(self):
+        self.script.write_text(pack(dict(responses=[stream([dict(content='Z'*(1024*1024))])],chunk=8192)))
+        master,slave=pty.openpty()
+        before=termios.tcgetattr(slave)
+        try:
+            with sp.Popen([self.replay_app,'--no-session','large'],stdin=slave,stdout=slave,stderr=slave,
+                           cwd=self.wd,env=dict(self.env,TERM='xterm')) as proc:
+                try:
+                    self.assertEqual(proc.wait(5),1)
+                    self.assertEqual(before,termios.tcgetattr(slave))
+                finally:
+                    if proc.poll() is None: proc.kill()
+        finally:
+            os.close(master);os.close(slave)
+
+    def test_pty_reports_uncertain_post_on_termination_and_preserves_visible_replacements(self):
+        with Server(['']) as srv, terminal(self,'--base-url',srv.url,'--model','m',status=143,error=b'Check before retrying') as t:
+            t.until(READY);t.send(b'wait\r');self.assertTrue(srv.entered.wait(4));t.proc.terminate()
+        self.assertEqual(len(srv.requests),1)
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]],replacement_text='canonical')) as t:
+            t.until(READY);t.send(b'question\r');t.until(b'[Final text updated]');t.until(b'canonical');t.until(READY);t.send(b'\x04')
+        self.assertEqual(t.data.count(b'canonical'),1)
+
+    def test_pty_repeated_termination_with_stalled_output_restores_kernel_modes(self):
+        with terminal(self,'--no-session',script=dict(responses=[stream([dict(content='X'*(1024*1024))])],chunk=8192),status=143) as t:
+            t.until(READY);t.send(b'\x1b]7501;?\x1b\\large\r');t.until(b'XXXX')
+            t.proc.terminate();t.proc.terminate()
+            self.assertEqual(t.proc.wait(2),143)
+
+    def test_pty_suspend_restores_before_stop_and_preserves_draft(self):
+        for external in (True,False):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'draft');t.until(b'draft')
+                if external: t.proc.send_signal(signal.SIGTSTP)
+                else: t.send(b'\x1a')
+                t.stopped()
+                self.assertEqual(termios.tcgetattr(t.slave),t.original)
+                t.send(b'for shell\n')
+                self.assertTrue(select.select([t.slave],[],[],3)[0]);self.assertEqual(os.read(t.slave,99),b'for shell\n')
+                t.proc.send_signal(signal.SIGCONT)
+                t.until(ENTER);t.until(b'draft')
+                t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            for token in (ENTER,LEAVE,b'\x1b[<u'): self.assertEqual(t.data.count(token),2)
+            for token in (b'\x1b[?25h',b'\x1b[?25l'): self.assertEqual(t.data.count(token),3)
+            req,=[r['body'] for r in t.trace if r['type']=='request']
+            self.assertEqual(req['messages'][-1]['content'][0]['text'],'draft')
+
+    def test_pty_error_signal_early_exit_and_no_control_sequences_in_dumb_mode(self):
+        for script,status,error in [(dict(exit_on_bind=True),73,None),(dict(fail_on_bind=1),1,b'ScriptedBindFailure')]:
+            with terminal(self,'--no-session',script=script,status=status,error=error) as t: pass
+            self.assertEqual((t.data.count(ENTER),t.data.count(LEAVE),t.data.count(b'\x1b[<u')),(1,1,1))
+        for sig in (signal.SIGTERM,signal.SIGHUP):
+            with terminal(self,'--no-session',status=128+sig) as t:
+                t.until(READY);t.proc.send_signal(sig)
+            self.assertEqual((t.data.count(ENTER),t.data.count(LEAVE)),(1,1))
+        with terminal(self,'--no-session',term='dumb') as t:
+            t.until(b'> ');t.send(b'\x04')
+        self.assertNotIn(b'\x1b',t.data)
+
+    def test_pty_lost_terminal_ends_without_waiting_forever(self):
+        master,slave=pty.openpty()
+        with sp.Popen([self.app,'--no-session'],stdin=slave,stdout=slave,stderr=sp.PIPE,cwd=self.wd,env=dict(self.env,TERM='xterm')) as proc:
+            try:
+                self.assertTrue(select.select([master],[],[],4)[0])
+                os.close(master);master=-1
+                self.assertIn(proc.wait(5),(1,129))
+            finally:
+                if proc.poll() is None: proc.kill()
+                if master>=0: os.close(master)
+                os.close(slave)

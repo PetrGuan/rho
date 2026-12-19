@@ -23,6 +23,7 @@ pub const ToolView = struct {
 pub const Event = struct {
     type: enum { agent_start, turn_start, message_start, message_update, message_end, tool_execution_start, tool_execution_update, tool_execution_end, turn_end, agent_end, agent_settled, entry_appended },
     message: ?msg.Message = null,
+    textReplaced: ?bool = null,
     entry: ?struct { type: enum { custom_message } = .custom_message, content: []const msg.Block } = null,
     messages: ?[]const msg.Entry = null,
     assistantMessageEvent: ?Delta = null,

@@ -156,6 +156,24 @@ test "known result budget exhaustion stops before assistant commit and dispatch"
     try t.expectEqual(.user, s.history.entries.items[s.history.entries.items.len - 1].message.role);
 }
 
+test "failed history admission does not erase an uncertain transport outcome" {
+    const Dropped = struct {
+        fn send(_: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            d.request_sent = true;
+            const bytes: [16384]u8 = @splat('x');
+            try d.feed(try d.arena.print("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\n", .{&bytes}));
+            return error.HttpTransport;
+        }
+    };
+    var h: Harness = .{};
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.provider.send = Dropped.send;
+    s.history.bytes = @import("limits.zig").max.history - 8192;
+    try t.expectError(error.HistoryLimitExceeded, s.prompt(prompt));
+    try t.expect(s.request_uncertain);
+}
+
 test "a closed session log cannot advance memory or issue the next model call" {
     var h: Harness = .{};
     var journal = try @import("store/journal.zig").Journal.init(t.allocator, .{ .name = "" }, "/", null);
@@ -166,9 +184,9 @@ test "a closed session log cannot advance memory or issue the next model call" {
     try s.appendStartup(&.{.{ .text = "initial" }});
     const used = s.history.bytes;
     try journal.finish();
-    s.request_sent = true; // A previous prompt's POST must not taint this failed admission.
+    s.request_uncertain = true; // A previous prompt's POST must not taint this failed admission.
     try t.expectError(error.SessionClosed, s.prompt(prompt));
-    try t.expect(!s.request_sent);
+    try t.expect(!s.request_uncertain);
     try t.expectEqual(1, s.history.entries.items.len);
     try t.expectEqual(used, s.history.bytes);
     try t.expectEqual(0, h.calls);

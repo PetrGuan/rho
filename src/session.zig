@@ -102,7 +102,7 @@ pub const Session = struct {
     boundary_notes: ?*Queue = null,
     generation: u64 = 1,
     run_id: u64 = 0,
-    request_sent: bool = false,
+    request_uncertain: bool = false,
     gate: rt.Gate = .{},
     commits: rt.Gate = .{},
     active: bool = false,
@@ -153,7 +153,7 @@ pub const Session = struct {
             std.mem.swap(Journal, old, journal.?);
         }
         self.generation = generation;
-        self.request_sent = false;
+        self.request_uncertain = false;
         self.title = if (self.journal) |j| j.saved.title else null;
         std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
@@ -262,7 +262,7 @@ pub const Session = struct {
             if (entries[entries.len - 1].message.role == .assistant and self.steering.items.items.len == 0 and self.follow_up.items.items.len == 0) return error.NoInput;
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
-        self.request_sent = false;
+        self.request_uncertain = false;
         self.cancel = .{};
         self.initial_steers = self.steering.items.items.len;
         self.active = true;
@@ -299,6 +299,7 @@ pub const Session = struct {
         value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
         if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
+        var replaced = false;
         var replacements = std.heap.ArenaAllocator.init(self.gpa);
         defer replacements.deinit();
         if (value.role == .assistant and value.stopReason != .@"error" and value.stopReason != .aborted) if (self.hooks.finalText) |edit| {
@@ -307,6 +308,8 @@ pub const Session = struct {
             var total: usize = 0;
             for (value.content, 0..) |part, i| if (part == .text) {
                 const updated = try edit(self.hooks.ctx, a, part.text) orelse continue;
+                if (std.mem.eql(u8, updated, part.text)) continue;
+                replaced = true;
                 try limits.check(total, updated.len, limits.max.frame);
                 if (!std.unicode.utf8ValidateSlice(updated)) return error.InvalidUtf8;
                 total += updated.len;
@@ -322,7 +325,7 @@ pub const Session = struct {
             q.drop(q.items.orderedRemove(0));
             q.claimed -= 1;
         }
-        try self.sink.emit(.{ .type = .message_end, .message = saved });
+        try self.sink.emit(.{ .type = .message_end, .message = saved, .textReplaced = if (replaced) true else null });
         return saved;
     }
 
@@ -389,9 +392,11 @@ pub const Session = struct {
     fn respond(self: *Session, arena: Allocator) !msg.Message {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
         defer decoder.deinit();
-        defer self.request_sent = self.request_sent or decoder.request_sent;
         const start = rt.Timing.begin(self.clock);
         var m = self.invoke(arena, &decoder) catch |err| blk: {
+            // Keep this independent of history and listener success. A completed
+            // response followed by an interrupted tool is not an uncertain POST.
+            self.request_uncertain = decoder.request_sent;
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
             const aborted = self.cancel.stopped() or err == error.Aborted;
             var failed = decoder.snapshot(if (aborted) .aborted else .@"error");

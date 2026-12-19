@@ -41,6 +41,33 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
     return out;
 }
 
+/// Convert system UTF-16 composed-character ranges to UTF-8 boundaries in one pass.
+pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
+    const view = try std.unicode.Utf8View.init(text);
+    var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+    defer cf.close();
+    const release = try symbol(&cf, *const fn (Ref) callconv(.c) void, "CFRelease");
+    const create = try symbol(&cf, *const fn (?Ref, [*]const u8, isize, u32, u8) callconv(.c) ?Ref, "CFStringCreateWithBytes");
+    const bounds = try symbol(&cf, *const fn (Ref, isize) callconv(.c) Range, "CFStringGetRangeOfComposedCharactersAtIndex");
+    const value = create(null, text.ptr, @intCast(text.len), utf8, 0) orelse return error.InvalidUtf8;
+    defer release(value);
+    var units: isize = 0;
+    var it = view.iterator();
+    marks.unsetAll();
+    marks.set(0);
+    while (it.i < text.len) {
+        const range = bounds(value, units);
+        if (range.start != units or range.len <= 0) return error.InvalidCursor;
+        const end = units + range.len;
+        while (units < end) {
+            const cp = it.nextCodepoint() orelse return error.InvalidCursor;
+            units += if (cp > 0xffff) @as(isize, 2) else 1;
+        }
+        if (units != end) return error.InvalidCursor;
+        marks.set(it.i);
+    }
+}
+
 test "normalization preserves supplementary characters, path folding is not NFKC" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
