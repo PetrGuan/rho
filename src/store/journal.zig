@@ -233,7 +233,7 @@ pub const Journal = struct {
                 self.problem = candidate.problem;
                 // A busy, unreadable or incomplete run must never redirect a prompt to another file.
                 switch (err) {
-                    error.InvalidSessionRecord, error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult, error.InvalidImage, error.InvalidImageSize, error.InvalidCharacter, error.InvalidPadding, error.InvalidArguments, error.DuplicateToolId, error.InvalidFinishReason, error.InvalidUsage, error.ExpectedString, error.ExpectedUnsigned, error.InvalidTimestamp, error.InvalidSessionName, error.DuplicateField => {},
+                    error.InvalidSessionRecord, error.InvalidEntryId, error.DuplicateEntryId, error.MissingParent, error.InvalidParent, error.CyclicParent, error.MissingOrForwardParent, error.InvalidContent, error.OrphanToolResult, error.InvalidToolResult, error.InvalidImage, error.InvalidImageSize, error.InvalidCharacter, error.InvalidPadding, error.InvalidArguments, error.DuplicateToolId, error.InvalidFinishReason, error.InvalidUsage, error.ExpectedString, error.ExpectedUnsigned, error.InvalidTimestamp, error.InvalidSessionName, error.InvalidSavedModel, error.InvalidSavedThinking, error.DuplicateField => {},
                     else => return err,
                 }
                 if (i + 1 == found.len) return err;
@@ -341,8 +341,9 @@ pub const Journal = struct {
                 next.model = try owned.dupe(u8, model.id);
                 try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });
             }
-            if (!std.mem.eql(u8, next.thinking orelse "", model.thinking)) {
-                next.thinking = try owned.dupe(u8, model.thinking);
+            const level = std.meta.stringToEnum(msg.Thinking, model.thinking) orelse return error.InvalidSavedThinking;
+            if (next.thinking != level) {
+                next.thinking = level;
                 try batch.add(.thinking_level_change, .{ .thinkingLevel = model.thinking });
             }
             if (!std.mem.eql(u8, next.title orelse "", title orelse "")) {

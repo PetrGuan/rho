@@ -48,7 +48,7 @@ fn restoreArguments(a: Allocator, parts: []msg.Block, originals: Value) !void {
     for (originals.array.items, parts) |source, *b| {
         if (source == .null) continue;
         if (source != .string or b.* != .call) return error.InvalidArguments;
-        try wire.validate(a, source.string, limits.max.frame);
+        wire.validate(a, source.string, limits.max.frame) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArguments;
         const encoded = try wire.encode(a, wire.Raw{ .bytes = source.string });
         if (!std.mem.eql(u8, std.mem.trim(u8, encoded, " \t"), b.call.arguments.bytes)) return error.InvalidArguments;
         b.call.arguments.bytes = source.string;
@@ -100,7 +100,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
     return m;
 }
 
-pub const Saved = struct { model: ?Bytes = null, thinking: ?Bytes = null, title: ?Bytes = null };
+pub const Saved = struct { model: ?Bytes = null, thinking: ?msg.Thinking = null, title: ?Bytes = null };
 
 fn latestTitle(gpa: Allocator, owned: Allocator, index: *const records.Index, fd: c_int, problem: *usize) !?Bytes {
     var nodes = std.mem.reverseIterator(index.nodes.items);
@@ -122,7 +122,6 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
     defer pool.deinit();
     var selected: Saved = .{ .title = try latestTitle(gpa, owned, index, fd, problem) };
     var model_buf: [4096]u8 = undefined;
-    var thinking_buf: [32]u8 = undefined;
     var first_call_line: usize = 0;
     var pending: [limits.max.blocks]msg.Call = undefined;
     var count: usize = 0;
@@ -144,11 +143,14 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
                 break :blk (try message(a, v, version, raw, null)).?;
             },
             .model_change => {
-                selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) std.fmt.bufPrint(&model_buf, "{s}", .{try string(value, "modelId")}) catch return error.InvalidSavedModel else null;
+                const id = try string(value, "modelId");
+                if (!msg.validModel(id)) return error.InvalidSavedModel;
+                @memcpy(model_buf[0..id.len], id);
+                selected.model = if (std.mem.eql(u8, try string(value, "provider"), "local")) model_buf[0..id.len] else null;
                 continue;
             },
             .thinking_level_change => {
-                selected.thinking = std.fmt.bufPrint(&thinking_buf, "{s}", .{try string(value, "thinkingLevel")}) catch return error.InvalidSavedThinking;
+                selected.thinking = std.meta.stringToEnum(msg.Thinking, try string(value, "thinkingLevel")) orelse return error.InvalidSavedThinking;
                 continue;
             },
             .session_info, .usage, .custom, .label => continue,
@@ -169,8 +171,11 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         const saved = try history.append(gpa, m);
         if (m.role != .assistant) continue;
         if (std.mem.eql(u8, m.provider orelse "", "local")) {
-            if (saved.model) |model| selected.model = model;
-            if (saved.thinkingLevel) |level| selected.thinking = level;
+            if (saved.model) |model| {
+                if (!msg.validModel(model)) return error.InvalidSavedModel;
+                selected.model = model;
+            }
+            if (saved.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
         }
         first_call_line = node.line;
         truncated = m.stopReason == .length;
@@ -188,7 +193,6 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, fd
         return error.IncompleteSessionTurn;
     }
     if (selected.model) |id| selected.model = try owned.dupe(u8, id);
-    if (selected.thinking) |level| selected.thinking = try owned.dupe(u8, level);
     problem.* = 0;
     return selected;
 }

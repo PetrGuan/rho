@@ -45,7 +45,7 @@ pub const help =
 ;
 
 pub const Mode = enum { interactive, text, json, rpc };
-pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
+pub const Thinking = @import("protocol/message.zig").Thinking;
 const Tool = enum { read, bash, edit, write, ls, find, grep };
 pub const Tools = std.EnumSet(Tool);
 pub const defaults = Tools.initMany(&.{ .read, .bash, .edit, .write });
@@ -194,6 +194,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             } else o.management = if (eql(arg, "--set-settings")) .{ .user = value } else .{ .project = value };
         } else if (eql(arg, "--model")) {
             o.model = try take(argv, &i);
+            if (!@import("protocol/message.zig").validModel(o.model.?)) return error.InvalidModel;
         } else if (eql(arg, "--base-url")) {
             o.base_url = try take(argv, &i);
         } else if (eql(arg, "--thinking")) {

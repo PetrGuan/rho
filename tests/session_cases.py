@@ -149,6 +149,16 @@ class SessionCases:
         self.assertIn(b'skipping invalid session later',p.stderr)
         self.assertEqual(req[0]['messages'][1]['content'][0]['text'],'previous')
         self.assertEqual(data,log.read_bytes())
+        for key,bad,reason in [('thinkingLevel','bogus','InvalidSavedThinking'),('modelId','x\n','InvalidSavedModel')]:
+            bad_rows=broken[:-1]
+            bad_rows.append(dict(type='model_change' if key=='modelId' else 'thinking_level_change',id='invalid',
+                                 parentId=bad_rows[-1]['id'],provider='local',**{key:bad}))
+            log.write_text('\n'.join(map(pack,bad_rows)))
+            self.assertIn(reason,self.manage('--session','later','--mode','rpc',fail=True))
+            p,req,_=self.saved('-c')
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertIn(reason.encode(),p.stderr)
+            self.assertEqual(req[0]['messages'][1]['content'][0]['text'],'previous')
         previous=next(p for p in self.logs() if p.name=='previous.jsonl')
         with subprocess.Popen([self.app,'--mode','rpc','--session','previous'],cwd=self.wd,env=self.env,
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
@@ -199,9 +209,14 @@ class SessionCases:
         self.assertEqual([c['function']['arguments'] for c in old['tool_calls']],[raw,pretty])
         log,=self.logs()
         rows=file_rows(log)
-        next(r for r in rows if 'argumentText' in r)['argumentText'][-1]='{}'
-        log.write_text('\n'.join(map(pack,rows)))
-        self.assertIn('InvalidArguments',self.manage('--session','raw','--mode','rpc',fail=True))
+        self.saved('--session-id','good')
+        for invalid in ('{}','{'):
+            next(r for r in rows if 'argumentText' in r)['argumentText'][-1]=invalid
+            log.write_text('\n'.join(map(pack,rows)))
+            self.assertIn('InvalidArguments',self.manage('--session','raw','--mode','rpc',fail=True))
+            p,_,_=self.saved('-c')
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertIn(b'skipping invalid session raw',p.stderr)
 
     def test_jsonl_explicit_readonly_import_collision_migration_and_active_branch(self):
         source=self.wd/'source.jsonl'

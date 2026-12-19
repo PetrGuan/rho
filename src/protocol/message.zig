@@ -50,6 +50,14 @@ pub const Usage = struct {
     totalTokens: u64 = 0,
     reasoning: ?u64 = null,
 };
+pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
+
+pub fn validModel(id: Bytes) bool {
+    if (id.len == 0 or id.len > 4096) return false;
+    for (id) |ch| if (ch < 32 or ch == 127) return false;
+    return true;
+}
+
 pub const Stop = enum { pending, stop, toolUse, length, aborted, @"error" };
 pub const Role = enum { system, user, assistant, toolResult, custom };
 
@@ -167,7 +175,7 @@ pub const History = struct {
             const c = b.call;
             // 50 KiB window plus notices; truncation details can JSON-escape every byte.
             const details: usize = if (std.mem.eql(u8, c.name, "edit")) limits.max.diff else if (std.mem.eql(u8, c.name, "bash") or std.mem.eql(u8, c.name, "grep") or std.mem.eql(u8, c.name, "find") or std.mem.eql(u8, c.name, "ls")) 320 * 1024 else 0;
-            const payload = resultSize(c.id, c.name, 64 * 1024, details);
+            const payload = if (c.argumentsError) |why| resultSize(c.id, c.name, @max(why.len, "Operation aborted".len), 0) else resultSize(c.id, c.name, 64 * 1024, details);
             // Zig 0.17.1 ArenaAllocator grows the first node by 50%. Include bookkeeping/padding.
             const cost = payload + payload / 2 + 128 + @sizeOf(Entry);
             if (payload > limits.max.record / 6 or cost > limits.max.history - used) return error.ToolResultsExceedHistoryBudget;
@@ -196,6 +204,10 @@ test "reservation includes escaped shell details and the capacity of the promote
     var history: History = .{ .bytes = limits.max.history - reserve };
     defer history.deinit(t.allocator);
     const one: Block = .{ .call = call };
+    var truncated = one;
+    truncated.call.argumentsError = "output truncated";
+    const near_limit: History = .{ .bytes = limits.max.history - 4096 };
+    try near_limit.checkResults(.{ .role = .assistant, .stopReason = .length, .content = &.{truncated} });
     try t.expectError(error.ToolResultsExceedHistoryBudget, history.checkResults(.{ .role = .assistant, .stopReason = .toolUse, .content = &.{ one, one } }));
     try history.checkResults(.{ .role = .assistant, .stopReason = .toolUse, .content = &.{one} });
     const text: [64 * 1024]u8 = @splat('x');

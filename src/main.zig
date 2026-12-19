@@ -124,11 +124,10 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
                 if (book.index.damaged != 0) try os.write(2, try a.print("rho: warning: ignored malformed session rows ({d}, last at line {d}); original bytes retained\n", .{ book.index.damaged, book.index.last_damaged }));
                 if (options.session_name == null) options.session_name = prior.title;
                 if (!explicit_model) if (prior.model) |name| {
-                    if (name.len == 0 or name.len > 4096 or std.mem.findAny(u8, name, "\r\n\x00") != null) return error.InvalidSavedModel;
                     options.model = try a.dupe(u8, name);
                 };
                 if (!options.explicit_thinking) if (prior.thinking) |level| {
-                    options.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSavedThinking;
+                    options.thinking = level;
                 };
             }
         } else if (choice != null) return error.NoUserState;
