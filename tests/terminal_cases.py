@@ -179,6 +179,25 @@ class TerminalCases:
             for private in (b'private prompt',b'not-for-status',b'\x1b',b'\n',b'never',b'done:'): self.assertNotIn(private,text)
         self.assertFalse((self.wd/'never').exists())
 
+    def test_pty_resume_withheld_until_all_tools_have_results(self):
+        token='synthetic-terminal-key'
+        self.env['OSC7577_TOKEN']=token
+        op=batch(('write',dict(path='never',content='not-for-status')),('read',dict(path='missing')))
+        with terminal(self,'--base-url','http://127.0.0.1:8001/v1',script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
+            t.until(READY);t.send(b'change\r');t.challenge()
+            self.assertIsNone(commands(t,token)[-1])
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        rows=[json.loads(s) for s in self.logs()[0].read_bytes().splitlines()]
+        messages=[r for r in rows if r['type']=='message' and r['message']['role']!='system']
+        self.assertEqual([r['message']['role'] for r in messages],['user','assistant','toolResult','toolResult','assistant'])
+        ids=[r['id'] for r in messages]
+        def leaf(record):
+            if record is None: return None
+            _,args=record
+            return args[args.index('--expect-leaf')+1]
+        self.assertEqual(list(map(leaf,commands(t,token))),[ids[0],None,ids[3],ids[4],None])
+        self.assertFalse((self.wd/'never').exists())
+
     def test_pty_resume_is_authenticated_and_excludes_effect_grants_and_prompts(self):
         token='synthetic-terminal-key'
         self.env['OSC7577_TOKEN']=token

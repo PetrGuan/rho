@@ -303,10 +303,12 @@ const Ui = struct {
                 try t.display(delta.delta.?, true);
                 self.streamed = true;
             },
-            .entry_appended => try self.reporter.sync(false),
+            .entry_appended, .turn_end => try self.reporter.sync(false),
             .message_end => {
-                try self.reporter.sync(false);
                 const m = e.message.?;
+                // Only turn_end confirms the whole batch has committed its results.
+                if (m.role == .toolResult) return;
+                if (m.stopReason == .toolUse) try self.reporter.clear() else try self.reporter.sync(false);
                 if (m.role != .assistant) return;
                 if (self.streamed) try self.newline();
                 if (self.streamed and e.textReplaced == true) try t.write("[Final text updated]\r\n");
