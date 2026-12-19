@@ -280,7 +280,7 @@ pub const Journal = struct {
         return .{};
     }
 
-    fn load(self: *Journal, history: *msg.History) !transcript.Saved {
+    fn openIndex(self: *Journal) !File {
         const owned = self.pool.allocator();
         const file = try File.open(self.location, self.name, false);
         errdefer file.close() catch {
@@ -301,9 +301,19 @@ pub const Journal = struct {
         if (!header.native) return error.UseImportSession;
         if (!std.mem.eql(u8, header.cwd, self.cwd)) return error.SessionProjectMismatch;
         if (!std.mem.eql(u8, header.id, self.id)) return error.SessionIdentityMismatch;
+        if (header.timestamp) |stamp| self.timestamp = stamp;
+        try file.check();
+        return file;
+    }
+
+    fn load(self: *Journal, history: *msg.History) !transcript.Saved {
+        const file = try self.openIndex();
+        errdefer file.close() catch {
+            self.can_fallback = false;
+        };
         var projected: msg.History = .{};
         errdefer projected.deinit(self.gpa);
-        const saved = transcript.restore(self.gpa, owned, &self.index, file.fd, header.version, &projected, &self.problem, null) catch |err| {
+        const saved = transcript.restore(self.gpa, self.pool.allocator(), &self.index, file.fd, 3, &projected, &self.problem, null) catch |err| {
             try file.check();
             self.can_fallback = transcript.malformed(err);
             // Projection planning can reject an edit before all of its raw tool pairs were read.
@@ -321,7 +331,6 @@ pub const Journal = struct {
         try file.check();
         history.* = projected;
         self.file = file;
-        if (header.timestamp) |stamp| self.timestamp = stamp;
         self.saved = saved;
         return saved;
     }
@@ -403,9 +412,24 @@ pub const Journal = struct {
         self.index.needs_lf = false;
     }
 
-    /// Append to a locked log only after the complete edited view fits and validates.
+    /// Offline management: open and lock an exact log, materialize only the new projection.
     /// The returned ID borrows this journal. No model, tool or session hooks run.
-    pub fn edit(self: *Journal, target: Bytes, input: Bytes, history: *msg.History) !Bytes {
+    pub fn editFile(self: *Journal, choice: Bytes, target: Bytes, input: Bytes, cancel: *const os.Cancel) !Bytes {
+        try cancel.check();
+        if (self.closed or self.file != null or self.index.nodes.items.len != 0) return error.SessionBusy;
+        const a = self.pool.allocator();
+        const id = try self.checkChoice(a, choice) orelse choice;
+        if (!records.idValid(id)) return error.ExactSessionRequired;
+        self.id = try a.dupe(u8, id);
+        self.name = try fileName(a, id);
+        self.file = self.openIndex() catch |err| return if (err == error.SessionNotFound) error.ExactSessionRequired else err;
+        try self.warnDamaged();
+        var history: msg.History = .{};
+        defer history.deinit(self.gpa);
+        return self.edit(target, input, &history, cancel);
+    }
+
+    fn edit(self: *Journal, target: Bytes, input: Bytes, history: *msg.History, cancel: *const os.Cancel) !Bytes {
         try self.check();
         const file = self.file orelse return error.SessionNotFound;
         const idx = self.index.ids.get(target) orelse return error.EntryNotFound;
@@ -413,18 +437,24 @@ pub const Journal = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const owned = self.pool.allocator();
-        const value = try @import("context.zig").replacement(a, self.index.nodes.items[idx], file.fd, input);
         const count = self.index.nodes.items.len;
         errdefer self.index.rollback(count);
         var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
         if (self.index.needs_lf) try batch.bytes.append(a, '\n');
-        try batch.add(.context_edit, .{ .targetId = target, .replacement = value });
+        {
+            var row = std.heap.ArenaAllocator.init(self.gpa);
+            defer row.deinit();
+            const value = try @import("context.zig").replacement(row.allocator(), self.index.nodes.items[idx], file.fd, input);
+            try batch.add(.context_edit, .{ .targetId = target, .replacement = value });
+        }
         const node = self.index.nodes.items[count];
         const draft = batch.bytes.items[node.offset - batch.start ..][0..node.len];
         var projected: msg.History = .{};
         defer projected.deinit(self.gpa);
-        _ = try transcript.restore(self.gpa, a, &self.index, file.fd, 3, &projected, &self.problem, draft);
+        const saved = try transcript.restore(self.gpa, owned, &self.index, file.fd, 3, &projected, &self.problem, draft);
+        try cancel.check();
         try self.flush(batch);
+        self.saved = saved;
         std.mem.swap(msg.History, history, &projected);
         return node.id;
     }
@@ -556,12 +586,15 @@ test "failed append rolls back metadata, IDs and leaf; only a verified reopen ca
     const source = history.entries.items[0].source.?;
     const id = reopened.index.nodes.items[source].id;
     const before_edit = (try tree.stat(file)).size;
-    try t.expectError(error.InvalidContent, reopened.edit(id, "{\"content\":[{\"type\":\"text\"}]}", &history));
+    try t.expectError(error.InvalidContent, reopened.edit(id, "{\"content\":[{\"type\":\"text\"}]}", &history, &.{}));
+    var cancel: os.Cancel = .{};
+    cancel.stop();
+    try t.expectError(error.Aborted, reopened.edit(id, "null", &history, &cancel));
     try t.expectEqual(source, reopened.index.leaf().?);
     try t.expectEqual(before_edit, (try tree.stat(file)).size);
-    _ = try reopened.edit(id, "null", &history);
+    _ = try reopened.edit(id, "null", &history, &.{});
     try t.expectEqual(0, history.entries.items.len);
-    _ = try reopened.edit(id, "{\"content\":\"restored\"}", &history);
+    _ = try reopened.edit(id, "{\"content\":\"restored\"}", &history, &.{});
     try t.expectEqual(source, history.entries.items[0].source.?);
     try t.expectEqualStrings("restored", history.entries.items[0].message.content[0].text);
     const before_call = reopened.index.nodes.items.len;

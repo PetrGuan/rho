@@ -138,17 +138,15 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
             if (choice != null and choice.? == .create) try journal.?.expectNew();
             if (choice != null and (choice.? == .recent or choice.? == .open)) {
                 const book = &journal.?;
-                const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
-                try book.warnDamaged();
                 if (options.context_edit) |target| {
-                    const id = try book.checkChoice(a, choice.?.open) orelse choice.?.open;
-                    if (!std.mem.eql(u8, id, book.id)) return error.ExactSessionRequired;
-                    const entry = try book.edit(target, edit_input, &history);
+                    const entry = book.editFile(choice.?.open, target, edit_input, &.{}) catch |err| return sessionError(err, book.problem);
                     try book.finish();
                     try os.write(1, entry);
                     try os.write(1, "\n");
                     return 0;
                 }
+                const prior = book.restore(if (choice.? == .open) choice.?.open else null, &history) catch |err| return sessionError(err, book.problem);
+                try book.warnDamaged();
                 if (options.session_name == null) options.session_name = prior.title;
                 if (options.expected_model) |expected| {
                     if (prior.provider != options.provider or prior.model == null or !std.mem.eql(u8, prior.model.?, expected)) return error.ExplicitModelRequired;

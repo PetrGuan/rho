@@ -164,13 +164,28 @@ class ContextCases:
             self.assertEqual(log.read_bytes(),original);self.assertEqual(old.read_bytes(),prior)
             self.assertFalse((self.wd/'never').exists())
 
+    def test_context_import_rejects_replacement_metadata_and_ambiguous_legacy_cut(self):
+        src=self.wd/'source.jsonl'
+        head=dict(type='session',version=3,id='edit',cwd=str(self.wd))
+        bad=edit('e','root','root','injected')
+        bad['replacement']['role']='system'
+        src.write_text('\n'.join(map(pack,[head,message('root',None,'user','original'),bad])))
+        self.assertIn('InvalidContextEdit',self.manage('--import-session',str(src),fail=True))
+        rows=[pack(dict(head,version=1)),pack(dict(type='message',message=dict(role='user',content='early'))),
+              'broken',pack(dict(type='message',message=dict(role='user',content='late'))),
+              pack(dict(type='compaction',summary='summary',tokensBefore=10,firstKeptEntryIndex=2))]
+        src.write_text('\n'.join(rows))
+        self.assertIn('InvalidCompaction',self.manage('--import-session',str(src),fail=True))
+        self.assertFalse(self.logs())
+
     def test_context_legacy_compaction_uses_header_in_index(self):
         src=self.wd/'v1.jsonl'
         rows=[dict(type='session',id='legacy',cwd=str(self.wd)),dict(type='message',message=dict(role='user',content='early')),
               dict(type='message',message=dict(role='user',content='kept')),dict(type='compaction',summary='summary',tokensBefore=10,firstKeptEntryIndex=2)]
-        src.write_text('\n'.join(map(pack,rows)))
+        src.write_text('\n'.join(map(pack,rows))+'\n{"incomplete":')
         self.assertEqual(self.manage('--import-session',str(src)),'legacy\n')
-        with self.rpc('--session','legacy') as c:
+        self.assertTrue(self.logs()[0].read_bytes().endswith(b'\n{"incomplete":\n'))
+        with self.rpc('--session','legacy',stderr=b'ignored malformed session rows') as c:
             old,kept,cp=c.call('get_entries')['entries']
             self.assertEqual(cp['firstKeptEntryId'],kept['id']);self.assertNotIn('firstKeptEntryIndex',cp)
             summary,text=c.call('get_messages')['messages']

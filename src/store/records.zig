@@ -215,6 +215,7 @@ pub const Index = struct {
     lines: usize = 0,
     damaged: usize = 0,
     last_damaged: usize = 0,
+    first_damaged_entry: ?usize = null,
 
     pub fn add(self: *Index, a: Allocator, node: Node) !void {
         if (node.id.len == 0 or node.id.len > 1024) return error.InvalidEntryId;
@@ -264,6 +265,7 @@ pub const Index = struct {
             const data = try parse(pool.allocator(), row) orelse {
                 if (std.mem.trim(u8, row.bytes, " \t\r").len > 0) {
                     self.damaged += 1;
+                    if (header != null and self.first_damaged_entry == null) self.first_damaged_entry = self.lines;
                     self.last_damaged = self.lines;
                 }
                 continue;

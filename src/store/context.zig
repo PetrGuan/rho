@@ -24,8 +24,9 @@ pub fn firstKept(index: *const records.Index, value: Value, version: u64) !usize
             .number_string => |v| std.fmt.parseInt(usize, v, 10) catch return error.InvalidCompaction,
             else => return error.InvalidCompaction,
         };
-        if (n == 0 or n > index.nodes.items.len or index.damaged != 0) return error.InvalidCompaction;
-        return @intCast(n - 1);
+        if (n == 0 or n > index.nodes.items.len) return error.InvalidCompaction;
+        if (index.first_damaged_entry) |line| if (line < index.nodes.items[n - 1].line) return error.InvalidCompaction;
+        return n - 1;
     }
     const id = try records.string(value, "firstKeptEntryId");
     return index.ids.get(id) orelse error.InvalidCompaction;
@@ -45,6 +46,13 @@ pub fn summary(gpa: Allocator, history: *msg.History, value: Value, i: usize, ki
     }
     _ = try history.append(gpa, m);
     history.entries.items[history.entries.items.len - 1].source = i;
+}
+
+fn replacementBody(value: Value) !?Value {
+    if (value == .null) return null;
+    const body = wire.field(value, "content") orelse return error.InvalidContextEdit;
+    if (value.object.count() != 1 or (body != .string and body != .array)) return error.InvalidContextEdit;
+    return body;
 }
 
 pub const Plan = struct {
@@ -90,10 +98,7 @@ pub const Plan = struct {
                 else => return error.InvalidContextTarget,
             }
             const edit = wire.field(value, "replacement") orelse return error.InvalidContextEdit;
-            if (edit != .null) {
-                const body = wire.field(edit, "content") orelse return error.InvalidContextEdit;
-                if (body != .string and body != .array) return error.InvalidContextEdit;
-            }
+            _ = try replacementBody(edit);
             if (draft != null and i == index.leaf()) editing = target;
             // Reverse traversal: the latest replacement (including null) wins.
             const slot = try plan.edits.getOrPut(arena, target);
@@ -114,9 +119,7 @@ pub fn replacement(a: Allocator, target: records.Node, fd: c_int, bytes: Bytes) 
     if (role == .system) return error.InvalidContextTarget;
     try wire.validate(a, bytes, limits.max.frame);
     const value = try std.json.parseFromSliceLeaky(Value, a, bytes, .{ .parse_numbers = false });
-    if (value == .null) return .{ .bytes = "null" };
-    const body = wire.field(value, "content") orelse return error.InvalidContextEdit;
-    if (value.object.count() != 1 or (body != .string and body != .array)) return error.InvalidContextEdit;
+    const body = try replacementBody(value) orelse return .{ .bytes = "null" };
     if (body == .string and (role == .assistant or role == .toolResult)) {
         const parts = [_]msg.Block{.{ .text = body.string }};
         return .{ .bytes = try wire.encode(a, .{ .content = &parts }) };
