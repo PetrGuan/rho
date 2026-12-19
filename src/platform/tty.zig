@@ -57,6 +57,18 @@ pub fn diagnostic(text: Bytes) void {
     tty.output(text, 100) catch {};
 }
 
+pub fn supportsControls() bool {
+    const term = if (c.getenv("TERM")) |s| std.mem.span(s) else "";
+    return term.len != 0 and !std.mem.eql(u8, term, "dumb");
+}
+
+pub fn connected(fd: c_int) bool {
+    if (!os.terminal_owned.load(.seq_cst) or os.signalStatus() != 0 or interrupted.load(.acquire) or pause_requested.load(.acquire)) return false;
+    var poll = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&poll, 1, 0) < 0 or poll[0].revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) return false;
+    return foreground(fd);
+}
+
 pub const Terminal = struct {
     fd: c_int,
     ansi: bool,
@@ -76,8 +88,7 @@ pub const Terminal = struct {
         const fd = try independent(1);
         errdefer _ = c.close(fd);
         if (!sameDevice(0, fd) or !foreground(fd)) return error.BackgroundTerminal;
-        const term = if (c.getenv("TERM")) |s| std.mem.span(s) else "";
-        const ansi = term.len != 0 and !std.mem.eql(u8, term, "dumb");
+        const ansi = supportsControls();
         var tty: Terminal = .{ .fd = fd, .ansi = ansi, .color = ansi and c.getenv("NO_COLOR") == null };
         const action: c.Sigaction = .{ .handler = .{ .handler = flag }, .mask = std.posix.sigemptyset(), .flags = 0 };
         for (signals, &tty.handlers) |sig, *prior| std.posix.sigaction(sig, &action, prior);

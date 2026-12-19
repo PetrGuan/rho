@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -43,6 +44,12 @@ class Screen:
             if time.monotonic()>=end or not self.read(max(0,end-time.monotonic())):
                 raise AssertionError((marker,self.data[-400:],self.proc.poll()))
         self.mark=self.data.find(marker,self.mark)+len(marker)
+
+    def challenge(self):
+        self.until(b'Enter alone denies: ')
+        operation,code=re.findall(rb'\r\n(\{"tool":[^\r\n]+\})\r\nAllow once: type ([0-9a-f]{8}) then Enter',self.data[:self.mark])[-1]
+        assert operation.isascii() and b'\x1b' not in operation
+        return json.loads(operation),code
 
     def size(self,cols,rows=24):
         fcntl.ioctl(self.slave,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
@@ -112,6 +119,97 @@ class HeadlessCases:
 
 
 class TerminalCases:
+    def test_pty_effect_consent_is_one_call_not_one_path_or_one_load(self):
+        first=('write',dict(path='中文.md',content='one'))
+        second=('write',dict(path='中文.md',content='two'))
+        with Server([batch(first),batch(second),CASES['read'][1]]) as peer,terminal(self,'--model','m','--base-url',peer.url) as t:
+            t.until(READY);t.send(b'change\r')
+            request,first_code=t.challenge()
+            self.assertEqual(request,dict(tool='write',cwd=str(self.wd),target=str(self.wd/'中文.md'),arguments=first[1]))
+            self.assertFalse((self.wd/'中文.md').exists())
+            t.send(first_code+b'\r')
+            request,second_code=t.challenge()
+            self.assertEqual(request['arguments'],second[1]);self.assertNotEqual(first_code,second_code)
+            self.assertEqual((self.wd/'中文.md').read_text(),'one')
+            t.send(first_code+b'\r')
+            t.until(b'[Denied]');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual((self.wd/'中文.md').read_text(),'one')
+            self.assertEqual(peer.requests[-1]['messages'][-1]['content'],'PermissionDenied')
+            log,=self.logs()
+            for code in [first_code,second_code]:
+                self.assertNotIn(code,pack(peer.requests).encode());self.assertNotIn(code,log.read_bytes())
+
+    def test_pty_approval_denial_withholds_other_batch_effects(self):
+        write=('write',dict(path='nested/file',content='not yet'))
+        shell=('bash',dict(command='echo first\n/bin/touch never',timeout=3))
+        for reply in ('deny','paste'):
+            with terminal(self,'--no-session',script=dict(responses=[batch(write,shell),CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'change\r');_,code=t.challenge();t.send(code+b'\r')
+                operation,code=t.challenge()
+                self.assertIn(b'unrestricted Bash as you',t.data)
+                self.assertEqual(operation['arguments'],shell[1])
+                self.assertFalse((self.wd/'nested').exists())
+                t.send(b'\r' if reply=='deny' else b'\x1b[200~'+code+b'\x1b[201~\r')
+                t.until(b'[Denied]');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertFalse((self.wd/'nested').exists());self.assertFalse((self.wd/'never').exists())
+            statuses=[m['content'] for r in t.trace if r['type']=='request' for m in r['body']['messages'] if m['role']=='tool']
+            self.assertEqual(statuses,['Mutation batch rejected before execution','PermissionDenied'])
+
+    def test_pty_effect_host_loss_or_cancel_cannot_authorize_a_command(self):
+        shell=batch(('bash',dict(command='touch never')))
+        with terminal(self,'--no-session',script=dict(responses=[shell])) as t:
+            t.until(READY);t.send(b'run\r');t.challenge();t.send(b'\x03');t.until(b'[Cancelled]');t.until(READY);t.send(b'\x04')
+        self.assertFalse((self.wd/'never').exists())
+        master,slave=pty.openpty()
+        try:
+            with sp.Popen([self.replay_app,'--no-session','run'],stdin=slave,stdout=slave,stderr=sp.PIPE,
+                          cwd=self.wd,env=dict(self.env,TERM='xterm')) as proc:
+                try:
+                    screen=Screen(master,slave,proc);screen.challenge()
+                    os.close(master);master=-1
+                    self.assertIn(proc.wait(5),(1,129))
+                finally:
+                    if proc.poll() is None: proc.kill()
+        finally:
+            if master>=0: os.close(master)
+            os.close(slave)
+        self.assertFalse((self.wd/'never').exists())
+
+    def test_pty_confirmed_edit_pins_the_shown_alias_and_rejects_replacement_links(self):
+        plain=self.wd/'note space';given=self.wd/'note\xa0space'
+        edit=batch(('edit',dict(path=given.name,oldText='old',newText='new')))
+        plain.write_text('old')
+        self.assertFalse(given.exists())
+        with terminal(self,'--no-session',script=dict(responses=[edit,CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'edit\r')
+            operation,code=t.challenge()
+            self.assertEqual(operation['target'],str(plain))
+            given.write_text('old')
+            t.send(code+b'\r');t.until(b'[tool edit done]');t.until(READY);t.send(b'\x04')
+        self.assertEqual((plain.read_text(),given.read_text()),('new','old'))
+        with terminal(self,'--no-session',script=dict(responses=[edit,CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'edit\r');_,code=t.challenge()
+            given.unlink();given.symlink_to(plain)
+            t.send(code+b'\r');t.until(b'[tool edit failed]');t.until(READY);t.send(b'\x04')
+        self.assertTrue(given.is_symlink());self.assertEqual(plain.read_text(),'new')
+
+    def test_pty_preflight_precedes_dialog_and_explicit_exclusions_win(self):
+        write=('write',dict(path='file',content='do not write'))
+        self.manage('--trust-project','yes')
+        for flags,commands in [([],batch(write,('read',dict(path='../escape')))),
+                ([],batch(('write',dict(path='file',content='x'*16384)))),
+                (['--exclude-tools','write'],batch(write)),(['--no-tools'],batch(write)),
+                (['--allow-effects','write','--exclude-tools','write'],batch(write))]:
+            with terminal(self,'--no-session',*flags,script=dict(responses=[commands,CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'go\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertNotIn(b'Allow once: type',t.data)
+            self.assertFalse((self.wd/'file').exists())
+        with terminal(self,'--no-session',script=dict(responses=[batch(('bash',dict(command='printf checked > accepted'))),CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'run\r');request,code=t.challenge()
+            self.assertEqual(request['arguments']['command'],'printf checked > accepted')
+            t.send(code+b'\r');t.until(b'[tool bash done]');t.until(READY);t.send(b'\x04')
+        self.assertEqual((self.wd/'accepted').read_text(),'checked')
+
     def test_pty_two_prompts_deltas_tool_rows_and_control_sanitizing(self):
         (self.wd/'example.txt').write_text('sample-123\n')
         injected='test\x1b]52;c;ZG8=\x07\x1b[2J\x9b31m\u202esafe'
@@ -211,7 +309,7 @@ class TerminalCases:
         command='echo $$ > running; sleep 30'
         with Server([batch(('bash',dict(command=command)))]) as peer,terminal(self,'--no-session','--allow-effects','shell',
                     '--base-url',peer.url,'--model','m',status=143) as t:
-            t.until(READY);t.send(b'run\r');t.until(b'[tool bash running]')
+            t.until(READY);t.send(b'run\r');t.until(b'[tool bash requested]')
             until=time.monotonic()+4
             while not (self.wd/'running').exists() and time.monotonic()<until: time.sleep(.01)
             self.assertTrue((self.wd/'running').exists())

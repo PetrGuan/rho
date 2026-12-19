@@ -1,0 +1,46 @@
+//! An approval belongs to one checked operation, not a tool name or a session.
+const std = @import("std");
+const Bytes = []const u8;
+pub const max_bytes = 16 * 1024;
+
+pub const Question = struct {
+    operation: Bytes,
+    shell: bool,
+    allow: bool = false,
+};
+
+pub const Host = struct {
+    ctx: *anyopaque,
+    ask: *const fn (*anyopaque, *Question) anyerror!void,
+    alive: *const fn (*anyopaque) bool,
+
+    pub fn check(self: Host) !void {
+        if (!self.alive(self.ctx)) return error.ApprovalUnavailable;
+    }
+};
+
+pub const Policy = struct {
+    files: bool = false,
+    shell: bool = false,
+    host: ?Host = null,
+
+    pub fn require(self: Policy, current: Policy, command: bool) !?Host {
+        const needed = if (command) self.shell else self.files;
+        const live = if (command) current.shell else current.files;
+        if (needed != live) return error.ApprovalPolicyChanged;
+        if (!needed) return null;
+        const host = self.host orelse return error.ApprovalUnavailable;
+        if (!std.meta.eql(self.host, current.host)) return error.ApprovalUnavailable;
+        try host.check();
+        return host;
+    }
+};
+
+/// Escape control, direction and invisible characters; never approve a clipped proposal.
+pub fn describe(a: std.mem.Allocator, tool: Bytes, cwd: Bytes, name: ?Bytes, args: std.json.Value, parent: ?Bytes) !Bytes {
+    const target = if (name) |leaf| try std.fs.path.join(a, &.{ cwd, leaf }) else null;
+    const encoded = try std.json.Stringify.valueAlloc(a, .{ .tool = tool, .cwd = cwd, .target = target, .arguments = args, .parentToolCallId = parent }, .{ .emit_null_optional_fields = false, .escape_unicode = true });
+    if (encoded.len > max_bytes) return error.ApprovalTooLarge;
+    for (encoded) |byte| if (byte < 32 or byte >= 127) return error.UnprintableApproval;
+    return encoded;
+}

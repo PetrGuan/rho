@@ -98,6 +98,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
+    options.confirm_effects = !headless and mode == .interactive and @import("platform/tty.zig").supportsControls();
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
@@ -170,11 +171,15 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     const Transport = @TypeOf(provider);
     var registry: [7]tools.Tool = undefined;
     var count: usize = 0;
-    const can_edit = options.allow_write and options.tools.contains(.edit);
-    const can_write = options.allow_write and options.tools.contains(.write);
-    const can_shell = options.allow_shell and options.tools.contains(.bash);
+    const can_edit = (options.allow_write or options.confirm_effects) and options.tools.contains(.edit);
+    const can_write = (options.allow_write or options.confirm_effects) and options.tools.contains(.write);
+    const can_shell = (options.allow_shell or options.confirm_effects) and options.tools.contains(.bash);
     var scope = if (can_edit or can_write or can_shell) try tools.WriteScope.open(cwd, can_edit, can_write, can_shell) else null;
     defer if (scope) |*s| s.close();
+    if (scope) |*s| {
+        s.policy.files = (can_write or can_edit) and !options.allow_write;
+        s.policy.shell = can_shell and !options.allow_shell;
+    }
     for ([_]bool{ options.tools.contains(.read), can_shell, can_edit, can_write }, [_]tools.Tool{ tools.read, tools.bash, tools.edit, tools.write }) |allowed, tool| {
         if (!allowed) continue;
         registry[count] = tool;
@@ -200,6 +205,9 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         "You are a coding assistant. Use read to inspect text files in the current directory. Do not claim to have executed commands or made changes.";
     var system: std.ArrayList(u8) = .empty;
     try system.appendSlice(a, instructions);
+    if (scope) |s| if (s.policy.files or s.policy.shell) {
+        try system.appendSlice(a, "\nSide effects may require one-time user approval in the terminal. Never ask the user to type a code in chat. Respect rejections; do not retry an operation without new user instructions.");
+    };
     for (options.append.items) |part| {
         try system.appendSlice(a, "\n\n");
         try system.appendSlice(a, part);

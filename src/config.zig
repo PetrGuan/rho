@@ -221,7 +221,14 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
     try options.selectTools(view.tools);
-    if (options.allow_write and (options.tools.contains(.edit) or options.tools.contains(.write))) try @import("store/directory.zig").checkFileScope(a, cwd, user);
+    if ((options.allow_write or options.confirm_effects) and (options.tools.contains(.edit) or options.tools.contains(.write))) {
+        @import("store/directory.zig").checkFileScope(a, cwd, user) catch |err| {
+            if (options.allow_write or err == error.OutOfMemory or err == error.Aborted) return err;
+            // A confirmation is not permission to overlap user or Pi storage.
+            options.tools.remove(.edit);
+            options.tools.remove(.write);
+        };
+    }
     options.steering = view.steering;
     options.follow_up = view.follow_up;
     return .{ .user = user, .trusted = trusted and needs };

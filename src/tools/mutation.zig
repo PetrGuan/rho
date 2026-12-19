@@ -9,6 +9,7 @@ const tree = @import("../platform/path.zig");
 const replace = @import("../platform/replace.zig");
 const editor = @import("edit.zig");
 const queue = @import("mutation_queue.zig");
+const approval = @import("approval.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
@@ -17,6 +18,7 @@ pub const Scope = struct {
     root: replace.Root,
     allowed: std.EnumSet(Kind),
     shell: bool = false,
+    policy: approval.Policy = .{},
     queue: queue.Queue = .{},
 
     pub fn open(cwd: Bytes, allow_edit: bool, allow_write: bool, allow_shell: bool) !Scope {
@@ -35,6 +37,8 @@ pub const Request = struct {
     scope: *Scope,
     entry: queue.Entry = .{},
     path: tree.Path,
+    approved_name: ?Bytes = null,
+    host: ?approval.Host = null,
     action: union(Kind) { edit: []const editor.Edit, write: Bytes },
 
     pub fn init(a: Allocator, scope: *Scope, cwd: Bytes, kind: Kind, args: std.json.Value) !Request {
@@ -56,6 +60,28 @@ pub const Request = struct {
         };
     }
 
+    /// Resolve edit aliases without creating parents or holding a file lock over a dialog.
+    /// Missing targets may be created by a sibling write, but only at the literal path.
+    pub fn pinName(self: *Request, a: Allocator, cancel: *const os.Cancel) !Bytes {
+        const root = self.scope.root;
+        try root.verify();
+        var selected = self.path.name;
+        if (self.action == .edit) for (try self.path.candidates(a)) |name| {
+            const parent = tree.Parent.open(root.fd, name, false, cancel) catch |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+            defer parent.close();
+            const z = try std.posix.toPosixPath(parent.leaf);
+            const info = try tree.lookup(parent.dir, &z) orelse continue;
+            try tree.checkReplaceable(info);
+            selected = name;
+            break;
+        };
+        try tree.checkModelWrite(try std.fs.path.join(a, &.{ root.cwd, selected }));
+        self.approved_name = selected;
+        return selected;
+    }
     pub fn reserve(self: *Request) !void {
         try self.scope.queue.reserve(&self.entry);
     }
@@ -69,7 +95,9 @@ pub const Request = struct {
         const names = try queue.keys(arena, root.cwd, candidates);
         try self.scope.queue.wait(&self.entry, names, cancel);
         try root.verify();
-        const target = for (candidates) |name| {
+        if (self.host) |host| try host.check();
+        const targets: []const Bytes = if (self.approved_name) |name| &.{name} else candidates;
+        const target = for (targets) |name| {
             try cancel.check();
             break replace.Target.open(root, name, self.action == .write, cancel) catch |err| {
                 if (err == error.FileNotFound and self.action == .edit) continue;
@@ -100,6 +128,7 @@ pub const Request = struct {
                 break :blk plan.bytes;
             },
         };
+        if (self.host) |host| try host.check();
         try target.commit(data, cancel);
         return result;
     }

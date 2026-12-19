@@ -12,6 +12,7 @@ const reader = @import("read.zig");
 pub const search = @import("search.zig");
 const Path = @import("../platform/path.zig").Path;
 const mutation = @import("mutation.zig");
+const approval = @import("approval.zig");
 const Command = @import("shell.zig").Command;
 pub const WriteScope = mutation.Scope;
 const EffectError = error{ WriteOutcomeUnknown, AppliedButCleanupFailed, StagingCleanupFailed, ProcessOutcomeUnknown };
@@ -26,6 +27,7 @@ pub const Binding = struct {
     writes: ?*WriteScope,
     allowed: std.EnumSet(mutation.Kind),
     shell: bool,
+    policy: approval.Policy,
     live_cwd: *const Bytes,
     live_writes: *const ?*WriteScope,
 
@@ -35,6 +37,7 @@ pub const Binding = struct {
             .writes = writes.*,
             .allowed = if (writes.*) |scope| scope.allowed else .empty,
             .shell = if (writes.*) |scope| scope.shell else false,
+            .policy = if (writes.*) |scope| scope.policy else .{},
             .live_cwd = cwd,
             .live_writes = writes,
         };
@@ -55,12 +58,14 @@ pub const Tool = struct {
             if (!std.meta.eql(self, bash)) return error.ToolIdentityChanged;
             const scope = binding.writes orelse return error.ShellNotAuthorized;
             if (!binding.shell or binding.live_writes.* != scope or !scope.shell or !std.mem.eql(u8, scope.root.cwd, binding.cwd)) return error.ShellNotAuthorized;
+            _ = try binding.policy.require(scope.policy, true);
         } else if (self.execute == runShell) return error.ToolIdentityChanged;
         if (std.meta.stringToEnum(mutation.Kind, self.declaration.name)) |kind| {
             if (!std.meta.eql(self, if (kind == .write) write else edit)) return error.ToolIdentityChanged;
             const scope = binding.writes orelse return error.WriteNotAuthorized;
             if (binding.live_writes.* != scope or !binding.allowed.contains(kind)) return error.WriteNotAuthorized;
             try scope.require(binding.cwd, kind);
+            _ = try binding.policy.require(scope.policy, false);
         } else if (self.execute == changeFile) return error.ToolIdentityChanged;
     }
 };
@@ -211,6 +216,8 @@ const Job = struct {
     immediate: ?rt.Result = null,
     change: ?*mutation.Request = null,
     command: ?Command = null,
+    proposal: ?Bytes = null,
+    approved: bool = false,
     write_error: ?EffectError = null,
     thread: ?std.Thread = null,
     executed: bool = false,
@@ -322,16 +329,53 @@ pub const Runner = struct {
             const program: *const search.Program = @ptrCast(@alignCast(tool.ctx.?));
             try program.preflight(a, job.args, self.binding.cwd, self.cancel);
         }
-        if (tool.execute == runShell) job.command = try Command.parse(self.binding.writes.?.root, job.args);
-        if (tool.execute != changeFile) return;
-        const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
+        if (tool.execute != runShell and tool.execute != changeFile) return;
         const scope = self.binding.writes orelse return error.WriteNotAuthorized;
+        const host = try self.binding.policy.require(scope.policy, tool.execute == runShell);
+        if (host != null) {
+            // Freeze the post-hook operation. A later hook cannot change strings behind a prompt.
+            const raw = try wire.encode(a, job.args);
+            if (raw.len > approval.max_bytes) return error.ApprovalTooLarge;
+            job.args = try wire.parse(a, raw);
+            var validator = try schema.Validator.init(a, tool.declaration.parameters);
+            try validator.validate(&job.args, false);
+        }
+        if (tool.execute == runShell) {
+            job.command = try Command.parse(scope.root, job.args);
+            return;
+        }
+        const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
         const request = try a.create(mutation.Request);
         request.* = try mutation.Request.init(a, scope, self.binding.cwd, kind, job.args);
-        if (siblings) try request.path.preflight(a, scope.root, if (kind == .edit) .edit else .write, self.cancel);
+        if (siblings or host != null) try request.path.preflight(a, scope.root, if (kind == .edit) .edit else .write, self.cancel);
         job.change = request;
     }
 
+    fn proposal(self: *Runner, job: *Job, parent: ?Bytes) !void {
+        if (job.command == null and job.change == null) return;
+        const scope = self.binding.writes.?;
+        if (try self.binding.policy.require(scope.policy, job.command != null) == null) return;
+        try scope.root.verify();
+        const a = job.pool.allocator();
+        const name = if (job.change) |file| try file.pinName(a, self.cancel) else null;
+        job.proposal = try approval.describe(a, job.call.name, self.binding.cwd, name, job.args, parent);
+    }
+    fn confirm(self: *Runner, job: *Job) !void {
+        const bytes = job.proposal orelse return;
+        try self.cancel.check();
+        try self.checkCurrent(job);
+        const scope = self.binding.writes.?;
+        const host = try self.binding.policy.require(scope.policy, job.command != null) orelse return error.ApprovalUnavailable;
+        var question: approval.Question = .{ .operation = bytes, .shell = job.command != null };
+        try host.ask(host.ctx, &question);
+        try self.cancel.check();
+        try self.checkCurrent(job);
+        try scope.root.verify();
+        if (!question.allow) return error.PermissionDenied;
+        if (job.change) |file| file.host = host;
+        if (job.command) |*command| command.host = host;
+        job.approved = true;
+    }
     fn validationFailure(job: *Job, problem: Bytes) !?rt.Result {
         // Only the model's tool result, never stderr. Keep malformed large inputs out of the reply.
         const raw = job.call.arguments.bytes;
@@ -401,6 +445,10 @@ pub const Runner = struct {
                 box.finish(key, .failure(@errorName(err)), true);
                 continue;
             };
+            if (job.proposal != null and !job.approved) {
+                box.finish(key, .failure("PermissionDenied"), true);
+                continue;
+            }
             const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command };
             if (job.change) |request| request.reserve() catch |err| {
                 box.finish(key, .failure(@errorName(err)), true);
@@ -499,8 +547,21 @@ pub const Runner = struct {
                     try self.verify(job, jobs.len > 1 or nested_effects);
                     if (job.immediate != null) self.effects_blocked = true;
                 }
+                // No question until every operation has a verified, displayable target.
+                for ([_]bool{ false, true }) |ask| {
+                    if (self.effects_blocked) break;
+                    for (jobs) |*job| {
+                        const outcome = if (ask) self.confirm(job) else self.proposal(job, parent);
+                        outcome catch |err| {
+                            if (err == error.OutOfMemory) return err;
+                            job.immediate = .failure(@errorName(err));
+                            self.effects_blocked = true;
+                            break;
+                        };
+                    }
+                }
                 if (self.effects_blocked) for (jobs) |*job| {
-                    if (job.change != null or job.command != null) job.immediate = .failure("Mutation batch rejected before execution");
+                    if (job.immediate == null and (job.change != null or job.command != null)) job.immediate = .failure("Mutation batch rejected before execution");
                 };
             }
         }

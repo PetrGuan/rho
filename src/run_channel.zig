@@ -9,6 +9,9 @@ const Session = @import("session.zig").Session;
 const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
 
+const Question = @import("tools/approval.zig").Question;
+const Packet = union(enum) { event: events.Event, confirmation: *Question };
+
 pub const Run = struct {
     session: *Session,
     thread: ?std.Thread = null,
@@ -17,7 +20,7 @@ pub const Run = struct {
     input: msg.Entry = undefined,
     listener: [1]events.Listener = undefined,
     previous: events.Sink = .{},
-    pending: ?events.Event = null,
+    pending: ?Packet = null,
     failed: ?anyerror = null,
     detached: bool = false,
     event_first: bool = false,
@@ -90,20 +93,32 @@ pub const Run = struct {
     }
     fn relay(ptr: *anyopaque, event: events.Event) !void {
         const self: *Run = @ptrCast(@alignCast(ptr));
+        try self.post(.{ .event = event });
+    }
+    pub fn ask(self: *Run, question: *Question) !void {
+        try self.post(.{ .confirmation = question });
+    }
+    fn post(self: *Run, packet: Packet) !void {
         self.gate.lock();
         defer self.gate.unlock();
         if (!self.detached) {
-            self.pending = event;
+            self.pending = packet;
             self.signal();
             while (self.pending != null and !self.detached) self.gate.wait();
         }
         if (self.detached) {
             self.session.cancel.stop();
-            if (event.type == .agent_start) return error.WriteFailed;
+            if (packet == .confirmation) return error.ApprovalUnavailable;
+            if (packet.event.type == .agent_start) return error.WriteFailed;
         }
     }
     /// Wait even after SIGTERM: the cancelled turn must still commit its terminal results.
     pub fn take(self: *Run) !?events.Event {
+        const packet = try self.next() orelse return null;
+        if (packet == .confirmation) return error.ApprovalUnavailable;
+        return packet.event;
+    }
+    pub fn next(self: *Run) !?Packet {
         var byte: [1]u8 = undefined;
         while (true) {
             const n = c.read(self.fds[0], &byte, 1);
