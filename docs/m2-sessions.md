@@ -45,6 +45,8 @@ printf '%s\n' 'null' | rho --session SESSION_ID --context-edit ENTRY_ID
 
 `python3 -B tests/compare_memory.py zig-out/ReleaseSmall/bin/rho` 用实际回环进程对照内存与持久化的 64 组会话、128 次连续切点选择（103 次可提交，含普通和截断工具批次），逐条比较边界引用的源消息、投影和模型请求，并检查内存模式未创建会话文件。
 
+[实测 `0bd3911`](measurements/m3-memory-macos-arm64.json) · [标准版与 headless](measurements/m3-memory-headless-macos-arm64.json) · [内存压缩样本](measurements/m3-memory-checkpoint-macos-arm64.json)。ReleaseSmall 773,552 B，headless 736,000 B。每个新 `--no-session --no-tools` RPC 进程依次发送四条 256 KiB 合成文本，保留量设为 1 token；预热 1 次、测 10 次。含两次本机回环摘要的 `compact` 应答 P50/P95 5.7896/5.9439 ms。可见消息 9 → 2，原始记录 9 → 10，未生成 JSONL。`vmmap` 的 physical footprint 中位数从约 8.08 MB 升至 12.48 MB（含分配器驻留，不是活跃分配量或峰值）。
+
 ## 自动压缩与超窗恢复
 
 **默认关闭。** 可在用户设置中显式启用或通过空闲 RPC `set_auto_compaction` 临时切换。项目设置不能开启。摘要和恢复都会额外调用当前模型，可能计费。请按实际模型核对窗口和输出限制；以下是进程级配置，不是已核实的模型目录：
