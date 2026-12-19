@@ -158,14 +158,26 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
     return try under(a, actual, cwd) or try under(a, cwd, actual);
 }
 
+fn resourceKey(a: Allocator, full: Bytes) !Bytes {
+    const alias = "/System/Volumes/Data";
+    const name = if (std.mem.startsWith(u8, full, alias ++ "/")) full[alias.len..] else full;
+    return unicode.normalize(a, name, .path_key);
+}
+
 // An overridden, usable state directory is excluded by identity, never loaded as settings.
-fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?Directory {
+fn alternateState(a: Allocator, cwd: Bytes, user: ?Location, key: *Bytes) !?Directory {
     const value = c.getenv("RHO_CODING_AGENT_DIR") orelse return null;
     const name = resolve(a, cwd, std.mem.span(value)) catch |err| switch (err) {
         error.InvalidAgentDir, error.NoHome => return null,
         else => return err,
     };
     if (user) |active| if (std.mem.eql(u8, active.name, name)) return null;
+    // A temporarily absent state root still owns this name inside a resource tree.
+    const absolute = canonical(a, name) catch |err| switch (err) {
+        error.InvalidAgentDir, error.NameTooLong => name,
+        else => return err,
+    };
+    key.* = try resourceKey(a, absolute);
     const location = Location{ .name = name };
     const dir = (location.openFor(.compare) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
@@ -177,6 +189,7 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?Directory {
 pub const Reserved = struct {
     project: bool = false,
     held: [2]?Directory = .{ null, null },
+    keys: [3]Bytes = .{ "", "", "" },
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
     pi: ?c.Stat = null,
@@ -190,9 +203,16 @@ pub const Reserved = struct {
     pub fn verify(self: *const Reserved, a: Allocator, cwd: Bytes, user: ?Location) !void {
         const latest = try resourceRoots(a, cwd, user, self.project);
         defer latest.close();
+        for (self.keys, latest.keys) |old, new| if (!std.mem.eql(u8, old, new)) return error.ResourceRootsChanged;
         if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
     }
-    pub fn contains(self: *const Reserved, info: c.Stat) bool {
+    pub fn excluded(self: *const Reserved, a: Allocator, name: Bytes, info: c.Stat) !bool {
+        if (self.contains(info)) return true;
+        const key = try resourceKey(a, name);
+        for (self.keys) |private| if (std.mem.eql(u8, key, private)) return true;
+        return false;
+    }
+    fn contains(self: *const Reserved, info: c.Stat) bool {
         for ([_]?c.Stat{ self.agent, self.alternate, self.pi }) |root| {
             if (root) |private| if (path.sameFile(info, private)) return true;
         }
@@ -207,9 +227,14 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
     if (user) |location| {
         reserved.pi = try protectPi(a, cwd, location.name);
         if (!Reserved.unchanged(location.pi, reserved.pi)) return error.ResourceRootsChanged;
+        reserved.keys[0] = try resourceKey(a, location.name);
         reserved.held[0] = try location.open(false);
     }
-    reserved.held[1] = try alternateState(a, cwd, user);
+    reserved.held[1] = try alternateState(a, cwd, user, &reserved.keys[1]);
+    if (c.getenv("PI_CODING_AGENT_DIR")) |raw| if (raw[0] != 0) {
+        const pi_dir = try resolve(a, cwd, std.mem.span(raw));
+        reserved.keys[2] = try resourceKey(a, try canonical(a, pi_dir));
+    };
     if (reserved.held[0]) |dir| reserved.agent = try path.stat(dir.root.fd);
     if (reserved.held[1]) |dir| reserved.alternate = try path.stat(dir.root.fd);
     if (!approved) return reserved;

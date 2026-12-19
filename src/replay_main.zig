@@ -10,6 +10,9 @@ pub fn settingsPinned() void {
 pub fn settingsLoaded() void {
     barrier("RHO_TEST_SETTINGS_FD");
 }
+pub fn resourceScanStarted() void {
+    barrier("RHO_TEST_SCAN_FD");
+}
 pub fn userResourcesLoaded() void {
     barrier("RHO_TEST_RESOURCES_FD");
 }

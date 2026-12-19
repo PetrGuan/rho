@@ -265,6 +265,29 @@ class ReloadCases:
             finally:
                 if proc.poll() is None:proc.kill()
 
+    def test_reload_transient_private_tree_is_excluded_even_between_identity_checks(self):
+        from rpc_cases import Client
+        agent=self.resource_home();(agent/'skills').mkdir();target=agent/'skills/transient'
+        put(agent/'settings.json',pack(dict(skills=['skills/transient/SKILL.md'])))
+        self.script.write_text(pack(dict(responses=[answer('ok')])))
+        for i,name in enumerate(('PI_CODING_AGENT_DIR','RHO_CODING_AGENT_DIR')):
+            source=self.wd/str(i);source.mkdir(mode=0o700);skill(source,'not public',name='transient')
+            parent,child=socket.socketpair()
+            env=dict(self.env,RHO_TEST_SCAN_FD=str(child.fileno()),RHO_TEST_RESOURCES_FD=str(child.fileno()))
+            env[name]=str(target) if i==0 else '/System/Volumes/Data'+str(target)
+            with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--agent-dir',agent,'--no-session','-na'],cwd=self.wd,
+                    env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                c=Client(proc);parent.settimeout(4)
+                try:
+                    for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                    self.assertFalse(names(c));key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
+                    source.rename(target);parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!');target.rename(source);parent.sendall(b'!')
+                    self.assertEqual(c.until('response',key)['data']['count'],0)
+                    self.assertFalse(names(c));ask(c,'test');self.assertNotIn('transient/SKILL.md',pack(c.seen))
+                    c.finish();self.assertFalse(proc.stderr.read())
+                finally:
+                    if proc.poll() is None:proc.kill()
+
     def test_reload_subtree_suffix_works_for_all_three_prefixes(self):
         agent=self.resource_home();skill(agent/'skills/archive','no');skill(agent/'skills/live','yes')
         self.manage('--set-settings',pack(dict(skills=['!skills/*','+skills/live/**','-skills/archive/**'])))
