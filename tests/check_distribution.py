@@ -4,11 +4,13 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess as sp
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from bench import VERSION,output
 from compare_modes import inspect
@@ -87,6 +89,21 @@ def smoke(root,wd,env,headless):
     assert list(wd.iterdir())==[wd/'example.txt'] and not list(Path(env['HOME']).iterdir())
 
 
+def replaced_before_recheck(name,app,destination):
+    package=runpy.run_path('scripts/package.py')['package']
+    original=os.lstat;checks=[]
+    other=destination.with_suffix('.replacement');data=destination.read_bytes();other.write_bytes(data)
+    expected=other.stat()
+    def swap(path,*args,**kwargs):
+        if path==destination:
+            checks.append(path)
+            if len(checks)==2:os.replace(other,destination)
+        return original(path,*args,**kwargs)
+    with patch.object(os,'lstat',swap),unittest.TestCase().assertRaises(FileExistsError):
+        package(name,app,*NOTICES,destination)
+    assert len(checks)==2 and os.path.samestat(expected,destination.stat()) and destination.read_bytes()==data
+
+
 def profile(tmp,texts,headless):
     label='headless' if headless else 'standard';prefix=tmp/(label+' prefix');wd=tmp/'outside repo';wd.mkdir()
     home=tmp/'home';home.mkdir();env=dict(isolated(home),PATH='')
@@ -116,6 +133,7 @@ def profile(tmp,texts,headless):
     inode=second.stat().st_ino
     sp.run([sys.executable,*args],check=True,timeout=15)
     assert second.stat().st_ino==inode and second.read_bytes()==archive.read_bytes()
+    replaced_before_recheck(name,app,second)
     for collision in ('different','partial','alias','hardlink','pipe'):
         second.unlink()
         if collision=='alias':second.symlink_to(archive)

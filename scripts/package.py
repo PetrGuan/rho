@@ -41,7 +41,13 @@ def package(root, binary, license_path, notices, destination):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(data):
                 raise
             with os.fdopen(os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as current:
-                if not os.path.samestat(info, os.fstat(current.fileno())) or current.read(len(data) + 1) != data:
+                if not os.path.samestat(info, os.fstat(current.fileno())):
+                    raise
+                chunk = 64 * 1024
+                for start in range(0, len(data), chunk):
+                    if current.read(chunk) != data[start:start + chunk]:
+                        raise
+                if current.read(1):
                     raise
                 after = os.lstat(destination)
                 if not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns:
