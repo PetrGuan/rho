@@ -22,7 +22,8 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and --base-url http://127.0.0.1:PORT/v1 (see --help)",
             error.InteractiveNotAvailableUsePrint => "no interactive interface yet; use -p (see --help)",
             error.MissingPrompt => "provide a prompt, @file or piped input",
-            error.UnsupportedEffect => "only --allow-effects write is supported; shell access is unavailable",
+            error.UnsupportedEffect => "use --allow-effects write,shell or either category alone; shell is unrestricted",
+            error.ProcessOutcomeUnknown => "command outcome unknown; inspect running processes and files before retrying",
             error.WriteOutcomeUnknown => "write outcome unknown; inspect the target and sibling .rho-* directories before retrying",
             error.AppliedButCleanupFailed => "write applied but cleanup failed; inspect sibling .rho-* directories before continuing",
             error.StagingCleanupFailed => "write not published but staging cleanup failed; inspect sibling .rho-* directories",
@@ -76,19 +77,22 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var provider = if (replay) try @import("replay.zig").Replay.init(a) else try Local.init(a, options.base_url);
     defer if (replay) provider.dispose();
     const Transport = @TypeOf(provider);
-    var registry: [3]tools.Tool = undefined;
+    var registry: [4]tools.Tool = undefined;
     var count: usize = 0;
     const can_edit = options.allow_write and options.tools.contains(.edit);
     const can_write = options.allow_write and options.tools.contains(.write);
-    var scope = if (can_edit or can_write) try tools.WriteScope.open(cwd, can_edit, can_write) else null;
+    const can_shell = options.allow_shell and options.tools.contains(.bash);
+    var scope = if (can_edit or can_write or can_shell) try tools.WriteScope.open(cwd, can_edit, can_write, can_shell) else null;
     defer if (scope) |*s| s.close();
-    for ([_]bool{ options.tools.contains(.read), can_edit, can_write }, [_]tools.Tool{ tools.read, tools.edit, tools.write }) |allowed, tool| {
+    for ([_]bool{ options.tools.contains(.read), can_shell, can_edit, can_write }, [_]tools.Tool{ tools.read, tools.bash, tools.edit, tools.write }) |allowed, tool| {
         if (!allowed) continue;
         registry[count] = tool;
         count += 1;
     }
     const instructions = options.system orelse if (count == 0)
         "You are a coding assistant. No tools are available."
+    else if (can_shell)
+        "You are a coding assistant. Use only the declared tools. Run commands with bash in the project directory. Prefer targeted edits, verify changes, and report actual tool results."
     else if (scope != null)
         "You are a coding assistant. Use only the declared tools in the current directory. Prefer targeted edits to overwrites. Report changes only after successful tool results. No shell is available."
     else

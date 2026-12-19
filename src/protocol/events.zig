@@ -16,7 +16,7 @@ pub const Delta = struct {
 
 pub const ToolView = struct {
     content: []const msg.Block,
-    structuredContent: ?Bytes = null,
+    structuredContent: ?wire.Structured = null,
     details: ?wire.Raw = null,
 };
 

@@ -17,6 +17,8 @@ fn interrupt(sig: c.SIG) callconv(.c) void {
 pub fn installSignals() void {
     const action: c.Sigaction = .{ .handler = .{ .handler = interrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     for ([_]c.SIG{ .INT, .HUP, .TERM }) |sig| std.posix.sigaction(sig, &action, null);
+    // An inherited SIG_IGN for SIGCHLD would release the PID before we can observe exit.
+    std.posix.sigaction(.CHLD, &.{ .handler = .{ .handler = c.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
     std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
 }
 

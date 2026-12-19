@@ -94,10 +94,7 @@ const Selection = struct {
     stored: usize = 0,
     bytes: u64 = 0,
     first: u64 = 0,
-    // A partial multibyte sequence survives across read() boundaries.
-    pending: [4]u8 = undefined,
-    have: usize = 0,
-    need: usize = 0,
+    decoder: @import("utf8.zig").Decoder = .{},
 
     fn retain(self: *Selection, s: Bytes) !void {
         self.bytes = try std.math.add(u64, self.bytes, s.len);
@@ -106,7 +103,7 @@ const Selection = struct {
         self.stored += n;
     }
 
-    fn decoded(self: *Selection, s: Bytes) !void {
+    pub fn decoded(self: *Selection, s: Bytes) !void {
         var start: usize = 0;
         while (start < s.len) {
             const at = std.mem.findScalarPos(u8, s, start, '\n') orelse s.len;
@@ -125,48 +122,12 @@ const Selection = struct {
         }
     }
 
-    // Like TextDecoder without BOM removal. On error retry the offending byte as a new lead.
     fn push(self: *Selection, s: Bytes) !void {
-        if (self.have == 0 and std.unicode.utf8ValidateSlice(s)) return self.decoded(s);
-        var i: usize = 0;
-        while (i < s.len) {
-            const byte = s[i];
-            if (self.have == 0) {
-                if (byte < 128) {
-                    const start = i;
-                    while (i < s.len and s[i] < 128) i += 1;
-                    try self.decoded(s[start..i]);
-                    continue;
-                }
-                if (byte < 0xc2 or byte > 0xf4) {
-                    i += 1;
-                    try self.decoded("�");
-                    continue;
-                }
-                self.need = try std.unicode.utf8ByteSequenceLength(byte);
-            } else if (byte & 0xc0 != 0x80 or (self.have == 1 and switch (self.pending[0]) {
-                0xe0 => byte < 0xa0,
-                0xed => byte > 0x9f,
-                0xf0 => byte < 0x90,
-                0xf4 => byte > 0x8f,
-                else => false,
-            })) {
-                self.have = 0;
-                try self.decoded("�");
-                continue;
-            }
-            self.pending[self.have] = byte;
-            self.have += 1;
-            i += 1;
-            if (self.have == self.need) {
-                try self.decoded(self.pending[0..self.have]);
-                self.have = 0;
-            }
-        }
+        try self.decoder.push(s, self);
     }
 
     fn finish(self: *Selection, a: Allocator) !Result {
-        if (self.have != 0) try self.decoded("�");
+        try self.decoder.end(self);
         const offset = self.range.offset;
         if (offset > self.line) return error.OffsetBeyondEnd;
         const available = self.line - offset + 1;

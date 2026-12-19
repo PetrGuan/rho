@@ -2,3 +2,6 @@
 #include <sys/acl.h>
 #include <sys/mount.h>
 #include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>

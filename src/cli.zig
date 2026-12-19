@@ -14,24 +14,25 @@ pub const help =
     \\      --mode MODE        text (default), json events or RPC preview
     \\      --model ID         Local Chat Completions model ID
     \\      --base-url URL     Explicit loopback HTTP API base (no credentials)
-    \\  -t, --tools LIST       Select read,edit,write or +/- names; selection never authorizes writes
+    \\  -t, --tools LIST       Select read,bash,edit,write or +/- names; selection is not a grant
     \\ -xt, --exclude-tools L  Exclude named tools, even when authorized
     \\  -nt, --no-tools        Disable all model tools
-    \\      --allow-effects write  Allow edit/write under the launch directory for this process
-    \\                         (including hidden files). Only a direct CLI flag can grant this.
+    \\      --allow-effects LIST  Direct CLI only: write, shell, or write,shell
+    \\                         write: edit/write under the launch directory, including hidden files
+    \\                         shell: arbitrary Bash as you, NOT restricted to the project
     \\      --no-session       In-memory only (currently always enabled)
     \\      --thinking LEVEL   off, minimal, low, medium, high, xhigh, max
     \\      --system-prompt S  Replace the default instructions
     \\  -h, --help             Show this help
     \\  -v, --version          Show version
-    \\No TUI or shell. Not a sandbox. @file attaches that file even outside the working directory.
+    \\No TUI. Not a sandbox. @file attaches that file even outside the working directory.
     \\--no-session does not prevent file changes. Project settings cannot authorize tools.
     \\
 ;
 
 pub const Mode = enum { interactive, text, json, rpc };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
-const Tool = enum { read, edit, write };
+const Tool = enum { read, bash, edit, write };
 const Tools = std.EnumSet(Tool);
 const Option = struct { name: Bytes, value: ?Bytes };
 pub const Flag = struct { name: Bytes, boolean: bool };
@@ -48,6 +49,7 @@ pub const Options = struct {
     needs_resources: bool = false,
     tools: Tools = .full,
     allow_write: bool = false,
+    allow_shell: bool = false,
     system: ?Bytes = null,
     append: Args = .empty,
     files: Args = .empty,
@@ -172,9 +174,10 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
             // Never persist this in resume_flags or accept it through extension options.
-            const effects = try take(argv, &i);
-            if (!eql(effects, "write")) return error.UnsupportedEffect;
-            o.allow_write = true;
+            var effects = std.mem.splitScalar(u8, try take(argv, &i), ',');
+            while (effects.next()) |category| {
+                if (eql(category, "write")) o.allow_write = true else if (eql(category, "shell")) o.allow_shell = true else return error.UnsupportedEffect;
+            }
         } else if (member(arg, &.{ "-nt", "--no-tools", "--no-builtin-tools", "-nbt" })) {
             excluded = .full;
             remember = true;
@@ -254,13 +257,16 @@ test "tool selection cannot grant writes, exclusions win, resume cannot inherit 
     defer pool.deinit();
     const a = pool.allocator();
     const o = try parse(a, &.{ "--exclude-tools", "write", "--allow-effects", "write", "-t", "-read,+write" });
-    try t.expect(o.allow_write and o.tools.count() == 1 and o.tools.contains(.edit));
+    try t.expect(o.allow_write and !o.allow_shell and o.tools.contains(.edit) and !o.tools.contains(.write) and !o.tools.contains(.read));
     try t.expectEqualDeep(@as([]const Bytes, &.{ "--exclude-tools", "write", "-t", "-read,+write" }), o.resume_flags.items);
     try t.expect(!(try parse(a, o.resume_flags.items)).allow_write);
     try t.expect(!(try parse(a, &.{ "-t", "write,edit", "--", "--allow-effects", "write" })).allow_write);
     try t.expectEqual(0, (try parse(a, &.{ "--no-tools", "-t", "*", "--allow-effects", "write" })).tools.count());
     try t.expectError(error.UnsupportedToolList, parse(a, &.{ "-t", "read,+write" }));
-    for ([_]Bytes{ "", "shell", "write,shell", "*", "write,", "other" }) |arg| try t.expectError(error.UnsupportedEffect, parse(a, &.{ "--allow-effects", arg }));
+    const both = try parse(a, &.{ "--allow-effects", "shell,write", "-t", "bash" });
+    try t.expect(both.allow_shell and both.allow_write and both.tools.count() == 1);
+    try t.expect(!(try parse(a, both.resume_flags.items)).allow_shell);
+    for ([_]Bytes{ "", "shell,other", "write,,shell", "*", "write,", "other" }) |arg| try t.expectError(error.UnsupportedEffect, parse(a, &.{ "--allow-effects", arg }));
 }
 
 test "extension flag registration and literal first message" {

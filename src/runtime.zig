@@ -66,7 +66,7 @@ pub const Timing = struct {
 /// Final data borrows the job's arena through join and drain. Updates own independent bytes.
 pub const Result = struct {
     text: Bytes,
-    structured: ?Bytes = null,
+    structured: ?@import("protocol/wire.zig").Structured = null,
     details: ?@import("protocol/wire.zig").Raw = null,
     is_error: bool = false,
     terminate: bool = false,
@@ -136,14 +136,25 @@ pub const Mailbox = struct {
 
     /// A rejected late update never takes ownership. Blocking here is producer-only.
     pub fn post(self: *Mailbox, key: Ticket, data: Bytes) !void {
+        try self.publish(key, data, true);
+    }
+
+    /// A replaceable preview must never block subprocess draining or cancellation.
+    pub fn preview(self: *Mailbox, key: Ticket, data: Bytes) !void {
+        try self.publish(key, data, false);
+    }
+
+    fn publish(self: *Mailbox, key: Ticket, data: Bytes, wait: bool) !void {
         const i = self.slotIndex(key) orelse return;
         if (data.len > limits.max.queued_bytes) return error.LimitExceeded;
         self.gate.lock();
         defer self.gate.unlock();
         while (true) {
             if (self.slots[i].closed) return;
+            if (!wait and self.cancel.stopped()) return;
             try self.cancel.check();
             if (self.updates < limits.max.events and data.len <= limits.max.queued_bytes - self.queued_bytes) break;
+            if (!wait) return;
             self.gate.wait();
         }
         const copy = try self.gpa.dupe(u8, data);

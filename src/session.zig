@@ -278,6 +278,7 @@ pub const Session = struct {
         var runner: tools.Runner = .{
             .gpa = self.gpa,
             .binding = .pin(&self.cwd, &self.writes),
+            .retain_structured = false,
             .tools = &self.registry,
             .cancel = &self.cancel,
             .ticket = .{ .generation = self.generation, .run = self.run_id, .operation = 0 },
