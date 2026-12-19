@@ -27,3 +27,5 @@ zig build -Doptimize=ReleaseSmall
 `zig build test` 的 [PTY 样本](../tests/terminal_cases.py) 对真实进程验证多轮、读文件、控制符隔离、中止后再问、拆包和粘贴、CJK/组合字符、缩放、挂起与恢复、异常退出、断连和属性还原。另跑 `zig build test -Dheadless=true -Doptimize=ReleaseSmall`，验证无交互符号和键盘协商。`python3 -B tests/bench_terminal.py zig-out/ReleaseSmall/bin/rho zig-out/Headless/bin/rho` 测从创建 PTY 到首次可输入视窗，并交错测两档首次 RPC 响应。
 
 [终端及裁剪对照](measurements/m2-terminal-headless-macos-arm64.json) · [全套基础指标](measurements/m2-terminal-macos-arm64.json)，`d0d43be`，Apple M5，macOS arm64，Zig 0.17.1。ReleaseSmall 预热 5 次、测量 50 次，标准版 626,112 B，headless 589,264 B。包含创建伪终端、启动进程和收到可输入首帧的 P50/P95 为 **4.3629 / 5.0307 ms**。首次 `get_state` 标准版 3.3012 / 3.7251 ms，headless 3.3150 / 3.6786 ms。终端模拟器绘制、真机输入法、冷启动和真实模型耗时未计入。
+
+逐次确认加入后 `f3d419d` 的[两档对照](measurements/m2-approval-headless-macos-arm64.json)和[标准版样本](measurements/m2-approval-macos-arm64.json)：ReleaseSmall 标准版 626,272 B，headless 606,400 B，标准版首帧 P50/P95 4.3823/4.8107 ms。授权策略和工具检查两档共用，headless 不带终端问答界面。首帧样本为未成为控制终端的独立 PTY，逐次授权另在设置了控制终端和前台进程组的 PTY 中测试。

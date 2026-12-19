@@ -214,6 +214,17 @@ class TerminalCases:
             t.send(code+b'\r');t.until(b'[tool edit failed]');t.until(READY);t.send(b'\x04')
         self.assertTrue(given.is_symlink());self.assertEqual(plain.read_text(),'new')
 
+    def test_pty_approval_bounds_escaped_display_not_only_the_raw_arguments(self):
+        args=dict(path='file',content='月'*3000)
+        self.assertLess(len(pack(args).encode()),16384)
+        self.assertGreater(len(json.dumps(args,ensure_ascii=True)),16384)
+        with terminal(self,'--no-session',controlling=True,script=dict(responses=[batch(('write',args)),CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'go\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        requests=[r['body'] for r in t.trace if r['type']=='request']
+        self.assertEqual(requests[1]['messages'][-1]['content'],'ApprovalTooLarge')
+        self.assertNotIn(b'Allow once: type',t.data)
+        self.assertFalse((self.wd/'file').exists())
+
     def test_pty_preflight_precedes_dialog_and_explicit_exclusions_win(self):
         write=('write',dict(path='file',content='do not write'))
         self.manage('--trust-project','yes')
