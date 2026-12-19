@@ -55,13 +55,17 @@ pub const Action = enum { threshold, overflow, recover };
 pub const Outcome = enum { nothing, committed, failed };
 
 pub fn estimate(s: *Session, a: Allocator, items: []const msg.Entry) !u64 {
-    const index = &s.journal.?.index;
-    var change = index.leaf();
+    var change = s.leaf();
     while (change) |i| {
-        const node = index.nodes.items[i];
-        switch (node.kind) {
-            .compaction, .model_change, .context_edit => break,
-            else => change = node.parent,
+        if (s.journal) |j| {
+            const node = j.index.nodes.items[i];
+            switch (node.kind) {
+                .compaction, .model_change, .context_edit => break,
+                else => change = node.parent,
+            }
+        } else {
+            if (s.history.entries.items[i].memory != .none) break;
+            change = if (i == 0) null else i - 1;
         }
     }
     return planning.tokens(a, items, s.model, try summary.systemContext(s, a), change);
@@ -90,8 +94,7 @@ fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !v
 /// Run inside the prompt's reservation. The response event is also a reader fence:
 /// the RPC owner must have finished any borrowed snapshot before the old view is freed.
 pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Outcome {
-    const j = s.journal.?;
-    var change: Session.Change = .{ .s = s, .pool = std.heap.ArenaAllocator.init(s.gpa), .action = .{ .compact = "" }, .previous = j.index.leaf(), .generation = s.generation };
+    var change: Session.Change = .{ .s = s, .pool = std.heap.ArenaAllocator.init(s.gpa), .action = .{ .compact = "" }, .previous = s.leaf(), .generation = s.generation };
     defer change.dispose();
     const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
     const inputs = summary.prepare(s, change.pool.allocator(), "", protect) catch |err| switch (err) {
@@ -104,13 +107,15 @@ pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Ou
         else => return err,
     };
     // Checkpoint, restored system and at least one new answer for continuation.
-    if (answer == null) {
-        // A pre-prompt checkpoint cannot spend the slots needed for the pending turn.
-        s.gate.lock();
-        defer s.gate.unlock();
-        const queued = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
-        try j.requireBatch(s.model, s.title, 4 + queued);
-    } else if (protect != null) try j.requireRows(3);
+    if (s.journal) |j| {
+        if (answer == null) {
+            // A pre-prompt checkpoint cannot spend the slots needed for the pending turn.
+            s.gate.lock();
+            defer s.gate.unlock();
+            const queued = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
+            try j.requireBatch(s.model, s.title, 4 + queued);
+        } else if (protect != null) try j.requireRows(3);
+    }
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
     publish(&change, inputs, action == .recover) catch |err| {
         const fatal = switch (err) {
@@ -123,12 +128,12 @@ pub fn compact(s: *Session, action: Action, answer: ?usize, protect: ?usize) !Ou
         return .failed;
     };
     // prompt() returns borrowed content even if a trailing note moved the cut past it.
-    if (answer) |i| {
+    if (s.journal != null) if (answer) |i| {
         const entry = &change.move.history.entries.items[i];
         s.releaseAnswer();
         s.compacted_answer = entry.pool;
         entry.pool = std.heap.ArenaAllocator.init(s.gpa);
-    }
+    };
     try s.sink.emit(.{ .type = .compaction_end, .reason = reason, .aborted = false, .willRetry = action == .recover and !s.cancel.stopped(), .result = .{ .compaction = wire.Raw{ .bytes = change.reply.data.? } } });
     return .committed;
 }

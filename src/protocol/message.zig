@@ -193,7 +193,7 @@ pub const Entry = struct {
     memory_origin: ?[32]u8 = null,
     // Retain owned data through the session for in-flight snapshots and raw memory cursors.
     hidden: bool = false,
-    edit_of: ?usize = null,
+    memory: union(enum) { none, omit: usize, keep: usize } = .none,
     detached_result: bool = false,
     pub fn memoryId(self: Entry, a: Allocator, session: [32]u8, number: usize) !Bytes {
         const origin = self.memory_origin orelse session;
@@ -230,7 +230,16 @@ pub const History = struct {
     entries: std.ArrayList(Entry) = .empty,
     bytes: usize = 0,
     excluded: usize = 0,
+    checkpoint: ?usize = null,
 
+    /// Memory checkpoints preserve physical ordinals. Rebuild live system/tool declarations next turn.
+    pub fn applyCheckpoint(self: *History, index: usize) void {
+        const first = self.entries.items[index].memory.keep;
+        for (self.entries.items[0..index], 0..) |entry, i| {
+            if (i < first or entry.message.role == .system or entry.memory == .keep) self.hide(i);
+        }
+        self.checkpoint = index;
+    }
     pub fn hide(self: *History, index: usize) void {
         if (self.entries.items[index].hidden) return;
         self.entries.items[index].hidden = true;
@@ -241,18 +250,22 @@ pub const History = struct {
     }
     pub fn lastRole(self: *const History) ?Role {
         var cursor = std.mem.reverseIterator(self.entries.items);
-        while (cursor.next()) |item| if (!item.hidden and item.message.role != .system) return item.message.role;
-        return null;
+        while (cursor.next()) |item| if (!item.hidden and item.memory != .keep and item.message.role != .system) return item.message.role;
+        return if (self.checkpoint != null) .compactionSummary else null;
     }
     pub fn visible(self: *const History, a: Allocator) ![]const Entry {
-        if (self.excluded == 0) return self.entries.items;
+        if (self.excluded == 0 and self.checkpoint == null) return self.entries.items;
         return self.snapshot(a);
     }
     pub fn snapshot(self: *const History, a: Allocator) ![]const Entry {
-        if (self.excluded == 0) return a.dupe(Entry, self.entries.items);
+        if (self.excluded == 0 and self.checkpoint == null) return a.dupe(Entry, self.entries.items);
         const result = try a.alloc(Entry, self.count());
         var n: usize = 0;
-        for (self.entries.items) |item| if (!item.hidden) {
+        if (self.checkpoint) |i| {
+            result[0] = self.entries.items[i];
+            n = 1;
+        }
+        for (self.entries.items) |item| if (!item.hidden and item.memory != .keep) {
             result[n] = item;
             n += 1;
         };
@@ -336,7 +349,7 @@ fn apply(arena: Allocator, list: *std.ArrayList(Declaration), m: Message) !void 
 /// Reconstruct the provider-visible tool set from immutable entries, not the executable registry.
 pub fn replay(arena: Allocator, history: []const Entry) !std.ArrayList(Declaration) {
     var active: std.ArrayList(Declaration) = .empty;
-    for (history) |e| try apply(arena, &active, e.message);
+    for (history) |e| if (!e.hidden) try apply(arena, &active, e.message);
     return active;
 }
 

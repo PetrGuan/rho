@@ -75,8 +75,8 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `get_available_thinking_levels` | 是 | — | levels；本地协议可传的等级，不证明后端支持 |
 | `set_steering_mode` | 是 | mode | all / one-at-a-time，当前进程 |
 | `set_follow_up_mode` | 是 | mode | all / one-at-a-time，当前进程 |
-| `compact` | 部分 | customInstructions? | 有日志且空闲时手动生成摘要；返回 summary、firstKeptEntryId、tokensBefore、estimatedTokensAfter、usage、details |
-| `set_auto_compaction` | 部分 | enabled | 空闲时切换本进程的自动压缩；需持久化会话，不修改设置 |
+| `compact` | 部分 | customInstructions? | 空闲时手动生成摘要；返回 summary、firstKeptEntryId、tokensBefore、estimatedTokensAfter、usage、details |
+| `set_auto_compaction` | 部分 | enabled | 空闲时切换本进程的自动压缩，不修改设置 |
 | `set_auto_retry` | 部分 | enabled | 空闲时启用或关闭本进程的安全重试，不修改用户设置 |
 | `abort_retry` | 是 | — | 仅中止正在等待的重试，不取消已经启动的请求 |
 | `bash` | 否 | command, excludeFromContext? | — |
@@ -96,7 +96,7 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 
 ### 手动摘要
 
-`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage` 和已知的 `usage`（如有），请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 请求中止，等待实际结果期间仍可查询状态；开始落盘后可能已确认提交，以 `compaction_end` 为准。已有待处理的 abort 时再次请求会返回 `AlreadyAborting`。有排队输入时不启动压缩，不丢弃队列。
+`compact` 的 `customInstructions` 可选，使用[当前模型请求摘要](m2-sessions.md#手动压缩)，可能计费。接受后发 `compaction_start`，完成时先发 `compaction_end`（`reason:"manual"`、`willRetry:false`、成功带 `result`，失败带 `errorMessage` 和已知的 `usage`（如有），请求结果不明时带 `requestOutcomeUnknown`），再按命令 ID 应答。期间可用 `get_state` 查询 `isCompacting`，`abort` 请求中止，等待实际结果期间仍可查询状态；开始落盘后可能已确认提交，以 `compaction_end` 为准。已有待处理的 abort 时再次请求会返回 `AlreadyAborting`。有排队输入时不启动手动压缩，不丢弃队列。`--no-session` 的[检查点保留在内存](m2-sessions.md#内存会话的检查点)，不减少原始记录占用的空间。
 
 [自动压缩与超窗恢复](m2-sessions.md#自动压缩与超窗恢复)默认关闭。`set_auto_compaction` 只修改本进程的策略，接受布尔值 `enabled`。`get_state` 返回 `autoCompactionEnabled` 和 `isCompacting`。自动压缩使用 `reason:"threshold"` 或 `"overflow"`，`compaction_end.willRetry:true` 才表示继续中断的轮次；`false` 不排除另有已排队输入或工具自然续轮。与 [Pi 的恢复上限分支](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L3294-L3314)一致，再次超窗时会单独发一个失败的 `compaction_end`，不再启动压缩；不要按开始/结束事件数量判断空闲。检查点写入到安装之间，`get_entries` 和 `get_fork_messages` 返回 `Busy`，状态查询和取消仍可用。仍以 `agent_settled` 结算。
 

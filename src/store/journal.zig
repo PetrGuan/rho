@@ -566,8 +566,7 @@ pub const Journal = struct {
         var problem: usize = 0;
         _ = try transcript.restore(self.gpa, a, &view, self.source(), 3, history, &problem, .{ .draft = raw, .cancel = cancel });
         const after = try @import("compaction.zig").tokens(a, history.entries.items, plan.model, plan.system, count);
-        const result = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .estimatedTokensAfter = after, .usage = usage, .details = plan.details });
-        try wire.validate(a, result, limits.max.record);
+        const result = try plan.result(a, summary, usage, after);
         return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result, .estimated_after = after };
     }
 
@@ -880,7 +879,7 @@ test "worker sync does not advance the owner cursor and late cancellation cannot
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cancel: os.Cancel = .{};
-    const cp = try j.previewCheckpoint(arena.allocator(), .{ .model = .{ .id = "test" }, .system = .{ .tokens = 0 }, .firstKeptEntryId = j.index.nodes.items[old].id, .tokensBefore = 10, .history = &.{}, .prefix = &.{}, .previous = null, .previous_details = .{ .readFiles = &.{}, .modifiedFiles = &.{} }, .details = .{ .readFiles = &.{}, .modifiedFiles = &.{} } }, "summary", null, &projected, &cancel);
+    const cp = try j.previewCheckpoint(arena.allocator(), .{ .model = .{ .id = "test" }, .system = .{ .tokens = 0 }, .first = old, .firstKeptEntryId = j.index.nodes.items[old].id, .tokensBefore = 10, .history = &.{}, .prefix = &.{}, .previous = null, .previous_details = .{ .readFiles = &.{}, .modifiedFiles = &.{} }, .details = .{ .readFiles = &.{}, .modifiedFiles = &.{} } }, "summary", null, &projected, &cancel);
     var reservation = try j.reserveCheckpoint(cp);
     cancel.stop();
     try t.expectError(error.Aborted, reservation.write(cp.line, &cancel));

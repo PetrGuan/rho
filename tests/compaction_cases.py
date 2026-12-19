@@ -26,6 +26,86 @@ class CompactionCases:
         self.manage('--set-settings',pack(dict(compaction=dict(keepRecentTokens=keep))))
         return self.context_log(rows)
 
+    def test_compact_memory_twice_keeps_raw_ids_forks_and_only_the_latest_checkpoint(self):
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        script=dict(responses=list(map(summary,['A','B','history-1','prefix-1','C','history-2','prefix-2','D'])))
+        with self.rpc('--no-session','--model','m',script=script) as c:
+            ask(c,'first prompt');ask(c,'second prompt')
+            initial=c.call('get_entries');saved=c.call('get_messages')
+            first=c.call('compact');self.assertEqual(first['firstKeptEntryId'],initial['leafId'])
+            self.assertEqual(first['usage']['totalTokens'],24)
+            cp1,=c.call('get_entries',since=initial['leafId'])['entries']
+            self.assertEqual(cp1['parentId'],initial['leafId']);self.assertEqual(cp1['type'],'compaction')
+            for key in ('summary','firstKeptEntryId','tokensBefore','details','usage'):self.assertEqual(cp1[key],first[key])
+            self.assertEqual(c.call('compact',ok=False),'AlreadyCompacted')
+            first_view=c.call('get_messages');self.assertEqual([m['role'] for m in first_view['messages']],['compactionSummary','assistant'])
+            self.assertEqual(c.call('clone'),dict(cancelled=False));self.assertEqual(c.call('get_messages'),first_view)
+            ask(c,'third prompt');second=c.call('compact')
+            raw=c.call('get_entries');cp2=raw['entries'][-1]
+            self.assertEqual(cp2['summary'],second['summary']);self.assertEqual(cp2['firstKeptEntryId'],raw['entries'][-2]['id'])
+            self.assertEqual(raw['entries'][:len(initial['entries'])],initial['entries'])
+            self.assertEqual([r['parentId'] for r in raw['entries'][1:]],[r['id'] for r in raw['entries'][:-1]])
+            self.assertEqual([r['type'] for r in raw['entries'] if r['type']!='message'],['compaction']*2)
+            self.assertEqual(c.call('get_state')['messageCount'],2)
+            self.assertEqual(c.call('clone'),dict(cancelled=False));self.assertEqual(c.call('get_entries'),raw)
+            self.assertEqual(c.call('get_messages')['messages'][0]['summary'],second['summary'])
+            ask(c,'fourth prompt')
+            self.assertEqual(c.call('fork',entryId=cp1['id'],position='at'),dict(cancelled=False))
+            self.assertEqual(c.call('get_messages'),first_view)
+            self.assertEqual(c.call('fork',entryId=initial['leafId'],position='at'),dict(cancelled=False))
+            self.assertEqual(c.call('get_messages'),saved);self.assertEqual(c.call('get_entries'),initial)
+            self.assertEqual(c.call('new_session'),dict(cancelled=False));self.assertEqual(c.call('get_state')['messageCount'],0)
+        requests=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual(len(requests),8)
+        for index in (4,7):
+            self.assertEqual(requests[index]['tools'],requests[0]['tools']);self.assertEqual(requests[index]['messages'][0],requests[0]['messages'][0])
+            self.assertEqual(sum(m['role']=='system' for m in requests[index]['messages']),1)
+        self.assertIn('history-1',pack(requests[4]));self.assertNotIn('first prompt',pack(requests[4:]))
+        self.assertIn('history-1',pack(requests[5]));self.assertIn('history-2',pack(requests[-1]));self.assertNotIn('history-1',pack(requests[-1]))
+        self.assertFalse(self.logs())
+
+    def test_compact_memory_recovery_keeps_omissions_raw_and_never_executes_a_cut_tool(self):
+        from recovery_cases import events
+        self.auto_settings(keepRecentTokens=1,maxTokens=1000)
+        (self.wd/'example.txt').write_text('from example\n')
+        script=dict(responses=[summary('prior'),batch(('bash',dict(command='touch never')),finish='length'),summary('memo'),
+                               batch(('read',dict(path='example.txt'))),summary('done')])
+        with self.rpc('--no-session','--model','m','--allow-effects','shell',script=script) as c:
+            ask(c,'older '*100);ask(c,'new question')
+            cp,=events(c,'compaction_end');self.assertTrue(cp['willRetry']);self.assertEqual(len(events(c,'agent_settled')),2)
+            raw=c.call('get_entries');rows=raw['entries']
+            failed,err=[r for r in rows if r.get('message',{}).get('stopReason')=='length' or r.get('message',{}).get('isError')]
+            self.assertEqual([r['targetId'] for r in rows if r['type']=='context_edit'],[failed['id'],err['id']])
+            view=c.call('get_messages');self.assertNotIn('touch never',pack(view))
+            self.assertEqual([m['role'] for m in view['messages']],['compactionSummary','user','system','assistant','toolResult','assistant'])
+            c.call('clone');self.assertEqual(c.call('get_entries'),raw);self.assertEqual(c.call('get_messages'),view)
+            self.assertEqual(c.call('get_entries',since=raw['leafId']),dict(entries=[],leafId=raw['leafId']))
+            self.assertEqual(c.call('fork',entryId=err['id'],position='at'),dict(cancelled=False))
+            self.assertEqual(c.call('get_messages')['messages'][-2:],[failed['message'],err['message']])
+            self.assertEqual(failed['message']['content'][0]['argumentsError'],'output truncated')
+        requests=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertEqual(len(requests),5);self.assertNotIn('tools',requests[2]);self.assertNotIn('touch never',pack(requests[2:]))
+        self.assertEqual(requests[3]['messages'][-1],requests[1]['messages'][-1]);self.assertEqual(requests[4]['messages'][-1]['content'],'from example\n')
+        self.assertFalse((self.wd/'never').exists());self.assertFalse(self.logs())
+
+    def test_compact_memory_failure_does_not_mutate_the_previous_view_or_drop_input(self):
+        from recovery_cases import REFUSED,events
+        from transport_cases import endpoint
+        self.auto_settings(keepRecentTokens=1)
+        def respond(p,i):
+            if i==0:p.reply(summary('old'))
+            elif i==1:p.reply(REFUSED,400)
+            else:self.assertTrue(p.server.release.wait(4));p.reply(CASES['length'][0])
+        with endpoint(respond) as srv,self.rpc('--no-session','--model','m','--base-url',srv.url) as c:
+            ask(c,'old '*200);c.call('prompt',message='current');c.until('compaction_start')
+            before=c.call('get_entries');self.assertEqual(before['entries'][-1]['type'],'context_edit')
+            c.call('follow_up',message='queued');srv.release.set();c.until('agent_settled')
+            self.assertEqual(events(c,'compaction_end')[0]['errorMessage'],'IncompleteSummary')
+            self.assertEqual(c.call('clear_queue')['followUp'],['queued']);self.assertEqual(c.call('get_entries'),before)
+            self.assertEqual(c.call('get_messages')['messages'][-1]['role'],'user')
+            self.assertEqual(c.call('compact',ok=False),'IncompleteSummary');self.assertEqual(c.call('get_entries'),before)
+        self.assertFalse(self.logs())
+
     def test_compact_history_uses_edited_content_filters_thinking_and_tracks_nested_paths(self):
         cp=dict(compact('cp',None,'cp','earlier summary'),details=dict(readFiles=['old','a'],modifiedFiles=['b']))
         call=dict(type='toolCall',name='read',id='q',arguments=dict(path='a'))
@@ -169,8 +249,8 @@ class CompactionCases:
         with self.rpc('--session','context',script={}) as c:
             self.assertEqual(c.call('compact',ok=False),'NothingToCompact')
         self.assertFalse(any(r['type']=='request' for r in c.trace));self.assertEqual(src.read_bytes(),before)
-        for flags,error in [(('--no-session',),'InMemorySession'),(('--session-id','empty'),'NothingToCompact')]:
-            with self.rpc(*flags,script={}) as c:self.assertEqual(c.call('compact',ok=False),error)
+        for flags in [('--no-session',),('--session-id','empty')]:
+            with self.rpc(*flags,script={}) as c:self.assertEqual(c.call('compact',ok=False),'NothingToCompact')
             self.assertFalse(any(r['type']=='request' for r in c.trace))
         for bad in [0,-1,True,'1',1<<32]:
             self.assertIn('settings',self.manage('--set-settings',pack(dict(compaction=dict(keepRecentTokens=bad))),fail=True))

@@ -328,6 +328,18 @@ class TerminalCases:
         req=[pack(r['body']) for r in t.trace if r['type']=='request']
         self.assertEqual(len(req),2);self.assertTrue(all('preserve decisions' in r for r in req))
 
+    def test_pty_memory_compact_keeps_raw_entries_without_host_resume(self):
+        from compaction_cases import summary
+        token='synthetic-terminal-key';self.env['OSC7577_TOKEN']=token
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo'),summary('next')])) as t:
+            t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY)
+            t.send(b'/compact\r');t.until(b'[Compacted');t.until(READY)
+            t.send(b'continue\r');t.until(b'next');t.until(READY);t.send(b'\x04')
+        requests=[r['body'] for r in t.trace if r['type']=='request']
+        self.assertEqual(len(requests),3);self.assertIn('memo',pack(requests[2]));self.assertNotIn('hello',pack(requests[2]))
+        self.assertFalse([v for v in commands(t,token) if v]);self.assertFalse(self.logs())
+
     def test_pty_automatic_compaction_registers_only_the_committed_leaf(self):
         from recovery_cases import completion
         from compaction_cases import summary

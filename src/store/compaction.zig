@@ -19,6 +19,7 @@ pub const Details = struct { readFiles: []const Bytes, modifiedFiles: []const By
 pub const Plan = struct {
     model: Model,
     system: System,
+    first: usize,
     firstKeptEntryId: Bytes,
     tokensBefore: u64,
     history: []const Entry,
@@ -26,6 +27,12 @@ pub const Plan = struct {
     previous: ?Bytes,
     previous_details: Details,
     details: Details,
+
+    pub fn result(self: Plan, a: Allocator, summary: Bytes, usage_info: ?msg.Usage, after: u64) !Bytes {
+        const raw = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = self.firstKeptEntryId, .tokensBefore = self.tokensBefore, .estimatedTokensAfter = after, .usage = usage_info, .details = self.details });
+        try wire.validate(a, raw, limits.max.record);
+        return raw;
+    }
 };
 
 pub fn includesCall(reason: ?msg.Stop, part: msg.Block) bool {
@@ -117,7 +124,9 @@ const Files = struct {
     }
     fn prior(self: *Files, a: Allocator, v: Value) !void {
         if (wire.field(v, "fromHook")) |hook| if (hook != .bool or hook.bool) return;
-        const details = wire.field(v, "details") orelse return;
+        try self.merge(a, wire.field(v, "details") orelse return);
+    }
+    fn merge(self: *Files, a: Allocator, details: Value) !void {
         for ([_]Bytes{ "readFiles", "modifiedFiles" }, 0..) |key, i| {
             const values = wire.field(details, key) orelse continue;
             if (values != .array) continue;
@@ -130,16 +139,17 @@ const Files = struct {
         const path = (wire.str(args, "path") catch null) orelse return;
         try self.add(a, path, modified);
     }
-    fn observe(self: *Files, a: Allocator, j: *const Journal, item: Entry) !void {
+    fn observe(self: *Files, a: Allocator, gpa: Allocator, journal: ?*const Journal, item: Entry) !void {
         const m = item.message;
         if (m.role == .assistant) for (m.content) |part| {
             if (!includesCall(m.stopReason, part)) continue;
-            var row = std.heap.ArenaAllocator.init(j.gpa);
+            var row = std.heap.ArenaAllocator.init(gpa);
             defer row.deinit();
             try self.call(a, part.call.name, try wire.parse(row.allocator(), part.call.arguments.bytes));
         };
         if (m.role != .toolResult) return;
-        // Nested call telemetry belongs to the source result, never to a new call.
+        // Only imported logs add nested call telemetry to the source result.
+        const j = journal orelse return;
         var row = std.heap.ArenaAllocator.init(j.gpa);
         defer row.deinit();
         const node = j.index.nodes.items[item.source.?];
@@ -174,6 +184,37 @@ const Files = struct {
     }
 };
 
+/// A memory path is linear. Use its physical ordinals without encoding another JSONL log.
+pub const Path = struct {
+    gpa: Allocator,
+    journal: ?*const Journal,
+    raw: []const msg.Entry,
+    memory_id: [32]u8,
+
+    fn meta(self: Path, i: usize) struct { kind: records.Kind, role: ?msg.Role } {
+        if (self.journal) |j| {
+            const n = j.index.nodes.items[i];
+            return .{ .kind = n.kind, .role = n.role };
+        }
+        const item = self.raw[i];
+        return switch (item.memory) {
+            .none => .{ .kind = .message, .role = item.message.role },
+            .omit => .{ .kind = .context_edit, .role = null },
+            .keep => .{ .kind = .compaction, .role = null },
+        };
+    }
+    fn id(self: Path, a: Allocator, i: usize) !Bytes {
+        if (self.journal) |j| return j.index.nodes.items[i].id;
+        return self.raw[i].memoryId(a, self.memory_id, i + 1);
+    }
+    fn branch(self: Path, a: Allocator) ![]const usize {
+        if (self.journal) |j| return j.index.branch(a, j.index.leaf());
+        const order = try a.alloc(usize, self.raw.len);
+        for (order, 0..) |*n, i| n.* = i;
+        return order;
+    }
+};
+
 const Row = struct {
     source: usize,
     item: ?Entry,
@@ -184,17 +225,18 @@ const Row = struct {
     }
 };
 
-fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *const os.Cancel) !bool {
+fn recoverySuffix(path: Path, rows: []const Row, cut: usize, cancel: *const os.Cancel) !bool {
     var omitted_assistant = false;
     for (rows[cut + 1 ..]) |row| {
         if (row.item != null or row.barrier) return false;
-        const node = j.index.nodes.items[row.source];
+        const node = path.meta(row.source);
         if (node.role == .assistant) omitted_assistant = true;
         if (node.kind != .context_edit) continue;
+        const j = path.journal orelse continue; // Memory edits are always omissions.
         try cancel.check();
         var pool = std.heap.ArenaAllocator.init(j.gpa);
         defer pool.deinit();
-        const v = try node.read(pool.allocator(), j.source());
+        const v = try j.index.nodes.items[row.source].read(pool.allocator(), j.source());
         if ((wire.field(v, "replacement") orelse return error.InvalidContextEdit) == .null) continue;
         const target = j.index.ids.get(try records.string(v, "targetId")) orelse return error.EntryNotFound;
         if (target <= rows[cut].source) return false;
@@ -203,7 +245,7 @@ fn recoverySuffix(j: *const Journal, rows: []const Row, cut: usize, cancel: *con
 }
 
 const Cut = struct { physical: usize, starts_turn: bool };
-fn boundary(a: Allocator, model: Model, projected: bool, j: *const Journal, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
+fn boundary(a: Allocator, model: Model, projected: bool, path: Path, rows: []const Row, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Cut {
     var accumulated: u64 = 0;
     var candidate: ?usize = null;
     var pos = rows.len;
@@ -221,18 +263,18 @@ fn boundary(a: Allocator, model: Model, projected: bool, j: *const Journal, rows
         // An automatic continuation still needs its original trigger (including images).
         while (cut > 0 and rows[cut].source > source) cut -= 1;
         if (rows[cut].source > source) return error.MissingSource;
-    } else if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
+    } else if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(path, rows, cut, cancel)) cut += 1;
     // Rewinding over labels must not turn a full history cut into a second paid request.
     const starts_turn = rows[cut].starts();
     // Retain intervening metadata, but never back up into hidden tool results.
     while (cut > 0) {
         const prior = rows[cut - 1];
-        if (prior.item != null or prior.barrier or j.index.nodes.items[prior.source].role == .toolResult) break;
+        if (prior.item != null or prior.barrier or path.meta(prior.source).role == .toolResult) break;
         cut -= 1;
     }
     // Pairing is checked on the raw path even when a result is hidden by an edit.
     for (rows[cut..]) |row| {
-        const node = j.index.nodes.items[row.source];
+        const node = path.meta(row.source);
         if (node.role == .toolResult) return error.IncompleteSessionTurn;
         if (node.kind == .custom_message or (node.kind == .message and node.role != .system)) break;
     }
@@ -240,20 +282,18 @@ fn boundary(a: Allocator, model: Model, projected: bool, j: *const Journal, rows
 }
 
 /// All slices borrow the caller's arena and the pinned history through summary generation.
-pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model: Model, system: System, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Plan {
+pub fn prepare(a: Allocator, path: Path, items: []const msg.Entry, model: Model, system: System, keep: u64, protect: ?usize, cancel: *const os.Cancel) !Plan {
     try cancel.check();
-    try j.check();
-    const index = &j.index;
-    const nodes = index.nodes.items;
-    const leaf = index.leaf() orelse return error.NothingToCompact;
-    if (nodes[leaf].kind == .compaction) return error.AlreadyCompacted;
-    const chain = try index.branch(a, leaf);
-    const by_source = try a.alloc(?Entry, nodes.len);
+    if (path.journal) |j| try j.check();
+    const chain = try path.branch(a);
+    if (chain.len == 0) return error.NothingToCompact;
+    if (path.meta(chain[chain.len - 1]).kind == .compaction) return error.AlreadyCompacted;
+    const by_source = try a.alloc(?Entry, if (path.journal) |j| j.index.nodes.items.len else path.raw.len);
     @memset(by_source, null);
     var visible: Visible = .{};
     for (items) |*item| {
         const i = item.source orelse return error.MissingSource;
-        if (i >= nodes.len or by_source[i] != null) return error.MissingSource;
+        if (i >= by_source.len or by_source[i] != null) return error.MissingSource;
         // Failed messages are barriers, not omission edits or summary input.
         if (visible.accept(item) or item.message.role == .assistant) by_source[i] = item;
     }
@@ -262,7 +302,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     var first: usize = 0;
     var change: ?usize = null;
     var files: Files = .{};
-    for (chain) |i| switch (nodes[i].kind) {
+    for (chain) |i| switch (path.meta(i).kind) {
         .compaction => {
             checkpoint = i;
             change = i;
@@ -273,23 +313,28 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     if (checkpoint) |cp| {
         const entry = by_source[cp] orelse return error.MissingSource;
         previous = entry.message.summary orelse return error.InvalidSummary;
-        var pool = std.heap.ArenaAllocator.init(j.gpa);
+        var pool = std.heap.ArenaAllocator.init(path.gpa);
         defer pool.deinit();
-        const v = try nodes[cp].read(pool.allocator(), j.source());
-        first = try @import("context.zig").firstKept(index, v, 3);
-        try files.prior(a, v);
+        if (path.journal) |j| {
+            const v = try j.index.nodes.items[cp].read(pool.allocator(), j.source());
+            first = try @import("context.zig").firstKept(&j.index, v, 3);
+            try files.prior(a, v);
+        } else {
+            first = entry.memory.keep;
+            if (entry.message.details) |raw| try files.merge(a, try wire.parseLimited(pool.allocator(), raw.bytes, limits.max.record));
+        }
     }
     const previous_details = try files.finish(a);
     var selected: std.ArrayList(Row) = .empty;
     for (chain) |i| {
         if (i < first or i == checkpoint) continue;
-        const node = nodes[i];
+        const node = path.meta(i);
         if (node.role == .system and i < (checkpoint orelse 0)) continue;
         const failed = if (by_source[i]) |item| item.message.stopReason == .@"error" or item.message.stopReason == .aborted else false;
         try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
-    const point = try boundary(a, model, system.key != null, j, rows, keep, protect, cancel);
+    const point = try boundary(a, model, system.key != null, path, rows, keep, protect, cancel);
     const cut = point.physical;
     if (cut == 0 or cut >= rows.len) return error.NothingToCompact;
     var split = cut;
@@ -303,11 +348,11 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         const item = row.item orelse continue;
         try cancel.check();
         try (if (i < split) &history else &prefix).append(a, item);
-        try files.observe(a, j, item);
+        try files.observe(a, path.gpa, path.journal, item);
     }
     if (history.items.len == 0 and prefix.items.len == 0) return error.NothingToCompact;
-    try j.check();
-    return .{ .model = model, .system = system, .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system, change), .details = try files.finish(a) };
+    if (path.journal) |j| try j.check();
+    return .{ .model = model, .system = system, .first = rows[cut].source, .firstKeptEntryId = try path.id(a, rows[cut].source), .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(a, items, model, system, change), .details = try files.finish(a) };
 }
 
 // Both paths are strictly decreasing in physical index. Merge back to the
@@ -346,7 +391,7 @@ pub fn branchFiles(a: Allocator, j: *const Journal, items: []const Entry, start:
             var row = std.heap.ArenaAllocator.init(j.gpa);
             defer row.deinit();
             try files.prior(a, try j.index.nodes.items[item.source.?].read(row.allocator(), j.source()));
-        } else if (i >= start) try files.observe(a, j, item);
+        } else if (i >= start) try files.observe(a, j.gpa, j, item);
     }
     return files.finish(a);
 }

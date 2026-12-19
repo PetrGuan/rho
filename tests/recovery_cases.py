@@ -57,8 +57,9 @@ class RecoveryCases:
             self.assertIn('settings',self.manage('--set-settings',pack(dict(compaction=bad)),fail=True))
         self.manage('--set-settings',pack(dict(compaction=dict(reserveTokens=12))))
         with self.rpc('--no-session') as c:
+            self.assertTrue(c.call('get_state')['autoCompactionEnabled'])
+            c.call('set_auto_compaction',enabled=False)
             self.assertFalse(c.call('get_state')['autoCompactionEnabled'])
-            self.assertEqual(c.call('set_auto_compaction',enabled=True,ok=False),'InMemorySession')
 
     def test_auto_threshold_and_silent_overflow_keep_success_without_ever_resubmitting_it(self):
         self.auto_settings()

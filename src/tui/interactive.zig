@@ -219,10 +219,6 @@ const Ui = struct {
         }
         if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
             try self.newline();
-            if (self.out.session.journal == null) {
-                self.editor.reset();
-                return self.term.write("[Compaction requires a session log]\r\n");
-            }
             self.warned = false;
             try self.run.startChange(.{ .compact = try cli.trimPipe(command[8..]) });
             self.editor.reset();

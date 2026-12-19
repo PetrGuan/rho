@@ -432,10 +432,7 @@ const Controller = struct {
                 if (self.job.active() or r.busy_generation != null) return error.Busy;
                 const enabled = wire.field(v, "enabled") orelse return error.MissingField;
                 if (enabled != .bool) return error.InvalidCompactionSettings;
-                if (enabled.bool) {
-                    if (self.s.journal == null) return error.InMemorySession;
-                    try self.s.compaction.validate();
-                }
+                if (enabled.bool) try self.s.compaction.validate();
                 self.s.compaction.enabled = enabled.bool;
                 try r.success(@as(?bool, null));
             },
