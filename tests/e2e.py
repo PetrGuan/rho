@@ -655,14 +655,15 @@ class Case(ConfigCases, SearchCases, SessionCases, RpcCases, unittest.TestCase):
                 self.assertEqual(directory.stat().st_mode & 0o077, 0)
             else:
                 directory.chmod(0o770)
-            permissions = subprocess.check_output(['/bin/ls','-lde',directory])
+            # Numeric mode avoids Directory Services alternating between a name and the ACL UUID.
+            permissions = subprocess.check_output(['/bin/ls','-ldne',directory])
             for leaf in ('file', 'nested/file'):
                 op = batch(('write',dict(path=f'{name}/{leaf}', content='never')))
                 p, requests, _ = self.replay([op, CASES['read'][1]], [*ALLOW,*PROMPT])
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual(requests[1]['messages'][-1]['content'], 'DirectoryAclUnsupported' if acl else 'SharedWriteDirectory')
                 self.assertFalse(list(directory.iterdir()))
-            self.assertEqual(subprocess.check_output(['/bin/ls','-lde',directory]), permissions)
+            self.assertEqual(subprocess.check_output(['/bin/ls','-ldne',directory]), permissions)
 
     def test_path_variants_only_follow_absence_and_writes_are_literal(self):
         plain, narrow = 'shot%# 10 AM.txt', 'shot%# 10\u202fAM.txt'

@@ -7,24 +7,31 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const Image = struct { data: Bytes, mimeType: Bytes };
+pub const Thought = struct {
+    type: enum { thinking } = .thinking,
+    thinking: Bytes,
+    thinkingSignature: ?Bytes = null,
+    redacted: ?bool = null,
+};
 pub const Call = struct {
     type: enum { toolCall } = .toolCall,
     id: Bytes,
     name: Bytes,
     arguments: wire.Raw,
     argumentsError: ?Bytes = null,
+    thoughtSignature: ?Bytes = null,
 };
 
 pub const Block = union(enum) {
     text: Bytes,
-    thinking: Bytes,
+    thinking: Thought,
     image: Image,
     call: Call,
 
     pub fn jsonStringify(b: Block, w: *std.json.Stringify) !void {
         switch (b) {
             .text => |text| try w.write(.{ .type = .text, .text = text }),
-            .thinking => |value| try w.write(.{ .type = .thinking, .thinking = value, .thinkingSignature = "reasoning_content" }),
+            .thinking => |value| try w.write(value),
             .image => |img| try w.write(.{ .type = .image, .data = img.data, .mimeType = img.mimeType }),
             .call => |c| try w.write(c),
         }
@@ -79,6 +86,7 @@ pub const Message = struct {
     provider: ?Bytes = null,
     api: ?Bytes = null,
     responseId: ?Bytes = null,
+    responseModel: ?Bytes = null,
     thinkingLevel: ?Bytes = null,
     errorMessage: ?Bytes = null,
 
@@ -89,14 +97,17 @@ pub const Message = struct {
     /// Promote borrowed request data into the recipient's arena, including all nested strings.
     pub fn owned(m: Message, a: Allocator) !Message {
         var copy = m;
-        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "thinkingLevel", "errorMessage" }) |key| {
+        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "thinkingLevel", "errorMessage" }) |key| {
             if (@field(m, key)) |v| @field(copy, key) = try a.dupe(u8, v);
         }
         if (m.details) |v| copy.details = .{ .bytes = try a.dupe(u8, v.bytes) };
         const blocks = try a.dupe(Block, m.content);
         for (blocks) |*block| switch (block.*) {
             .text => |*v| v.* = try a.dupe(u8, v.*),
-            .thinking => |*v| v.* = try a.dupe(u8, v.*),
+            .thinking => |*part| {
+                part.thinking = try a.dupe(u8, part.thinking);
+                if (part.thinkingSignature) |signature| part.thinkingSignature = try a.dupe(u8, signature);
+            },
             .image => |*img| {
                 img.data = try a.dupe(u8, img.data);
                 img.mimeType = try a.dupe(u8, img.mimeType);
@@ -106,6 +117,7 @@ pub const Message = struct {
                 c.name = try a.dupe(u8, c.name);
                 c.arguments.bytes = try a.dupe(u8, c.arguments.bytes);
                 if (c.argumentsError) |err| c.argumentsError = try a.dupe(u8, err);
+                if (c.thoughtSignature) |signature| c.thoughtSignature = try a.dupe(u8, signature);
             },
         };
         copy.content = blocks;

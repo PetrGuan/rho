@@ -1,0 +1,108 @@
+//! Chat Completions replay metadata, not user-visible text or tool parameters.
+// Pi packages/ai/src/api/openai-completions-reasoning.ts. Copyright (c) 2026 Earendil Inc. (MIT).
+const std = @import("std");
+const wire = @import("../protocol/wire.zig");
+const limits = @import("../limits.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Value = std.json.Value;
+
+fn eq(a: Bytes, b: Bytes) bool {
+    return std.mem.eql(u8, a, b);
+}
+const Kind = enum {
+    @"reasoning.text",
+    @"reasoning.summary",
+    @"reasoning.encrypted",
+    fn key(self: Kind) Bytes {
+        return switch (self) {
+            .@"reasoning.text" => "text",
+            .@"reasoning.summary" => "summary",
+            .@"reasoning.encrypted" => "data",
+        };
+    }
+};
+
+fn kind(value: Value, stream: bool) ?Kind {
+    const tag = (wire.str(value, "type") catch return null) orelse return null;
+    const which = std.meta.stringToEnum(Kind, tag) orelse return null;
+    _ = wire.str(value, "id") catch return null;
+    if (wire.field(value, "format")) |field| if (field != .string) return null;
+    if (wire.field(value, "index")) |index| if (index != .integer or index.integer < 0) return null;
+    const signature = wire.str(value, "signature") catch return null;
+    if ((wire.str(value, which.key()) catch return null) == null) {
+        if (!stream or which != .@"reasoning.text" or (signature orelse return null).len == 0) return null;
+    }
+    return which;
+}
+
+pub fn valid(value: Value) bool {
+    if (value != .array or value.array.items.len == 0) return false;
+    for (value.array.items) |item| if (kind(item, false) == null) return false;
+    return true;
+}
+
+pub fn legacy(a: Allocator, raw: Bytes) !?wire.Raw {
+    if (raw.len == 0 or raw[0] != '{') return null;
+    const v = wire.parse(a, raw) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return null;
+    };
+    if (kind(v, false) != .@"reasoning.encrypted" or (try wire.str(v, "id") orelse return null).len == 0 or (try wire.str(v, "data")).?.len == 0) return null;
+    return .{ .bytes = raw };
+}
+
+/// Extend one adjacent detail at a time. New metadata is owned by the turn, never the SSE packet.
+pub const Stream = struct {
+    items: std.ArrayList(Value) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    bytes: usize = 0,
+    last: ?Kind = null,
+    index: ?u64 = null,
+
+    pub fn add(self: *Stream, a: Allocator, scratch: Allocator, delta: Value) !void {
+        const which = kind(delta, true) orelse return;
+        const index = try wire.number(delta, "index");
+        const merge = self.last == which and which != .@"reasoning.encrypted" and (self.index == null or index == null or self.index == index);
+        const key = which.key();
+        const body = try wire.str(delta, key) orelse "";
+        if (merge) {
+            const previous = &self.items.items[self.items.items.len - 1];
+            inline for (.{ "id", "format", "signature" }) |field| {
+                const present = try wire.str(previous.*, field);
+                const update = try wire.str(delta, field);
+                if ((present == null or (!eq(field, "id") and present.?.len == 0)) and update != null and update.?.len != 0) {
+                    try limits.check(self.bytes, update.?.len, limits.max.frame);
+                    self.bytes += update.?.len;
+                    try previous.object.put(a, field, .{ .string = try a.dupe(u8, update.?) });
+                }
+            }
+            if (self.index == null and index != null) {
+                self.index = index;
+                try previous.object.put(a, "index", .{ .integer = @intCast(index.?) });
+            }
+            try limits.check(self.bytes, body.len, limits.max.frame);
+            self.bytes += body.len;
+            const dest = previous.object.getPtr(key).?;
+            if (self.text.items.len == 0) try self.text.appendSlice(a, dest.string);
+            try self.text.appendSlice(a, body);
+            dest.* = .{ .string = self.text.items };
+        } else {
+            try limits.check(self.items.items.len, 1, limits.max.blocks);
+            const raw = try wire.encode(scratch, delta);
+            try limits.check(self.bytes, raw.len, limits.max.frame);
+            self.bytes += raw.len;
+            var value = try wire.parse(a, try a.dupe(u8, raw));
+            if ((try wire.str(value, key)) == null) try value.object.put(a, key, .{ .string = "" });
+            try self.items.append(a, value);
+            self.text = .empty;
+            self.last = which;
+            self.index = index;
+        }
+    }
+    pub fn signature(self: *const Stream, a: Allocator) !Bytes {
+        const raw = try wire.encode(a, self.items.items);
+        try wire.validate(a, raw, limits.max.frame);
+        return raw;
+    }
+};
