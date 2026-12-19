@@ -62,3 +62,5 @@
 `get_entries` 可能包含敏感信息，单次读取的日志正文预算 64 MiB；内存模式按会话 ID 与消息序号生成稳定条目 ID。切换先允许宿主取消并验证新会话及目录，再中止并等旧请求结算、解绑、关闭日志、安装和绑定目标。预检失败不影响原会话；拆除后绑定失败给出错误并退出，不假装旧实例仍然有效。模型服务地址、权限和配置来自本次启动。已回滚的内存历史额度失败通过 `agent_settled.error` 报告，可继续查询或新建会话；工具副作用或日志持久化结果不明时停止。见[会话边界](m2-sessions.md)。
 
 离线验证：`python3 -B tests/e2e.py zig-out/Debug/bin/rho zig-out/Debug/test/rho -k rpc`；`python3 -B tests/check_rpc.py <固定 Pi 检出>` 核对三处命令表。样本只使用隔离目录、脚本化钩子和回环 SSE。
+
+[macOS arm64 实测](measurements/m2-rpc-macos-arm64.json) · Apple M5 / Zig 0.17.1，源码 `3b676a5`。`tests/bench.py` 每项交错预热 5 次、实测 50 次。ReleaseSmall 签名后 552,992 B（比仅有会话日志时新增 36,672 B，含命令分派、快照和事件交接）；首次 `get_state` P50/P95 3.1777/3.3592 ms，恢复 1000 条记录到首次响应 9.1905/9.6599 ms。10 个空闲实例单进程 physical footprint 中位数 1,769,472 B。未测冷启动和真实模型推理。

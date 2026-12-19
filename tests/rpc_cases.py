@@ -438,9 +438,13 @@ class RpcCases:
     def test_rpc_pre_read_prompt_respects_turn_and_agent_end_boundaries(self):
         for terminal,nested in [(False,False),(False,True),(True,False)]: self.slow_rpc_end(terminal,nested)
 
-    def slow_rpc_end(self,terminal,nested):
+    def test_rpc_switch_to_self_does_not_defer_busy_prompt_after_turn_end(self):
+        self.slow_rpc_end(False,False,self_switch=True)
+
+    def slow_rpc_end(self,terminal,nested,self_switch=False):
         replies=[stream([dict(content='x'*(512*1024))]),stream([dict(content='after')])]
-        with Server(replies) as peer, sp.Popen([self.app,'--mode','rpc','--no-session','--model','m','--base-url',peer.url],
+        flags=['--session-id','owned'] if self_switch else ['--no-session']
+        with Server(replies) as peer, sp.Popen([self.app,'--mode','rpc',*flags,'--model','m','--base-url',peer.url],
                 cwd=self.wd,env=self.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
             try:
                 proc.stdin.write(b'{"type":"prompt","message":"start"}\n')
@@ -458,13 +462,18 @@ class RpcCases:
                     proc.stdin.write(b'{"id":"nested","type":"get_messages"}\n')
                     proc.stdin.flush()
                     until(b'"id":"nested"',1)
+                if self_switch: proc.stdin.write(b'{"type":"switch_session","id":"same","sessionPath":"owned"}\n')
                 if not terminal: proc.stdin.write(b'{"type":"prompt","id":"busy","message":"no policy"}\n')
-                proc.stdin.write(b'{"type":"prompt","streamingBehavior":"followUp","id":"next","message":"continue"}\n')
+                if not self_switch: proc.stdin.write(b'{"type":"prompt","streamingBehavior":"followUp","id":"next","message":"continue"}\n')
                 proc.stdin.flush()
                 until(b'"type":"agent_settled"',2 if terminal else 1)
                 tail,err=proc.communicate(timeout=4)
                 self.assertEqual((proc.returncode,err),(0,b''))
                 events=list(map(json.loads,(seen+tail).splitlines()))
+                if self_switch:
+                    self.assertEqual([(e['id'],e['error']) for e in events if 'id' in e],[('same','SessionBusy'),('busy','Busy')])
+                    self.assertEqual(len(peer.requests),1)
+                    return
                 second,=[r for r in events if r.get('id')=='next']
                 self.assertEqual(second['data'],dict(disposition='started' if terminal else 'queued'))
                 if not terminal:
