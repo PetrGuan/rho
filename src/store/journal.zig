@@ -608,11 +608,16 @@ pub const Journal = struct {
         std.mem.swap(msg.History, history, projected);
     }
 
+    pub fn requireRows(self: *const Journal, n: usize) !void {
+        if (n > limits.max.tokens - self.index.nodes.items.len or n > (limits.max.frame - self.index.id_bytes) / 32) return error.HistoryLimitExceeded;
+    }
+
     /// An omitted attempt and all its matching results form one append batch.
     /// Return exactly the persisted rows, borrowed from the turn arena.
     pub fn omit(self: *Journal, a: Allocator, items: []const msg.Entry, targets: []const usize) ![]const wire.Raw {
         try self.check();
         const file = self.file orelse return error.UnsavedSession;
+        try self.requireRows(targets.len);
         const count = self.index.nodes.items.len;
         for (targets) |target| {
             if (target >= items.len or items[target].hidden) return error.MissingSource;

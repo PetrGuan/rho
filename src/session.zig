@@ -557,6 +557,8 @@ pub const Session = struct {
     pub fn sendRequest(self: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes) !msg.Message {
         try self.cancel.check();
         const credential = if (self.provider.credential) |get| try get(self.provider.ctx, arena, self.model) else null;
+        // A backoff or slow projection can outlive the original session file identity.
+        if (self.journal) |j| try j.check();
         try self.cancel.check();
         // A successful transport return must flush the final SSE frame even if
         // cancellation races it. Callers check cancellation before using content.
@@ -745,6 +747,8 @@ pub const Session = struct {
                 attempt.* += 1;
                 try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
                 try self.omitAttempt(a, first_result - 1);
+                if (self.journal) |j| try j.requireRows(1);
+                if (self.history.bytes > limits.max.history - @sizeOf(msg.Entry)) return error.HistoryLimitExceeded;
                 // All borrowed events have been acknowledged. Drop request bytes before sleeping.
                 _ = pool.reset(.free_all);
                 retry.wait(self.clock, ms, &self.cancel) catch |err| {

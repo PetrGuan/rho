@@ -178,6 +178,42 @@ class RetryCases:
                 if proc.poll() is None:proc.kill()
         self.assertEqual(len(srv.requests),1)
 
+    def test_retry_rechecks_the_locked_log_after_wait_before_a_new_request(self):
+        self.retry_settings(baseDelayMs=500)
+        with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv,self.rpc(
+                '--session-id','moved','--model','m','--base-url',srv.url,status=1,stderr=b'SessionChanged') as c:
+            c.call('prompt',message='wait');c.until('entry_appended')
+            log,=self.logs();prior=log.read_bytes();moved=log.with_suffix('.old');log.rename(moved)
+            self.assertEqual(c.until('agent_settled')['error'],'SessionChanged')
+            self.assertEqual([e['success'] for e in c.seen if e['type']=='auto_retry_end'],[False])
+        self.assertEqual(len(srv.requests),1);self.assertEqual(prior,moved.read_bytes())
+
+    def test_retry_disk_id_budget_exhaustion_is_recoverable_before_and_after_omission(self):
+        self.retry_settings(baseDelayMs=0)
+        for extra in (0,1):
+            key=f'budget-{extra}'
+            self.saved('--session-id',key,'--model','m')
+            log=next(p for p in self.logs() if p.stem==key)
+            header,*old=file_rows(log)
+            # Exactly room for a freshly rebuilt system, user, refused assistant and optional edit.
+            remaining=8*1048576-sum(len(r['id']) for r in old)-32*(3+extra)
+            with log.open('w') as f:
+                f.write(pack(header)+'\n')
+                i=0
+                while remaining:
+                    size=min(remaining,1024);entry=f'pad-{i}'.ljust(size,'x');self.assertEqual(len(entry),size)
+                    f.write(pack(dict(type='custom',id=entry,parentId=None))+'\n');remaining-=size;i+=1
+                for row in old:f.write(pack(row)+'\n')
+            with endpoint(lambda peer,i:reject(peer) if i==0 else peer.reply(CASES['read'][1])) as srv,self.rpc(
+                    '--session',key,'--model','m','--base-url',srv.url) as c:
+                c.call('prompt',message='budget')
+                self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
+                delta=c.call('get_entries',since=old[-1]['id'])['entries']
+                self.assertEqual([r['type'] for r in delta],['message']*3+['context_edit']*extra)
+                self.assertEqual(delta[2]['message']['errorMessage'],'RateLimited')
+                self.assertEqual(c.call('new_session'),dict(cancelled=False))
+            self.assertEqual(len(srv.requests),1)
+
     def test_retry_tool_turn_recovery_resets_count_and_keeps_old_results(self):
         self.retry_settings(baseDelayMs=0,maxRetries=1)
         (self.wd/'example.txt').write_text('read me')
