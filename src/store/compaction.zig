@@ -21,6 +21,7 @@ pub const Plan = struct {
     history: []const Entry,
     prefix: []const Entry,
     previous: ?Bytes,
+    previous_details: Details,
     details: Details,
 };
 
@@ -180,12 +181,19 @@ fn boundary(j: *const Journal, rows: []const Row, keep: u64, cancel: *const os.C
         if (accumulated >= keep and candidate != null) break;
     }
     var cut = candidate orelse return error.NothingToCompact;
-    if (accumulated >= keep and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
+    const reason = rows[cut].item.?.message.stopReason;
+    if (accumulated >= keep and reason != .toolUse and reason != .length and try recoverySuffix(j, rows, cut, cancel)) cut += 1;
     // Retain intervening metadata, but never back up into hidden tool results.
     while (cut > 0) {
         const prior = rows[cut - 1];
         if (prior.item != null or prior.barrier or j.index.nodes.items[prior.source].role == .toolResult) break;
         cut -= 1;
+    }
+    // Pairing is checked on the raw path even when a result is hidden by an edit.
+    for (rows[cut..]) |row| {
+        const node = j.index.nodes.items[row.source];
+        if (node.role == .toolResult) return error.IncompleteSessionTurn;
+        if (node.kind == .custom_message or (node.kind == .message and node.role != .system)) break;
     }
     return cut;
 }
@@ -201,10 +209,21 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     const chain = try index.branch(a, leaf);
     const by_source = try a.alloc(?Entry, nodes.len);
     @memset(by_source, null);
+    var calls: []const msg.Block = &.{};
     for (items) |*item| {
         const i = item.source orelse return error.MissingSource;
         if (i >= nodes.len or by_source[i] != null) return error.MissingSource;
-        if (item.message.role != .system and !item.detached_result) by_source[i] = item;
+        const m = item.message;
+        if (m.role == .system) continue;
+        if (m.role == .toolResult) {
+            if (item.detached_result) continue;
+            for (calls) |part| {
+                if (part == .call and std.mem.eql(u8, part.call.id, m.toolCallId orelse "") and std.mem.eql(u8, part.call.name, m.toolName orelse "")) break;
+            } else continue;
+        } else {
+            calls = if (m.stopReason == .toolUse) m.content else &.{};
+        }
+        by_source[i] = item;
     }
     var previous: ?Bytes = null;
     var checkpoint: ?usize = null;
@@ -228,12 +247,14 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
         first = try @import("context.zig").firstKept(index, v, 3);
         try files.prior(a, v);
     }
+    const previous_details = try files.finish(a);
     var selected: std.ArrayList(Row) = .empty;
     for (chain) |i| {
         if (i < first or i == checkpoint) continue;
         const node = nodes[i];
         if (node.role == .system and i < (checkpoint orelse 0)) continue;
-        try selected.append(a, .{ .source = i, .item = by_source[i], .barrier = node.kind == .compaction or node.role == .system });
+        const failed = if (by_source[i]) |item| item.message.stopReason == .@"error" or item.message.stopReason == .aborted else false;
+        try selected.append(a, .{ .source = i, .item = if (failed) null else by_source[i], .barrier = failed or node.kind == .compaction or node.role == .system });
     }
     const rows = selected.items;
     const cut = try boundary(j, rows, keep, cancel);
@@ -251,7 +272,7 @@ pub fn prepare(a: Allocator, j: *const Journal, items: []const msg.Entry, model:
     }
     if (history.items.len == 0 and prefix.items.len == 0) return error.NothingToCompact;
     try j.check();
-    return .{ .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .tokensBefore = try tokens(items, model, system_tokens, change), .details = try files.finish(a) };
+    return .{ .firstKeptEntryId = nodes[rows[cut].source].id, .history = history.items, .prefix = prefix.items, .previous = previous, .previous_details = previous_details, .tokensBefore = try tokens(items, model, system_tokens, change), .details = try files.finish(a) };
 }
 
 test "usage is anchored to original rows after edits; UTF-16, tools and images are estimated" {

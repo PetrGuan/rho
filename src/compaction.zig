@@ -28,10 +28,10 @@ const Text = struct {
         try self.add(label);
         try self.add(body);
     }
-    fn toolOutput(self: *Text, blocks: []const msg.Block) !void {
+    fn toolOutput(self: *Text, m: msg.Message) !void {
         var clipped = Text{ .a = self.a };
         var units: usize = 0;
-        for (blocks) |block| {
+        for (m.content) |block| {
             const text: Bytes = switch (block) {
                 .text => |v| v,
                 .image => "[image omitted]",
@@ -47,11 +47,13 @@ const Text = struct {
             try clipped.add(text[0..end]);
             if (units > 2000) break;
         }
-        try self.part("[Tool result]: ", clipped.bytes.items);
+        const id = try wire.encode(self.a, m.toolCallId orelse return error.InvalidToolResult);
+        const label = try self.a.print("[Tool result id={s} isError={s}]: ", .{ id, if (m.isError orelse false) "true" else "false" });
+        try self.part(label, if (clipped.bytes.items.len == 0) "(empty)" else clipped.bytes.items);
         if (units > 2000) try self.add("\n\n[... tool result truncated]");
     }
     fn message(self: *Text, m: msg.Message) !void {
-        if (m.role == .toolResult) return self.toolOutput(m.content);
+        if (m.role == .toolResult) return self.toolOutput(m);
         if (m.role == .branchSummary) return self.part("[Branch summary]: ", m.summary.?);
         var body: Text = .{ .a = self.a };
         var calls: Text = .{ .a = self.a };
@@ -62,6 +64,9 @@ const Text = struct {
             .call => |c| {
                 if (m.stopReason != .toolUse or c.argumentsError != null) continue;
                 if (calls.bytes.items.len != 0) try calls.add("; ");
+                try calls.add("[id=");
+                try calls.add(try wire.encode(self.a, c.id));
+                try calls.add("] ");
                 try calls.add(c.name);
                 try calls.add("(");
                 try calls.add(c.arguments.bytes);
@@ -130,6 +135,8 @@ fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !voi
         s.request_uncertain = decoder.request_sent;
         return err;
     };
+    // An unusable completion can still have been billed.
+    usage.* = msg.Usage.combine(usage.*, answer.usage);
     switch (answer.stopReason orelse return error.InvalidSummary) {
         .length => return error.IncompleteSummary,
         .toolUse => return error.SummaryToolCall,
@@ -146,11 +153,10 @@ fn generate(s: *Session, request: Bytes, result: *Text, usage: *?msg.Usage) !voi
     const trimmed = try cli.trimPipe(text.bytes.items);
     if (trimmed.len == 0) return error.EmptySummary;
     try result.add(trimmed);
-    usage.* = msg.Usage.combine(usage.*, answer.usage);
 }
 
 /// Prepare both inputs before the first paid call. A split is not two history summaries.
-pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History) !Journal.Checkpoint {
+pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
     const j = s.journal orelse return error.InMemorySession;
     if (j.file == null) return error.NothingToCompact;
     const tools = try a.alloc(msg.Declaration, s.registry.len);
@@ -160,18 +166,23 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, projected: *msg.History)
     try limits.check(j.index.nodes.items.len, 1, limits.max.tokens);
     try limits.check(j.index.id_bytes, 32, limits.max.frame);
     if (s.provider.check) |check| try check(s.provider.ctx, s.model, &s.cancel);
-    const history = if (plan.history.len == 0) null else try summaryRequest(s, a, plan.history, plan.previous, focus, false);
+    var previous = plan.previous;
+    if (previous) |value| {
+        var suffix: Text = .{ .a = a };
+        try suffix.files(plan.previous_details);
+        if (suffix.bytes.items.len != 0) previous = std.mem.cutSuffix(u8, value, suffix.bytes.items) orelse value;
+    }
+    const history = if (plan.history.len == 0) null else try summaryRequest(s, a, plan.history, previous, focus, false);
     const prefix = if (plan.prefix.len == 0) null else try summaryRequest(s, a, plan.prefix, null, focus, true);
     try j.check();
     var result: Text = .{ .a = a };
-    var usage: ?msg.Usage = null;
-    if (history) |input| try generate(s, input, &result, &usage) else try result.add(plan.previous orelse "No prior history.");
+    if (history) |input| try generate(s, input, &result, usage) else try result.add(previous orelse "No prior history.");
     if (prefix) |input| {
         try result.add(split_marker);
         try j.check();
-        try generate(s, input, &result, &usage);
+        try generate(s, input, &result, usage);
     }
     try result.files(plan.details);
     try s.cancel.check();
-    return j.previewCheckpoint(a, plan, result.bytes.items, usage, system, projected, &s.cancel);
+    return j.previewCheckpoint(a, plan, result.bytes.items, usage.*, system, projected, &s.cancel);
 }

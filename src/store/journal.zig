@@ -61,11 +61,12 @@ const File = struct {
         try tree.checkReplaceable(info);
         if (info.size < 0 or !tree.sameFile(self.info, info) or self.info.size != info.size or !std.meta.eql(self.info.mtime(), info.mtime()) or !std.meta.eql(self.info.ctime(), info.ctime())) return error.SessionChanged;
     }
-    fn append(self: *File, prefix: Bytes, bytes: Bytes) !void {
+    fn append(self: *File, prefix: Bytes, bytes: Bytes, cancel: ?*const os.Cancel) !void {
         if (self.poisoned) return error.SessionWriteOutcomeUnknown;
         try self.check();
         const total = try std.math.add(usize, prefix.len, bytes.len);
         const expected = try std.math.add(i64, self.info.size, @intCast(total));
+        if (cancel) |token| try token.check();
         self.poisoned = true;
         if (prefix.len != 0) os.write(self.fd, prefix) catch return error.SessionWriteOutcomeUnknown;
         try emit(self.fd, bytes, os.write, c.fsync);
@@ -451,7 +452,7 @@ pub const Journal = struct {
     };
 
     fn flush(self: *Journal, batch: Batch) !void {
-        self.file.?.append(self.staged orelse "", batch.bytes.items) catch |err| {
+        self.file.?.append(self.staged orelse "", batch.bytes.items, null) catch |err| {
             self.file.?.poisoned = true;
             return err;
         };
@@ -538,7 +539,7 @@ pub const Journal = struct {
         std.mem.swap(msg.History, history, &move.history);
     }
 
-    pub const Checkpoint = struct { id: Bytes, raw: Bytes, result: Bytes };
+    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes };
 
     /// Preview against a private node table. The new cut always names an existing
     /// entry, so the read-only ID map can stay shared until the final append.
@@ -563,25 +564,36 @@ pub const Journal = struct {
         const after = try @import("compaction.zig").tokens(history.entries.items, null, system_tokens, count);
         const result = try wire.encode(a, .{ .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .estimatedTokensAfter = after, .usage = usage, .details = plan.details });
         try wire.validate(a, result, limits.max.record);
-        return .{ .id = id, .raw = raw, .result = result };
+        return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result };
     }
 
-    pub fn commitCheckpoint(self: *Journal, checkpoint: Checkpoint, history: *msg.History, projected: *msg.History) !void {
-        try self.check();
+    /// A private stat snapshot borrows the locked descriptor. No observable
+    /// index or history change until the worker has synced and the owner joins.
+    pub const Publication = struct {
+        file: File,
+        node: records.Node,
+        prefix: Bytes,
+        confirmed: bool = false,
+        pub fn write(self: *Publication, bytes: Bytes, cancel: *const os.Cancel) !void {
+            try self.file.append(self.prefix, bytes, cancel);
+            self.confirmed = true;
+        }
+    };
+    pub fn reserveCheckpoint(self: *Journal, cp: Checkpoint) !Publication {
         const file = self.file orelse return error.UnsavedSession;
-        const count = self.index.nodes.items.len;
-        errdefer self.index.rollback(count);
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        const a = scratch.allocator();
         const owned = self.pool.allocator();
-        var batch: Batch = .{ .a = a, .owned = owned, .index = &self.index, .line = self.index.lines + 1, .start = @intCast(file.info.size) };
-        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
-        try self.index.add(owned, .{ .id = try owned.dupe(u8, checkpoint.id), .kind = .compaction, .parent = self.index.leaf(), .offset = try std.math.add(usize, batch.start, batch.bytes.items.len), .len = checkpoint.raw.len, .line = batch.line });
-        try batch.bytes.appendSlice(a, checkpoint.raw);
-        try batch.bytes.append(a, '\n');
-        if (os.signalStatus() != 0) return error.Aborted;
-        try self.flush(batch);
+        try self.index.reserve(owned, cp.id);
+        const prefix: Bytes = if (self.index.needs_lf) "\n" else "";
+        const offset = try std.math.add(usize, @intCast(file.info.size), prefix.len);
+        return .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = .compaction, .parent = self.index.leaf(), .offset = offset, .len = cp.line.len - 1, .line = self.index.lines + 1 } };
+    }
+    pub fn finishCheckpoint(self: *Journal, p: Publication, history: *msg.History, projected: *msg.History) void {
+        self.file.?.poisoned = p.file.poisoned;
+        if (!p.confirmed) return;
+        self.file.?.info = p.file.info;
+        self.index.addReserved(p.node);
+        self.index.needs_lf = false;
+        self.index.lines = p.node.line;
         std.mem.swap(msg.History, history, projected);
     }
 
@@ -783,6 +795,49 @@ test "failed append rolls back metadata, IDs and leaf; only a verified reopen ca
     try t.expectError(error.LimitExceeded, reopened.record(history.entries.items, .{ .id = "test" }, "new"));
     try t.expectEqual(before_call, reopened.index.nodes.items.len);
     try t.expectEqual(size, (try tree.stat(file)).size);
+}
+
+test "worker sync does not advance the owner cursor and late cancellation cannot undo it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try t.expect(c.fchmod(tmp.dir.handle, 0o700) == 0);
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var j = try Journal.init(t.allocator, .{ .name = path }, path, "test");
+    defer j.deinit();
+    var h: msg.History = .{};
+    defer h.deinit(t.allocator);
+    var projected: msg.History = .{};
+    defer projected.deinit(t.allocator);
+    // tmpDir lives inside the checkout, never open it as the user's state directory.
+    const fd = try std.posix.openatZ(tmp.dir.handle, j.name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .APPEND = true }, 0o600);
+    var header = std.heap.ArenaAllocator.init(t.allocator);
+    defer header.deinit();
+    try os.write(fd, try j.encodeHeader(header.allocator()));
+    try os.write(fd, "\n");
+    j.file = .{ .dir = .{ .private = true, .root = .{ .cwd = path, .fd = c.dup(tmp.dir.handle) } }, .name = j.name, .fd = fd, .info = try tree.stat(fd) };
+    j.index.lines = 1;
+    _ = try h.append(t.allocator, .{ .role = .user, .content = &.{.{ .text = "keep" }} });
+    try j.record(h.entries.items, .{ .id = "test" }, null);
+    const old = j.index.leaf().?;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cancel: os.Cancel = .{};
+    const cp = try j.previewCheckpoint(arena.allocator(), .{ .firstKeptEntryId = j.index.nodes.items[old].id, .tokensBefore = 10, .history = &.{}, .prefix = &.{}, .previous = null, .previous_details = .{ .readFiles = &.{}, .modifiedFiles = &.{} }, .details = .{ .readFiles = &.{}, .modifiedFiles = &.{} } }, "summary", null, 0, &projected, &cancel);
+    var reservation = try j.reserveCheckpoint(cp);
+    cancel.stop();
+    try t.expectError(error.Aborted, reservation.write(cp.line, &cancel));
+    try j.check();
+    cancel = .{};
+    try reservation.write(cp.line, &cancel);
+    cancel.stop();
+    try t.expectEqual(old, j.index.leaf().?);
+    try t.expectEqual(1, h.entries.items.len);
+    j.finishCheckpoint(reservation, &h, &projected);
+    try j.check();
+    try t.expectEqualStrings(cp.id, j.index.nodes.items[j.index.leaf().?].id);
+    try t.expectEqual(.compactionSummary, h.entries.items[0].message.role);
 }
 
 test "import cancellation precedes opening the source or creating a copy" {

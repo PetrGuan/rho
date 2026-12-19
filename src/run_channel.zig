@@ -19,6 +19,7 @@ pub const Run = struct {
     gate: Gate = .{},
     input: msg.Entry = undefined,
     change: ?Session.Change = null,
+    change_usage: ?msg.Usage = null,
     listener: [1]events.Listener = undefined,
     previous: events.Sink = .{},
     pending: ?Packet = null,
@@ -71,6 +72,7 @@ pub const Run = struct {
         if (self.active()) return error.Busy;
         try self.initPipe();
         self.failed = null;
+        self.change_usage = null;
         self.change = try Session.Change.init(self.session, action);
         errdefer self.releaseChange();
         self.thread = try std.Thread.spawn(.{}, buildProjection, .{self});
@@ -80,18 +82,22 @@ pub const Run = struct {
         done(self, null);
     }
     fn releaseChange(self: *Run) void {
-        if (self.change) |*job| job.deinit();
+        if (self.change) |*job| {
+            self.change_usage = job.usage;
+            job.deinit();
+        }
         self.change = null;
     }
-    pub fn finishChange(self: *Run, a: std.mem.Allocator) !?[]const u8 {
+    /// The caller owns the returned bytes with session.gpa.
+    pub fn finishChange(self: *Run) !?[]u8 {
         defer if (!self.active()) self.releaseChange();
         if (try self.next() != null) return error.UnexpectedProjectionEvent;
-        return self.change.?.apply(a);
+        return self.change.?.apply();
     }
     fn join(self: *Run) void {
         self.thread.?.join();
         self.thread = null;
-        if (self.change != null) return;
+        if (self.change) |*job| return job.finishWrite();
         self.session.sink = self.previous;
         self.input.pool.deinit();
     }

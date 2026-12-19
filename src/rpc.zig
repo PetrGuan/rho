@@ -194,17 +194,16 @@ const Controller = struct {
         self.change = null;
         const compact = eq(reply.command, "compact");
         defer reply.release();
-        var pool = std.heap.ArenaAllocator.init(self.s.gpa);
-        defer pool.deinit();
-        const result = self.job.finishChange(pool.allocator()) catch |err| {
+        const result = self.job.finishChange() catch |err| {
             if (compact) {
-                try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = err == error.Aborted, .willRetry = false, .errorMessage = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
+                try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = err == error.Aborted, .willRetry = false, .errorMessage = @errorName(err), .usage = self.job.change_usage, .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
                 if (!self.job.active()) self.s.request_uncertain = false;
             } else if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
             try reply.fail(@errorName(err));
             if (self.job.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             return;
         };
+        defer if (result) |bytes| self.s.gpa.free(bytes);
         if (compact) {
             const raw: wire.Raw = .{ .bytes = result.? };
             try self.out.line(.{ .type = .compaction_end, .reason = .manual, .aborted = false, .willRetry = false, .result = raw });

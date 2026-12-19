@@ -194,7 +194,9 @@ pub const Session = struct {
         s: *Session,
         pool: std.heap.ArenaAllocator,
         action: Action,
-        checkpoint: ?Journal.Checkpoint = null,
+        publication: ?Journal.Publication = null,
+        usage: ?msg.Usage = null,
+        reply: ?[]u8 = null,
         previous: ?usize,
         generation: u64,
         move: Journal.Move = .{},
@@ -222,35 +224,67 @@ pub const Session = struct {
             return .{ .s = s, .action = owned, .previous = j.index.leaf(), .generation = s.generation, .pool = pool };
         }
         pub fn deinit(self: *Change) void {
+            if (self.reply) |bytes| self.s.gpa.free(bytes);
             self.move.history.deinit(self.s.gpa);
             self.pool.deinit();
             self.s.settled();
         }
-        pub fn prepare(self: *Change) !void {
-            const s = self.s;
-            switch (self.action) {
-                .tree => |t| try s.journal.?.preview(self.pool.allocator(), t.id, &self.move, s.model, s.explicit_model, &s.cancel),
-                .compact => |focus| self.checkpoint = try @import("compaction.zig").prepare(s, self.pool.allocator(), focus, &self.move.history),
-            }
-        }
-        pub fn apply(self: *Change, a: Allocator) !?Bytes {
+        fn current(self: *Change) !*Journal {
             const s = self.s;
             try s.cancel.check();
-            const draft = if (self.checkpoint) |cp| try a.dupe(u8, cp.result) else if (self.move.text) |text| try a.dupe(u8, text) else null;
+            const j = s.journal orelse return error.SessionChanged;
+            if (s.generation != self.generation or j.index.leaf() != self.previous) return error.SessionChanged;
+            if (s.generation == std.math.maxInt(u64)) return error.Overflow;
+            return j;
+        }
+        pub fn prepare(self: *Change) !void {
+            const s = self.s;
+            const a = self.pool.allocator();
+            switch (self.action) {
+                .tree => |t| {
+                    try s.journal.?.preview(a, t.id, &self.move, s.model, s.explicit_model, &s.cancel);
+                    if (self.move.text) |text| self.reply = try s.gpa.dupe(u8, text);
+                },
+                .compact => |focus| {
+                    const cp = try @import("compaction.zig").prepare(s, a, focus, &self.move.history, &self.usage);
+                    self.reply = try s.gpa.dupe(u8, cp.result);
+                    {
+                        s.gate.lock();
+                        defer s.gate.unlock();
+                        s.commits.lock();
+                        defer s.commits.unlock();
+                        self.publication = try (try self.current()).reserveCheckpoint(cp);
+                    }
+                    try self.publication.?.write(cp.line, &s.cancel);
+                },
+            }
+        }
+        /// Owner after join, including disconnect. Cancellation cannot undo a confirmed append.
+        pub fn finishWrite(self: *Change) void {
+            const pub_result = self.publication orelse return;
+            const s = self.s;
             s.gate.lock();
             defer s.gate.unlock();
             s.commits.lock();
             defer s.commits.unlock();
-            try s.cancel.check();
-            const j = s.journal orelse return error.SessionChanged;
-            if (s.generation != self.generation or j.index.leaf() != self.previous) return error.SessionChanged;
-            const next = try std.math.add(u64, s.generation, 1);
-            switch (self.action) {
-                .tree => |t| try j.applyMove(&self.move, t.id, t.label, &s.history),
-                .compact => try j.commitCheckpoint(self.checkpoint.?, &s.history, &self.move.history),
+            s.journal.?.finishCheckpoint(pub_result, &s.history, &self.move.history);
+            if (pub_result.confirmed) s.generation += 1;
+        }
+        pub fn apply(self: *Change) !?[]u8 {
+            const s = self.s;
+            if (self.action == .tree) {
+                s.gate.lock();
+                defer s.gate.unlock();
+                s.commits.lock();
+                defer s.commits.unlock();
+                const j = try self.current();
+                const target = self.action.tree;
+                try j.applyMove(&self.move, target.id, target.label, &s.history);
+                if (self.previous != j.index.leaf()) s.generation += 1;
             }
-            if (self.previous != j.index.leaf()) s.generation = next;
-            return draft;
+            const result = self.reply;
+            self.reply = null;
+            return result;
         }
     };
 

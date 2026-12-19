@@ -1,5 +1,7 @@
 """Manual checkpoints: source identity, split turns, failure boundaries and actual summary requests."""
-import json
+import sys
+import subprocess as sp
+from rpc_cases import Client
 from contract import CASES,Server,batch,pack,stream
 from context_cases import compact,edit,message
 from session_cases import file_rows
@@ -87,6 +89,48 @@ class CompactionCases:
         self.assertFalse((self.wd/'never').exists())
         self.assertFalse(any('tools' in r['body'] for r in c.trace if r['type']=='request'))
 
+    def test_compact_rechecks_edited_batch_identity_and_omits_failed_prose(self):
+        def op(key):return dict(type='toolCall',id=key,name='read',arguments=dict(path=key))
+        def result(key,parent):return message(key,parent,'toolResult',key+' output',toolName='read',toolCallId=key,isError=key=='b')
+        rows=[message('user',None,'user','test'),message('call','user','assistant',[op('a'),op('b'),op('secret')],stopReason='toolUse'),
+              result('b','call'),result('secret','b'),result('a','secret'),edit('partial','a','call',[op('a'),op('b')]),
+              message('failed','partial','assistant','failed text',stopReason='error'),
+              message('aborted','failed','assistant','aborted text',stopReason='aborted'),
+              message('tail','aborted','user','next')]
+        src=self.prepare_summary(rows)
+        with self.rpc('--session','context',script=dict(responses=[summary('safe')])) as c:
+            result=c.call('compact')
+            self.assertEqual(result['details']['readFiles'],['a','b'])
+        req,=[r['body'] for r in c.trace if r['type']=='request']
+        text=req['messages'][1]['content'][0]['text']
+        for hidden in ('secret','failed text','aborted text'):self.assertNotIn(hidden,text)
+        for part in ('[id="a"] read(','[id="b"] read(','[Tool result id="b" isError=true]: b output','[Tool result id="a" isError=false]: a output'):
+            self.assertIn(part,text)
+        self.assertIn(b'secret output',src.read_bytes())
+
+    def test_compact_omitted_tool_suffix_cannot_move_cut_inside_original_batch(self):
+        call=dict(type='toolCall',name='read',id='q',arguments=dict(path='never'))
+        rows=[message('u',None,'user','ask'),message('t','u','assistant',[call],stopReason='toolUse'),
+              message('r','t','toolResult','do not disclose',toolCallId='q',toolName='read'),
+              answer('a','r','hidden'),edit('e','a','r',None),edit('f','e','a',None)]
+        self.prepare_summary(rows)
+        with self.rpc('--session','context',script=dict(responses=[summary('prefix')])) as c:
+            data=c.call('compact')
+            self.assertEqual(data['firstKeptEntryId'],'t')
+            self.assertEqual([m['role'] for m in c.call('get_messages')['messages']],['compactionSummary','assistant'])
+        req,=[r['body'] for r in c.trace if r['type']=='request']
+        self.assertIn('[User]: ask',pack(req));self.assertNotIn('do not disclose',pack(req))
+
+    def test_compact_prefix_only_reuses_checkpoint_files_once(self):
+        cp=dict(compact('cp',None,'cp','prior\n\n<read-files>\nx\n</read-files>'),details=dict(readFiles=['x'],modifiedFiles=[]))
+        self.prepare_summary([cp,message('u','cp','user','part'),answer('last','u','tail')])
+        with self.rpc('--session','context',script=dict(responses=[summary('short')])) as c:
+            data=c.call('compact')
+            self.assertEqual(data['summary'].count('<read-files>'),1)
+            self.assertTrue(data['summary'].startswith('prior\n\n---'))
+            self.assertEqual(data['usage']['totalTokens'],12)
+        self.assertEqual(len([r for r in c.trace if r['type']=='request']),1)
+
     def test_compact_recovery_suffix_and_replaced_candidate_are_not_the_same(self):
         for replacement in (True,False):
             rows=split()[:-1]+[message('failed','u','assistant','failure',stopReason='error'),edit('hide','failed','failed',None)]
@@ -123,10 +167,28 @@ class CompactionCases:
                 self.assertEqual(c.call('compact',ok=False),reason)
                 self.assertEqual([e['type'] for e in c.seen],['compaction_start','compaction_end','response'])
                 self.assertEqual(c.seen[1]['errorMessage'],reason)
+                self.assertEqual(c.seen[1]['usage']['totalTokens'],12 if reason=='IncompleteStream' else 24)
                 self.assertEqual(c.call('get_entries')['leafId'],'a')
                 self.assertEqual(c.call('get_last_assistant_text')['text'],'tail only')
             self.assertEqual(len([r for r in c.trace if r['type']=='request']),2)
             self.assertEqual(src.read_bytes(),before);self.assertFalse((self.wd/'never').exists())
+
+    def test_compact_write_failure_keeps_raw_prefix_and_reports_usage(self):
+        log=self.prepare_summary(split());before=log.read_bytes()
+        restrict=('import os,resource,signal,sys;signal.signal(signal.SIGXFSZ,signal.SIG_IGN);'
+                  'resource.setrlimit(resource.RLIMIT_FSIZE,(32,32));os.execv(sys.argv[1],sys.argv[1:])')
+        with Server([summary('H'),summary('P')]) as peer,sp.Popen([sys.executable,'-I','-S','-c',restrict,self.app,
+                '--mode','rpc','--session','context','--model','m','--base-url',peer.url],
+                cwd=self.wd,env=self.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            client=Client(proc)
+            try:
+                self.assertEqual(client.call('compact',ok=False),'SessionWriteOutcomeUnknown')
+                self.assertEqual(client.seen[-2]['usage']['totalTokens'],24)
+                self.assertNotIn('result',client.seen[-2]);client.finish(1)
+                self.assertIn(b'save not confirmed',proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+        self.assertTrue(log.read_bytes().startswith(before));self.assertEqual(len(peer.requests),2)
 
     def test_compact_abort_releases_slot_and_keeps_existing_queue(self):
         src=self.prepare_summary(split());before=src.read_bytes()

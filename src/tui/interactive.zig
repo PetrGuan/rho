@@ -167,11 +167,13 @@ const Ui = struct {
     }
     fn finishChange(self: *Ui) !void {
         const compact = self.run.change.?.action == .compact;
-        var pool = std.heap.ArenaAllocator.init(self.out.session.gpa);
-        defer pool.deinit();
         self.redraw = true;
         self.restoring = true;
-        const draft = self.run.finishChange(pool.allocator()) catch |err| {
+        const draft = self.run.finishChange() catch |err| {
+            if (compact) if (self.run.change_usage) |usage| {
+                var buf: [96]u8 = undefined;
+                try self.term.write(try std.fmt.bufPrint(&buf, "[Summary usage reported: {d} tokens]\r\n", .{usage.totalTokens}));
+            };
             if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
             if (self.out.session.request_uncertain) {
                 try self.term.display(modes.request_warning, true);
@@ -184,6 +186,7 @@ const Ui = struct {
             try self.term.write(@errorName(err));
             return self.term.write("]\r\n");
         };
+        defer if (draft) |bytes| self.out.session.gpa.free(bytes);
         try self.reporter.sync(false);
         if (compact) {
             try self.reporter.set(.done);
