@@ -284,7 +284,9 @@ pub const Session = struct {
             const a = self.pool.allocator();
             const cp = switch (self.action) {
                 .warm => {
-                    self.warmed = try cache.refresh(s, a);
+                    const receipt = try cache.refresh(s, a);
+                    if (s.journal) |j| return self.publish(try j.previewWarm(a, receipt.model, receipt.usage));
+                    self.warmed = receipt;
                     return;
                 },
                 .stats => {
@@ -338,15 +340,15 @@ pub const Session = struct {
             if (pub_result.confirmed) {
                 if (self.action == .tree) s.journal.?.installRoute(&self.move);
                 // An automatic checkpoint does not rebind a running tool ticket or its queue.
-                if (s.changing) s.generation += 1;
+                if (s.changing and self.action != .warm) s.generation += 1;
             }
         }
         pub fn apply(self: *Change) !ChangeResult {
             const s = self.s;
-            if (self.action == .stats or self.action == .warm) {
+            if (self.action == .stats or self.warmed != null) {
                 try self.checkCurrent();
                 if (s.journal) |j| try j.check();
-                if (self.warmed) |receipt| self.reply.data = try cache.commit(s, receipt);
+                if (self.warmed) |receipt| self.reply.data = try cache.commitMemory(s, receipt);
             } else if (self.publication == null) {
                 s.gate.lock();
                 defer s.gate.unlock();

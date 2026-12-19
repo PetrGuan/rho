@@ -439,11 +439,11 @@ pub const Journal = struct {
         start: usize,
         line: usize,
 
-        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null, warm_model: ?Bytes = null, usage: ?msg.Usage = null }) !void {
+        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
             const parent = self.index.leaf();
             const id = try freshId(self.owned);
             var buf: [32]u8 = undefined;
-            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement, .kind = if (fields.warm_model != null) @as(?Bytes, "cache_warm") else null, .model = fields.warm_model, .usage = fields.usage });
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
             try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .role = if (fields.message) |m| m.role else null, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
@@ -461,21 +461,12 @@ pub const Journal = struct {
         self.index.needs_lf = false;
     }
 
-    pub fn appendWarm(self: *Journal, model: Bytes, usage: msg.Usage, cancel: *const os.Cancel) ![]u8 {
-        const file = self.file orelse return error.UnsavedSession;
-        var pool = std.heap.ArenaAllocator.init(self.gpa);
-        defer pool.deinit();
-        const count = self.index.nodes.items.len;
-        errdefer self.index.rollback(count);
-        var batch: Batch = .{ .a = pool.allocator(), .owned = self.pool.allocator(), .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
-        if (self.index.needs_lf) try batch.bytes.append(batch.a, '\n');
-        const start = batch.bytes.items.len;
-        try batch.add(.usage, .{ .provider = "local", .warm_model = model, .usage = usage });
-        const raw = try self.gpa.dupe(u8, batch.bytes.items[start .. batch.bytes.items.len - 1]);
-        errdefer self.gpa.free(raw);
-        try cancel.check();
-        try self.flush(batch);
-        return raw;
+    pub fn previewWarm(self: *const Journal, a: Allocator, model: Bytes, usage: msg.Usage) !Checkpoint {
+        const id = try freshId(a);
+        var buf: [32]u8 = undefined;
+        const raw = try wire.encode(a, .{ .type = .usage, .id = id, .parentId = self.index.parentValue(self.index.leaf()), .timestamp = try os.timestamp(&buf), .kind = .cache_warm, .provider = "local", .model = model, .usage = usage });
+        try wire.validate(a, raw, limits.max.record);
+        return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = raw, .warm = true };
     }
 
     fn metadata(self: *Journal, target: ?Bytes, text: Bytes) !void {
@@ -560,7 +551,7 @@ pub const Journal = struct {
         self.saved.thinking = move.saved.thinking;
     }
 
-    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
+    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, warm: bool = false, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
 
     /// Preview against a private node table. The new cut always names an existing
     /// entry, so the read-only ID map can stay shared until the final append.
@@ -607,7 +598,7 @@ pub const Journal = struct {
         try self.index.reserve(owned, cp.id, label);
         const prefix: Bytes = if (self.index.needs_lf) "\n" else "";
         const offset = try std.math.add(usize, @intCast(file.info.size), prefix.len);
-        var reservation: Publication = .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = if (cp.branch != null) .branch_summary else .compaction, .parent = if (cp.branch) |branch| branch.parent else self.index.leaf(), .offset = offset, .len = if (cp.branch != null) cp.result.len else cp.line.len - 1, .line = self.index.lines + 1 } };
+        var reservation: Publication = .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = if (cp.warm) .usage else if (cp.branch != null) .branch_summary else .compaction, .parent = if (cp.branch) |branch| branch.parent else self.index.leaf(), .offset = offset, .len = if (cp.branch != null) cp.result.len else cp.line.len - 1, .line = self.index.lines + 1 } };
         if (label) |key| {
             const start = cp.result.len + 1;
             reservation.label = .{ .id = try owned.dupe(u8, key), .kind = .label, .parent = self.index.nodes.items.len, .offset = try std.math.add(usize, offset, start), .len = cp.line.len - start - 1, .line = reservation.node.line + 1 };
@@ -622,7 +613,7 @@ pub const Journal = struct {
         if (p.label) |label| self.index.addReserved(label);
         self.index.needs_lf = false;
         self.index.lines = if (p.label) |label| label.line else p.node.line;
-        std.mem.swap(msg.History, history, projected);
+        if (p.node.kind != .usage) std.mem.swap(msg.History, history, projected);
     }
 
     pub fn requireRows(self: *const Journal, n: usize) !void {

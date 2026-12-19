@@ -92,7 +92,8 @@ pub const Warmer = struct {
         if (s.hooks.transform != null or !self.sameRoute(model) or !model.same(answer) or answer.stopReason != .stop) return;
         for (answer.content) |part| if (part == .call) return;
         const usage = answer.usage orelse return;
-        if (usage.overflowed == true or usage.contextIncomplete == true or answer.requestOutcomeUnknown == true) return;
+        // The caller has confirmed prompt tokens; a missing output count is immaterial here.
+        if (usage.overflowed == true or answer.requestOutcomeUnknown == true) return;
         const prompt = usage.input +| usage.cacheRead +| usage.cacheWrite;
         if (prompt == 0 or prompt > std.math.maxInt(i64)) return;
         const decision = self.policy.decide(prompt);
@@ -175,10 +176,10 @@ pub fn refresh(s: *Session, owned: Allocator) !Receipt {
 }
 
 /// Joined and still current. The raw entry is the only publication, not an assistant turn.
-pub fn commit(s: *Session, receipt: Receipt) ![]u8 {
+pub fn commitMemory(s: *Session, receipt: Receipt) ![]u8 {
     const warmer = s.warming orelse return error.StaleCacheRequest;
     try validate(s, warmer.plan orelse return error.StaleCacheRequest);
-    if (s.journal) |j| return j.appendWarm(receipt.model, receipt.usage, &s.cancel);
+    std.debug.assert(s.journal == null);
     const history = &s.history;
     const i = history.entries.items.len;
     _ = try history.append(s.gpa, .{ .role = .custom, .provider = "local", .model = receipt.model, .usage = receipt.usage, .timestamp = os.nowMs(.REALTIME) });

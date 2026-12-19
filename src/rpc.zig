@@ -279,6 +279,20 @@ const Controller = struct {
         if (self.job.active() or self.question != null or self.closing or !self.out.ready() or self.s.pendingCount() != 0) return null;
         return w.waitMs(self.s);
     }
+    // Cancel before reservation, or leave an in-progress durable write to the worker.
+    fn disarm(self: *Controller) !void {
+        const w = self.s.warming orelse return;
+        if (self.refreshing()) {
+            {
+                self.s.gate.lock();
+                defer self.s.gate.unlock();
+                if (self.s.publishing) return error.Busy;
+                self.s.cancel.stop();
+            }
+            try self.drain();
+        }
+        if (!self.job.active()) w.plan = null;
+    }
     fn startWarm(self: *Controller) !void {
         if (self.warmIn() != 0) return;
         // Do not issue a billable request if the host has already lost its event pipe.
@@ -305,7 +319,7 @@ const Controller = struct {
         try self.out.line(.{ .type = .cache_warm_end, .success = true });
     }
     fn pump(self: *Controller) !void {
-        if (self.refreshing()) return self.finishWarm();
+        if (self.refreshing()) return self.finishAbort(self.finishWarm());
         if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
         while (self.take() catch |err| return self.finishAbort(err)) |e| {
@@ -390,9 +404,10 @@ const Controller = struct {
             }
         }
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
-        const start_now = kind == .prompt and !self.job.active() and r.busy_generation == null;
+        const start_now = kind == .prompt and (!self.job.active() or self.refreshing()) and r.busy_generation == null;
         if (kind == .prompt and !start_now and behavior == null) return error.Busy;
         const m = try self.out.prepareInput(a, text, parts, expand.bool);
+        try self.disarm();
         if (start_now) return self.start(r, m);
         const delivery: Session.Delivery = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
         try self.s.queue(delivery, m);
@@ -443,6 +458,7 @@ const Controller = struct {
             if (!eq(model, defaults.model)) system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, model, self.s.cwd);
         }
         if (os.signalStatus() != 0) return error.Aborted;
+        try self.disarm();
         try self.abort();
         try root.verify();
         if (next) |*j| try j.check();
@@ -471,14 +487,10 @@ const Controller = struct {
             .get_state, .get_messages, .get_entries, .get_last_assistant_text, .abort, .clear_queue, .rho_reload => {},
             else => return error.ResourceReloadRequired,
         };
-        // A foreground command takes precedence. Only the joined owner can publish a warm receipt.
-        if (self.s.warming) |w| switch (kind) {
-            .abort, .abort_retry, .get_state, .get_messages, .get_entries, .get_commands, .get_last_assistant_text, .get_available_thinking_levels, .get_tree, .get_fork_messages, .get_session_stats => {},
-            else => {
-                if (self.refreshing()) try self.abort();
-                if (!self.job.active()) w.plan = null;
-            },
-        };
+        if (kind == .rho_reload) {
+            if (r.id) |id| if (id.len > 4096) return error.InvalidReloadId;
+            try self.disarm();
+        }
         if (self.change != null) switch (kind) {
             .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
             else => return error.Busy,
@@ -495,7 +507,7 @@ const Controller = struct {
                 // A checkpoint can already be in fsync. Do not block state queries
                 // or claim a cancellation outcome before that worker has joined.
                 if (self.change_abort != null) return error.AlreadyAborting;
-                if (self.change != null or self.auto_compacting) {
+                if (self.change != null or self.auto_compacting or self.refreshing()) {
                     self.change_abort = try r.hold();
                     self.s.abort();
                     return;
@@ -508,6 +520,7 @@ const Controller = struct {
                 const enabled = wire.field(v, "enabled") orelse return error.MissingField;
                 if (enabled != .bool) return error.InvalidCompactionSettings;
                 if (enabled.bool) try self.s.compaction.validate();
+                try self.disarm();
                 self.s.compaction.enabled = enabled.bool;
                 try r.success(@as(?bool, null));
             },
@@ -569,7 +582,6 @@ const Controller = struct {
             .get_entries => try r.success(try views.entries(a, self.out, try wire.str(v, "since"))),
             .get_last_assistant_text => try r.success(.{ .text = if (try views.last(a, self.s)) |text| Value{ .string = text } else Value.null }),
             .rho_reload => {
-                if (r.id) |id| if (id.len > 4096) return error.InvalidReloadId;
                 const sources = self.out.sources.?;
                 try sources.reload(self.s);
                 const catalog = sources.current.catalog;
@@ -599,11 +611,13 @@ const Controller = struct {
                 if (self.job.active() or r.busy_generation != null) return error.Busy;
                 if (kind == .set_thinking_level) {
                     const level = std.meta.stringToEnum(cli.Thinking, try required(v, "level")) orelse return error.InvalidThinkingLevel;
+                    try self.disarm();
                     self.s.model.thinking = @tagName(level);
                     try r.success(@as(?bool, null));
                 } else {
                     const levels = std.enums.values(cli.Thinking);
                     const current = std.meta.stringToEnum(cli.Thinking, self.s.model.thinking) orelse return error.InvalidThinkingLevel;
+                    try self.disarm();
                     self.s.model.thinking = @tagName(levels[(@as(usize, @backingInt(current)) + 1) % levels.len]);
                     try r.success(.{ .level = self.s.model.thinking });
                 }

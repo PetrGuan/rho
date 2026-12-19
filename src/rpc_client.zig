@@ -462,6 +462,18 @@ const Wait = struct {
     fn event(ctx: *anyopaque, e: Event) void {
         const self: *Wait = @ptrCast(@alignCast(ctx));
         if (self.settled or self.failure != null) return;
+        // A previous idle refresh can finish as the next prompt is accepted.
+        if (eq(e.kind, "cache_warm_start") or eq(e.kind, "cache_warm_end")) return;
+        if (eq(e.kind, "entry_appended")) {
+            var pool = std.heap.ArenaAllocator.init(self.gpa);
+            defer pool.deinit();
+            const Row = struct { entry: struct { type: String, kind: ?String = null } };
+            const row = decode(Row, pool.allocator(), e.raw) catch |err| {
+                self.failure = err;
+                return;
+            };
+            if (eq(row.entry.type.text, "usage") and row.entry.kind != null and eq(row.entry.kind.?.text, "cache_warm")) return;
+        }
         const now = process.now() catch |err| {
             self.failure = err;
             return;

@@ -1,9 +1,12 @@
 """A one-shot RPC cache refresh is not a prompt or a license to run a returned tool."""
 import json
+import socket
+import subprocess as sp
 import threading
 import time
 from contract import CASES,Server,batch,pack
 from fork_cases import ask
+from rpc_cases import Client
 from session_cases import file_rows
 from transport_cases import endpoint
 from usage_cases import byok,relay
@@ -99,6 +102,62 @@ class WarmingCases:
                 self.assertEqual(len(peer.requests),3 if command=='prompt' else 2)
                 self.assertNotIn('cacheWarm',c.call('get_session_stats'));self.assertNotIn('cache_warm',pack(c.call('get_entries')))
                 self.assertFalse(any(r['type']=='entry_appended' for r in c.seen))
+
+    def test_warm_failed_switch_preflight_keeps_pending_and_inflight_work(self):
+        self.user_home();entered=threading.Event()
+        def reply(peer,i):
+            if i==1:
+                entered.set();peer.server.release.wait(5);peer.reply(warm_reply());return
+            peer.reply(relay(byok()))
+        with endpoint(reply) as peer,self.rpc('--session-id','source',*flags(peer,350)) as c:
+            ask(c,'first')
+            self.assertEqual(c.call('switch_session',sessionPath='absent',ok=False),'SessionNotFound')
+            self.assertEqual(c.call('get_state')['cacheWarming']['state'],'scheduled')
+            c.until('cache_warm_start');self.assertTrue(entered.wait(4))
+            for target,err in [('source','SessionBusy'),('missing','SessionNotFound')]:
+                self.assertEqual(c.call('switch_session',sessionPath=target,ok=False),err)
+                self.assertEqual(c.call('get_state')['cacheWarming']['state'],'refreshing')
+            peer.release.set();self.assertTrue(c.until('cache_warm_end')['success'])
+            self.assertEqual(c.call('get_session_stats')['cacheWarm']['cost'],.25)
+            self.assertEqual(len(peer.requests),2)
+
+    def test_warm_known_prompt_without_output_can_qualify(self):
+        with Server([relay(dict(prompt_tokens=200000)),warm_reply()]) as peer,self.rpc('--no-session',*flags(peer,100,input=5,cacheRead=.5,cacheWrite=6.25)) as c:
+            ask(c,'first');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'scheduled')
+            self.assertTrue(c.until('cache_warm_end')['success']);self.assertEqual(len(peer.requests),2)
+        with Server([relay(dict(completion_tokens=3,total_tokens=300000))]) as peer,self.rpc('--no-session',*flags(peer,100)) as c:
+            ask(c,'no input');self.assertEqual(c.call('get_state')['cacheWarming']['state'],'inactive')
+            self.assertEqual(len(peer.requests),1)
+
+    def test_warm_sync_keeps_status_responsive_and_confirmed_usage_survives_late_abort(self):
+        self.user_home();self.script.write_text(pack(dict(responses=[relay(byok()),warm_reply()])))
+        for fail in (False,True):
+            parent,child=socket.socketpair();env=dict(self.env,RHO_TEST_WARM_SYNC_FD=str(child.fileno()))
+            if fail:env['RHO_TEST_FAIL_WARM_SYNC']='1'
+            with self.subTest(fail=fail),parent,child,sp.Popen([self.replay_app,'--mode','rpc','--model','m','--base-url','http://127.0.0.1:1/v1',
+                    '--session-id','sync'+str(fail),'--cache-warming',policy(120)],env=env,pass_fds=(child.fileno(),),cwd=self.wd,
+                    stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                c=Client(proc);parent.settimeout(4)
+                try:
+                    ask(c,'first');before=c.call('get_messages');c.until('cache_warm_start')
+                    self.assertEqual(parent.recv(1),b'!');key=c.send('abort');state=c.call('get_state')
+                    self.assertEqual(state['cacheWarming']['state'],'refreshing');self.assertEqual(c.call('get_entries',ok=False),'Busy')
+                    self.assertEqual(c.call('get_messages'),before)
+                    self.assertEqual(c.call('prompt',message='not accepted',ok=False),'Busy')
+                    self.assertEqual(c.call('new_session',ok=False),'Busy')
+                    self.assertFalse([r for r in c.seen if r.get('id')==key or r['type']=='entry_appended'])
+                    parent.sendall(b'!');end=c.until('cache_warm_end');ack=c.until('response',key)
+                    receipts=[r['entry'] for r in c.seen if r['type']=='entry_appended']
+                    if fail:
+                        self.assertFalse(end['success']);self.assertEqual(end['errorMessage'],'SessionSyncFailed')
+                        self.assertEqual(ack['error'],'SessionSyncFailed');self.assertFalse(receipts)
+                        c.finish(1);self.assertIn(b'sync failed',proc.stderr.read())
+                    else:
+                        self.assertTrue(end['success'] and ack['success']);self.assertEqual(c.call('get_messages'),before)
+                        self.assertEqual(receipts,[c.call('get_entries')['entries'][-1]]);self.assertEqual(receipts[0]['kind'],'cache_warm')
+                        self.assertEqual(c.call('get_session_stats')['cost'],6.25);c.finish();self.assertFalse(proc.stderr.read())
+                finally:
+                    if proc.poll() is None:proc.kill()
 
     def test_warm_invalid_tool_error_or_empty_meter_cannot_retry_or_execute(self):
         for body,code in [(batch(('write',dict(path='forbidden',content='bad'))),200),(relay(),200),('rate limited',429),('bad',503)]:

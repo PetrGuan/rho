@@ -47,7 +47,9 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 ## 可选的缓存预热事件
 
-只有直接启用[一次空闲预热](m3-usage.md#一次空闲预热)的进程才会出现 `get_state.cacheWarming`。`state` 为 `inactive`、`scheduled`（附 `nextInMs`）或 `refreshing`。计时和刷新均不算正在生成助手消息。`cache_warm_start` 表示尝试开始，不等于已发送；成功后 `entry_appended.entry` 是 `type:"usage", kind:"cache_warm"`，然后 `cache_warm_end.success:true`。失败或取消只发结束事件（`success:false`，含错误和可用的未知结果标志），不附模型响应或工具事件。用 `abort` 取消计时或正在进行的刷新；`abort_retry` 只控制正常请求的退避。接收者要在 `agent_settled` 后继续读事件，不能把独立的刷新当成之前命令的第二次应答。
+只有直接启用[一次空闲预热](m3-usage.md#一次空闲预热)的进程才会出现 `get_state.cacheWarming`。`state` 为 `inactive`、`scheduled`（附 `nextInMs`）或 `refreshing`。计时和刷新均不算正在生成助手消息。`cache_warm_start` 表示尝试开始，不等于已发送；成功后 `entry_appended.entry` 是 `type:"usage", kind:"cache_warm"`，然后 `cache_warm_end.success:true`。失败或取消只发结束事件（`success:false`，含错误和可用的未知结果标志），不附模型响应或工具事件。用 `abort` 取消计时或正在进行的刷新；`abort_retry` 只控制正常请求的退避。接收者要在 `agent_settled` 后继续读事件，不能把独立的刷新当成之前命令的第二次应答。原生客户端将刷新事件和相应的用量 `entry_appended` 交给会话订阅者，不转给 `promptAndWait` 的单次监听器。
+
+切换会话先验证目标，预检失败不取消旧预热。落盘同步由工作线程执行；发布期间仍能读取状态和原投影，`get_entries`、新提问和切换可返回 `Busy`。`abort` 应答等待任务结束；已确认的追加即使遇到晚到的取消也会发布。
 
 ## 命令矩阵
 

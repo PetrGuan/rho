@@ -21,6 +21,9 @@ const State = struct {
         row(.{ .first = e.kind });
         self.client.unsubscribe(self.once);
     }
+    fn background(_: *anyopaque, e: rpc.Event) void {
+        row(.{ .global = e.kind });
+    }
     fn event(p: *anyopaque, e: rpc.Event) void {
         const self: *State = @ptrCast(@alignCast(p));
         row(.{ .event = e.kind });
@@ -66,6 +69,7 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
     state.once = try client.subscribe(.{ .ctx = &state, .notify = State.first });
     const tail = std.mem.startsWith(u8, kind, "tail_");
     if (std.mem.startsWith(u8, kind, "prompt")) {
+        if (eq(kind, "prompt_warmed")) _ = try client.subscribe(.{ .ctx = &state, .notify = State.background });
         const disposition = client.promptAndWait("hello", listener, if (eq(kind, "prompt_timeout")) 300 else 4000) catch |err| {
             row(.{ .prompt_error = @errorName(err) });
             if (eq(kind, "prompt_timeout")) {
@@ -78,6 +82,10 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
             return;
         };
         row(.{ .disposition = @tagName(disposition) });
+        if (eq(kind, "prompt_warmed")) {
+            const next = try client.promptAndWait("second", listener, 4000);
+            return row(.{ .disposition = @tagName(next) });
+        }
         if (!eq(kind, "prompt_real")) return;
         _ = try client.send(.{ .type = .clone }, handler, rpc.command_timeout_ms);
         _ = try client.send(.{ .type = .get_state }, handler, rpc.command_timeout_ms);
