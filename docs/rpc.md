@@ -43,6 +43,8 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 - `promptAndWait` 先订阅再发出 prompt，流式交付事件，不累计整个历史。默认建议命令超时 30 秒、整次等待 60 秒。`handled` 和 `queued` 不等待运行事件。拒绝时 `Listener.rejected` 可在回调中取得服务端返回的原因。只有已收到 `agent_start` 和 `agent_settled` 才结束 `started` 的等待；`agent_end` 不算。手动发出 prompt/steer/follow_up 或一次运行状态不明后，后续事件归属不能确定，请自行跟踪事件，不能继续混用 `promptAndWait`。
 - **超时只表示等不到结果**，不是取消或未执行的证据。不重发，迟到或重复的应答不当作事件。已发完整帧的单次超时不影响其他等待项；半帧超时必须关闭命令流，不能把下一条命令拼到半条 JSON 后面。子进程 stdin 断开，未发送完整的请求报写失败；仍按原截止时间等待已完整发送的应答。写方向关闭后继续 `step` 才能接收收尾事件；没有应答在等待时，保留到 EOF、确认退出或断写后约 1 秒。仅忽略半帧 EOF 对应的一条无 ID `parse` 失败。坏协议终止连接，不靠重新发送恢复。`close` 先送 EOF，之后才逐级请求结束，不能撤销外部操作。
 
+`zig build client-probe -Doptimize=ReleaseSmall -p zig-out/ClientOnly` 构建独立测试驱动；指定 `--client-probe zig-out/ClientOnly/test/rho-client-test` 可用 `tests/e2e.py` 的 `-k test_client_` 单独验证。`c3837dc` 上 `otool -L` 只列 libSystem，驱动含测试代码共 260,208 B，不是库的增量体积。[同期 CLI 样本](measurements/m3-client-macos-arm64.json) ReleaseSmall 684,096 B，启动至首次 RPC 状态响应 P50/P95 3.5300/4.2921 ms。该测量来自 Python 宿主，非 Zig 客户端吞吐测量。
+
 ## 命令矩阵
 
 参照 [Pi RpcCommand](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-types.ts#L20)、[派发](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L401)、[客户端](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-client.ts#L203)。表中字段不含公用的 `type`、`id?`；“否”统一返回 `success:false`，无对应副作用。
