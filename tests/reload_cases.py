@@ -303,6 +303,33 @@ class ReloadCases:
                     if target.is_symlink():target.unlink()
                     if replaced:target.chmod(0o700);target.rmdir()
 
+    def test_reload_transient_private_ancestor_invalidates_project_discovery(self):
+        from rpc_cases import Client
+        active=self.resource_home();backup=self.wd/'backup';backup.mkdir();backup.chmod(0o755)
+        work=backup/'exports';work.mkdir();put(backup/'.git/HEAD','ref: refs/heads/main')
+        alias=self.wd/'alias';alias.symlink_to(backup,target_is_directory=True)
+        self.script.write_text(pack(dict(responses=[answer('ok')])))
+        parent,child=socket.socketpair()
+        env=dict(self.env,RHO_CODING_AGENT_DIR=str(alias),RHO_TEST_RESOURCES_FD=str(child.fileno()),RHO_TEST_PROJECT_FD=str(child.fileno()))
+        with parent,child,sp.Popen([self.replay_app,'--mode','rpc','--agent-dir',active,'--no-session','-a'],cwd=work,
+                env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+            c=Client(proc);parent.settimeout(4)
+            try:
+                for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                self.assertFalse(names(c));key=c.send('rho_reload');self.assertEqual(parent.recv(1),b'!')
+                backup.chmod(0o700);skill(backup/'.agents/skills/transient','private')
+                parent.sendall(b'!');self.assertEqual(parent.recv(1),b'!')
+                (backup/'.agents').rename(self.wd/'saved');backup.chmod(0o755);parent.sendall(b'!')
+                result=c.until('response',key);self.assertEqual(result.get('error'),'ResourceRootsChanged',result)
+                self.assertTrue(c.call('get_state')['resourceReloadRequired'])
+                key=c.send('rho_reload')
+                for _ in range(2):self.assertEqual(parent.recv(1),b'!');parent.sendall(b'!')
+                self.assertEqual(c.until('response',key)['data']['count'],0);self.assertFalse(names(c))
+                ask(c,'test');self.assertNotIn('transient/SKILL.md',pack(c.seen))
+                c.finish();self.assertFalse(proc.stderr.read())
+            finally:
+                if proc.poll() is None:proc.kill()
+
     def test_reload_private_case_pair_by_actual_volume(self):
         agent=self.resource_home();upper=agent/'skills/Demo';lower=agent/'skills/demo'
         skill(upper,'not public',name='Demo');self.env['PI_CODING_AGENT_DIR']=str(upper)

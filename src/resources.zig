@@ -400,6 +400,8 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
         if (user) |dir| try scan.defaults(dir, .user, options, paths.user);
         if (@hasDecl(@import("root"), "userResourcesLoaded")) @import("root").userResourcesLoaded();
         if (bound) |root| {
+            defer if (@hasDecl(@import("root"), "projectResourcesLoaded")) @import("root").projectResourcesLoaded();
+            try reserved.checkAncestor();
             if (!options.no_skills) try scan.ancestors(root, paths.project);
             if (project) |dir| try scan.defaults(dir, .project, options, paths.project);
         }

@@ -16,6 +16,9 @@ pub fn resourceScanStarted() void {
 pub fn userResourcesLoaded() void {
     barrier("RHO_TEST_RESOURCES_FD");
 }
+pub fn projectResourcesLoaded() void {
+    barrier("RHO_TEST_PROJECT_FD");
+}
 fn barrier(name: [*:0]const u8) void {
     const raw = std.c.getenv(name) orelse return;
     const fd = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch return;

@@ -184,12 +184,24 @@ fn privateDirectory(name: Bytes) !?Directory {
     };
 }
 
+fn identity(name: Bytes, alternate: bool) !?c.Stat {
+    const z = try std.posix.toPosixPath(name);
+    var current: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) return current;
+    return switch (c.errno(-1)) {
+        .NOENT, .NOTDIR => null,
+        .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate) null else error.StatFailed,
+        else => error.StatFailed,
+    };
+}
+
 pub const Reserved = struct {
     project: bool = false,
     held: [2]?Directory = .{ null, null },
     keys: [5]Bytes = @splat(""),
     agent: ?c.Stat = null,
     alternate: ?c.Stat = null,
+    alternate_ancestor: ?c.Stat = null,
     pi: ?c.Stat = null,
     pub fn close(self: Reserved) void {
         for (self.held) |value| if (value) |dir| dir.close();
@@ -203,6 +215,12 @@ pub const Reserved = struct {
         defer latest.close();
         for (self.keys, latest.keys) |old, new| if (!std.mem.eql(u8, old, new)) return error.ResourceRootsChanged;
         if (self.project != latest.project or !unchanged(self.agent, latest.agent) or !unchanged(self.alternate, latest.alternate) or !unchanged(self.pi, latest.pi)) return error.ResourceRootsChanged;
+        if (self.project and !unchanged(self.alternate_ancestor, latest.alternate_ancestor)) return error.ResourceRootsChanged;
+    }
+    pub fn checkAncestor(self: *const Reserved) !void {
+        const observed = self.alternate_ancestor orelse return;
+        const name = if (self.keys[2].len != 0) self.keys[2] else self.keys[1];
+        if (!unchanged(observed, try identity(name, true)) or try self.excluded(name, observed)) return error.ResourceRootsChanged;
     }
     pub fn excluded(self: *const Reserved, name: Bytes, info: c.Stat) !bool {
         if (self.contains(info)) return true;
@@ -212,13 +230,7 @@ pub const Reserved = struct {
             if (private.len == 0) continue;
             const alternate_key = i == 1 or i == 2;
             if (!std.mem.eql(u8, name, private)) {
-                const z = try std.posix.toPosixPath(private);
-                var current: c.Stat = undefined;
-                if (c.fstatat(c.AT.FDCWD, &z, &current, 0) != 0) switch (c.errno(-1)) {
-                    .NOENT, .NOTDIR => continue,
-                    .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate_key) continue else return error.StatFailed,
-                    else => return error.StatFailed,
-                };
+                const current = try identity(private, alternate_key) orelse continue;
                 if (!path.sameFile(info, current)) continue;
             }
             if (alternate_key and self.alternate == null) {
@@ -263,11 +275,16 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
     const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) reserved else err;
     if (user != null and !Reserved.unchanged(pi, reserved.pi)) return error.ResourceRootsChanged;
     reserved.pi = pi;
-    // Data-volume firmlinks can give the same directory two unrelated absolute paths.
+    // Descendant scans never step into an ancestor, so remember even a currently shared one.
+    const candidate = if (reserved.alternate == null and reserved.keys[1].len != 0) try identity(reserved.keys[1], true) else null;
     var cur = try path.Root.launch(cwd);
     defer cur.close();
     while (true) {
-        if (reserved.contains(try path.stat(cur.fd))) return reserved;
+        const info = try path.stat(cur.fd);
+        if (reserved.contains(info)) return reserved;
+        if (candidate) |other| if (info.uid == c.geteuid() and path.sameFile(info, other)) {
+            reserved.alternate_ancestor = info;
+        };
         const parent = std.fs.path.dirname(cur.cwd) orelse break;
         const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
         cur.close();
