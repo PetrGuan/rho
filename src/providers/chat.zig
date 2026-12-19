@@ -156,21 +156,23 @@ pub const Decoder = struct {
         };
         if (wire.field(packet, "usage")) |u| if (u != .null) {
             if (u != .object) return error.InvalidUsage;
-            const prompt = (try wire.number(u, "prompt_tokens")) orelse 0;
+            const input = try wire.number(u, "prompt_tokens");
+            const output = try wire.number(u, "completion_tokens");
+            const total = try wire.number(u, "total_tokens");
             const details = wire.field(u, "prompt_tokens_details") orelse Value.null;
-            const reads = (try wire.number(details, "cached_tokens")) orelse (try wire.number(u, "prompt_cache_hit_tokens")) orelse (try wire.number(u, "cached_tokens")) orelse 0;
-            const writes = (try wire.number(details, "cache_write_tokens")) orelse (try wire.number(u, "cache_write_tokens")) orelse 0;
-            const out = (try wire.number(u, "completion_tokens")) orelse 0;
-            const measured: msg.Usage = .{
-                .input = prompt -| reads -| writes,
-                .output = out,
-                .cacheRead = reads,
-                .cacheWrite = writes,
-                .totalTokens = (try wire.number(u, "total_tokens")) orelse prompt +| out,
-                .reasoning = (try wire.number(wire.field(u, "completion_tokens_details") orelse Value.null, "reasoning_tokens")) orelse 0,
-            };
-            if (try wire.number(u, "total_tokens") != null or try wire.number(u, "prompt_tokens") != null or try wire.number(u, "completion_tokens") != null or reads != 0 or writes != 0) {
-                self.usage = measured;
+            const reads = (try wire.number(details, "cached_tokens")) orelse (try wire.number(u, "prompt_cache_hit_tokens")) orelse (try wire.number(u, "cached_tokens"));
+            const writes = (try wire.number(details, "cache_write_tokens")) orelse (try wire.number(u, "cache_write_tokens"));
+            const reasoning = try wire.number(wire.field(u, "completion_tokens_details") orelse Value.null, "reasoning_tokens");
+            if (input != null or output != null or total != null or reads != null or writes != null or reasoning != null) {
+                // Supplemental fields are cumulative, not a second charge. A reasoning-only
+                // frame supplies no new total and must not erase one already reported.
+                const prompt = input orelse self.usage.input +| self.usage.cacheRead +| self.usage.cacheWrite;
+                self.usage.cacheRead = reads orelse self.usage.cacheRead;
+                self.usage.cacheWrite = writes orelse self.usage.cacheWrite;
+                self.usage.input = prompt -| self.usage.cacheRead -| self.usage.cacheWrite;
+                self.usage.output = output orelse self.usage.output;
+                self.usage.totalTokens = total orelse if (input != null or output != null) prompt +| self.usage.output else self.usage.totalTokens;
+                self.usage.reasoning = reasoning orelse self.usage.reasoning orelse 0;
                 self.has_usage = true;
             }
         };
@@ -207,7 +209,9 @@ pub const Decoder = struct {
 
     /// A complete provider termination is independent of accepting its content.
     pub fn terminated(self: *const Decoder) bool {
-        if (!self.closed and !self.clean_eof) return false;
+        // [DONE] can precede an HTTP short body or a failed sink. Only a clean
+        // transport return and complete decoder flush can establish the outcome.
+        if (!self.clean_eof) return false;
         const reason = self.raw orelse return false;
         return std.meta.stringToEnum(enum { stop, length, tool_calls, function_call, content_filter }, reason) != null;
     }

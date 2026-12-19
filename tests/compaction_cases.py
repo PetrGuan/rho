@@ -200,6 +200,18 @@ class CompactionCases:
         for text in ('history only','prefix only','tail only'):self.assertIn(text,pack(request))
         self.assertNotIn('[User]: next',pack(request))
 
+    def test_compact_reasoning_only_usage_is_not_a_total(self):
+        self.prepare_summary(split()[:3])
+        def data(obj):return 'data: '+pack(obj)+'\n\n'
+        usage=data(dict(choices=[],usage=dict(completion_tokens_details=dict(reasoning_tokens=7))))
+        text=data(dict(choices=[dict(delta=dict(content='summary'),finish_reason='stop')]))
+        with self.rpc('--session','context',script=dict(responses=[text+usage+'data: [DONE]\n\n',summary('answer').replace('data: [DONE]',usage+'data: [DONE]')])) as c:
+            reported=c.call('compact')['usage']
+            self.assertEqual((reported['reasoning'],reported['totalTokens']),(7,0))
+            ask(c,'again')
+            later=c.call('get_messages')['messages'][-1]['usage']
+            self.assertEqual((later['reasoning'],later['totalTokens']),(7,12))
+
     def test_compact_filtered_terminal_counts_final_usage_and_does_not_claim_transport_loss(self):
         src=self.prepare_summary(split());before=src.read_bytes()
         filtered=stream([dict(content='filtered')],'content_filter').replace('data: [DONE]',
