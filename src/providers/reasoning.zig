@@ -28,7 +28,11 @@ fn kind(value: Value, stream: bool) ?Kind {
     const which = std.meta.stringToEnum(Kind, tag) orelse return null;
     _ = wire.str(value, "id") catch return null;
     if (wire.field(value, "format")) |field| if (field != .string) return null;
-    if (wire.field(value, "index")) |index| if (index != .integer or index.integer < 0) return null;
+    if (wire.field(value, "index")) |index| switch (index) {
+        .integer => |i| if (i < 0) return null,
+        .number_string => |text| _ = std.fmt.parseInt(u64, text, 10) catch return null,
+        else => return null,
+    };
     const signature = wire.str(value, "signature") catch return null;
     if ((wire.str(value, which.key()) catch return null) == null) {
         if (!stream or which != .@"reasoning.text" or (signature orelse return null).len == 0) return null;
@@ -43,17 +47,33 @@ pub fn valid(value: Value) bool {
 }
 
 pub const Legacy = struct { key: Bytes, raw: Bytes };
+pub fn parsed(a: Allocator, raw: Bytes) !Value {
+    try wire.validate(a, raw, limits.max.frame);
+    return std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false });
+}
+
 pub fn encryptedKey(a: Allocator, v: Value) !?Bytes {
     if (kind(v, false) != .@"reasoning.encrypted") return null;
     const id = try wire.str(v, "id") orelse return null;
     const data = (try wire.str(v, "data")).?;
     if (id.len == 0 or data.len == 0) return null;
-    return try std.mem.concat(a, u8, &.{ std.mem.asBytes(&id.len), id, data });
+    // Sort the temporary decoded fields, not the original wire payload. A signature,
+    // format, index or additional field can distinguish items with matching ID/data.
+    const Order = struct {
+        keys: []const Bytes,
+        pub fn lessThan(self: @This(), x: usize, y: usize) bool {
+            return std.mem.lessThan(u8, self.keys[x], self.keys[y]);
+        }
+    };
+    var fields = v.object;
+    fields.sortUnstable(Order{ .keys = fields.keys() });
+    return try wire.encode(a, Value{ .object = fields });
 }
 
-pub fn legacy(a: Allocator, raw: Bytes) !?Legacy {
+pub fn legacy(a: Allocator, input: Bytes) !?Legacy {
+    const raw = std.mem.trim(u8, input, " \t\r\n");
     if (raw.len == 0 or raw[0] != '{') return null;
-    const v = wire.parse(a, raw) catch |err| {
+    const v = parsed(a, raw) catch |err| {
         if (err == error.OutOfMemory) return err;
         return null;
     };

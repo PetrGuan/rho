@@ -99,16 +99,15 @@ const Reasoning = struct {
     }
 
     fn add(self: *Reasoning, a: Allocator, part: msg.Thought) !void {
-        const signature = part.thinkingSignature orelse return;
+        const signature = std.mem.trim(u8, part.thinkingSignature orelse return, " \t\r\n");
         var field: Bytes = signature;
         if (signature.len > 0 and (signature[0] == '[' or signature[0] == '{')) {
-            const value = wire.parse(a, signature) catch |err| {
+            const value = signatures.parsed(a, signature) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 return;
             };
             if (signatures.valid(value)) {
-                const trimmed = std.mem.trimEnd(u8, signature, " \t\r\n");
-                try self.addDetails(a, trimmed[1 .. trimmed.len - 1]);
+                try self.addDetails(a, signature[1 .. signature.len - 1]);
                 for (value.array.items) |item| {
                     if (try signatures.encryptedKey(a, item)) |key| try self.encrypted.put(a, key, {});
                 }
