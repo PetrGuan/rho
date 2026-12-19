@@ -18,14 +18,19 @@ fn validate(data: std.json.Value) !void {
     }
 }
 
-pub fn saved(a: Allocator, user: ?Location, cwd: Bytes) !?bool {
+const Saved = struct { root: Bytes, allow: bool };
+fn nearest(a: Allocator, user: ?Location, cwd: Bytes) !?Saved {
     const data = try document.load(a, user, "trust.json");
     try validate(data);
     var current: ?Bytes = cwd;
     while (current) |name| : (current = std.fs.path.dirname(name)) {
-        if (data.object.get(name)) |val| if (val == .bool) return val.bool;
+        if (data.object.get(name)) |val| if (val == .bool) return .{ .root = name, .allow = val.bool };
     }
     return null;
+}
+
+pub fn saved(a: Allocator, user: ?Location, cwd: Bytes) !?bool {
+    return if (try nearest(a, user, cwd)) |vote| vote.allow else null;
 }
 
 pub fn put(a: Allocator, user: ?Location, cwd: Bytes, value: ?bool) !void {
@@ -46,24 +51,25 @@ pub const Options = struct {
     ui: ?Handler = null,
 };
 
-fn accept(a: Allocator, user: ?Location, cwd: Bytes, decision: Decision) !bool {
-    const allow = decision.allow orelse return false;
+fn accept(a: Allocator, user: ?Location, cwd: Bytes, decision: Decision) !?Bytes {
+    const allow = decision.allow orelse return null;
     if (decision.remember) try put(a, user, cwd, allow);
-    return allow;
+    return if (allow) cwd else null;
 }
 
-pub fn resolve(a: Allocator, user: ?Location, cwd: Bytes, opts: Options) !bool {
-    if (opts.explicit) |allow| return allow;
-    if (!opts.needs_trust) return try saved(a, user, cwd) orelse true;
+/// Return the upper bound for named project resources. A saved child vote cannot trust a parent.
+pub fn resolve(a: Allocator, user: ?Location, cwd: Bytes, opts: Options) !?Bytes {
+    if (opts.explicit) |allow| return if (allow) "/" else null;
+    if (!opts.needs_trust) return if (try saved(a, user, cwd) orelse true) cwd else null;
     for (opts.handlers) |h| {
         const vote = try h.decide(h.ctx, cwd);
         if (vote.allow != null) return accept(a, user, cwd, vote);
     }
-    if (try saved(a, user, cwd)) |allow| return allow;
+    if (try nearest(a, user, cwd)) |vote| return if (vote.allow) vote.root else null;
     return switch (opts.policy) {
-        .always => true,
-        .never => false,
-        .ask => if (opts.ui) |ui| accept(a, user, cwd, try ui.decide(ui.ctx, cwd)) else false,
+        .always => "/",
+        .never => null,
+        .ask => if (opts.ui) |ui| accept(a, user, cwd, try ui.decide(ui.ctx, cwd)) else null,
     };
 }
 
@@ -95,14 +101,14 @@ test "trust votes are ordered and distinct from remembered parent decisions and 
     var probe: Probe = .{};
     const handler: Handler = .{ .ctx = &probe, .decide = Probe.vote };
     const handlers = [_]Handler{ handler, handler, handler };
-    if (try resolve(a, null, tmp_path, .{ .needs_trust = true, .handlers = &handlers, .explicit = false })) probe.loads += 1;
+    if (try resolve(a, null, tmp_path, .{ .needs_trust = true, .handlers = &handlers, .explicit = false }) != null) probe.loads += 1;
     try t.expectEqual(0, probe.votes);
     try t.expectEqual(0, probe.loads);
-    try t.expect(!try resolve(a, null, tmp_path, .{ .needs_trust = true }));
-    try t.expect(!try resolve(a, null, tmp_path, .{ .needs_trust = true, .ui = .{ .ctx = &probe, .decide = Probe.cancel } }));
-    if (try resolve(a, null, tmp_path, .{ .needs_trust = true, .handlers = &handlers })) probe.loads += 1;
+    try t.expect(try resolve(a, null, tmp_path, .{ .needs_trust = true }) == null);
+    try t.expect(try resolve(a, null, tmp_path, .{ .needs_trust = true, .ui = .{ .ctx = &probe, .decide = Probe.cancel } }) == null);
+    if (try resolve(a, null, tmp_path, .{ .needs_trust = true, .handlers = &handlers }) != null) probe.loads += 1;
     try t.expectEqual(2, probe.votes);
     try t.expectEqual(1, probe.loads);
-    try t.expect(!try resolve(a, null, tmp_path, .{ .needs_trust = true, .handlers = &handlers }));
+    try t.expect(try resolve(a, null, tmp_path, .{ .needs_trust = true, .handlers = &handlers }) == null);
     try t.expectEqual(3, probe.votes);
 }

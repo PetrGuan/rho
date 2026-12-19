@@ -118,11 +118,13 @@ test "writes need a local mount enforcing ownership" {
     try std.testing.expect(enforcesOwnership(sys.MNT_LOCAL));
     try std.testing.expect(!enforcesOwnership(sys.MNT_LOCAL | sys.MNT_IGNORE_OWNERSHIP));
     try std.testing.expect(!enforcesOwnership(0));
+    try std.testing.expectError(error.StatFailed, requireOwnedVolume(-1));
 }
 
 pub fn requireOwnedVolume(fd: c_int) !void {
     var volume: sys.struct_statfs = undefined;
-    if (sys.fstatfs(fd, &volume) != 0 or !enforcesOwnership(volume.f_flags)) return error.UnsupportedWriteVolume;
+    if (sys.fstatfs(fd, &volume) != 0) return error.StatFailed;
+    if (!enforcesOwnership(volume.f_flags)) return error.UnsupportedWriteVolume;
 }
 
 pub fn requireNoAcl(fd: c_int) !void {

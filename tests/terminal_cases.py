@@ -448,6 +448,7 @@ class TerminalCases:
         token='synthetic-resume-key'
         self.env['OSC7577_TOKEN']=token
         self.manage('--approve','--set-project-settings',pack(dict(images=dict(blockImages=True),defaultTools=['read'])))
+        (self.wd/'AGENTS.md').write_text('one-time instructions')
         png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
         (self.wd/'one.png').write_bytes(base64.b64decode(png))
         limits=['--request-timeout-ms','5000','--header-timeout-ms','3500','--idle-timeout-ms','2000']
@@ -455,7 +456,8 @@ class TerminalCases:
                       '@one.png','check',controlling=True,script=dict(responses=[CASES['read'][1]])) as t:
             t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         _,argv=commands(t,token)[-2]
-        self.assertNotIn('--approve',argv)
+        self.assertIn('one-time instructions',pack([r['body'] for r in t.trace if r['type']=='request']))
+        self.assertNotIn('one-time instructions',pack(argv));self.assertNotIn('--approve',argv)
         self.assertIn('--block-images',argv)
         self.assertEqual(argv[-len(limits):],limits)
         self.manage('--set-settings',pack(dict(defaultTools=['read','ls'])))
@@ -463,6 +465,7 @@ class TerminalCases:
         self.assertEqual(p.returncode,0,p.stderr)
         self.assertEqual([tool['function']['name'] for tool in req[0]['tools']],['read'])
         self.assertNotIn(png,pack(req))
+        self.assertNotIn('one-time instructions',pack(req))
         self.assertIn('Image reading is disabled.',pack(req))
 
     def test_pty_new_leaf_invalidates_older_same_model_route_and_flags_do_not_grow(self):

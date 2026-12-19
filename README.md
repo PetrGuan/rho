@@ -40,7 +40,9 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 
 ### 保存偏好与项目信任
 
-以下管理命令不请求模型。默认用户目录为 `~/.rho/agent`，项目设置位于 `.rho/settings.json`，未获信任时不加载。`--approve` 仅本次信任，`--no-approve` 强制拒绝。记忆决定可用 `--trust-project yes|no|clear` 修改；**项目受信任不等于授权模型修改文件或执行命令**。
+以下管理命令不请求模型。默认用户目录为 `~/.rho/agent`，项目设置位于 `.rho/settings.json`，未获信任时不加载。`--approve` 仅本次信任，包含项目和祖先目录的指令文件；`--no-approve` 强制拒绝项目资源。记忆决定可用 `--trust-project yes|no|clear` 修改；**项目受信任不等于授权模型修改文件或执行命令**。
+
+用户目录及受信任项目里的 [AGENTS.md / CLAUDE.md](docs/m2-settings.md#指令文件) 会成为系统提示的一部分，发往所选服务，也会出现在事件和会话日志中。`--no-context-files`（`-nc`）禁用两层指令发现，`--no-tools` 不影响这项设置。
 
 ```sh
 ./zig-out/bin/rho --set-settings '{"defaultModel":"MODEL_ID","localBaseUrl":"http://127.0.0.1:8080/v1"}'

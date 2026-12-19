@@ -42,6 +42,9 @@ pub const Location = struct {
 
     /// Missing data never creates a directory. Only explicit stores pass create=true.
     pub fn open(self: Location, create: bool) !?Directory {
+        return self.openFor(if (create) .create else .load);
+    }
+    fn openFor(self: Location, purpose: enum { create, load, compare }) !?Directory {
         const launch = try path.lookup(c.AT.FDCWD, ".") orelse return error.ProjectChanged;
         var fd = try std.posix.openat(c.AT.FDCWD, if (self.project) "." else "/", os.search_dir, 0);
         defer _ = c.close(fd);
@@ -56,7 +59,7 @@ pub const Location = struct {
             const leaf = try std.posix.toPosixPath(part);
             const next = std.posix.openatZ(fd, &leaf, os.search_dir, 0) catch |err| blk: {
                 if (err != error.FileNotFound) return err;
-                if (!create) return null;
+                if (purpose != .create) return null;
                 if (self.project) {
                     _ = try os.requireWriteDirectory(fd);
                 } else try os.requireOwnedVolume(fd);
@@ -73,7 +76,7 @@ pub const Location = struct {
         if (self.pi) |pi| if (path.sameFile(try path.stat(final), pi)) return error.PiStateIsReadOnly;
         if (!self.project) {
             const info = try os.requireWriteDirectory(final);
-            if (path.sameFile(info, launch)) return error.AgentDirInProject;
+            if (purpose != .compare and path.sameFile(info, launch)) return error.AgentDirInProject;
             if (info.mode & 0o077 != 0) return error.UnsafeStateDirectory;
         }
         return .{ .root = root, .private = !self.project };
@@ -153,6 +156,47 @@ fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
     if (try under(a, dir, cwd) or try under(a, cwd, dir)) return true;
     const actual = try canonical(a, dir);
     return try under(a, actual, cwd) or try under(a, cwd, actual);
+}
+
+// An overridden, usable state directory is excluded by identity, never loaded as settings.
+fn alternateState(a: Allocator, cwd: Bytes, user: ?Location) !?c.Stat {
+    const value = c.getenv("RHO_CODING_AGENT_DIR") orelse return null;
+    const name = resolve(a, cwd, std.mem.span(value)) catch |err| switch (err) {
+        error.InvalidAgentDir, error.NoHome => return null,
+        else => return err,
+    };
+    if (user) |active| if (std.mem.eql(u8, active.name, name)) return null;
+    const location = Location{ .name = name };
+    const dir = (location.openFor(.compare) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => return null,
+        else => return err,
+    }) orelse return null;
+    defer dir.close();
+    return try path.stat(dir.root.fd);
+}
+
+/// Private state and its descendants never act as a project resource layer.
+pub fn projectResourcesAllowed(a: Allocator, cwd: Bytes, user: ?Location) !bool {
+    path.checkModelWrite(cwd) catch return false;
+    const pi = protectPi(a, cwd, cwd) catch |err| return if (err == error.PiStateIsReadOnly) false else err;
+    const state = if (user) |location| try location.open(false) else null;
+    defer if (state) |dir| dir.close();
+    const agent = if (state) |dir| try path.stat(dir.root.fd) else null;
+    const alternate = try alternateState(a, cwd, user);
+    if (agent == null and pi == null and alternate == null) return true;
+    // Data-volume firmlinks can give the same directory two unrelated absolute paths.
+    var cur = try path.Root.launch(cwd);
+    defer cur.close();
+    while (true) {
+        const info = try path.stat(cur.fd);
+        for ([_]?c.Stat{ agent, alternate, pi }) |state_root| {
+            if (state_root) |private| if (path.sameFile(info, private)) return false;
+        }
+        const parent = std.fs.path.dirname(cur.cwd) orelse return true;
+        const fd = try std.posix.openat(cur.fd, "..", os.search_dir, 0);
+        cur.close();
+        cur = .{ .cwd = parent, .fd = fd };
+    }
 }
 
 /// Even an ignored or overridden default store can become authoritative next run.
