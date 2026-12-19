@@ -75,6 +75,11 @@ pub const Stats = struct {
     contextUsage: ?Context = null,
 };
 
+fn rowTime(row: Value) ?i64 {
+    const stamp = (wire.str(row, "timestamp") catch null) orelse return null;
+    return os.parseTimestamp(stamp) catch null;
+}
+
 const Group = struct { provider: ?Bytes, model: ?Bytes, tools: bool, usage: ?Usage = null };
 const Builder = struct {
     a: Allocator,
@@ -179,8 +184,7 @@ const Builder = struct {
             const usage = if (wire.field(body, "usage")) |raw| try Usage.parse(raw) else null;
             if (node.kind == .usage) {
                 const warm = std.mem.eql(u8, try wire.str(row, "kind") orelse "", "cache_warm");
-                const time = if (warm) wire.str(row, "timestamp") catch null else null;
-                const stamp = if (time) |v| os.parseTimestamp(v) catch null else null;
+                const stamp = if (warm) rowTime(row) else null;
                 try self.add(if (warm) .cache_warm else .other, try wire.str(row, "provider"), try wire.str(row, "model"), usage orelse return error.InvalidUsage, stamp);
             } else if (node.role == .assistant) {
                 const parts = wire.field(body, "content") orelse return error.IncompleteSessionStats;
@@ -189,7 +193,7 @@ const Builder = struct {
                 };
                 const model = try wire.str(body, "responseModel") orelse try wire.str(body, "model");
                 const stamp = wire.number(body, "timestamp") catch null;
-                try self.add(.assistant, try wire.str(body, "provider"), model, usage orelse .{}, if (stamp) |v| @intCast(v) else null);
+                try self.add(.assistant, try wire.str(body, "provider"), model, usage orelse .{}, if (stamp) |v| @intCast(v) else rowTime(row));
             } else if (node.kind != .message or usage != null) {
                 // An old summary without usage is unpriced, not a free model call.
                 try self.add(.tools, null, null, usage orelse .{}, null);

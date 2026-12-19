@@ -34,6 +34,27 @@ def byok():
 
 
 class UsageCases:
+    def test_usage_cache_refresh_without_any_cache_counter_is_not_hit_evidence(self):
+        rows=[answer('a',None,'one',usage=meter(200000,1)),
+              dict(type='usage',id='warm',parentId='a',kind='cache_warm',provider='local',model='m',usage=meter(200000,1)),
+              answer('b','warm','two',usage=meter(110000,1))]
+        self.context_log(rows)
+        with self.rpc('--session','context') as c:
+            stats=c.call('get_session_stats');self.assertNotIn('cacheWaste',stats)
+            self.assertEqual(stats['cacheWarm']['tokens']['total'],200000);self.assertEqual(stats['cost'],3)
+
+    def test_usage_cache_timestamps_fall_back_to_rows_and_prefer_message_time(self):
+        first=answer('a',None,'one',usage=meter(0,1,cacheRead=9000));second=answer('b','a','two',usage=meter(6000,1))
+        first['timestamp']='2026-01-01T12:00:00.005Z';second['timestamp']='2026-01-01T12:00:05.005Z'
+        for row in (first,second):del row['message']['timestamp']
+        self.context_log([first,second])
+        with self.rpc('--session','context') as c:
+            self.assertEqual(c.call('get_session_stats')['cacheWaste']['lastMiss']['idleMs'],5000)
+        first['message']['timestamp']=100;second['message']['timestamp']=260
+        self.context_log([first,second],name='precise')
+        with self.rpc('--session','precise') as c:
+            self.assertEqual(c.call('get_session_stats')['cacheWaste']['lastMiss']['idleMs'],160)
+
     def test_usage_cache_miss_estimate_is_not_an_extra_charge_and_preserves_reset_boundaries(self):
         first=answer('one',None,'a',usage=meter(0,1,cacheWrite=100000),responseModel='served')
         second=answer('two','one','b',usage=meter(0,1,cacheRead=100000,cacheWrite=5000),responseModel='served')

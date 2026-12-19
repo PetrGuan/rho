@@ -50,7 +50,8 @@ pub const Scan = struct {
         const prompt = u.input +| u.cacheRead +| u.cacheWrite;
         if (prompt == 0) return;
         const prior = self.previous;
-        const reported = warm or u.cacheRead != 0 or u.cacheWrite != 0 or (prior != null and prior.?.reported);
+        // A successful refresh alone is not proof that a local relay supports caching.
+        const reported = u.cacheRead != 0 or u.cacheWrite != 0 or (prior != null and prior.?.reported);
         const capped = u.overflowed == true or prompt > cap;
         self.previous = .{ .prompt = prompt, .model = model, .timestamp = timestamp, .reported = reported, .capped = capped };
         if (warm or !reported) return;
