@@ -21,9 +21,14 @@ def send(obj,end=b'\n'):
     sys.stdout.buffer.write(json.dumps(obj,ensure_ascii=False).encode()+end);sys.stdout.buffer.flush()
 def reply(req,**data):
     return dict(type='response',id=req['id'],command=req['type'],success=True,data=data)
+def barrier():
+    end=time.monotonic()+5
+    while not os.path.exists('callback-fired'):
+        assert time.monotonic()<end
+        time.sleep(.005)
 if mode=='closed_input':
-    os.close(0);send(dict(type='ready'));time.sleep(.25);sys.exit(0)
-if mode=='partial': time.sleep(.5);sys.exit(0)
+    os.close(0);send(dict(type='ready'));barrier();sys.exit(0)
+if mode=='partial': barrier();sys.exit(0)
 if mode=='close': sys.stdin.buffer.read();sys.exit(0)
 one=read()
 if mode.startswith('prompt'):
@@ -38,7 +43,7 @@ if mode.startswith('prompt'):
     sys.stdin.buffer.read();sys.exit(0)
 if mode.startswith('tail_'):
     if mode=='tail_run':send(reply(one,disposition='started'));send(dict(type='agent_start'))
-    send(dict(type='ready'));time.sleep(.35)
+    send(dict(type='ready'));barrier()
     tail=sys.stdin.buffer.read()
     assert tail and b'\n' not in tail
     send(dict(type='response',success=False,command='parse',error='Invalid JSON command'))
@@ -46,16 +51,16 @@ if mode.startswith('tail_'):
     else:send(reply(one,active=False))
     sys.exit(0)
 if mode=='half':
-    os.close(0);send(dict(type='ready'));time.sleep(.22);send(reply(one,done=True));sys.exit(0)
+    os.close(0);send(dict(type='ready'));barrier();send(reply(one,done=True));sys.exit(0)
 two=read()
 if mode=='deep': os.write(1,b'{"type":"oversize","extra":'+b'['*129+b'0'+b']'*129+b'}\n');sys.exit(0)
 if mode=='exit': sys.exit(43)
 if mode=='signal': os.kill(os.getpid(),15)
-if mode=='closed_output': os.close(1);time.sleep(.3);os._exit(0)
+if mode=='closed_output': os.close(1);barrier();os._exit(0)
 if mode=='wrong': send(dict(reply(one),command='wrong'));sys.exit(0)
 if mode=='invalid': os.write(1,b'not-json\n');sys.exit(0)
 if mode=='late':
-    time.sleep(.28);send(reply(one));send(reply(two));sys.stdin.buffer.read();sys.exit(0)
+    barrier();send(reply(one));send(reply(two));sys.stdin.buffer.read();sys.exit(0)
 if mode=='last':
     send(reply(two),b'');sys.exit(43)
 if mode=='large':
@@ -72,6 +77,7 @@ send(reply(one,n=1));sys.stdin.buffer.read()
 class ClientCases:
     def drive_client(self,mode,url=None):
         if self.client_probe is None: self.skipTest('requires zig build client-probe or zig build test')
+        (self.wd/'callback-fired').unlink(missing_ok=True)
         peer=self.wd/'fake agent'
         peer.write_text(f'#!{sys.executable} -I\n'+PEER);peer.chmod(0o700)
         self.env.update(OPENAI_API_KEY='ignored-synthetic',OSC7577_TOKEN='ignored-synthetic')
@@ -127,6 +133,7 @@ class ClientCases:
             rows=self.drive_client(mode)
             ids=next(r for r in rows if 'one' in r)
             self.assertIn(dict(id=ids['two'],failed='timeout'),rows)
+            self.assertIn(dict(answer_error='Disconnected'),rows)
             first,=[r for r in rows if r.get('id')==ids['one']]
             self.assertTrue(first.get('ok'),rows)
             self.assertFalse(any('step_error' in r for r in rows))

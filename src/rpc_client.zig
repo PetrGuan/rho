@@ -256,13 +256,13 @@ pub const Client = struct {
                 self.drop(k);
                 break;
             };
-            p.complete(.{ .failed = .timeout });
-            // Never splice another command onto a partial JSON line or resend its prefix.
+            // Publish the terminal write state before any callback can enqueue a UI reply.
             if (partial) {
                 self.partial_eof = true;
                 self.stopWriting(now);
                 i = 0; // stopWriting can swap another overdue, fully sent waiter into any slot.
             }
+            p.complete(.{ .failed = .timeout });
         }
     }
     pub fn onFrame(self: *Client, _: Bytes, raw: Bytes) !void {

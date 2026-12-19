@@ -15,6 +15,7 @@ const State = struct {
     client: *rpc.Client,
     once: u64 = 0,
     ready: bool = false,
+    tail: bool = false,
     fn first(p: *anyopaque, e: rpc.Event) void {
         const self: *State = @ptrCast(@alignCast(p));
         row(.{ .first = e.kind });
@@ -29,7 +30,15 @@ const State = struct {
     fn rejected(_: *anyopaque, message: Bytes) void {
         row(.{ .rejected = message });
     }
-    fn response(_: *anyopaque, id: u64, result: rpc.Outcome) void {
+    fn response(p: *anyopaque, id: u64, result: rpc.Outcome) void {
+        const self: *State = @ptrCast(@alignCast(p));
+        if (result == .failed) {
+            if (self.tail and result.failed == .timeout) {
+                self.client.answer("ui", null) catch |err| row(.{ .answer_error = @errorName(err) });
+            }
+            const fd = std.posix.openatZ(std.c.AT.FDCWD, "callback-fired", .{ .CREAT = true, .ACCMODE = .WRONLY }, 0o600) catch @panic("barrier");
+            _ = std.c.close(fd);
+        }
         switch (result) {
             .response => |r| row(.{ .id = id, .reply = r.command, .ok = r.success, .data = if (r.data) |raw| raw[0..@min(raw.len, 512)] else "", .size = if (r.data) |raw| raw.len else 0 }),
             .failed => |f| row(.{ .id = id, .failed = @tagName(f) }),
@@ -51,7 +60,7 @@ fn run(a: std.mem.Allocator, args: []const [:0]const u8) !void {
             .signal => |sig| row(.{ .signal = sig }),
         }
     }
-    var state: State = .{ .client = &client };
+    var state: State = .{ .client = &client, .tail = std.mem.startsWith(u8, kind, "tail_") };
     const handler: rpc.Handler = .{ .ctx = &state, .complete = State.response };
     const listener: rpc.Listener = .{ .ctx = &state, .notify = State.event, .rejected = State.rejected };
     state.once = try client.subscribe(.{ .ctx = &state, .notify = State.first });
