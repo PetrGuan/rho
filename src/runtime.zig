@@ -18,6 +18,17 @@ pub const Gate = struct {
     pub fn wait(self: *Gate) void {
         if (c.pthread_cond_wait(&self.changed, &self.mutex) != .SUCCESS) @panic("wait");
     }
+    // A Cancel can be set without holding this gate. Use a relative timeout so a wall
+    // clock adjustment cannot strand a reader that is waiting for someone else's work.
+    extern "c" fn pthread_cond_timedwait_relative_np(*c.pthread_cond_t, *c.pthread_mutex_t, *const c.timespec) c.E;
+    pub fn waitCancellable(self: *Gate, cancel: *const os.Cancel) !void {
+        try cancel.check();
+        switch (pthread_cond_timedwait_relative_np(&self.changed, &self.mutex, &.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms })) {
+            .SUCCESS, .TIMEDOUT, .INTR => {},
+            else => return error.WaitFailed,
+        }
+        try cancel.check();
+    }
     pub fn wake(self: *Gate) void {
         if (c.pthread_cond_broadcast(&self.changed) != .SUCCESS) @panic("wake");
     }

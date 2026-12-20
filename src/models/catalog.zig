@@ -18,7 +18,7 @@ const max_providers = 256;
 const Lists = std.StringHashMapUnmanaged(Bytes);
 const empty: Value = .{ .object = .empty };
 
-fn slug(s: Bytes) bool {
+pub fn slug(s: Bytes) bool {
     if (s.len == 0 or s.len > 128 or !std.ascii.isAlphabetic(s[0])) return false;
     for (s) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
     return true;
@@ -118,6 +118,21 @@ fn validate(model: Value, provider: Bytes, api: Bytes) !void {
             else => return error.InvalidModelCost,
         };
         if (!std.math.isFinite(price) or price < 0) return error.InvalidModelCost;
+    }
+}
+
+/// Legacy runtime caches omit the chat type. Normalize only the caller's detached copy.
+pub fn validateCached(a: Allocator, provider: Bytes, models: Value) !void {
+    if (models != .array) return error.InvalidModelList;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (models.array.items) |*model| {
+        if (model.* != .object) return error.InvalidModel;
+        if (!model.object.contains("type")) try model.object.put(a, "type", .{ .string = "chat" });
+        const key = try identity(a, model.*);
+        const api = try required(model.*, "api");
+        if (!slug(api)) return error.InvalidApi;
+        try validate(model.*, provider, api);
+        if ((try seen.getOrPut(a, key)).found_existing) return error.DuplicateModel;
     }
 }
 

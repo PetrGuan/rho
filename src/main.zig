@@ -312,6 +312,7 @@ test {
     _ = store;
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
+    _ = @import("models/store_test.zig");
     _ = @import("export_html.zig");
     _ = @import("compaction.zig");
     _ = @import("retry.zig");

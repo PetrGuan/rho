@@ -71,15 +71,35 @@ def interrupt(probe,work,raw,out):
     print('Catalog signals: TERM/HUP after input close, 6 interrupted operations retained the prior snapshot')
 
 
+def protect_during_sync(probe,work,raw,out):
+    prior=stamp(out);parent,child=socket.socketpair()
+    env=dict(isolated(work.parent),RHO_TEST_STORE_SYNC_FD=str(child.fileno()))
+    pi=work.parent/'pi-alias';pi.symlink_to(work.parent/'absent');env['PI_CODING_AGENT_DIR']=str(pi)
+    with parent,child,sp.Popen([probe,'generate',raw,*PROVIDERS],cwd=work,env=env,pass_fds=(child.fileno(),),
+                               stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+        child.close();parent.settimeout(4)
+        try:
+            assert parent.recv(1)==b'!' and list(work.glob('.rho-*/data'))
+            pi.unlink();pi.symlink_to(work);parent.close()
+            stdout,stderr=p.communicate(timeout=5)
+            assert (p.returncode,stdout,stderr)==(1,b'',b'rho-catalog: PiStateIsReadOnly\n'),(p.returncode,stderr,stamp(out)==prior)
+        finally:
+            if p.poll() is None:p.kill()
+    assert stamp(out)==prior and set(work.iterdir())=={raw,out}
+
+
 def main(app,probe=None):
     app=Path(app).resolve()
-    assert b'RHO_TEST_CATALOG_FD' not in app.read_bytes()
+    assert b'RHO_TEST_CATALOG_FD' not in app.read_bytes() and b'RHO_TEST_STORE_SYNC_FD' not in app.read_bytes()
     with tempfile.TemporaryDirectory() as tmp:
         home=Path(tmp).resolve();work=home/'work';work.mkdir(mode=0o700)
         raw=work/'models.all.json';out=work/OUTPUT;bad=work/'bad.jsonl'
         raw.write_text(pack(source()));original=stamp(raw)
         invoke(app,work,'validate-only',raw)
         assert list(work.iterdir())==[raw]
+        nohome=isolated(home);del nohome['HOME'],nohome['PI_CODING_AGENT_DIR']
+        invoke(app,work,'generate',raw,expect='NoHome',env=nohome)
+        assert not out.exists()
         invoke(app,work,'generate',raw)
         assert out.stat().st_mode&0o777==0o600
         locked=stamp(out);data=out.read_bytes();assert data.endswith(b'\n')
@@ -126,7 +146,9 @@ def main(app,probe=None):
             raw.write_bytes(body);invoke(app,work,'generate',raw,expect=err);assert stamp(out)==locked
         doc=source();doc['alpha'][1]['name']='Updated';doc['unused']=[0]*140000
         raw.write_text(pack(doc));invoke(app,work,'validate-only',raw);assert stamp(out)==locked
-        if probe:interrupt(Path(probe).resolve(),work,raw,out)
+        if probe:
+            interrupt(Path(probe).resolve(),work,raw,out)
+            protect_during_sync(Path(probe).resolve(),work,raw,out)
         invoke(app,work,'generate',raw,expect='WriteFailed',preexec_fn=short_write)
         assert stamp(out)==locked and set(work.iterdir())=={raw,out}
         # Allow every staging step but deny displacement of this one synthetic file at rename.

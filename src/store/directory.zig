@@ -53,11 +53,22 @@ pub const Location = struct {
         return .{ .name = name, .pi = try protectPi(a, cwd, name) };
     }
 
+    /// A long-lived cache must resolve Pi's exclusion on use, not just at process startup.
+    pub fn openUserFile(self: Location, a: Allocator, cwd: Bytes, leaf: Bytes, create: bool) !?Directory {
+        if (self.project) return error.InvalidAgentDir;
+        const file = try std.fs.path.join(a, &.{ self.name, leaf });
+        var live = self;
+        live.pi = try protectPi(a, cwd, file);
+        // An override need not be permanent. Don't publish into the default state either.
+        const standard = try protectRoot(a, file, try resolve(a, cwd, "~/.pi/agent"));
+        return live.openFor(if (create) .create else .load, if (standard) |*id| id else null);
+    }
+
     /// Missing data never creates a directory. Only explicit stores pass create=true.
     pub fn open(self: Location, create: bool) !?Directory {
-        return self.openFor(if (create) .create else .load);
+        return self.openFor(if (create) .create else .load, null);
     }
-    fn openFor(self: Location, purpose: enum { create, load, compare }) !?Directory {
+    fn openFor(self: Location, purpose: enum { create, load, compare }, standard: ?*const c.Stat) !?Directory {
         const launch = try path.lookup(c.AT.FDCWD, ".") orelse return error.ProjectChanged;
         var fd = try std.posix.openat(c.AT.FDCWD, if (self.project) "." else "/", os.search_dir, 0);
         defer _ = c.close(fd);
@@ -65,6 +76,7 @@ pub const Location = struct {
         while (parts.next()) |part| {
             const parent = try path.stat(fd);
             if (self.pi) |pi| if (path.sameFile(parent, pi)) return error.PiStateIsReadOnly;
+            if (standard) |pi| if (path.sameFile(parent, pi.*)) return error.PiStateIsReadOnly;
             if (!self.project) {
                 if (purpose != .compare and path.sameFile(parent, launch)) return error.AgentDirInProject;
                 if (unsafeParent(parent)) return error.UnsafeStateDirectory;
@@ -87,6 +99,7 @@ pub const Location = struct {
         const root: path.Root = .{ .fd = final, .cwd = self.name };
         try root.verify();
         if (self.pi) |pi| if (path.sameFile(try path.stat(final), pi)) return error.PiStateIsReadOnly;
+        if (standard) |pi| if (path.sameFile(try path.stat(final), pi.*)) return error.PiStateIsReadOnly;
         if (!self.project) {
             const info = try os.requireWriteDirectory(final);
             if (purpose != .compare and path.sameFile(info, launch)) return error.AgentDirInProject;
@@ -120,7 +133,10 @@ fn protectPi(a: Allocator, cwd: Bytes, name: Bytes) !?c.Stat {
     while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
     const raw = c.getenv("PI_CODING_AGENT_DIR") orelse return null;
     if (raw[0] == 0) return null;
-    const base = try resolve(a, cwd, std.mem.span(raw));
+    return protectRoot(a, name, try resolve(a, cwd, std.mem.span(raw)));
+}
+
+fn protectRoot(a: Allocator, name: Bytes, base: Bytes) !?c.Stat {
     if (try under(a, name, base) or try under(a, try canonical(a, name), try canonical(a, base))) return error.PiStateIsReadOnly;
     const z = try std.posix.toPosixPath(base);
     var info: c.Stat = undefined;
@@ -191,7 +207,7 @@ fn alternateState(a: Allocator, cwd: Bytes, user: ?Location, reserved: *Reserved
 
 fn privateDirectory(name: Bytes) !?Directory {
     const location = Location{ .name = name };
-    return location.openFor(.compare) catch |err| switch (err) {
+    return location.openFor(.compare, null) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => null,
         else => return err,
     };
@@ -344,11 +360,10 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
 pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
     const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
     try path.checkModelWrite(file);
-    const home = c.getenv("HOME") != null;
     const names = [_]?Bytes{
-        if (home) "~/.rho/agent" else null,
+        "~/.rho/agent",
         if (c.getenv("RHO_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
-        if (home) "~/.pi/agent" else null,
+        "~/.pi/agent",
         if (c.getenv("PI_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
     };
     var protected: [names.len]?c.Stat = @splat(null);
@@ -416,14 +431,18 @@ pub const Directory = struct {
 
     // Lock the directory inode, not the file that an atomic save will replace.
     pub fn lock(self: Directory) !void {
-        const cancel: os.Cancel = .{};
-        for (0..100) |_| {
+        return self.lockWith(&.{});
+    }
+    pub fn lockWith(self: Directory, cancel: *const os.Cancel) !void {
+        for (0..100) |i| {
             try cancel.check();
             if (c.flock(self.root.fd, c.LOCK.EX | c.LOCK.NB) == 0) return self.root.verify();
             if (c.errno(-1) != .AGAIN) return error.StateLockFailed;
+            if (i == 0 and @hasDecl(@import("root"), "storeContended")) @import("root").storeContended();
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);
         }
+        try cancel.check();
         return error.StateBusy;
     }
 
