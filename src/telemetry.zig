@@ -55,6 +55,7 @@ pub const Memory = struct {
         self.gate.deinit();
     }
     pub fn context(self: *Memory) Span {
+        if (omitted) return .{};
         return .{ .memory = self };
     }
     /// Detached copy into separate caller storage. Never invoke an allocator under the gate.
@@ -70,18 +71,21 @@ pub const Memory = struct {
     }
 };
 
+const omitted = @hasDecl(root, "omit_telemetry") and root.omit_telemetry;
+
+// Leave no recorder pointer or span ID in every job of a build without a consumer.
 pub const Span = struct {
-    memory: ?*Memory = null,
-    id: usize = 0,
+    memory: if (omitted) void else ?*Memory = if (omitted) {} else null,
+    id: if (omitted) u0 else usize = 0,
 
     fn recorder(self: Span) ?*Memory {
-        if (@hasDecl(root, "omit_telemetry") and root.omit_telemetry) return null;
-        return self.memory;
+        return if (omitted) null else self.memory;
     }
     pub fn active(self: Span) bool {
         return self.recorder() != null and self.id != 0;
     }
     pub fn start(self: Span, kind: Kind) Span {
+        if (omitted) return .{};
         const m = self.recorder() orelse return .{};
         m.gate.lock();
         defer m.gate.unlock();

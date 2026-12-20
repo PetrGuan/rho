@@ -17,6 +17,9 @@ const Bytes = []const u8;
 const headless = @import("features").headless;
 // Only Zig hosts can attach a recorder; the shipped CLI has no consumer.
 pub const omit_telemetry = !@import("builtin").is_test;
+comptime {
+    if (@import("root") == @This() and omit_telemetry) std.debug.assert(@sizeOf(@import("telemetry.zig").Span) == 0);
+}
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     return start(init, false);
