@@ -93,6 +93,15 @@ pub fn build(b: *std.Build) void {
             b.step("catalog", "Build the standalone offline model catalog generator").dependOn(&install_catalog.step);
         }
     }
+    const store_probe = b.addExecutable(.{ .name = "rho-store-test", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/models_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    store_probe.root_module.addImport("system", header);
+    const install_store = b.addInstallArtifact(store_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
+    b.step("store-probe", "Build the model cache test host").dependOn(&install_store.step);
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
     b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
     const e2e = b.addSystemCommand(&.{ "python3", "-B" });
@@ -108,4 +117,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&tests.step);
     test_step.dependOn(&e2e.step);
     test_step.dependOn(&catalog_tests.step);
+    const store_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    store_tests.addFileArg(b.path("tests/check_model_store.py"));
+    store_tests.addArtifactArg(store_probe);
+    test_step.dependOn(&store_tests.step);
 }

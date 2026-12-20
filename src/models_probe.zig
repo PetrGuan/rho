@@ -1,0 +1,54 @@
+//! Test-only JSONL driver for isolated, explicitly named cache directories.
+const std = @import("std");
+const os = @import("platform.zig");
+const wire = @import("protocol/wire.zig");
+const Store = @import("models/store.zig").Store;
+const Location = @import("store/directory.zig").Location;
+const Bytes = []const u8;
+
+const Peer = struct {
+    store: Store,
+    const Command = struct { op: enum { read, update, delete }, provider: Bytes, data: ?wire.Span = null };
+
+    pub fn onFrame(self: *Peer, _: Bytes, line: Bytes) !void {
+        var pool = std.heap.ArenaAllocator.init(self.store.gpa);
+        defer pool.deinit();
+        const a = pool.allocator();
+        try wire.validate(a, line, @import("limits.zig").max.frame);
+        const cmd = try std.json.parseFromSliceLeaky(Command, a, line, .{});
+        const answer = self.apply(a, cmd);
+        const out = if (answer) |value| try wire.encode(a, .{ .generation = self.store.generation, .value = value }) else |err| try wire.encode(a, .{ .failure = @errorName(err) });
+        try os.write(1, out);
+        try os.write(1, "\n");
+    }
+    fn apply(self: *Peer, a: std.mem.Allocator, cmd: Command) !?std.json.Value {
+        switch (cmd.op) {
+            .read => return self.store.read(a, cmd.provider, &.{}),
+            .update => try self.store.update(cmd.provider, (cmd.data orelse return error.MissingEntry).bytes, &.{}),
+            .delete => try self.store.update(cmd.provider, null, &.{}),
+        }
+        return null;
+    }
+};
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    os.installSignals();
+    const gpa = std.heap.c_allocator;
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const argv = try init.args.toSlice(pool.allocator());
+    if (argv.len != 2 or !std.fs.path.isAbsolute(argv[1])) return error.ExpectedTestDirectory;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir = (try Location.agent(pool.allocator(), try os.cwd(&buf), argv[1])) orelse return error.ExpectedTestDirectory;
+    var peer = Peer{ .store = try Store.init(gpa, dir) };
+    defer peer.store.deinit();
+    var frames = wire.Framer{ .allocator = gpa, .kind = .jsonl };
+    defer frames.deinit();
+    var input: [16384]u8 = undefined;
+    while (true) {
+        const n = try os.read(0, &input);
+        if (n == 0) break;
+        try frames.feed(input[0..n], &peer);
+    }
+    try frames.end(&peer);
+}

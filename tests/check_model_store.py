@@ -1,0 +1,114 @@
+"""Two isolated model cache peers and an optional pinned FileModelsStore comparison."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+from check_catalog import model,short_write,stamp
+from contract import PI_SHA,isolated,pack
+
+
+REFERENCE=r'''
+import {json} from 'node:stream/consumers';
+import {FileModelsStore} from './packages/coding-agent/src/core/models-store.ts';
+const store=new FileModelsStore(process.env.HOME+'/reference.json'),out=[];
+for(const {op,provider,data} of await json(process.stdin)){
+ if(op==='read') out.push(await store.read(provider));
+ else if(op==='update')await store.write(provider,data);
+ else await store.delete(provider);
+}
+console.log(JSON.stringify(out));
+'''
+
+
+def command(key,data=None):
+    return dict(op='read',provider=key) if data is None else dict(op='update',provider=key,data=data)
+
+
+def entry(key,i):
+    return dict(models=[model(key,'chat',f'id-{i}'),model(key,'image',f'id-{i}')],
+                etag=f'"tag-{i}"',source='https://example.invalid',lastModified=i,checkedAt=i+10)
+
+
+def compare(pi,run,home):
+    pi=Path(pi).resolve()
+    assert sp.check_output(['git','rev-parse','HEAD'],cwd=pi,text=True).strip()==PI_SHA
+    sp.run(['git','diff','--exit-code','HEAD','--','packages/coding-agent/src/core/models-store.ts',
+            'packages/coding-agent/src/core/auth-storage.ts','packages/coding-agent/src/utils/paths.ts'],cwd=pi,check=True)
+    ops=[]
+    for i in range(64):
+        key=f'p{i%7}';other=f'p{(i+3)%7}'
+        value=entry(key,i)
+        if i%5==0:value['models']=[]
+        ops.extend([command(key,value),command(key),command(other)])
+        if i%4==0:ops.append(dict(op='delete',provider=other))
+        ops.append(command(other))
+    ref=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',REFERENCE],cwd=pi,env=isolated(home),input=pack(ops).encode(),timeout=40))
+    rows=run(ops)
+    assert len(rows)==len(ops) and all('failure' not in row for row in rows)
+    actual=[row.get('value') for cmd,row in zip(ops,rows) if cmd['op']=='read']
+    assert len(ref)==192 and actual==ref
+    print(f'{PI_SHA}: 64 cache updates, 16 deletions and 192 independent provider reads matched FileModelsStore')
+
+
+def main(app,pi=None):
+    app=Path(app).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        home=Path(tmp).resolve();work=home/'project';work.mkdir(mode=0o700);state=home/'agent';path=state/'models-store.json'
+        args=[app,state];env=isolated(home)
+        def run(ops,**kw):
+            p=sp.run(args,cwd=work,env=env,input=''.join(pack(o)+'\n' for o in ops).encode(),capture_output=True,timeout=10,check=True,**kw)
+            assert not p.stderr,p.stderr[:240]
+            return [json.loads(line) for line in p.stdout.splitlines()]
+        if pi:return compare(pi,run,home)
+        assert run([command('a'),dict(op='delete',provider='a')])==[dict(generation=0)]*2
+        assert not state.exists()
+        one=entry('a',1)
+        assert run([command('a',one),command('a'),command('b')])==[dict(generation=0),dict(generation=1,value=one),dict(generation=1)]
+        assert state.stat().st_mode&0o777==0o700 and path.stat().st_mode&0o777==0o600
+        before=stamp(path)
+        assert run([command('b',entry('b',2))],preexec_fn=short_write)==[dict(failure='WriteFailed')]
+        assert stamp(path)==before and list(state.iterdir())==[path]
+        # Both peers prime their cache on the same old revision, then compete for the directory lock.
+        def spawn():return sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE)
+        def send(p,op):p.stdin.write((pack(op)+'\n').encode());p.stdin.flush()
+        def receive(p):
+            assert select.select([p.stdout],[],[],4)[0]
+            return json.loads(p.stdout.readline())
+        with spawn() as p,spawn() as q:
+            lock=os.open(state,os.O_RDONLY)
+            try:
+                for peer in (p,q):
+                    send(peer,command('a'));assert receive(peer)==dict(generation=1,value=one)
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                send(p,command('b',entry('b',2)));send(q,command('c',entry('c',3)))
+                assert not select.select([p.stdout,q.stdout],[],[],.03)[0]
+                fcntl.flock(lock,fcntl.LOCK_UN)
+                for peer in (p,q):assert receive(peer)==dict(generation=1)
+                for peer in (p,q):
+                    for i,k in enumerate('abc',1):
+                        send(peer,command(k));assert receive(peer)==dict(generation=2,value=entry(k,i))
+                    peer.stdin.close();assert peer.wait(4)==0 and not peer.stderr.read()
+            finally:
+                os.close(lock)
+                for peer in (p,q):
+                    if peer.poll() is None:peer.kill()
+        assert json.loads(path.read_bytes())=={k:entry(k,i) for i,k in enumerate('abc',1)}
+        path.chmod(0o644);before=stamp(path)
+        assert run([command('a'),command('d',entry('d',4))])==[dict(failure='UnsafeStateFile')]*2
+        assert stamp(path)==before
+        path.chmod(0o600);saved=state/'saved';path.rename(saved);before=stamp(saved)
+        path.symlink_to(saved)
+        assert run([command('a'),dict(op='delete',provider='a')])==[dict(failure='InvalidStateFile'),dict(failure='NotRegularFile')]
+        assert stamp(saved)==before and path.is_symlink()
+        path.unlink();os.link(saved,path)
+        assert run([command('a'),command('d',entry('d',4))])==[dict(failure='InvalidStateFile'),dict(failure='MultipleHardLinks')]
+        assert path.read_bytes()==before[-1]
+    print('Model store: private roots, cold miss, independent writers, revision changes, links and short write passed')
+
+
+if __name__=='__main__':main(*sys.argv[1:])

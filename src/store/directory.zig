@@ -416,7 +416,9 @@ pub const Directory = struct {
 
     // Lock the directory inode, not the file that an atomic save will replace.
     pub fn lock(self: Directory) !void {
-        const cancel: os.Cancel = .{};
+        return self.lockWith(&.{});
+    }
+    pub fn lockWith(self: Directory, cancel: *const os.Cancel) !void {
         for (0..100) |_| {
             try cancel.check();
             if (c.flock(self.root.fd, c.LOCK.EX | c.LOCK.NB) == 0) return self.root.verify();
@@ -424,6 +426,7 @@ pub const Directory = struct {
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);
         }
+        try cancel.check();
         return error.StateBusy;
     }
 

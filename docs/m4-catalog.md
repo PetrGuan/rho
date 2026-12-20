@@ -1,4 +1,4 @@
-# 模型目录：离线生成
+# 模型目录：离线生成与运行时缓存
 
 [#133](https://github.com/PetrGuan/rho/issues/133) 是 [#13](https://github.com/PetrGuan/rho/issues/13) 的构建步骤。目录记录名称、类型和模型元数据，不证明当前账号有权访问、不选择请求协议、不提供凭据，也不把 `baseUrl` 交给传输层。**生成文件不是用户设置或会话日志。**
 
@@ -27,6 +27,17 @@ cd /path/to/build-directory
 ## 替换边界
 
 Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/hydrate-model-catalog.ts#L32-L82)会先删除旧目录，再改名。Rho 把逻辑分片放在同一个文件里，复用[暂存与发布](m2-files.md)，原快照需要能通过完整校验。已有同名非快照、损坏文件、符号链接和硬链接拒绝覆盖；内容相同且版本稳定时原地保留。目录必须适合受控暂存，不向 Pi 或 Rho 用户数据目录生成。沿实际目录向上核对身份，包括 Data 卷别名；同级的 `.state` 不影响该固定文件。短写或明确拒绝交换时保留旧快照，已经打开的读者仍可读原版本；交换后清理失败会报告已发布并提示检查同级 `.rho-*`，不能确认交换结果时先检查现场，不自动重试。按主命令约定，TERM、HUP、INT 的退出码分别为 143、129、1；收到信号不等于已经撤销发布。不保证跨文件事务或断电零丢失。
+
+## 运行时缓存
+
+[#76](https://github.com/PetrGuan/rho/issues/76) 的 `src/models/store.zig` 由 Zig 宿主调用。`models-store.json` 只存获取过的模型列表，不等于用户声明 `models.json`，也不是上面的生成文件。缓存本身不会发请求、触发认证、选择端点或采用模型。首个使用者显式创建 `Store.init(gpa, location)`，同一用户根的并发消费者传同一个 `*Store`。`location` 来自 `Location.agent`，不是项目目录；宿主提供线程安全分配器，保持路径和 Store 地址稳定，所有调用者退出后 `deinit`。不存在进程全局的路径表，独立 Store 之间只共享磁盘协议。
+
+- `read(arena, provider, cancel)` 先重新验证用户根与文件版本（设备、inode、长度、mtime、ctime）。文件不存在或没有该 provider 返回 `null`，与显式 `models: []` 不同。修订未变时复用原始字节和索引，每个读者只在自己的 arena 中解析并校验所需的条目。修改返回值不会写回缓存；某个 provider 的语义错误也不阻止读取其他合法条目。损坏的顶层 JSON、重复 provider、权限失败、锁超时等直接返回错误，不拿旧成功值掩盖。
+- 一个 Store 同时只保留一个修订。并发读者等待同一个读取任务；每人用独立的取消标记，最后一人离开时才停止未完成的读取，收回线程再释放缓冲区。新修订等待旧借用归还，不把旧文件内容发到新版本下。锁等待每 10 ms 检查取消，目录锁约 1 秒无进展返回 `StateBusy`。取消不强行中断正在执行的系统调用或 JSON 解析。
+- `update(provider, bytes, cancel)` 接受一个 provider 的 JSON 对象，传 `null` 则删除该项。先验证新值，再在用户目录锁内重读最新全表，保持其他 provider 的未知字段和数字写法；发布前再次核对整体 8 MiB、131072 个 JSON token 和深度 128 上限。没有在本地缓存上推算或合并新版本。与设置相同，用户目录为私有目录，拒绝共享文件、链接和 ACL；不照搬 Pi 保留组可写 `0660` 的行为。写入结果不明不能自动重复。
+- 条目字段限 `models` 和可选的 `checkedAt`、`lastModified`、`etag`、`source`。模型字段沿用离线校验，旧缓存未给出类型时只在读取副本中补上 `chat`。不根据这些时间戳猜测模型是否可用。`source` 和 `etag` 仅作为元数据保存，不用作网络参数。
+
+参照 Pi [存储接口](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/models-store.ts#L3-L31)、[合并读取和更新](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/models-store.ts#L52-L141)、[争用与取消用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/models-store.test.ts#L68-L148)。`zig build test` 同时跑 Zig 并发测试及独立进程读写检查。也可用 `zig build store-probe` 后运行 `python3 -B tests/check_model_store.py zig-out/test/rho-store-test /path/to/pinned-pi`，在临时目录与固定 Pi `FileModelsStore` 比对。测试驱动不安装到正式包。
 
 ## 实测
 
