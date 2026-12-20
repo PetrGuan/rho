@@ -134,6 +134,35 @@ test "top-level and nested calls share validation and hooks; no events leak out 
     try t.expect(results[0].is_error and results[1].is_error);
 }
 
+test "a later sibling's cancellation cannot relabel a previously rejected call" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var trace: Trace = .{ .mode = .cancel_second };
+    defer trace.steps.deinit(t.allocator);
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .ctx = &trace, .prepare = Trace.prepare, .execute = Trace.execute };
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
+    r.hooks = .{ .ctx = &trace, .before = Trace.before };
+    const telemetry = @import("../telemetry.zig");
+    var rows: [3]telemetry.Record = undefined;
+    var memory = telemetry.Memory.init(&rows, &.{});
+    defer memory.deinit();
+    r.trace = memory.context();
+    var bad = example;
+    bad.name = "absent";
+    var other = example;
+    other.id = "b";
+    var last = example;
+    last.id = "c";
+    const results = try r.dispatch(pool.allocator(), &.{ bad, other, last }, null);
+    try t.expectEqualStrings("Tool not found", results[0].text);
+    for (results[1..]) |one| try t.expectEqualStrings("Operation aborted", one.text);
+    var copy: [3]telemetry.Record = undefined;
+    const records = (try memory.snapshot(&copy, &.{})).spans;
+    try t.expectEqual(.@"error", records[0].status.?);
+    for (records[1..]) |row| try t.expectEqual(.aborted, row.status.?);
+}
+
 test "cancellation by another thread during a blocked preflight does not reach execute" {
     const Pause = struct {
         gate: rt.Gate = .{},

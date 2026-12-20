@@ -94,7 +94,7 @@ pub const Command = struct {
             .cleanup_unknown = result.cleanup_unknown,
             .raw_bytes = capture.raw,
         });
-        return .{ .text = text, .structured = .{ .json = .{ .bytes = structured } }, .details = details, .is_error = status.len != 0 or result.cleanup_unknown, .process_unknown = result.cleanup_unknown };
+        return .{ .text = text, .structured = .{ .json = .{ .bytes = structured } }, .details = details, .is_error = status.len != 0 or result.cleanup_unknown, .aborted = result.reason == .aborted and !result.cleanup_unknown, .process_unknown = result.cleanup_unknown };
     }
 };
 

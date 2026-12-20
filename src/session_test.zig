@@ -312,6 +312,40 @@ test "known result budget exhaustion stops before assistant commit and dispatch"
     try t.expectEqual(.user, s.history.entries.items[s.history.entries.items.len - 1].message.role);
 }
 
+test "a direct receipt is authoritative after a start event or cancellation in send" {
+    const Peer = struct {
+        start: bool,
+        abort: bool,
+        session: *Session = undefined,
+        fn send(ptr: *anyopaque, _: Request, decoder: *chat.Decoder) !?msg.Message {
+            const peer: *@This() = @ptrCast(@alignCast(ptr));
+            if (peer.start) try decoder.start();
+            decoder.request_sent = true;
+            if (peer.abort) peer.session.abort();
+            return .{ .role = .assistant, .stopReason = .stop, .content = &.{.{ .text = "final" }}, .usage = .{ .input = 3, .output = 4, .cost = .{ .total = 1 } } };
+        }
+    };
+    for ([_]bool{ true, false }) |start| for ([_]bool{ false, true }) |abort| {
+        var peer = Peer{ .start = start, .abort = abort };
+        var rows: [2]trace.Record = undefined;
+        var memory = trace.Memory.init(&rows, &.{});
+        defer memory.deinit();
+        var s = Session{ .gpa = t.allocator, .system = "", .cwd = "/", .model = .{ .id = "m" }, .trace = memory.context(), .provider = .{ .ctx = &peer, .send = Peer.send } };
+        peer.session = &s;
+        defer s.deinit();
+        const result = try s.prompt(prompt);
+        try t.expectEqual(if (abort) msg.Stop.aborted else .stop, result.stopReason.?);
+        var out: [2]trace.Record = undefined;
+        const span = (try memory.snapshot(&out, &.{})).spans[1];
+        try t.expectEqual(if (abort) trace.Status.aborted else .stop, span.status.?);
+        try t.expectEqual(start, span.firstMs != null);
+        try t.expect(span.meter != null);
+        try t.expect(!span.uncertain);
+        try t.expectEqual(7, span.meter.?.total);
+        try t.expectEqual(1, span.meter.?.cost.?);
+    };
+}
+
 test "cancelling at text_end abandons the answer, not the observed POST outcome" {
     const Stub = struct {
         fn send(_: *anyopaque, _: Request, decoder: *chat.Decoder) !?msg.Message {

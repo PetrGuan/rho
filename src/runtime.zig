@@ -75,6 +75,7 @@ pub const Result = struct {
     structured: ?@import("protocol/wire.zig").Structured = null,
     details: ?@import("protocol/wire.zig").Raw = null,
     is_error: bool = false,
+    aborted: bool = false,
     terminate: bool = false,
     process_unknown: bool = false,
     duration: ?i64 = null,
@@ -83,6 +84,12 @@ pub const Result = struct {
 
     pub fn failure(reason: Bytes) Result {
         return .{ .text = reason, .is_error = true };
+    }
+    pub fn fromError(err: anyerror) Result {
+        return .{ .text = @errorName(err), .is_error = true, .aborted = err == error.Aborted };
+    }
+    pub fn cancelled() Result {
+        return .{ .text = "Operation aborted", .is_error = true, .aborted = true };
     }
 };
 

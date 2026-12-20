@@ -44,26 +44,23 @@ pub fn check(s: *Session) !void {
 const Source = union(enum) { request, summary: Bytes, warm: struct { body: Bytes, window: Dispatch } };
 
 pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Source) !msg.Message {
-    const span = s.trace.start(switch (source) {
+    decoder.trace = s.trace.start(switch (source) {
         .request => .request,
         .summary => .summary,
         .warm => .warm,
     });
-    decoder.trace = span;
     defer decoder.trace = .{};
     const answer = switch (source) {
         .request => turn(s, arena, decoder),
         .summary => |body| deliver(s, arena, decoder, body, null),
         .warm => |w| deliver(s, arena, decoder, w.body, w.window),
     };
-    if (span.active()) {
-        const status = telemetry.Status.outcome(answer, &s.cancel);
-        if (answer) |m| {
-            span.result(status, if (decoder.started and !decoder.has_usage) null else m.usage, m.requestOutcomeUnknown == true);
-        } else |err| {
-            const aborted = s.cancel.stopped() and err != error.OutOfMemory and err != error.WriteFailed;
-            span.result(if (aborted) .aborted else status, if (decoder.has_usage) decoder.usage else null, decoder.request_sent and !decoder.terminated());
+    if (decoder.trace.active()) {
+        var status = telemetry.Status.outcome(answer, &s.cancel);
+        if (answer) |_| {} else |err| {
+            if (s.cancel.stopped() and err != error.OutOfMemory and err != error.WriteFailed) status = .aborted;
         }
+        decoder.trace.result(status, if (decoder.has_usage) decoder.usage else null, decoder.request_sent and !decoder.terminated());
     }
     return answer;
 }
@@ -99,6 +96,11 @@ fn deliver(s: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes, d
     if (direct) |answer| {
         if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
         for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
+        // A direct receipt, even after start(), isn't an SSE snapshot. A late abort can still discard the answer.
+        if (decoder.trace.active()) {
+            decoder.trace.result(telemetry.Status.outcome(answer, &s.cancel), answer.usage, answer.requestOutcomeUnknown == true);
+            decoder.trace = .{};
+        }
         return answer;
     }
     return decoder.finish();

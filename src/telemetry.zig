@@ -107,6 +107,16 @@ pub const Span = struct {
     }
     pub fn block(self: Span, index: usize, kind: @FieldType(Block, "kind"), text: []const u8) void {
         const m = self.recorder() orelse return;
+        // Do not scan a large block for a full or status-only recorder.
+        {
+            m.gate.lock();
+            defer m.gate.unlock();
+            _ = self.open(m) orelse return;
+            if (m.blocks.items.len == m.blocks.capacity) {
+                m.dropped +|= 1;
+                return;
+            }
+        }
         const chars = std.unicode.calcUtf16LeLen(text) catch return;
         m.gate.lock();
         defer m.gate.unlock();
