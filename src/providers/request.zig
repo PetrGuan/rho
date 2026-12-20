@@ -42,6 +42,7 @@ pub fn check(s: *Session) !void {
 }
 
 const Source = union(enum) { request, summary: Bytes, warm: struct { body: Bytes, window: Dispatch } };
+const Receipt = struct { usage: ?msg.Usage, uncertain: bool };
 
 pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Source) !msg.Message {
     decoder.trace = s.trace.start(switch (source) {
@@ -50,22 +51,28 @@ pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Sourc
         .warm => .warm,
     });
     defer decoder.trace = .{};
+    var direct: ?Receipt = null;
     const answer = switch (source) {
-        .request => turn(s, arena, decoder),
-        .summary => |body| deliver(s, arena, decoder, body, null),
-        .warm => |w| deliver(s, arena, decoder, w.body, w.window),
+        .request => turn(s, arena, decoder, &direct),
+        .summary => |body| deliver(s, arena, decoder, body, null, &direct),
+        .warm => |w| deliver(s, arena, decoder, w.body, w.window, &direct),
     };
     if (decoder.trace.active()) {
-        var status = telemetry.Status.outcome(answer, &s.cancel);
-        if (answer) |_| {} else |err| {
-            if (s.cancel.stopped() and err != error.OutOfMemory and err != error.WriteFailed) status = .aborted;
-        }
-        decoder.trace.result(status, if (decoder.has_usage) decoder.usage else null, decoder.request_sent and !decoder.terminated());
+        const receipt = direct orelse Receipt{
+            .usage = if (decoder.has_usage) decoder.usage else null,
+            .uncertain = decoder.request_sent and !decoder.terminated(),
+        };
+        // turn already checked cancellation after delivery. A later abort belongs to the run.
+        const cancelled = if (answer) |_|
+            source != .request and s.cancel.stopped()
+        else |err|
+            err != error.OutOfMemory and err != error.WriteFailed and s.cancel.stopped();
+        decoder.trace.result(telemetry.Status.outcome(answer, cancelled), receipt.usage, receipt.uncertain);
     }
     return answer;
 }
 
-fn turn(s: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
+fn turn(s: *Session, arena: Allocator, decoder: *chat.Decoder, receipt: *?Receipt) !msg.Message {
     if (s.warming) |w| w.plan = null;
     try s.cancel.check();
     const history = try s.history.visible(arena);
@@ -74,13 +81,13 @@ fn turn(s: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
     if (s.compaction.enabled and s.compaction.maxTokens != null) model.output_limit = s.compaction.limit(try @import("../recovery.zig").estimate(s, arena, transformed));
     const body = try @import("chat_context.zig").project(arena, model, transformed, if (s.compaction.enabled) &decoder.usage else null);
     const start = if (s.warming != null) s.clock.now() else 0;
-    const answer = try deliver(s, arena, decoder, body, null);
+    const answer = try deliver(s, arena, decoder, body, null, receipt);
     try s.cancel.check();
     if (s.warming) |w| if (decoder.input_known) w.remember(s, start, model, history, body, answer);
     return answer;
 }
 
-fn deliver(s: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch) !msg.Message {
+fn deliver(s: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch, receipt: *?Receipt) !msg.Message {
     try s.cancel.check();
     const credential = if (s.provider.credential) |get| try get(s.provider.ctx, arena, s.model) else null;
     // A backoff or slow projection can outlive the original session file identity.
@@ -97,10 +104,7 @@ fn deliver(s: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes, d
         if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
         for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
         // A direct receipt, even after start(), isn't an SSE snapshot. A late abort can still discard the answer.
-        if (decoder.trace.active()) {
-            decoder.trace.result(telemetry.Status.outcome(answer, &s.cancel), answer.usage, answer.requestOutcomeUnknown == true);
-            decoder.trace = .{};
-        }
+        if (decoder.trace.active()) receipt.* = .{ .usage = answer.usage, .uncertain = answer.requestOutcomeUnknown == true };
         return answer;
     }
     return decoder.finish();

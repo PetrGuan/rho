@@ -420,6 +420,7 @@ pub const Runner = struct {
         if (patch.structured) |v| out.structured = .{ .text = v };
         out.terminate = patch.terminate orelse result.terminate;
         out.is_error = patch.is_error orelse result.is_error;
+        if (!out.is_error) out.aborted = false;
         return out;
     }
 

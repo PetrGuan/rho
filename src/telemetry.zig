@@ -17,9 +17,9 @@ pub const Status = enum {
     pending,
     deferred,
 
-    pub fn outcome(answer: anyerror!msg.Message, cancel: *const os.Cancel) Status {
+    pub fn outcome(answer: anyerror!msg.Message, cancelled: bool) Status {
+        if (cancelled) return .aborted;
         const m = answer catch |err| return if (err == error.Aborted) .aborted else .@"error";
-        if (cancel.stopped()) return .aborted;
         return switch (m.stopReason orelse .@"error") {
             inline else => |reason| @field(Status, @tagName(reason)),
         };

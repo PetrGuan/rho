@@ -134,6 +134,39 @@ test "top-level and nested calls share validation and hooks; no events leak out 
     try t.expect(results[0].is_error and results[1].is_error);
 }
 
+test "an after hook can recover a tool abort without leaving an aborted span" {
+    const Recover = struct {
+        fn execute(_: tools.Context, _: Value) !rt.Result {
+            return error.Aborted;
+        }
+        fn after(_: ?*anyopaque, _: tools.Invocation, result: rt.Result) !tools.Patch {
+            try t.expect(result.aborted and result.is_error);
+            return .{ .text = "recovered", .is_error = false };
+        }
+    };
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .execute = Recover.execute };
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
+    const telemetry = @import("../telemetry.zig");
+    var rows: [2]telemetry.Record = undefined;
+    var memory = telemetry.Memory.init(&rows, &.{});
+    defer memory.deinit();
+    r.trace = memory.context();
+    const aborted = (try r.dispatch(pool.allocator(), &.{example}, null))[0];
+    try t.expect(aborted.is_error and aborted.aborted);
+    r.hooks.after = Recover.after;
+    const final = (try r.dispatch(pool.allocator(), &.{example}, null))[0];
+    try t.expectEqualStrings("recovered", final.text);
+    try t.expect(!final.is_error);
+    var copy: [2]telemetry.Record = undefined;
+    const records = (try memory.snapshot(&copy, &.{})).spans;
+    try t.expectEqual(.aborted, records[0].status.?);
+    try t.expectEqual(.ok, records[1].status.?);
+    try t.expect(!final.aborted);
+}
+
 test "a later sibling's cancellation cannot relabel a previously rejected call" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();

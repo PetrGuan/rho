@@ -735,7 +735,7 @@ pub const Session = struct {
         self.trace = parent.start(.run);
         defer self.trace = parent;
         const result = self.runActive(initial);
-        if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, &self.cancel));
+        if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, !std.meta.isError(result) and self.cancel.stopped()));
         return result;
     }
     fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {

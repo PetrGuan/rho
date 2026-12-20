@@ -346,6 +346,36 @@ test "a direct receipt is authoritative after a start event or cancellation in s
     };
 }
 
+test "only a successfully accepted compatibility DONE can settle a request with no finish reason" {
+    const Peer = struct {
+        mode: enum { done, eof, short, strict },
+        fn send(ctx: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            const peer: *@This() = @ptrCast(@alignCast(ctx));
+            d.request_sent = true;
+            try d.feed("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"total_tokens\":7,\"cost\":1,\"is_byok\":false}}\n\n");
+            if (peer.mode != .eof) try d.feed("data: [DONE]\n\n");
+            if (peer.mode == .short) return error.HttpTransport;
+            return null;
+        }
+    };
+    for (std.enums.values(@FieldType(Peer, "mode"))) |mode| {
+        var peer = Peer{ .mode = mode };
+        var spans: [2]trace.Record = undefined;
+        var recorder = trace.Memory.init(&spans, &.{});
+        defer recorder.deinit();
+        var s = Session{ .gpa = t.allocator, .system = "", .cwd = "/", .model = .{ .id = "m", .provider = "local", .require_finish = mode == .strict }, .trace = recorder.context(), .provider = .{ .ctx = &peer, .send = Peer.send } };
+        defer s.deinit();
+        const result = try s.prompt(prompt);
+        var copy: [2]trace.Record = undefined;
+        const span = (try recorder.snapshot(&copy, &.{})).spans[1];
+        try t.expectEqual(mode == .done, result.stopReason == .stop);
+        try t.expectEqual(mode != .done, s.request_uncertain);
+        try t.expectEqual(s.request_uncertain, span.uncertain);
+        try t.expectEqual(7, span.meter.?.total);
+        try t.expectEqual(mode == .done, span.meter.?.cost != null);
+    }
+}
+
 test "cancelling at text_end abandons the answer, not the observed POST outcome" {
     const Stub = struct {
         fn send(_: *anyopaque, _: Request, decoder: *chat.Decoder) !?msg.Message {
