@@ -49,6 +49,7 @@ test "model store returns detached copies and rereads the whole file when mergin
     try t.expectEqualStrings("chat", (try wire.str(first(x).*, "type")).?);
     first(x).object.getPtr("name").?.* = .{ .string = "changed" };
     first(x).object.getPtr("cost").?.object.getPtr("output").?.* = .{ .integer = 14 };
+    try store.update("one", "  " ++ one ++ "\r\n", &.{});
     const old = (try store.read(a, "one", &.{})).?;
     try t.expectEqualStrings("first", (try wire.str(first(old).*, "name")).?);
     try t.expectEqual(1, (try wire.number(first(old).object.get("cost").?, "output")).?);
@@ -110,7 +111,7 @@ test "a shared reload survives one withdrawal and only the last cancellation sto
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
     for ([_]bool{ false, true }, 0..) |both, i| {
-        try store.update("two", two, &.{});
+        if (both) try store.update("two", "{\"models\":[],\"checkedAt\":201}", &.{});
         const lock = (try location.open(false)).?;
         var locked = true;
         defer if (locked) lock.close();

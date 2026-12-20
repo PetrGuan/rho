@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -55,6 +56,36 @@ def compare(pi,run,home):
     print(f'{PI_SHA}: 64 cache updates, 16 deletions and 192 independent provider reads matched FileModelsStore')
 
 
+def revalidate(app,home,work,state):
+    path=state/'models-store.json';prior=stamp(path)
+    original=home/'original';original.mkdir(mode=0o700);pi=home/'pi';pi.symlink_to(original)
+    for mode in ('read','update','delete'):
+        for changed in ('pi','permission'):
+            parent,child=socket.socketpair()
+            env=dict(isolated(home),PI_CODING_AGENT_DIR=str(pi),RHO_TEST_STORE_WAIT_FD=str(child.fileno()))
+            command=dict(op=mode,provider='a')
+            if mode=='update':command['data']=entry('a',99)
+            lock=os.open(state,os.O_RDONLY)
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                with parent,child,sp.Popen([app,state],cwd=work,env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                    child.close();parent.settimeout(4)
+                    try:
+                        p.stdin.write((pack(command)+'\n').encode());p.stdin.flush()
+                        assert parent.recv(1)==b'!'
+                        if changed=='pi':pi.unlink();pi.symlink_to(state)
+                        else:state.chmod(0o755)
+                        fcntl.flock(lock,fcntl.LOCK_UN);parent.close()
+                        out,err=p.communicate(timeout=5)
+                        want='PiStateIsReadOnly' if changed=='pi' else 'UnsafeStateDirectory'
+                        assert p.returncode==0 and not err and json.loads(out)==dict(failure=want),(mode,changed,out,err)
+                    finally:
+                        if p.poll() is None:p.kill()
+            finally:
+                os.close(lock);state.chmod(0o700);pi.unlink();pi.symlink_to(original)
+            assert stamp(path)==prior and list(state.iterdir())==[path]
+
+
 def main(app,pi=None):
     app=Path(app).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -71,6 +102,9 @@ def main(app,pi=None):
         assert run([command('a',one),command('a'),command('b')])==[dict(generation=0),dict(generation=1,value=one),dict(generation=1)]
         assert state.stat().st_mode&0o777==0o700 and path.stat().st_mode&0o777==0o600
         before=stamp(path)
+        revalidate(app,home,work,state)
+        assert run([command('a',one)])==[dict(generation=0)]
+        assert stamp(path)==before
         assert run([command('b',entry('b',2))],preexec_fn=short_write)==[dict(failure='WriteFailed')]
         assert stamp(path)==before and list(state.iterdir())==[path]
         # Both peers prime their cache on the same old revision, then compete for the directory lock.

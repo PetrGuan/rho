@@ -53,6 +53,14 @@ pub const Location = struct {
         return .{ .name = name, .pi = try protectPi(a, cwd, name) };
     }
 
+    /// A long-lived cache must resolve Pi's exclusion on use, not just at process startup.
+    pub fn openUserFile(self: Location, a: Allocator, cwd: Bytes, leaf: Bytes, create: bool) !?Directory {
+        if (self.project) return error.InvalidAgentDir;
+        var live = self;
+        live.pi = try protectPi(a, cwd, try std.fs.path.join(a, &.{ self.name, leaf }));
+        return live.open(create);
+    }
+
     /// Missing data never creates a directory. Only explicit stores pass create=true.
     pub fn open(self: Location, create: bool) !?Directory {
         return self.openFor(if (create) .create else .load);
@@ -419,10 +427,11 @@ pub const Directory = struct {
         return self.lockWith(&.{});
     }
     pub fn lockWith(self: Directory, cancel: *const os.Cancel) !void {
-        for (0..100) |_| {
+        for (0..100) |i| {
             try cancel.check();
             if (c.flock(self.root.fd, c.LOCK.EX | c.LOCK.NB) == 0) return self.root.verify();
             if (c.errno(-1) != .AGAIN) return error.StateLockFailed;
+            if (i == 0 and @hasDecl(@import("root"), "storeContended")) @import("root").storeContended();
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);
         }

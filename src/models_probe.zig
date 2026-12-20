@@ -6,6 +6,10 @@ const Store = @import("models/store.zig").Store;
 const Location = @import("store/directory.zig").Location;
 const Bytes = []const u8;
 
+pub fn storeContended() void {
+    @import("replay_main.zig").barrier("RHO_TEST_STORE_WAIT_FD");
+}
+
 const Peer = struct {
     store: Store,
     const Command = struct { op: enum { read, update, delete }, provider: Bytes, data: ?wire.Span = null };

@@ -20,7 +20,9 @@ const Entry = struct {
         return .{ .bytes = (try wire.Span.jsonParse(a, scan, opts)).bytes };
     }
     pub fn jsonStringify(self: Entry, w: *std.json.Stringify) !void {
-        try w.write(wire.Raw{ .bytes = self.bytes });
+        try w.beginWriteRaw();
+        try w.writer.writeAll(self.bytes);
+        w.endWriteRaw();
     }
 };
 const Table = std.json.ArrayHashMap(Entry);
@@ -78,23 +80,36 @@ pub const Store = struct {
         self.gate.deinit();
     }
 
+    fn open(self: *Store, create: bool) !?dirs.Directory {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        var buf: [std.posix.PATH_MAX]u8 = undefined;
+        return self.location.openUserFile(scratch.allocator(), try os.cwd(&buf), filename, create);
+    }
+    // The inode alone does not pin private permissions or a Pi directory alias across a wait.
+    fn verify(self: *Store, dir: dirs.Directory) !void {
+        const live = try self.open(false) orelse return error.FileChanged;
+        defer live.close();
+        if (!tree.sameFile(try tree.stat(live.root.fd), try tree.stat(dir.root.fd))) return error.FileChanged;
+    }
     fn revision(self: *Store) !?std.c.Stat {
-        const dir = try self.location.open(false) orelse return null;
+        const dir = try self.open(false) orelse return null;
         defer dir.close();
         const info = try tree.lookup(dir.root.fd, filename) orelse return null;
         try dir.validate(info);
         return info;
     }
     fn load(self: *Store, job: *Load) !Table {
-        const dir = try self.location.open(false) orelse return error.FileChanged;
+        const dir = try self.open(false) orelse return error.FileChanged;
         defer dir.close();
         try dir.lockWith(&job.cancel);
+        try self.verify(dir);
         try job.cancel.check();
         const a = job.pool.allocator();
         const bytes = try dir.readVersion(a, filename, job.version);
         try job.cancel.check();
         const table = try index(a, bytes);
-        try dir.root.verify();
+        try self.verify(dir);
         const actual = try tree.lookup(dir.root.fd, filename) orelse return error.FileChanged;
         if (!dirs.Directory.sameVersion(job.version, actual)) return error.FileChanged;
         return table;
@@ -194,9 +209,10 @@ pub const Store = struct {
             _ = pool.reset(.free_all);
         }
         try cancel.check();
-        const dir = try self.location.open(entry != null) orelse return;
+        const dir = try self.open(entry != null) orelse return;
         defer dir.close();
         try dir.lockWith(cancel);
+        try self.verify(dir);
         const target = try @import("../platform/replace.zig").Target.open(dir.root, filename, true, cancel);
         defer target.close();
         var table: Table = if (target.original) |file| blk: {
@@ -205,10 +221,19 @@ pub const Store = struct {
             break :blk try index(a, try target.read(a, cancel));
         } else .{};
         if (entry) |bytes| {
-            try table.map.put(a, provider, .{ .bytes = bytes });
+            const raw = std.mem.trim(u8, bytes, " \r\n\t");
+            if (table.map.get(provider)) |old| if (std.mem.eql(u8, old.bytes, raw)) {
+                try cancel.check();
+                try self.verify(dir);
+                const current = try tree.lookup(dir.root.fd, filename) orelse return error.FileChanged;
+                if (!dirs.Directory.sameVersion(target.original.?.info, current)) return error.FileChanged;
+                return;
+            };
+            try table.map.put(a, provider, .{ .bytes = raw });
         } else if (!table.map.orderedRemove(provider)) return;
         const data = try std.mem.concat(a, u8, &.{ try wire.encode(a, table), "\n" });
         try wire.validate(a, data, limits.max.frame);
+        try self.verify(dir);
         try target.commit(data, cancel);
     }
 };
