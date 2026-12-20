@@ -24,6 +24,7 @@ pub const Decoder = struct {
     arena: Allocator,
     scratch: Allocator,
     sink: events.Sink,
+    trace: @import("../telemetry.zig").Span = .{},
     model: Model,
     framer: wire.Framer,
     blocks: std.ArrayList(msg.Block) = .empty,
@@ -31,6 +32,7 @@ pub const Decoder = struct {
     started: bool = false,
     closed: bool = false,
     clean_eof: bool = false,
+    accepted_done: bool = false,
     usage: msg.Usage = .{},
     has_usage: bool = false,
     input_known: bool = false,
@@ -65,6 +67,7 @@ pub const Decoder = struct {
     pub fn start(self: *Decoder) !void {
         if (self.started) return;
         self.started = true;
+        self.trace.first();
         var m = self.snapshot(.pending);
         m.thinkingLevel = null;
         try self.sink.emit(.{ .type = .message_start, .message = m });
@@ -73,6 +76,13 @@ pub const Decoder = struct {
         return .{ .role = .assistant, .content = self.blocks.items, .api = context.api, .provider = self.model.provider, .model = self.model.id, .timestamp = self.timestamp, .stopReason = reason, .rawStopReason = self.raw, .usage = self.usage, .responseId = self.response_id, .responseModel = self.response_model, .thinkingLevel = self.model.thinking };
     }
     fn update(self: *Decoder, d: events.Delta) !void {
+        // Before sorting by provider slot, each part already holds exactly its streamed deltas.
+        if (self.trace.active()) switch (d.type) {
+            .text_end => self.trace.block(d.contentIndex, .text, d.content.?),
+            .thinking_end => self.trace.block(d.contentIndex, .thinking, d.content.?),
+            .toolcall_end => self.trace.block(d.contentIndex, .tool_call, self.parts.items[d.contentIndex].bytes.items),
+            else => {},
+        };
         try self.sink.update(self.usage, d, self.blocks.items);
     }
     fn add(self: *Decoder, block: msg.Block, slot: ?usize) !usize {
@@ -241,7 +251,7 @@ pub const Decoder = struct {
         // [DONE] can precede an HTTP short body or a failed sink. Only a clean
         // transport return and complete decoder flush can establish the outcome.
         if (!self.clean_eof) return false;
-        const reason = self.raw orelse return false;
+        const reason = self.raw orelse return self.accepted_done;
         return std.meta.stringToEnum(enum { stop, length, tool_calls, function_call, content_filter }, reason) != null;
     }
     pub fn finish(self: *Decoder) !msg.Message {
@@ -298,6 +308,8 @@ pub const Decoder = struct {
                 std.mem.swap(Part, &self.parts.items[i], &self.parts.items[j]);
             }
         }
+        // Compatibility [DONE] without finish_reason only counts after successful validation.
+        self.accepted_done = self.raw == null;
         return self.snapshot(stop);
     }
 

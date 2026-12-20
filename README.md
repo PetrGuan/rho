@@ -138,6 +138,7 @@ zig build replay -Doptimize=ReleaseSmall
 ## 项目文档
 
 - [Rho 身份和上游服务边界](docs/m4-brand.md) — 独立标识，不接入 Radius 或 Pi 的账号、更新与分享服务
+- [可选的进程内跟踪](docs/m4-telemetry.md) — 仅 Zig 宿主显式绑定，发行版不采集或外发
 - [M2 文件工具](docs/m2-files.md) — 授权、并发与故障边界、Pi 编辑差分
 - [M1 实现与验证](docs/m1.md) — 25 个工作单、差分样本、兼容边界和[实测数据](docs/measurements/m1-macos-arm64.json)
 - [Design Spec](docs/design-spec.md) — 目标架构、内存所有权、执行语义、性能预算和验收门禁

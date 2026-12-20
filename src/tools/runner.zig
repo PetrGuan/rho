@@ -1,6 +1,7 @@
 //! The owner validates and commits a batch. Workers can only publish into their own mailbox.
 // Port of Pi's agent-loop.ts prepare/execute/finalize pipeline (MIT, Earendil Inc.).
 const std = @import("std");
+const Span = @import("../telemetry.zig").Span;
 const rt = @import("../runtime.zig");
 const limits = @import("../limits.zig");
 const os = @import("../platform.zig");
@@ -157,6 +158,7 @@ pub const Context = struct {
     cancel: *const os.Cancel,
     mailbox: *rt.Mailbox,
     key: rt.Ticket,
+    trace: Span = .{},
     change: ?*mutation.Request = null,
     command: ?Command = null,
 
@@ -228,11 +230,12 @@ const Job = struct {
     thread: ?std.Thread = null,
     executed: bool = false,
     oom: bool = false,
+    trace: Span = .{},
 
     fn execute(job: *Job, ctx: Context, clock: rt.Clock) void {
         defer if (job.change) |request| request.release();
         if (ctx.cancel.stopped()) {
-            ctx.mailbox.finish(ctx.key, .failure("Operation aborted"), true);
+            ctx.mailbox.finish(ctx.key, .cancelled(), true);
             return;
         }
         job.executed = true;
@@ -249,7 +252,7 @@ const Job = struct {
                 },
                 else => {},
             }
-            break :blk rt.Result.failure(@errorName(err));
+            break :blk rt.Result.fromError(err);
         };
         if (outcome.process_unknown) {
             job.write_error = error.ProcessOutcomeUnknown;
@@ -277,6 +280,7 @@ pub const Runner = struct {
     effects_blocked: bool = false,
     cancel: *os.Cancel,
     ticket: rt.Ticket,
+    trace: Span = .{},
     sink: events.Sink = .{},
     hooks: Hooks = .{},
     clock: rt.Clock = .{},
@@ -287,7 +291,7 @@ pub const Runner = struct {
     }
 
     fn prepare(self: Runner, job: *Job, parent: ?Bytes) !?rt.Result {
-        if (self.cancel.stopped()) return .failure("Operation aborted");
+        if (self.cancel.stopped()) return .cancelled();
         if (job.call.argumentsError) |reason| return .failure(reason);
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name);
         const tool = self.lookup(job.call.name) orelse return .failure(if (kind != null) "WriteNotAuthorized" else if (std.mem.eql(u8, job.call.name, "bash")) "ShellNotAuthorized" else "Tool not found");
@@ -305,8 +309,8 @@ pub const Runner = struct {
             if (kind) |k| _ = try mutation.Request.init(a, self.binding.writes.?, self.binding.cwd, k, job.args);
             if (tool.execute == runShell) _ = try Command.parse(self.binding.writes.?.root, job.args);
             const blocked = try before(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = a });
-            if (self.cancel.stopped()) return .failure("Operation aborted");
-            if (blocked) |r| return .{ .text = r.text, .is_error = true, .terminate = r.terminate };
+            if (self.cancel.stopped()) return .cancelled();
+            if (blocked) |r| return .{ .text = r.text, .is_error = true, .aborted = r.aborted, .terminate = r.terminate };
             validator.validate(&job.args, false) catch |err| switch (err) {
                 error.InvalidArguments => return validationFailure(job, validator.problem),
                 else => return err,
@@ -395,10 +399,13 @@ pub const Runner = struct {
         if (job.oom) return error.OutOfMemory;
         if (!job.executed or job.write_error != null) return result;
         const after = self.hooks.after orelse return result;
+        const outer = self.trace;
+        self.trace = job.trace;
+        defer self.trace = outer;
         var children: Children = .{ .runner = self };
         const patch = after(self.hooks.ctx, .{ .call = job.call, .args = &job.args, .parent = parent, .cancel = self.cancel, .arena = job.pool.allocator(), .children = &children }, result) catch |err| {
             if (err == error.OutOfMemory) return err;
-            var failed = rt.Result.failure(@errorName(err));
+            var failed = rt.Result.fromError(err);
             failed.duration = result.duration;
             failed.usage = msg.Usage.combine(result.usage, children.usage);
             return failed;
@@ -413,14 +420,16 @@ pub const Runner = struct {
         if (patch.structured) |v| out.structured = .{ .text = v };
         out.terminate = patch.terminate orelse result.terminate;
         out.is_error = patch.is_error orelse result.is_error;
+        if (!out.is_error) out.aborted = false;
         return out;
     }
 
     fn start(self: Runner, job: *Job, parent: ?Bytes) !void {
+        job.trace = self.trace.start(.tool);
         if (parent == null) try self.sink.emit(.{ .type = .tool_execution_start, .toolCallId = job.call.id, .toolName = job.call.name, .args = job.call.arguments });
         job.immediate = self.prepare(job, parent) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => rt.Result.failure(@errorName(err)),
+            else => rt.Result.fromError(err),
         };
     }
 
@@ -449,21 +458,21 @@ pub const Runner = struct {
                 continue;
             }
             self.checkCurrent(job) catch |err| {
-                box.finish(key, .failure(@errorName(err)), true);
+                box.finish(key, .fromError(err), true);
                 continue;
             };
             if (job.proposal != null and !job.approved) {
                 box.finish(key, .failure("PermissionDenied"), true);
                 continue;
             }
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command, .trace = job.trace };
             if (job.change) |request| request.reserve() catch |err| {
-                box.finish(key, .failure(@errorName(err)), true);
+                box.finish(key, .fromError(err), true);
                 continue;
             };
             job.thread = std.Thread.spawn(.{}, Job.execute, .{ job, context, self.clock }) catch |err| {
                 if (job.change) |request| request.release();
-                box.finish(key, .failure(@errorName(err)), true);
+                box.finish(key, .fromError(err), true);
                 continue;
             };
         }
@@ -496,6 +505,7 @@ pub const Runner = struct {
                     if (result.details) |v| result.details = .{ .bytes = try arena.dupe(u8, v.bytes) };
                     result.text = text;
                     results[packet.index] = result;
+                    job.trace.end(if (result.aborted) .aborted else if (result.is_error) .@"error" else .ok);
                     if (parent == null) try self.sink.emit(.{
                         .type = .tool_execution_end,
                         .toolCallId = call.id,
@@ -513,7 +523,7 @@ pub const Runner = struct {
     fn verify(self: *Runner, job: *Job, siblings: bool) !void {
         self.authorize(job, siblings) catch |err| {
             if (err == error.OutOfMemory) return err;
-            job.immediate = .failure(@errorName(err));
+            job.immediate = .fromError(err);
         };
     }
 
@@ -539,6 +549,7 @@ pub const Runner = struct {
         for (jobs, calls) |*job, call| job.* = .{ .pool = std.heap.ArenaAllocator.init(self.gpa), .call = call };
         var i: usize = 0;
         defer for (jobs[i..]) |job| job.pool.deinit();
+        errdefer for (jobs[i..]) |job| job.trace.end(.@"error");
         // Nested dispatch inherits a denied outer batch. A sequential batch that
         // has not examined all siblings cannot approve additional effects either.
         const inherited = self.effects_blocked;
@@ -561,7 +572,7 @@ pub const Runner = struct {
                         const outcome = if (ask) self.confirm(job) else self.proposal(job, parent);
                         outcome catch |err| {
                             if (err == error.OutOfMemory) return err;
-                            job.immediate = .failure(@errorName(err));
+                            job.immediate = .fromError(err);
                             self.effects_blocked = true;
                             break;
                         };

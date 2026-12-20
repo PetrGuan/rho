@@ -1,5 +1,6 @@
 //! Deterministic, test-only transport. Never imported by the installed executable.
 const std = @import("std");
+const telemetry = @import("telemetry.zig");
 const os = @import("platform.zig");
 const File = @import("tools/read.zig").File;
 const limits = @import("limits.zig");
@@ -43,6 +44,8 @@ pub const Replay = struct {
     bound: ?*session.Session = null,
     trace_gate: @import("runtime.zig").Gate = .{},
     trace_fd: ?c_int = null,
+    spans_fd: ?c_int = null,
+    memory: ?telemetry.Memory = null,
     hold_fd: ?c_int = null,
 
     fn fd(name: [*:0]const u8) !?c_int {
@@ -58,7 +61,14 @@ pub const Replay = struct {
         // A recorded Pi fixture also carries its expected requests and stdout/stderr.
         const script = try std.json.parseFromSliceLeaky(Script, a, bytes, .{ .ignore_unknown_fields = true });
         if (script.chunk == 0) return error.InvalidChunk;
-        return .{ .script = script, .trace_fd = try fd("RHO_TEST_TRACE_FD"), .hold_fd = try fd("RHO_TEST_HOLD_FD") };
+        const spans = try fd("RHO_TEST_SPANS_FD");
+        return .{
+            .script = script,
+            .trace_fd = try fd("RHO_TEST_TRACE_FD"),
+            .hold_fd = try fd("RHO_TEST_HOLD_FD"),
+            .spans_fd = spans,
+            .memory = if (spans != null) .init(try a.alloc(telemetry.Record, 256), try a.alloc(telemetry.Block, 256)) else null,
+        };
     }
 
     fn trace(self: *Replay, record: anytype) !void {
@@ -70,8 +80,19 @@ pub const Replay = struct {
         try os.write(output, encoded);
         try os.write(output, "\n");
     }
+    fn dump(self: *Replay, memory: *telemetry.Memory) !void {
+        var spans: [256]telemetry.Record = undefined;
+        var blocks: [256]telemetry.Block = undefined;
+        const data = try wire.encode(std.heap.c_allocator, try memory.snapshot(&spans, &blocks));
+        defer std.heap.c_allocator.free(data);
+        try os.write(self.spans_fd.?, data);
+    }
     pub fn dispose(self: *Replay) void {
         defer self.trace_gate.deinit();
+        if (self.memory) |*memory| {
+            self.dump(memory) catch {};
+            memory.deinit();
+        }
         self.trace(.{ .type = .dispose }) catch return;
         if (self.hold_fd) |hold| {
             // An explicit test barrier, not a timed guess about signal delivery.
@@ -89,6 +110,7 @@ pub const Replay = struct {
     pub fn bind(p: ?*anyopaque, s: *session.Session) !void {
         const self: *Replay = @ptrCast(@alignCast(p.?));
         self.bound = s;
+        if (self.memory) |*memory| s.trace = memory.context();
         self.binds += 1;
         try self.trace(.{ .type = .bound });
         if (self.script.exit_on_bind) std.c.exit(73);

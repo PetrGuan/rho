@@ -17,6 +17,7 @@ const Bytes = []const u8;
 
 const cache = @import("cache_warming.zig");
 const request = @import("providers/request.zig");
+const telemetry = @import("telemetry.zig");
 pub const Request = request.Request;
 pub const Provider = request.Provider;
 pub const Decision = enum { normal, end, again };
@@ -124,6 +125,7 @@ pub const Session = struct {
     publishing: bool = false,
     cancel: os.Cancel = .{},
     clock: rt.Clock = .{},
+    trace: telemetry.Span = .{},
 
     /// Call when no other thread can start a new operation.
     pub fn deinit(self: *Session) void {
@@ -671,32 +673,17 @@ pub const Session = struct {
         return decls[0..count];
     }
 
-    fn invoke(self: *Session, arena: Allocator, decoder: *chat.Decoder) !msg.Message {
-        if (self.warming) |w| w.plan = null;
-        try self.cancel.check();
-        const history = try self.history.visible(arena);
-        const transformed = if (self.hooks.transform) |f| try f(self.hooks.ctx, arena, history) else history;
-        var model = self.model;
-        if (self.compaction.enabled and self.compaction.maxTokens != null) model.output_limit = self.compaction.limit(try recovery.estimate(self, arena, transformed));
-        const body = try @import("providers/chat_context.zig").project(arena, model, transformed, if (self.compaction.enabled) &decoder.usage else null);
-        const start = if (self.warming != null) self.clock.now() else 0;
-        const answer = try request.send(self, arena, decoder, body, null);
-        try self.cancel.check();
-        if (self.warming) |w| if (decoder.input_known) w.remember(self, start, model, history, body, answer);
-        return answer;
-    }
-
     fn respond(self: *Session, arena: Allocator, observed: *recovery.Observed) !msg.Message {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
         decoder.check_overflow = self.compaction.enabled;
         defer decoder.deinit();
         const start = rt.Timing.begin(self.clock);
-        var m = self.invoke(arena, &decoder) catch |err| blk: {
+        var m = request.send(self, arena, &decoder, .request) catch |err| blk: {
             // Keep this independent of history and listener success. A completed
             // response followed by an interrupted tool is not an uncertain POST.
             self.request_uncertain = decoder.request_sent and !decoder.terminated();
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
-            const aborted = self.cancel.stopped() or err == error.Aborted;
+            const aborted = err == error.Aborted;
             if (!aborted and !decoder.request_sent and !decoder.started) switch (err) {
                 error.RateLimited, error.HttpTransport => observed.retry_after = decoder.retry_after_ms,
                 error.ContextLengthExceeded => observed.refused = true,
@@ -744,12 +731,20 @@ pub const Session = struct {
 
     fn run(self: *Session, initial: ?msg.Message) !msg.Message {
         defer self.settled();
+        const parent = self.trace;
+        self.trace = parent.start(.run);
+        defer self.trace = parent;
+        const result = self.runActive(initial);
+        if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, self.progress.settled_aborted));
+        return result;
+    }
+    fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {
         const binding = tools.Binding.pin(&self.cwd, &self.writes);
         if (initial) |input| if (self.hooks.preflight) |check| {
             try check(self.hooks.ctx, input, &self.cancel);
         };
         try self.cancel.check();
-        if (self.provider.check) |check| try check(self.provider.ctx, self.model, &self.cancel);
+        try request.check(self);
         try self.cancel.check();
         self.sink.progress = &self.progress;
         var runner: tools.Runner = .{
@@ -761,6 +756,7 @@ pub const Session = struct {
             .ticket = .{ .generation = self.generation, .run = self.run_id, .operation = 0 },
             .sink = self.sink,
             .hooks = self.tool_hooks,
+            .trace = self.trace,
             .clock = self.clock,
         };
         var attempt: u8 = 0;

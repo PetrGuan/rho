@@ -1,6 +1,7 @@
 const std = @import("std");
 const t = std.testing;
 const rt = @import("runtime.zig");
+const trace = @import("telemetry.zig");
 const Session = @import("session.zig").Session;
 const Decision = @import("session.zig").Decision;
 const Request = @import("session.zig").Request;
@@ -311,6 +312,70 @@ test "known result budget exhaustion stops before assistant commit and dispatch"
     try t.expectEqual(.user, s.history.entries.items[s.history.entries.items.len - 1].message.role);
 }
 
+test "a direct receipt is authoritative after a start event or cancellation in send" {
+    const Peer = struct {
+        start: bool,
+        abort: bool,
+        session: *Session = undefined,
+        fn send(ptr: *anyopaque, _: Request, decoder: *chat.Decoder) !?msg.Message {
+            const peer: *@This() = @ptrCast(@alignCast(ptr));
+            if (peer.start) try decoder.start();
+            decoder.request_sent = true;
+            if (peer.abort) peer.session.abort();
+            return .{ .role = .assistant, .stopReason = .stop, .content = &.{.{ .text = "final" }}, .usage = .{ .input = 3, .output = 4, .cost = .{ .total = 1 } } };
+        }
+    };
+    for ([_]bool{ true, false }) |start| for ([_]bool{ false, true }) |abort| {
+        var peer = Peer{ .start = start, .abort = abort };
+        var rows: [2]trace.Record = undefined;
+        var memory = trace.Memory.init(&rows, &.{});
+        defer memory.deinit();
+        var s = Session{ .gpa = t.allocator, .system = "", .cwd = "/", .model = .{ .id = "m" }, .trace = memory.context(), .provider = .{ .ctx = &peer, .send = Peer.send } };
+        peer.session = &s;
+        defer s.deinit();
+        const result = try s.prompt(prompt);
+        try t.expectEqual(if (abort) msg.Stop.aborted else .stop, result.stopReason.?);
+        var out: [2]trace.Record = undefined;
+        const span = (try memory.snapshot(&out, &.{})).spans[1];
+        try t.expectEqual(if (abort) trace.Status.aborted else .stop, span.status.?);
+        try t.expectEqual(start, span.firstMs != null);
+        try t.expect(span.meter != null);
+        try t.expect(!span.uncertain);
+        try t.expectEqual(7, span.meter.?.total);
+        try t.expectEqual(1, span.meter.?.cost.?);
+    };
+}
+
+test "only a successfully accepted compatibility DONE can settle a request with no finish reason" {
+    const Peer = struct {
+        mode: enum { done, eof, short, strict },
+        fn send(ctx: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            const peer: *@This() = @ptrCast(@alignCast(ctx));
+            d.request_sent = true;
+            try d.feed("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"total_tokens\":7,\"cost\":1,\"is_byok\":false}}\n\n");
+            if (peer.mode != .eof) try d.feed("data: [DONE]\n\n");
+            if (peer.mode == .short) return error.HttpTransport;
+            return null;
+        }
+    };
+    for (std.enums.values(@FieldType(Peer, "mode"))) |mode| {
+        var peer = Peer{ .mode = mode };
+        var spans: [2]trace.Record = undefined;
+        var recorder = trace.Memory.init(&spans, &.{});
+        defer recorder.deinit();
+        var s = Session{ .gpa = t.allocator, .system = "", .cwd = "/", .model = .{ .id = "m", .provider = "local", .require_finish = mode == .strict }, .trace = recorder.context(), .provider = .{ .ctx = &peer, .send = Peer.send } };
+        defer s.deinit();
+        const result = try s.prompt(prompt);
+        var copy: [2]trace.Record = undefined;
+        const span = (try recorder.snapshot(&copy, &.{})).spans[1];
+        try t.expectEqual(mode == .done, result.stopReason == .stop);
+        try t.expectEqual(mode != .done, s.request_uncertain);
+        try t.expectEqual(s.request_uncertain, span.uncertain);
+        try t.expectEqual(7, span.meter.?.total);
+        try t.expectEqual(mode == .done, span.meter.?.cost != null);
+    }
+}
+
 test "cancelling at text_end abandons the answer, not the observed POST outcome" {
     const Stub = struct {
         fn send(_: *anyopaque, _: Request, decoder: *chat.Decoder) !?msg.Message {
@@ -372,9 +437,14 @@ test "a closed session log cannot advance memory or issue the next model call" {
 
 test "error before/after start, explicit result and abort have one assistant and closed lifecycle" {
     var h: Harness = .{};
-    for ([_]@TypeOf(h.mode){ .ok, .fail, .fail_late, .abort, .direct }) |mode| {
+    for ([_]@TypeOf(h.mode){ .ok, .fail, .fail_late, .abort, .direct }) |mode| for (0..3) |capacity| {
         h = .{ .mode = mode };
+        var spans: [2]trace.Record = undefined;
+        var blocks: [1]trace.Block = undefined;
+        var memory = trace.Memory.init(spans[0..capacity], &blocks);
+        defer memory.deinit();
         var s = h.make(t.allocator);
+        if (capacity > 0) s.trace = memory.context();
         defer s.deinit();
         try s.bind(.{ .listeners = &.{.{ .ctx = &h, .notify = Harness.onEvent }} });
         const last = try s.prompt(prompt);
@@ -388,7 +458,61 @@ test "error before/after start, explicit result and abort have one assistant and
         for ([_]usize{ h.assistant_starts, h.assistant_ends, h.ends, h.settlements, h.turns }) |v| try t.expectEqual(1, v);
         try t.expectEqual(3, s.history.entries.items.len);
         try t.expect(!s.busy());
-    }
+        try t.expectEqual(1, h.calls);
+        if (mode == .ok or mode == .direct) try t.expectEqualStrings(if (mode == .ok) "ok" else "final", last.content[0].text);
+        if (expected == .@"error") try t.expectEqualStrings("ProviderFailed", last.errorMessage.?);
+        var out: [2]trace.Record = undefined;
+        var parts: [1]trace.Block = undefined;
+        const snap = try memory.snapshot(&out, &parts);
+        try t.expectEqual(capacity, snap.spans.len);
+        try t.expectEqual(@intFromBool(capacity == 1), snap.dropped);
+        for (snap.spans) |row| try t.expectEqualStrings(@tagName(expected), @tagName(row.status.?));
+        if (capacity == 2) try t.expectEqual(mode == .ok or mode == .fail_late, snap.spans[1].firstMs != null);
+    };
+}
+
+test "setup failure throws unchanged and credential failure yields only one assistant without a send" {
+    const Failure = struct {
+        fn setup(p: *anyopaque, _: chat.Model, _: *const os.Cancel) !void {
+            Harness.get(p).auth += 1;
+            return error.Unavailable;
+        }
+        fn credential(p: *anyopaque, _: Allocator, _: chat.Model) !?Bytes {
+            Harness.get(p).auth += 1;
+            return error.Unavailable;
+        }
+    };
+    for ([_]bool{ false, true }) |observe| for ([_]bool{ false, true }) |setup| {
+        var h: Harness = .{};
+        var spans: [2]trace.Record = undefined;
+        var memory = trace.Memory.init(&spans, &.{});
+        defer memory.deinit();
+        var s = h.make(t.allocator);
+        defer s.deinit();
+        if (observe) s.trace = memory.context();
+        try s.bind(.{ .listeners = &.{.{ .ctx = &h, .notify = Harness.onEvent }} });
+        if (setup) {
+            s.provider.check = Failure.setup;
+            try t.expectError(error.Unavailable, s.prompt(prompt));
+            try t.expectEqual(0, s.history.entries.items.len);
+        } else {
+            s.provider.credential = Failure.credential;
+            const last = try s.prompt(prompt);
+            try t.expectEqual(.@"error", last.stopReason.?);
+            try t.expectEqualStrings("Unavailable", last.errorMessage.?);
+        }
+        try t.expectEqual(1, h.auth);
+        try t.expectEqual(0, h.calls);
+        try t.expectEqual(@intFromBool(!setup), h.assistant_ends);
+        try t.expect(!s.busy());
+        var out: [2]trace.Record = undefined;
+        const snap = try memory.snapshot(&out, &.{});
+        try t.expectEqual(if (observe) @as(usize, 2) else 0, snap.spans.len);
+        if (observe) {
+            try t.expectEqual(if (setup) trace.Kind.setup else .request, snap.spans[1].kind);
+            for (snap.spans) |row| try t.expect(row.status == .@"error" and row.meter == null and row.firstMs == null);
+        }
+    };
 }
 
 test "continuation uses the visible tail even if an omitted failure is still owned" {
@@ -409,6 +533,112 @@ test "continuation uses the visible tail even if an omitted failure is still own
     const reply = try s.continueRun();
     try t.expectEqualStrings("ok", reply.content[0].text);
     try t.expectError(error.NoInput, s.continueRun());
+}
+
+test "workers share one recorder but keep explicit parents when requests resume in reverse" {
+    const Peer = struct {
+        gate: rt.Gate = .{},
+        started: bool = false,
+        released: bool = false,
+        failure: ?anyerror = null,
+        fn send(ctx: *anyopaque, request: Request, decoder: *chat.Decoder) !?msg.Message {
+            const peer: *@This() = @ptrCast(@alignCast(ctx));
+            try decoder.start();
+            peer.gate.lock();
+            defer peer.gate.unlock();
+            peer.started = true;
+            peer.gate.wake();
+            while (!peer.released) peer.gate.wait();
+            try request.cancel.check();
+            try decoder.feed(text_response);
+            return null;
+        }
+        fn done(ctx: *anyopaque, err: ?anyerror) void {
+            const peer: *@This() = @ptrCast(@alignCast(ctx));
+            peer.gate.lock();
+            defer peer.gate.unlock();
+            peer.failure = err;
+            peer.gate.wake();
+        }
+        fn start(peer: *@This(), s: *Session) !std.Thread {
+            const thread = try s.startWorker(prompt, peer, done);
+            peer.gate.lock();
+            defer peer.gate.unlock();
+            while (!peer.started and peer.failure == null) peer.gate.wait();
+            return thread;
+        }
+        fn release(peer: *@This(), thread: std.Thread) void {
+            peer.gate.lock();
+            peer.released = true;
+            peer.gate.wake();
+            peer.gate.unlock();
+            thread.join();
+        }
+    };
+    var spans: [6]trace.Record = undefined;
+    var blocks: [1]trace.Block = undefined;
+    var memory = trace.Memory.init(&spans, &blocks);
+    defer memory.deinit();
+    var a: Peer = .{};
+    var b: Peer = .{};
+    defer a.gate.deinit();
+    defer b.gate.deinit();
+    var first = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "first" }, .trace = memory.context().start(.tool), .provider = .{ .ctx = &a, .send = Peer.send } };
+    defer first.deinit();
+    var second = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "second" }, .trace = memory.context().start(.tool), .provider = .{ .ctx = &b, .send = Peer.send } };
+    defer second.deinit();
+    var rows: [6]trace.Record = undefined;
+    var parts: [1]trace.Block = undefined;
+    {
+        const task = try a.start(&first);
+        defer a.release(task);
+        {
+            const other = try b.start(&second);
+            defer b.release(other);
+            const live = try memory.snapshot(&rows, &parts);
+            try t.expectEqual(6, live.spans.len);
+            for (live.spans) |row| try t.expect(row.status == null);
+        }
+        first.abort();
+    }
+    try t.expect(a.failure == null and b.failure == null);
+    first.trace.end(.ok);
+    second.trace.end(.ok);
+    const snap = try memory.snapshot(&rows, &parts);
+    try t.expectEqual(0, snap.dropped);
+    for (snap.spans, [_]usize{ 0, 0, 1, 3, 2, 5 }, [_]trace.Status{ .ok, .ok, .aborted, .aborted, .stop, .stop }) |row, parent, status| {
+        try t.expectEqual(parent, row.parent);
+        try t.expectEqual(status, row.status.?);
+    }
+    try t.expectEqual(6, snap.blocks[0].span);
+}
+
+test "a late abort from an agent_settled listener does not change the published run status" {
+    const Listener = struct {
+        fn notify(p: *anyopaque, e: events.Event) !void {
+            if (e.type == .agent_settled) {
+                try t.expect(e.aborted == false);
+                const s: *Session = @ptrCast(@alignCast(p));
+                s.abort();
+            }
+        }
+    };
+    var h: Harness = .{};
+    var rows: [2]trace.Record = undefined;
+    var blocks: [1]trace.Block = undefined;
+    var recorder = trace.Memory.init(&rows, &blocks);
+    defer recorder.deinit();
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.trace = recorder.context();
+    try s.bind(.{ .listeners = &.{.{ .ctx = &s, .notify = Listener.notify }} });
+    try t.expectEqual(.stop, (try s.prompt(prompt)).stopReason.?);
+    try t.expect(s.cancel.stopped());
+    var copy: [2]trace.Record = undefined;
+    var parts: [1]trace.Block = undefined;
+    const snap = try recorder.snapshot(&copy, &parts);
+    try t.expectEqual(.stop, snap.spans[0].status.?);
+    try t.expectEqual(.stop, snap.spans[1].status.?);
 }
 
 test "session stays busy until all agent_end listeners return" {

@@ -163,7 +163,7 @@ pub fn refresh(s: *Session, owned: Allocator) !Receipt {
     const body = try chat.request(a, model, prefix);
     var decoder = chat.Decoder.init(a, s.gpa, .{}, model);
     defer decoder.deinit();
-    const result = request.send(s, a, &decoder, body, plan.window) catch |err| {
+    const result = request.send(s, a, &decoder, .{ .warm = .{ .body = body, .window = plan.window } }) catch |err| {
         s.request_uncertain = decoder.request_sent and !decoder.terminated();
         return err;
     };
@@ -216,7 +216,7 @@ test "cache economics and pre-expiry margins use idle rates and a fixed horizon"
 test "a late timer, decision or credential, changed prefix and cancelled response cannot publish a charge" {
     const t = std.testing;
     const Peer = struct {
-        mode: enum { sleep, late_decision, late_credential, declined, changed_source, changed_text, changed_route, cancelled, replaced, late_abort, valid },
+        mode: enum { sleep, late_decision, late_credential, declined, changed_source, changed_text, changed_route, cancelled, server_error, replaced, late_abort, valid },
         now: i64 = 270000,
         calls: usize = 0,
         decisions: usize = 0,
@@ -250,7 +250,8 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
             const body = try wire.parse(decoder.arena, req.body);
             try t.expectEqual(1, (try wire.number(body, "max_tokens")).?);
             try t.expectEqual(1, wire.field(body, "messages").?.array.items.len);
-            if (self.mode == .cancelled) self.s.abort();
+            if (self.mode == .cancelled or self.mode == .server_error) self.s.abort();
+            if (self.mode == .server_error) return error.HttpServerError;
             if (self.mode == .replaced) self.s.generation += 1;
             return .{ .role = .assistant, .api = @import("providers/chat_context.zig").api, .provider = "local", .model = "m", .responseModel = "served", .stopReason = .length, .usage = .{ .cacheRead = 100, .output = 1, .totalTokens = 101 } };
         }
@@ -274,6 +275,11 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
         try t.expectEqual(0, warmer.waitMs(&s).?);
         if (mode == .sleep) peer.now = 285001;
         if (mode == .valid) peer.now = 285000;
+        const trace = @import("telemetry.zig");
+        var spans: [1]trace.Record = undefined;
+        var memory = trace.Memory.init(&spans, &.{});
+        defer memory.deinit();
+        s.trace = memory.context();
         var job = try Session.Change.init(&s, .warm);
         defer job.deinit();
         switch (mode) {
@@ -281,6 +287,7 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
             .declined => try t.expectError(error.CacheWarmDeclined, job.prepare()),
             .changed_route, .changed_source, .changed_text, .replaced => try t.expectError(error.StaleCacheRequest, job.prepare()),
             .cancelled => try t.expectError(error.Aborted, job.prepare()),
+            .server_error => try t.expectError(error.HttpServerError, job.prepare()),
             .late_abort => {
                 try job.prepare();
                 s.abort();
@@ -296,9 +303,22 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
                 try t.expectEqualStrings("m", s.model.id);
             },
         }
+        var copy: [1]trace.Record = undefined;
+        const snapshot = try memory.snapshot(&copy, &.{});
+        try t.expectEqual(0, snapshot.dropped);
+        try t.expectEqual(peer.calls + @as(usize, @intFromBool(mode == .late_credential)), snapshot.spans.len);
+        for (snapshot.spans) |row| {
+            try t.expectEqual(.warm, row.kind);
+            try t.expectEqual(switch (mode) {
+                .cancelled => trace.Status.aborted,
+                .late_credential, .server_error => .@"error",
+                else => .length,
+            }, row.status.?);
+            if (peer.calls == 1 and mode != .server_error) try t.expectEqual(101, row.meter.?.total);
+        }
         try t.expectEqual(@as(usize, if (mode == .sleep) 0 else 1), peer.decisions);
         try t.expectEqual(@as(usize, switch (mode) {
-            .cancelled, .replaced, .late_abort, .valid => 1,
+            .cancelled, .server_error, .replaced, .late_abort, .valid => 1,
             else => 0,
         }), peer.calls);
         try t.expectEqual(@as(usize, if (mode == .valid) 3 else 2), s.history.entries.items.len);

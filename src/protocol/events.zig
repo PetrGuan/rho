@@ -80,11 +80,13 @@ pub const Progress = struct {
     streaming: ?msg.Role = null,
     ids: [@import("../limits.zig").max.blocks]Bytes = undefined,
     pending: usize = 0,
+    settled_aborted: bool = false,
 
     fn apply(self: *Progress, event: Event) !void {
         switch (event.type) {
             .message_start => self.streaming = event.message.?.role,
             .message_end, .agent_end => self.streaming = null,
+            .agent_settled => self.settled_aborted = event.aborted == true,
             .tool_execution_start => {
                 if (self.pending == self.ids.len) return error.LimitExceeded;
                 self.ids[self.pending] = event.toolCallId.?;

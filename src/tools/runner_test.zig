@@ -134,6 +134,68 @@ test "top-level and nested calls share validation and hooks; no events leak out 
     try t.expect(results[0].is_error and results[1].is_error);
 }
 
+test "an after hook can recover a tool abort without leaving an aborted span" {
+    const Recover = struct {
+        fn execute(_: tools.Context, _: Value) !rt.Result {
+            return error.Aborted;
+        }
+        fn after(_: ?*anyopaque, _: tools.Invocation, result: rt.Result) !tools.Patch {
+            try t.expect(result.aborted and result.is_error);
+            return .{ .text = "recovered", .is_error = false };
+        }
+    };
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .execute = Recover.execute };
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
+    const telemetry = @import("../telemetry.zig");
+    var rows: [2]telemetry.Record = undefined;
+    var memory = telemetry.Memory.init(&rows, &.{});
+    defer memory.deinit();
+    r.trace = memory.context();
+    const aborted = (try r.dispatch(pool.allocator(), &.{example}, null))[0];
+    try t.expect(aborted.is_error and aborted.aborted);
+    r.hooks.after = Recover.after;
+    const final = (try r.dispatch(pool.allocator(), &.{example}, null))[0];
+    try t.expectEqualStrings("recovered", final.text);
+    try t.expect(!final.is_error);
+    var copy: [2]telemetry.Record = undefined;
+    const records = (try memory.snapshot(&copy, &.{})).spans;
+    try t.expectEqual(.aborted, records[0].status.?);
+    try t.expectEqual(.ok, records[1].status.?);
+    try t.expect(!final.aborted);
+}
+
+test "a later sibling's cancellation cannot relabel a previously rejected call" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var trace: Trace = .{ .mode = .cancel_second };
+    defer trace.steps.deinit(t.allocator);
+    var cancel: os.Cancel = .{};
+    const tool: tools.Tool = .{ .declaration = probe, .ctx = &trace, .prepare = Trace.prepare, .execute = Trace.execute };
+    var r = runner(&cancel, &.{ .registry = &.{tool} });
+    r.hooks = .{ .ctx = &trace, .before = Trace.before };
+    const telemetry = @import("../telemetry.zig");
+    var rows: [3]telemetry.Record = undefined;
+    var memory = telemetry.Memory.init(&rows, &.{});
+    defer memory.deinit();
+    r.trace = memory.context();
+    var bad = example;
+    bad.name = "absent";
+    var other = example;
+    other.id = "b";
+    var last = example;
+    last.id = "c";
+    const results = try r.dispatch(pool.allocator(), &.{ bad, other, last }, null);
+    try t.expectEqualStrings("Tool not found", results[0].text);
+    for (results[1..]) |one| try t.expectEqualStrings("Operation aborted", one.text);
+    var copy: [3]telemetry.Record = undefined;
+    const records = (try memory.snapshot(&copy, &.{})).spans;
+    try t.expectEqual(.@"error", records[0].status.?);
+    for (records[1..]) |row| try t.expectEqual(.aborted, row.status.?);
+}
+
 test "cancellation by another thread during a blocked preflight does not reach execute" {
     const Pause = struct {
         gate: rt.Gate = .{},
@@ -525,9 +587,11 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
                 self.gate.unlock();
                 var prior = ctx.key;
                 prior.operation += 1;
+                ctx.trace.start(.request).end(.stop);
                 try ctx.mailbox.post(prior, "late");
                 return .{ .text = "a" };
             }
+            ctx.trace.start(.request).end(.length);
             try ctx.update("accepted");
             return .{ .text = "b", .terminate = true };
         }
@@ -558,6 +622,11 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
     var cancel: os.Cancel = .{};
     const tool: tools.Tool = .{ .declaration = probe, .ctx = &b, .execute = Barrier.execute };
     var r = runner(&cancel, &.{ .registry = &.{tool} });
+    const telemetry = @import("../telemetry.zig");
+    var rows: [4]telemetry.Record = undefined;
+    var memory = telemetry.Memory.init(&rows, &.{});
+    defer memory.deinit();
+    r.trace = memory.context();
     r.sink.listeners = &.{.{ .ctx = &b, .notify = Barrier.notify }};
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
@@ -565,6 +634,13 @@ test "out-of-order completion keeps ordered records, rejects late updates, drain
     other.id = "b";
     const out = try r.dispatch(pool.allocator(), &.{ example, other }, null);
     try t.expectEqualStrings("uba", b.events.items);
+    var copy: [4]telemetry.Record = undefined;
+    const snap = try memory.snapshot(&copy, &.{});
+    try t.expectEqual(4, snap.spans.len);
+    try t.expectEqual(2, snap.spans[2].parent);
+    try t.expectEqual(.length, snap.spans[2].status.?);
+    try t.expectEqual(1, snap.spans[3].parent);
+    try t.expectEqual(.stop, snap.spans[3].status.?);
     try t.expectEqualStrings("a", out[0].text);
     try t.expectEqualStrings("b", out[1].text);
     try t.expect(!tools.terminated(out));

@@ -19,7 +19,8 @@ message streams, agent loop, session event boundaries, retry delays and recovery
 omissions, context overflow checks, output ceilings, automatic compaction,
 nested tool usage, session statistics, response model cost groups and
 OpenRouter accounting, cache warming decisions, expiry margins and cache miss estimates,
-tool and validation pipelines, Chat Completions
+model request observation and in-memory span lifecycle, tool and validation
+pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command, client and session replacement contracts, fork paths, tree navigation,
 label resolution, output modes, crash classification, bug-report diagnostic
