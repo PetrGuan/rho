@@ -62,6 +62,7 @@ def interrupt(probe,work,raw,out):
                 try:
                     assert parent.recv(1)==b'!'
                     p.send_signal(sig)
+                    parent.close() # Release even when the signal arrived before poll.
                     stdout,stderr=p.communicate(timeout=7)
                     assert (p.returncode,stdout,stderr)==(code,b'',b'rho-catalog: Aborted\n'),(mode,p.returncode,stderr)
                 finally:

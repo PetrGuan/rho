@@ -28,6 +28,12 @@ cd /path/to/build-directory
 
 Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/hydrate-model-catalog.ts#L32-L82)会先删除旧目录，再改名。Rho 把逻辑分片放在同一个文件里，复用[暂存与发布](m2-files.md)，原快照需要能通过完整校验。已有同名非快照、损坏文件、符号链接和硬链接拒绝覆盖；内容相同且版本稳定时原地保留。目录必须适合受控暂存，不向 Pi 或 Rho 用户数据目录生成。沿实际目录向上核对身份，包括 Data 卷别名；同级的 `.state` 不影响该固定文件。短写或明确拒绝交换时保留旧快照，已经打开的读者仍可读原版本；交换后清理失败会报告已发布并提示检查同级 `.rho-*`，不能确认交换结果时先检查现场，不自动重试。按主命令约定，TERM、HUP、INT 的退出码分别为 143、129、1；收到信号不等于已经撤销发布。不保证跨文件事务或断电零丢失。
 
+## 实测
+
+`cf680cf`，macOS arm64、Zig 0.17.1。独立 ReleaseSmall 工具 161,256 B。与 `ca55a8d` 的[正式程序](measurements/m4-catalog-macos-arm64.json)和 [headless](measurements/m4-catalog-headless-macos-arm64.json) 逐字节相同；[交错启动样本](measurements/m4-catalog-ab-macos-arm64.json)只是同一文件的运行波动。归档中只有许可声明改变。
+
+[开发工具测量](measurements/m4-catalog-loop-macos-arm64.json)用 4 个 provider、各 256 条混合类型模型，输入 247,249 B、快照 264,616 B。各预热 5 次后从进程创建至退出测 50 次，另用 `/usr/bin/time -lp` 各跑 5 次。`validate-only` P50/P95 7.8036/8.1632 ms，`check` 4.7120/4.8983 ms。交替使用不同数据强制每次校验旧版、同步并交换，`generate` 11.2544/11.6878 ms，峰值 physical footprint 中位数 4,489,576 B。这是热文件缓存的本地生成成本，不是首次目录联网刷新延迟。
+
 ## 对照
 
 固定 Pi 的[结构摘要与条目](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/model-data.ts#L115-L199)、[分片和清单校验](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/model-data.ts#L207-L294)、[按 API 分组](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/model-data.ts#L301-L329)、[生成验收](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/test/model-data-validation.test.ts#L86-L153)。
