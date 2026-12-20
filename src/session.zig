@@ -683,7 +683,7 @@ pub const Session = struct {
             // response followed by an interrupted tool is not an uncertain POST.
             self.request_uncertain = decoder.request_sent and !decoder.terminated();
             if (err == error.OutOfMemory or err == error.WriteFailed) return err;
-            const aborted = self.cancel.stopped() or err == error.Aborted;
+            const aborted = err == error.Aborted;
             if (!aborted and !decoder.request_sent and !decoder.started) switch (err) {
                 error.RateLimited, error.HttpTransport => observed.retry_after = decoder.retry_after_ms,
                 error.ContextLengthExceeded => observed.refused = true,
@@ -735,7 +735,7 @@ pub const Session = struct {
         self.trace = parent.start(.run);
         defer self.trace = parent;
         const result = self.runActive(initial);
-        if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, !std.meta.isError(result) and self.cancel.stopped()));
+        if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, self.progress.settled_aborted));
         return result;
     }
     fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {

@@ -613,6 +613,34 @@ test "workers share one recorder but keep explicit parents when requests resume 
     try t.expectEqual(6, snap.blocks[0].span);
 }
 
+test "a late abort from an agent_settled listener does not change the published run status" {
+    const Listener = struct {
+        fn notify(p: *anyopaque, e: events.Event) !void {
+            if (e.type == .agent_settled) {
+                try t.expect(e.aborted == false);
+                const s: *Session = @ptrCast(@alignCast(p));
+                s.abort();
+            }
+        }
+    };
+    var h: Harness = .{};
+    var rows: [2]trace.Record = undefined;
+    var blocks: [1]trace.Block = undefined;
+    var recorder = trace.Memory.init(&rows, &blocks);
+    defer recorder.deinit();
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.trace = recorder.context();
+    try s.bind(.{ .listeners = &.{.{ .ctx = &s, .notify = Listener.notify }} });
+    try t.expectEqual(.stop, (try s.prompt(prompt)).stopReason.?);
+    try t.expect(s.cancel.stopped());
+    var copy: [2]trace.Record = undefined;
+    var parts: [1]trace.Block = undefined;
+    const snap = try recorder.snapshot(&copy, &parts);
+    try t.expectEqual(.stop, snap.spans[0].status.?);
+    try t.expectEqual(.stop, snap.spans[1].status.?);
+}
+
 test "session stays busy until all agent_end listeners return" {
     const Task = struct {
         fn run(s: *Session, h: *Harness) void {

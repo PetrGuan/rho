@@ -155,7 +155,6 @@ fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !voi
         if (s.request_uncertain) decoder.usage.cost = null;
         // A complete rejection such as content_filter can still be a paid response.
         if (!decoder.has_usage and (decoder.request_sent or decoder.started)) direct = .{ .contextIncomplete = true };
-        if (err != error.OutOfMemory and s.cancel.stopped()) return error.Aborted;
         return err;
     };
     if (!decoder.started) direct = answer.usage;

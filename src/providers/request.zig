@@ -52,10 +52,16 @@ pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Sourc
     });
     defer decoder.trace = .{};
     var direct: ?Receipt = null;
-    const answer = switch (source) {
+    const delivered = switch (source) {
         .request => turn(s, arena, decoder, &direct),
         .summary => |body| deliver(s, arena, decoder, body, null, &direct),
         .warm => |w| deliver(s, arena, decoder, w.body, w.window, &direct),
+    };
+    // Resolve cancellation once for both the caller and the span. A failed refresh always
+    // reports the transport error; a turn also preserves a broken output stream.
+    const answer: anyerror!msg.Message = delivered catch |err| blk: {
+        if (err == error.OutOfMemory or source == .warm or (source == .request and err == error.WriteFailed)) break :blk err;
+        break :blk if (s.cancel.stopped()) error.Aborted else err;
     };
     if (decoder.trace.active()) {
         const receipt = direct orelse Receipt{
@@ -63,10 +69,7 @@ pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Sourc
             .uncertain = decoder.request_sent and !decoder.terminated(),
         };
         // turn already checked cancellation after delivery. A later abort belongs to the run.
-        const cancelled = if (answer) |_|
-            source != .request and s.cancel.stopped()
-        else |err|
-            err != error.OutOfMemory and err != error.WriteFailed and s.cancel.stopped();
+        const cancelled = source != .request and s.cancel.stopped();
         decoder.trace.result(telemetry.Status.outcome(answer, cancelled), receipt.usage, receipt.uncertain);
     }
     return answer;
