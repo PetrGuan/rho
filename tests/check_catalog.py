@@ -36,8 +36,8 @@ def short_write():
     resource.setrlimit(resource.RLIMIT_FSIZE,(64,64))
 
 
-def invoke(app,work,mode,path,names=PROVIDERS,*,expect=None,prefix=(),**opts):
-    p=sp.run([*prefix,app,mode,path,*names],env=isolated(work.parent),cwd=work,stdin=sp.DEVNULL,
+def invoke(app,work,mode,path,names=PROVIDERS,*,expect=None,prefix=(),env=None,**opts):
+    p=sp.run([*prefix,app,mode,path,*names],env=env or isolated(work.parent),cwd=work,stdin=sp.DEVNULL,
              capture_output=True,timeout=8,**opts)
     assert p.stdout==b'' and p.returncode==int(expect is not None),(mode,names,p.returncode,p.stderr[:500])
     if expect is None:assert p.stderr==b'',p.stderr
@@ -114,7 +114,12 @@ def main(app):
             invoke(app,work,'generate',raw)
             assert old.read()==data and b'Updated' in out.read_bytes()
         invoke(app,work,'check',out)
-        invoke(app,work,'generate',raw,['alpha']);invoke(app,work,'check',out,['alpha'])
+        deny_cleanup=['/usr/bin/sandbox-exec','-p',
+                      '(version 1)(allow default)(deny file-write-unlink (regex #"/[.]rho-[a-f0-9]+$"))']
+        invoke(app,work,'generate',raw,['alpha'],prefix=deny_cleanup,
+               expect='models.rho.jsonl published; cleanup failed, inspect sibling .rho-* directory')
+        leftover,=work.glob('.rho-*');leftover.rmdir()
+        invoke(app,work,'check',out,['alpha'])
         assert b'beta.json' not in out.read_bytes()
         out.write_bytes(b'not a catalog');invoke(app,work,'generate',raw,expect='IncompleteSnapshot')
         assert out.read_bytes()==b'not a catalog';out.unlink()
@@ -123,7 +128,22 @@ def main(app):
         os.mkfifo(out);invoke(app,work,'generate',raw,expect='NotRegularFile');out.unlink()
         private=work/'.pi';private.mkdir(mode=0o700);invoke(app,private,'generate',raw,expect='PiStateIsReadOnly')
         assert not list(private.iterdir()) and not (home/'.rho').exists()
-    print('Offline catalog: deterministic shards, validation, independent hashes, short writes, denied swap and replacement passed')
+        alias=Path('/System/Volumes/Data'+str(work))
+        assert alias.samefile(work)
+        nested=work/'nested';nested.mkdir(mode=0o700)
+        for key,err in [('RHO_CODING_AGENT_DIR','AgentDirInProject'),('PI_CODING_AGENT_DIR','PiStateIsReadOnly')]:
+            for dest in (work,nested):
+                for root in (alias,Path('/System/Volumes/Data'+str(dest))/OUTPUT/'future'):
+                    invoke(app,dest,'generate',raw,env=dict(isolated(home),**{key:str(root)}),expect=err)
+                    assert not (dest/OUTPUT).exists()
+            state=work/'.state'
+            for existing in (False,True):
+                if existing:state.mkdir(mode=0o700)
+                invoke(app,work,'generate',raw,env=dict(isolated(home),**{key:str(state)}))
+                assert state.exists()==existing
+                out.unlink()
+            state.rmdir()
+    print('Offline catalog: deterministic shards, validation, independent hashes, short writes, swap, cleanup and Data aliases passed')
 
 
 if __name__=='__main__':main(*sys.argv[1:])

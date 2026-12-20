@@ -10,10 +10,18 @@ const filename = "models.rho.jsonl";
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     os.installSignals();
+    const status = execute(init);
+    const signal = os.signalStatus();
+    return if (signal != 0) signal else status;
+}
+
+fn execute(init: std.process.Init.Minimal) u8 {
     run(init) catch |err| {
         const diagnostic: Bytes = switch (err) {
             error.Usage => "usage: rho-catalog generate|validate-only|check INPUT PROVIDER...",
-            error.WriteOutcomeUnknown, error.AppliedButCleanupFailed => "check models.rho.jsonl before retrying; publication may have completed",
+            error.WriteOutcomeUnknown => "check models.rho.jsonl and .rho-* before retrying; publication may have completed",
+            error.AppliedButCleanupFailed => "models.rho.jsonl published; cleanup failed, inspect sibling .rho-* directory",
+            error.StagingCleanupFailed => "staging cleanup failed; inspect sibling .rho-* directory",
             else => @errorName(err),
         };
         os.write(2, "rho-catalog: ") catch return 1;
@@ -48,9 +56,9 @@ fn run(init: std.process.Init.Minimal) !void {
 
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&buf);
-    try dirs.checkFileScope(a, cwd, null);
     const root = try tree.Root.launch(cwd);
     defer root.close();
+    try dirs.checkBuildOutput(a, root, filename);
     const cancel: os.Cancel = .{};
     const target = try @import("platform/replace.zig").Target.open(root, filename, true, &cancel);
     defer target.close();
@@ -65,5 +73,6 @@ fn run(init: std.process.Init.Minimal) !void {
             return;
         }
     }
+    try dirs.checkBuildOutput(a, root, filename);
     try target.commit(snapshot, &cancel);
 }

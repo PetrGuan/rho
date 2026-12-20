@@ -3,6 +3,7 @@
 const std = @import("std");
 const wire = @import("../protocol/wire.zig");
 const limits = @import("../limits.zig");
+const cancel = @import("../platform.zig").Cancel{};
 const msg = @import("../protocol/message.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -46,6 +47,7 @@ fn lists(a: Allocator, bytes: Bytes) !Lists {
     if (try scan.next() != .object_begin) return error.InvalidCatalog;
     var found: Lists = .empty;
     while (true) {
+        try cancel.check();
         const name = switch (try scan.nextAllocMax(a, .alloc_if_needed, 128)) {
             .object_end => break,
             .string, .allocated_string => |s| s,
@@ -199,6 +201,7 @@ fn inspect(a: Allocator, names: []const Bytes, body: Bytes) !Manifest {
     var files = empty;
     var lines = std.mem.splitScalar(u8, body, '\n');
     for (names) |provider| {
+        try cancel.check();
         var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer scratch.deinit();
         const line = lines.next().?;
@@ -216,6 +219,7 @@ pub fn generate(a: Allocator, source: Bytes, names: []const Bytes) !Bytes {
     const all = try lists(a, source);
     var body: std.ArrayList(u8) = .empty;
     for (names) |name| {
+        try cancel.check();
         var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer scratch.deinit();
         const line = try group(scratch.allocator(), all.get(name) orelse return error.MissingProvider);

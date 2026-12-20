@@ -339,6 +339,53 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
     return reserved;
 }
 
+/// A fixed build output may have state directories as siblings. It must not be inside
+/// one, or prevent a missing one from being created through another volume spelling.
+pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
+    const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
+    try path.checkModelWrite(file);
+    const home = c.getenv("HOME") != null;
+    const names = [_]?Bytes{
+        if (home) "~/.rho/agent" else null,
+        if (c.getenv("RHO_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
+        if (home) "~/.pi/agent" else null,
+        if (c.getenv("PI_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
+    };
+    var protected: [names.len]?c.Stat = @splat(null);
+    const here = try path.stat(root.fd);
+    for (names, 0..) |raw, i| {
+        const name = raw orelse continue;
+        if (name.len == 0) continue;
+        const dir = try resolve(a, root.cwd, name);
+        const conflict = if (i < 2) error.AgentDirInProject else error.PiStateIsReadOnly;
+        if (try under(a, file, dir) or try under(a, dir, file)) return conflict;
+        const actual = try canonical(a, dir);
+        if (try under(a, file, actual) or try under(a, actual, file)) return conflict;
+        protected[i] = try identity(actual, false);
+        var cursor = actual;
+        while (std.fs.path.dirname(cursor)) |parent| {
+            if (std.ascii.eqlIgnoreCase(std.fs.path.basename(cursor), leaf)) {
+                if (try identity(parent, false)) |info| if (path.sameFile(here, info)) return conflict;
+            }
+            cursor = parent;
+        }
+    }
+    var fd = try std.posix.openat(root.fd, ".", os.search_dir, 0);
+    defer _ = c.close(fd);
+    var current = here;
+    while (true) {
+        for (protected, 0..) |entry, i| if (entry) |state| {
+            if (path.sameFile(current, state)) return if (i < 2) error.AgentDirInProject else error.PiStateIsReadOnly;
+        };
+        const up = try std.posix.openat(fd, "..", os.search_dir, 0);
+        _ = c.close(fd);
+        fd = up;
+        const parent = try path.stat(fd);
+        if (path.sameFile(current, parent)) break;
+        current = parent;
+    }
+}
+
 /// Even an ignored or overridden default store can become authoritative next run.
 pub fn checkFileScope(a: Allocator, cwd: Bytes, user: ?Location) !void {
     try path.checkModelWrite(cwd);
