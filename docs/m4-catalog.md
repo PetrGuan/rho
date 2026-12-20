@@ -41,7 +41,15 @@ Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8
 
 ## 实测
 
-`cf680cf`，macOS arm64、Zig 0.17.1。独立 ReleaseSmall 工具 161,256 B。与 `ca55a8d` 的[正式程序](measurements/m4-catalog-macos-arm64.json)和 [headless](measurements/m4-catalog-headless-macos-arm64.json) 逐字节相同；[交错启动样本](measurements/m4-catalog-ab-macos-arm64.json)只是同一文件的运行波动。归档中只有许可声明改变。
+### 运行时缓存 · `53f7fa1`
+
+[缓存测量](measurements/m4-model-store-loop-macos-arm64.json)使用已经启动的独立测试进程。文件 257,399 B，32 个 provider、每个 32 个模型。每轮先原子换入相同内容的新 inode，读取一个 provider，再从同一修订读取另一个。预热 5 轮后测 50 轮，计时包含管道和 JSON 编解码，不含换文件。新修订 P50/P95 为 1.5017/1.5617 ms，命中为 0.2490/0.2685 ms。每轮检查读取代次与条目内容。第 5、55 轮结束时测试进程的 physical footprint 分别为 1,802,240 和 1,818,624 B。这不是冷盘读或模型请求耗时。
+
+macOS arm64、Zig 0.17.1。[标准版](measurements/m4-model-store-macos-arm64.json) ReleaseSmall 941,136 B、ReleaseFast 1,493,568 B；[headless](measurements/m4-model-store-headless-macos-arm64.json) 883,776 B。两版 ReleaseSmall 比 `eb418d5` 各少 48 B。[各 150 次交错测量](measurements/m4-model-store-ab-macos-arm64.json)首次 `get_state` P50/P95 3.4816/4.0844 → 3.4940/3.9834 ms，PTY 首帧 4.6699/5.2025 → 4.6854/5.2130 ms。正式 CLI 启动时不扫描缓存。
+
+### 离线生成 · `cf680cf`
+
+macOS arm64、Zig 0.17.1。独立 ReleaseSmall 工具 161,256 B。与 `ca55a8d` 的[正式程序](measurements/m4-catalog-macos-arm64.json)和 [headless](measurements/m4-catalog-headless-macos-arm64.json) 逐字节相同；[交错启动样本](measurements/m4-catalog-ab-macos-arm64.json)只是同一文件的运行波动。归档中只有许可声明改变。
 
 [开发工具测量](measurements/m4-catalog-loop-macos-arm64.json)用 4 个 provider、各 256 条混合类型模型，输入 247,249 B、快照 264,616 B。各预热 5 次后从进程创建至退出测 50 次，另用 `/usr/bin/time -lp` 各跑 5 次。`validate-only` P50/P95 7.8036/8.1632 ms，`check` 4.7120/4.8983 ms。交替使用不同数据强制每次校验旧版、同步并交换，`generate` 11.2544/11.6878 ms，峰值 physical footprint 中位数 4,489,576 B。这是热文件缓存的本地生成成本，不是首次目录联网刷新延迟。
 
