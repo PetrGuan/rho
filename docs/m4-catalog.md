@@ -1,0 +1,40 @@
+# 模型目录：离线生成
+
+[#133](https://github.com/PetrGuan/rho/issues/133) 是 [#13](https://github.com/PetrGuan/rho/issues/13) 的构建步骤。目录记录名称、类型和模型元数据，不证明当前账号有权访问、不选择请求协议、不提供凭据，也不把 `baseUrl` 交给传输层。**生成文件不是用户设置或会话日志。**
+
+```sh
+zig build catalog -Doptimize=ReleaseSmall
+tool="$PWD/zig-out/tools/rho-catalog"
+# 在自己控制的生成目录内操作，显式列出所需的 provider。
+cd /path/to/build-directory
+"$tool" validate-only models.all.json alpha beta
+"$tool" generate models.all.json alpha beta
+"$tool" check models.rho.jsonl alpha beta
+```
+
+`rho-catalog` 是独立的 Zig 开发工具，不随 `zig build install`、`dist` 或 headless 包分发。只接受明确提供的本地公开数据，正常成功无输出。只在 `generate` 时写当前目录下的固定文件 `models.rho.jsonl`。`validate-only` 在内存中完成分组、字段和哈希检查，不打开现有输出。`check` 只读现有快照，与调用者提供的完整 provider 集合比对。不运行 Pi、不下载数据，也不读取用户模型配置。
+
+## 输入和格式
+
+公开输入为 JSON 对象，键是 provider，值是带明确 `type` 的模型数组。参数顺序不影响生成内容；只为选中的 provider 生成分片，不为未选中的列表构建完整模型树。按 API 分组，组内保持原始条目次序，同一 provider 下以 `type:id` 唯一标识；`chat`、`image`、`classifier` 的同名项互不替代。同类型同 ID 即使跨 API 也拒绝。
+
+- 校验 provider、API、ID、名称、`baseUrl` 字符串、输入模态、四项非负有限费率。聊天需要 `reasoning` 布尔值、`contextWindow`、`maxTokens`；分类需要上下文长度；图片输出须包含 `image`，其他类型不得声明输出模态。上下文和 token 上限为正整数，最大 2⁵³−1。provider 和 API 为 1–128 个 ASCII 字符，字母开头，后续可含数字、点、下划线、短横线。
+- 不接受模型顶层 `headers`、`apiKey` 或 `auth`。其他扩展元数据和 URL 作为数据保留；这不是脱敏程序，不要输入凭据、私有配置或不宜分享的数据。不会解释或执行兼容项，也不随仓库引入 Pi 服务配置。
+- 原始文件与最终快照分别至多 8 MiB，顶层最多 256 个 provider，嵌套深度至多 128。每一选中列表及其分组结果独立遵守 131072 个 JSON 扫描 token 上限。保留输入数字写法，不承诺任意等价浮点表示经 JavaScript 重排后仍逐字节一致。
+
+快照是单个 UTF-8 JSONL。首行含 `format: "rho-catalog-v1"` 及 schema 6 清单，公开目录无发布时间，固定 `1970-01-01T00:00:00.000Z`，不能拿这个值判断缓存新鲜度。后面每行一个 provider，按 **provider 名称** 排序。`files` 按带 `.json` 的文件名排序，可能与行序不同。每个 SHA-256 覆盖对应的原始行和终止 LF。`structureHash` 对 provider → `type:id` → API 映射的紧凑 JSON 求值，内部键按 UTF-16 排序。清单能检测缺项和不一致，**不能验证发布者身份**。
+
+## 替换边界
+
+Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/hydrate-model-catalog.ts#L32-L82)会先删除旧目录，再改名。Rho 把逻辑分片放在同一个文件里，复用[暂存与发布](m2-files.md)，原快照需要能通过完整校验。已有同名非快照、损坏文件、符号链接和硬链接拒绝覆盖；内容相同且版本稳定时原地保留。目录必须适合受控暂存，不向 Pi 或 Rho 用户数据目录生成。短写或明确拒绝交换时保留旧快照，已经打开的读者仍可读原版本；不能确认交换结果时先检查现场，不自动重试。不保证跨文件事务或断电零丢失。
+
+## 对照
+
+固定 Pi 的[结构摘要与条目](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/model-data.ts#L115-L199)、[分片和清单校验](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/model-data.ts#L207-L294)、[按 API 分组](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/scripts/model-data.ts#L301-L329)、[生成验收](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/test/model-data-validation.test.ts#L86-L153)。
+
+```sh
+python3 -B tests/check_catalog.py zig-out/tools/rho-catalog
+python3 -B tests/compare_catalog.py /path/to/pinned-pi zig-out/tools/rho-catalog
+```
+
+`zig build test` 包含前者，使用隔离临时目录和合成模型。macOS 下用文件大小限额制造短写，再用 `/usr/bin/sandbox-exec` 只拒绝换出旧快照，核对文件字节、inode、时间及暂存清理。后者用 Node 在临时包根目录运行上游生成、校验代码，逐字节比较合成分片，比较清单各字段。不测线上目录是否最新。
