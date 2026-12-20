@@ -31,7 +31,7 @@ pub fn projectScanStarted() void {
 pub fn projectResourcesLoaded() void {
     barrier("RHO_TEST_PROJECT_FD");
 }
-fn barrier(name: [*:0]const u8) void {
+pub fn barrier(name: [*:0]const u8) void {
     const raw = std.c.getenv(name) orelse return;
     const fd = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch return;
     if (std.c.write(fd, "!", 1) != 1) return;
