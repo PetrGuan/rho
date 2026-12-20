@@ -29,6 +29,12 @@ const snapshot = try memory.snapshot(&rows, &parts);
 - 模型请求完成后只采最后一次累计报告。直接返回的最终回答以自身用量为准，即使此前有 `start`，或取消使得回答最终没有提交。`meter` 缺失不是免费，`total` 使用与会话统计相同的口径。流结果不确定时记录 `uncertain`，不把临时价格当完整费用；父级运行和工具不重复计入模型用量。`poll` 是内存接口上的计量规则，`pending` / `deferred` 没有计数，未实现延迟模型的网络轮询。
 - 记录中没有字节切片或任意文本，不保留模型名、会话名、响应 ID、工具名、路径、参数、正文、错误信息、提示、凭据或上下文哈希。字符数、计量和时序仍可透露活动特征；由宿主管理快照。回放程序测试专用的快照描述符与可含原文的旧回放记录分开，均不进入发行版。
 
+## 实测
+
+`6210413`，macOS arm64、Zig 0.17.1。[标准版](measurements/m4-telemetry-macos-arm64.json) ReleaseSmall 941,184 B、ReleaseFast 1,493,568 B；[headless](measurements/m4-telemetry-headless-macos-arm64.json) 883,824 B。相对 `ede88ba` 的 ReleaseSmall 分别少 400 B、512 B。[交错各 150 次](measurements/m4-telemetry-ab-macos-arm64.json)首次 `get_state` P50/P95 3.3998/3.7947 → 3.4194/3.6852 ms，PTY 首帧 4.4986/5.0443 → 4.5002/5.0820 ms；不能据此断言启动更快。这些是编译时关闭跟踪的正式程序，不是开启内存采集的成本。
+
+仅裁掉记录器操作仍会在每个任务里留下句柄。`99d8177` 的 headless 为 900,272 B，`otool -l` 显示 `__TEXT` 文件尺寸 721,048 B。把不使用的句柄编译为零字节后降至 720,680 B，`__DATA_CONST` 起点从 737,280 移到 720,896，省下一个 16 KiB 对齐页。此收益取决于链接布局，不是每次删除 368 B 都能省一页。
+
 ## 核对
 
 参照固定 Pi 的[模型观察点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/telemetry.ts#L121-L210)、[初始化失败](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/lazy.ts#L63-L93)、[内存结算](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/telemetry/src/memory.ts#L213-L277)、[空实现](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/telemetry/src/noop.ts#L4-L37)和[交错父子关系](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/telemetry/test/propagation.test.ts#L33-L72)。Rho 不按模型名聚合，也不照搬截短错误文本、动态标签、任意指标和分布式适配器。
