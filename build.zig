@@ -103,6 +103,10 @@ pub fn build(b: *std.Build) void {
     const install_store = b.addInstallArtifact(store_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("store-probe", "Build the model cache test host").dependOn(&install_store.step);
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
+    // Unit stores have their own temporary paths; never resolve the host's Pi aliases.
+    tests.clearEnvironment();
+    tests.setEnvironmentVariable("HOME", "/var/empty");
+    tests.setEnvironmentVariable("PATH", "/usr/bin:/bin");
     b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
     const e2e = b.addSystemCommand(&.{ "python3", "-B" });
     e2e.addFileArg(b.path("tests/e2e.py"));
