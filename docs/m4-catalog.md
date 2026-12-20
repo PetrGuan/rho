@@ -37,4 +37,4 @@ python3 -B tests/check_catalog.py zig-out/tools/rho-catalog
 python3 -B tests/compare_catalog.py /path/to/pinned-pi zig-out/tools/rho-catalog
 ```
 
-`zig build test` 包含前者，使用隔离临时目录和合成模型。macOS 下用文件大小限额制造短写，再用 `/usr/bin/sandbox-exec` 只拒绝换出旧快照，核对文件字节、inode、时间及暂存清理。后者用 Node 在临时包根目录运行上游生成、校验代码，逐字节比较合成分片，比较清单各字段。不测线上目录是否最新。
+`zig build test` 包含前者，使用隔离临时目录和合成模型。macOS 下用文件大小限额制造短写，再用 `/usr/bin/sandbox-exec` 只拒绝换出旧快照，核对文件字节、inode、时间及暂存清理。`zig build test` 还构建一个不安装的测试入口，在输入关闭后用同步信号验证三个命令的 TERM 和 HUP 退出码。后者用 Node 在临时包根目录运行上游生成、校验代码，逐字节比较合成分片，比较清单各字段。不测线上目录是否最新。

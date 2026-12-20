@@ -76,16 +76,23 @@ pub fn build(b: *std.Build) void {
     client_probe.root_module.addImport("rho_rpc", client);
     const install_client_probe = b.addInstallArtifact(client_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("client-probe", "Build the standalone Zig RPC client test driver").dependOn(&install_client_probe.step);
-    const catalog = b.addExecutable(.{ .name = "rho-catalog", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/catalog_main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = optimize == .small or optimize == .fast,
-    }) });
-    catalog.root_module.addImport("system", header);
-    const install_catalog = b.addInstallArtifact(catalog, .{ .dest_dir = .{ .override = .{ .custom = "tools" } } });
-    b.step("catalog", "Build the standalone offline model catalog generator").dependOn(&install_catalog.step);
+    const catalog_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    catalog_tests.addFileArg(b.path("tests/check_catalog.py"));
+    for ([_]bool{ false, true }) |testing| {
+        const tool = b.addExecutable(.{ .name = if (testing) "rho-catalog-probe" else "rho-catalog", .root_module = b.createModule(.{
+            .root_source_file = b.path(if (testing) "src/catalog_probe.zig" else "src/catalog_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = optimize == .small or optimize == .fast,
+        }) });
+        tool.root_module.addImport("system", header);
+        catalog_tests.addArtifactArg(tool);
+        if (!testing) {
+            const install_catalog = b.addInstallArtifact(tool, .{ .dest_dir = .{ .override = .{ .custom = "tools" } } });
+            b.step("catalog", "Build the standalone offline model catalog generator").dependOn(&install_catalog.step);
+        }
+    }
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
     b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
     const e2e = b.addSystemCommand(&.{ "python3", "-B" });
@@ -100,8 +107,5 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit, offline replay and loopback process tests");
     test_step.dependOn(&tests.step);
     test_step.dependOn(&e2e.step);
-    const catalog_tests = b.addSystemCommand(&.{ "python3", "-B" });
-    catalog_tests.addFileArg(b.path("tests/check_catalog.py"));
-    catalog_tests.addArtifactArg(catalog);
     test_step.dependOn(&catalog_tests.step);
 }

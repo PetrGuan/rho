@@ -50,6 +50,7 @@ fn run(init: std.process.Init.Minimal) !void {
         if (bytes.len != before.size or !dirs.Directory.sameVersion(before, try tree.stat(input.fd))) return error.FileChanged;
         break :blk bytes;
     };
+    if (@hasDecl(@import("root"), "catalogLoaded")) @import("root").catalogLoaded();
     if (mode == .check) return catalog.check(a, source, names);
     const snapshot = try catalog.generate(a, source, names);
     if (mode == .@"validate-only") return;

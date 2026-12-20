@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -49,8 +50,29 @@ def stamp(path):
     return (st.st_ino,st.st_mtime_ns,st.st_ctime_ns,path.read_bytes())
 
 
-def main(app):
+def interrupt(probe,work,raw,out):
+    prior=stamp(out)
+    for mode in ('validate-only','generate','check'):
+        for sig,code in ((signal.SIGTERM,143),(signal.SIGHUP,129)):
+            parent,child=socket.socketpair()
+            env=dict(isolated(work.parent),RHO_TEST_CATALOG_FD=str(child.fileno()))
+            with parent,child,sp.Popen([probe,mode,out if mode=='check' else raw,*PROVIDERS],cwd=work,env=env,
+                                       pass_fds=(child.fileno(),),stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                child.close();parent.settimeout(3)
+                try:
+                    assert parent.recv(1)==b'!'
+                    p.send_signal(sig)
+                    stdout,stderr=p.communicate(timeout=7)
+                    assert (p.returncode,stdout,stderr)==(code,b'',b'rho-catalog: Aborted\n'),(mode,p.returncode,stderr)
+                finally:
+                    if p.poll() is None:p.kill()
+            assert stamp(out)==prior and set(work.iterdir())=={raw,out}
+    print('Catalog signals: TERM/HUP after input close, 6 interrupted operations retained the prior snapshot')
+
+
+def main(app,probe=None):
     app=Path(app).resolve()
+    assert b'RHO_TEST_CATALOG_FD' not in app.read_bytes()
     with tempfile.TemporaryDirectory() as tmp:
         home=Path(tmp).resolve();work=home/'work';work.mkdir(mode=0o700)
         raw=work/'models.all.json';out=work/OUTPUT;bad=work/'bad.jsonl'
@@ -103,6 +125,7 @@ def main(app):
             raw.write_bytes(body);invoke(app,work,'generate',raw,expect=err);assert stamp(out)==locked
         doc=source();doc['alpha'][1]['name']='Updated';doc['unused']=[0]*140000
         raw.write_text(pack(doc));invoke(app,work,'validate-only',raw);assert stamp(out)==locked
+        if probe:interrupt(Path(probe).resolve(),work,raw,out)
         invoke(app,work,'generate',raw,expect='WriteFailed',preexec_fn=short_write)
         assert stamp(out)==locked and set(work.iterdir())=={raw,out}
         # Allow every staging step but deny displacement of this one synthetic file at rename.
