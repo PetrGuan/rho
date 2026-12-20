@@ -85,7 +85,7 @@ test "replacing the stage directory or its contents after swap never unlinks the
         defer target.close();
         var stage = try Stage.create(root.fd, ".rho-test");
         defer _ = c.close(stage.dir);
-        try target.publish(&stage, "file", "new", &.{});
+        try target.publish(&stage, "file", "new", &.{}, null);
         if (swap_directory) {
             try tmp.dir.rename(".rho-test", tmp.dir, "moved", t.io);
             try tmp.dir.createDirPath(t.io, ".rho-test");
@@ -167,17 +167,22 @@ pub const Target = struct {
     }
 
     pub fn commit(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
+        try self.commitGuarded(data, cancel, null);
+    }
+
+    /// Policy checks that can expire during fsync run before the final stage and inode checks.
+    pub fn commitGuarded(self: Target, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
         try limits.check(0, data.len, limits.max.frame);
-        try self.commitChecked(data, cancel);
+        try self.commitChecked(data, cancel, guard);
     }
 
     pub fn createCopy(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
         if (self.original != null) return error.PathAlreadyExists;
         try limits.check(0, data.len, limits.max.history);
-        try self.commitChecked(data, cancel);
+        try self.commitChecked(data, cancel, null);
     }
 
-    fn commitChecked(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
+    fn commitChecked(self: Target, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
         try cancel.check();
         const leaf = try std.posix.toPosixPath(self.parent.leaf);
         try self.verify(&leaf, cancel);
@@ -186,7 +191,7 @@ pub const Target = struct {
         const tmp = ".rho-" ++ std.fmt.bytesToHex(random, .lower) ++ "\x00";
         var stage = try Stage.create(self.parent.dir, tmp[0 .. tmp.len - 1 :0]);
         defer _ = c.close(stage.dir);
-        self.publish(&stage, &leaf, data, cancel) catch |err| {
+        self.publish(&stage, &leaf, data, cancel, guard) catch |err| {
             if (err == error.WriteOutcomeUnknown) return err;
             stage.cleanup(false) catch return error.StagingCleanupFailed;
             return err;
@@ -194,7 +199,7 @@ pub const Target = struct {
         stage.cleanup(true) catch return error.AppliedButCleanupFailed;
     }
 
-    fn publish(self: Target, stage: *Stage, leaf: [*:0]const u8, data: Bytes, cancel: *const os.Cancel) !void {
+    fn publish(self: Target, stage: *Stage, leaf: [*:0]const u8, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
         try cancel.check();
         const fd = try std.posix.openatZ(stage.dir, "data", .{
             .ACCMODE = .RDWR,
@@ -219,6 +224,8 @@ pub const Target = struct {
         if (ready.size != data.len or ready.nlink != 1) return error.FileChanged;
         opened = false;
         if (c.close(fd) != 0) return error.CloseFailed;
+        if (@hasDecl(@import("root"), "storeSynced")) @import("root").storeSynced();
+        if (@TypeOf(guard) != @TypeOf(null)) try guard.verifyTarget(self.root);
         try stage.verify();
         if (!sameVersion(ready, try lookup(stage.dir, "data") orelse return error.FileChanged, false)) return error.FileChanged;
         try self.verify(leaf, cancel);

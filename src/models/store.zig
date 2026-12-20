@@ -87,10 +87,10 @@ pub const Store = struct {
         return self.location.openUserFile(scratch.allocator(), try os.cwd(&buf), filename, create);
     }
     // The inode alone does not pin private permissions or a Pi directory alias across a wait.
-    fn verify(self: *Store, dir: dirs.Directory) !void {
+    pub fn verifyTarget(self: *Store, root: tree.Root) !void {
         const live = try self.open(false) orelse return error.FileChanged;
         defer live.close();
-        if (!tree.sameFile(try tree.stat(live.root.fd), try tree.stat(dir.root.fd))) return error.FileChanged;
+        if (!tree.sameFile(try tree.stat(live.root.fd), try tree.stat(root.fd))) return error.FileChanged;
     }
     fn revision(self: *Store) !?std.c.Stat {
         const dir = try self.open(false) orelse return null;
@@ -103,13 +103,13 @@ pub const Store = struct {
         const dir = try self.open(false) orelse return error.FileChanged;
         defer dir.close();
         try dir.lockWith(&job.cancel);
-        try self.verify(dir);
+        try self.verifyTarget(dir.root);
         try job.cancel.check();
         const a = job.pool.allocator();
         const bytes = try dir.readVersion(a, filename, job.version);
         try job.cancel.check();
         const table = try index(a, bytes);
-        try self.verify(dir);
+        try self.verifyTarget(dir.root);
         const actual = try tree.lookup(dir.root.fd, filename) orelse return error.FileChanged;
         if (!dirs.Directory.sameVersion(job.version, actual)) return error.FileChanged;
         return table;
@@ -212,7 +212,7 @@ pub const Store = struct {
         const dir = try self.open(entry != null) orelse return;
         defer dir.close();
         try dir.lockWith(cancel);
-        try self.verify(dir);
+        try self.verifyTarget(dir.root);
         const target = try @import("../platform/replace.zig").Target.open(dir.root, filename, true, cancel);
         defer target.close();
         var table: Table = if (target.original) |file| blk: {
@@ -224,7 +224,7 @@ pub const Store = struct {
             const raw = std.mem.trim(u8, bytes, " \r\n\t");
             if (table.map.get(provider)) |old| if (std.mem.eql(u8, old.bytes, raw)) {
                 try cancel.check();
-                try self.verify(dir);
+                try self.verifyTarget(dir.root);
                 const current = try tree.lookup(dir.root.fd, filename) orelse return error.FileChanged;
                 if (!dirs.Directory.sameVersion(target.original.?.info, current)) return error.FileChanged;
                 return;
@@ -233,7 +233,7 @@ pub const Store = struct {
         } else if (!table.map.orderedRemove(provider)) return;
         const data = try std.mem.concat(a, u8, &.{ try wire.encode(a, table), "\n" });
         try wire.validate(a, data, limits.max.frame);
-        try self.verify(dir);
-        try target.commit(data, cancel);
+        try self.verifyTarget(dir.root);
+        try target.commitGuarded(data, cancel, self);
     }
 };

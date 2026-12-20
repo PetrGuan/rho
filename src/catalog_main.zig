@@ -8,6 +8,13 @@ const limit = @import("limits.zig").max.frame;
 const Bytes = []const u8;
 const filename = "models.rho.jsonl";
 
+const Output = struct {
+    arena: std.mem.Allocator,
+    pub fn verifyTarget(self: Output, root: tree.Root) !void {
+        try dirs.checkBuildOutput(self.arena, root, filename);
+    }
+};
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     os.installSignals();
     const status = execute(init);
@@ -59,7 +66,8 @@ fn run(init: std.process.Init.Minimal) !void {
     const cwd = try os.cwd(&buf);
     const root = try tree.Root.launch(cwd);
     defer root.close();
-    try dirs.checkBuildOutput(a, root, filename);
+    const output = Output{ .arena = a };
+    try output.verifyTarget(root);
     const cancel: os.Cancel = .{};
     const target = try @import("platform/replace.zig").Target.open(root, filename, true, &cancel);
     defer target.close();
@@ -74,6 +82,6 @@ fn run(init: std.process.Init.Minimal) !void {
             return;
         }
     }
-    try dirs.checkBuildOutput(a, root, filename);
-    try target.commit(snapshot, &cancel);
+    try output.verifyTarget(root);
+    try target.commitGuarded(snapshot, &cancel, output);
 }

@@ -59,26 +59,28 @@ def compare(pi,run,home):
 def revalidate(app,home,work,state):
     path=state/'models-store.json';prior=stamp(path)
     original=home/'original';original.mkdir(mode=0o700);pi=home/'pi';pi.symlink_to(original)
-    for mode in ('read','update','delete'):
+    for phase,mode in [('WAIT',op) for op in ('read','update','delete')]+[('SYNC','update'),('SYNC','delete')]:
         for changed in ('pi','permission'):
             parent,child=socket.socketpair()
-            env=dict(isolated(home),PI_CODING_AGENT_DIR=str(pi),RHO_TEST_STORE_WAIT_FD=str(child.fileno()))
+            env=dict(isolated(home),PI_CODING_AGENT_DIR=str(pi))
+            env[f'RHO_TEST_STORE_{phase}_FD']=str(child.fileno())
             command=dict(op=mode,provider='a')
             if mode=='update':command['data']=entry('a',99)
             lock=os.open(state,os.O_RDONLY)
             try:
-                fcntl.flock(lock,fcntl.LOCK_EX)
+                if phase=='WAIT':fcntl.flock(lock,fcntl.LOCK_EX)
                 with parent,child,sp.Popen([app,state],cwd=work,env=env,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
                     child.close();parent.settimeout(4)
                     try:
                         p.stdin.write((pack(command)+'\n').encode());p.stdin.flush()
                         assert parent.recv(1)==b'!'
+                        assert bool(list(state.glob('.rho-*/data')))==(phase=='SYNC')
                         if changed=='pi':pi.unlink();pi.symlink_to(state)
                         else:state.chmod(0o755)
                         fcntl.flock(lock,fcntl.LOCK_UN);parent.close()
                         out,err=p.communicate(timeout=5)
                         want='PiStateIsReadOnly' if changed=='pi' else 'UnsafeStateDirectory'
-                        assert p.returncode==0 and not err and json.loads(out)==dict(failure=want),(mode,changed,out,err)
+                        assert p.returncode==0 and not err and json.loads(out)==dict(failure=want),(phase,mode,changed,out,err,stamp(path)==prior)
                     finally:
                         if p.poll() is None:p.kill()
             finally:

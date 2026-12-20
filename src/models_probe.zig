@@ -6,6 +6,10 @@ const Store = @import("models/store.zig").Store;
 const Location = @import("store/directory.zig").Location;
 const Bytes = []const u8;
 
+pub fn storeSynced() void {
+    @import("replay_main.zig").barrier("RHO_TEST_STORE_SYNC_FD");
+}
+
 pub fn storeContended() void {
     @import("replay_main.zig").barrier("RHO_TEST_STORE_WAIT_FD");
 }

@@ -156,6 +156,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
         self.assertNotIn(b'RHO_TEST_SCRIPT', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_SPANS_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_STORE_WAIT_FD', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_STORE_SYNC_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_STATS_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_EXPORT_FD', APP.read_bytes())
