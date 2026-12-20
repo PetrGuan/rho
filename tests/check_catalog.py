@@ -97,6 +97,9 @@ def main(app,probe=None):
         raw.write_text(pack(source()));original=stamp(raw)
         invoke(app,work,'validate-only',raw)
         assert list(work.iterdir())==[raw]
+        nohome=isolated(home);del nohome['HOME'],nohome['PI_CODING_AGENT_DIR']
+        invoke(app,work,'generate',raw,expect='NoHome',env=nohome)
+        assert not out.exists()
         invoke(app,work,'generate',raw)
         assert out.stat().st_mode&0o777==0o600
         locked=stamp(out);data=out.read_bytes();assert data.endswith(b'\n')

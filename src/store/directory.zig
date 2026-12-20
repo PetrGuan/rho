@@ -60,7 +60,7 @@ pub const Location = struct {
         var live = self;
         live.pi = try protectPi(a, cwd, file);
         // An override need not be permanent. Don't publish into the default state either.
-        const standard = if (c.getenv("HOME") != null) try protectRoot(a, file, try resolve(a, cwd, "~/.pi/agent")) else null;
+        const standard = try protectRoot(a, file, try resolve(a, cwd, "~/.pi/agent"));
         return live.openFor(if (create) .create else .load, if (standard) |*id| id else null);
     }
 
@@ -360,11 +360,10 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
 pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
     const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
     try path.checkModelWrite(file);
-    const home = c.getenv("HOME") != null;
     const names = [_]?Bytes{
-        if (home) "~/.rho/agent" else null,
+        "~/.rho/agent",
         if (c.getenv("RHO_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
-        if (home) "~/.pi/agent" else null,
+        "~/.pi/agent",
         if (c.getenv("PI_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
     };
     var protected: [names.len]?c.Stat = @splat(null);

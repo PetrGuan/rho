@@ -56,6 +56,16 @@ def compare(pi,run,home):
     print(f'{PI_SHA}: 64 cache updates, 16 deletions and 192 independent provider reads matched FileModelsStore')
 
 
+def no_home(app,work,state):
+    env=isolated(work.parent);del env['HOME'],env['PI_CODING_AGENT_DIR']
+    ops=[command('a'),command('a',entry('a',88)),dict(op='delete',provider='a')]
+    path=state/'models-store.json';before=stamp(path) if path.exists() else None
+    p=sp.run([app,state],cwd=work,env=env,input=''.join(pack(o)+'\n' for o in ops).encode(),capture_output=True,timeout=6,check=True)
+    assert [json.loads(line) for line in p.stdout.splitlines()]==[dict(failure='NoHome')]*3,p.stdout[:128]
+    if before:assert stamp(path)==before
+    else:assert not state.exists()
+
+
 def revalidate(app,home,work,state):
     path=state/'models-store.json';prior=stamp(path)
     original=home/'original';original.mkdir(mode=0o700);pi=home/'pi';pi.symlink_to(original)
@@ -106,11 +116,13 @@ def main(app,pi=None):
         if pi:return compare(pi,run,home)
         assert run([command('a'),dict(op='delete',provider='a')])==[dict(generation=0)]*2
         assert not state.exists()
+        no_home(app,work,state)
         one=entry('a',1)
         assert run([command('a',one),command('a'),command('b')])==[dict(generation=0),dict(generation=1,value=one),dict(generation=1)]
         assert state.stat().st_mode&0o777==0o700 and path.stat().st_mode&0o777==0o600
         before=stamp(path)
         revalidate(app,home,work,state)
+        no_home(app,work,state)
         assert run([command('a',one)])==[dict(generation=0)]
         assert stamp(path)==before
         assert run([command('b',entry('b',2))],preexec_fn=short_write)==[dict(failure='WriteFailed')]
