@@ -59,10 +59,13 @@ def compare(pi,run,home):
 def revalidate(app,home,work,state):
     path=state/'models-store.json';prior=stamp(path)
     original=home/'original';original.mkdir(mode=0o700);pi=home/'pi';pi.symlink_to(original)
-    for phase,mode in [('WAIT',op) for op in ('read','update','delete')]+[('SYNC','update'),('SYNC','delete')]:
-        for changed in ('pi','permission'):
+    default=home/'.pi'/'agent';default.parent.mkdir(mode=0o700);default.symlink_to(original)
+    for phase,mode in [('SYNC','update'),('SYNC','delete')]+[('WAIT',op) for op in ('read','update','delete')]:
+        for changed in ('pi','permission','default','empty','both'):
             parent,child=socket.socketpair()
             env=dict(isolated(home),PI_CODING_AGENT_DIR=str(pi))
+            if changed=='default':del env['PI_CODING_AGENT_DIR']
+            if changed=='empty':env['PI_CODING_AGENT_DIR']=''
             env[f'RHO_TEST_STORE_{phase}_FD']=str(child.fileno())
             command=dict(op=mode,provider='a')
             if mode=='update':command['data']=entry('a',99)
@@ -76,15 +79,18 @@ def revalidate(app,home,work,state):
                         assert parent.recv(1)==b'!'
                         assert bool(list(state.glob('.rho-*/data')))==(phase=='SYNC')
                         if changed=='pi':pi.unlink();pi.symlink_to(state)
-                        else:state.chmod(0o755)
+                        elif changed=='permission':state.chmod(0o755)
+                        else:
+                            default.unlink();default.symlink_to('/System/Volumes/Data'+str(state) if changed=='both' else state)
                         fcntl.flock(lock,fcntl.LOCK_UN);parent.close()
                         out,err=p.communicate(timeout=5)
-                        want='PiStateIsReadOnly' if changed=='pi' else 'UnsafeStateDirectory'
+                        want='UnsafeStateDirectory' if changed=='permission' else 'PiStateIsReadOnly'
                         assert p.returncode==0 and not err and json.loads(out)==dict(failure=want),(phase,mode,changed,out,err,stamp(path)==prior)
                     finally:
                         if p.poll() is None:p.kill()
             finally:
-                os.close(lock);state.chmod(0o700);pi.unlink();pi.symlink_to(original)
+                os.close(lock);state.chmod(0o700)
+                for link in (pi,default):link.unlink();link.symlink_to(original)
             assert stamp(path)==prior and list(state.iterdir())==[path]
 
 
