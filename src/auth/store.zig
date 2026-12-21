@@ -164,6 +164,7 @@ const Change = union(enum) { modify: Modify, delete: bool, rotate: Rotation, rec
 const Deferred = struct {
     provider: Provider,
     before: [32]u8,
+    before_token: [32]u8,
     access: Bytes,
     refresh: Bytes,
     expires: u64,
@@ -175,18 +176,24 @@ const Deferred = struct {
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         return digest;
     }
+    fn token(value: OAuth) [32]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(value.refresh, &digest, .{});
+        return digest;
+    }
     fn save(lane: *Lane, id: Provider, previous: OAuth, value: OAuth) !void {
-        const record = Deferred{ .provider = id, .before = try fingerprint(lane.arena, previous), .access = value.access, .refresh = value.refresh, .expires = value.expires };
+        const record = Deferred{ .provider = id, .before = try fingerprint(lane.arena, previous), .before_token = token(previous), .access = value.access, .refresh = value.refresh, .expires = value.expires };
         try lane.preserve(try wire.encode(lane.arena, record));
     }
     fn credential(self: Deferred) Credential {
         return .{ .oauth = .{ .access = self.access, .refresh = self.refresh, .expires = self.expires } };
     }
-    fn read(lane: *const Lane, id: Provider) !Deferred {
-        const raw = try lane.saved();
+    fn read(lane: *const Lane, id: Provider, strict: bool) !Deferred {
+        const raw = try lane.saved(strict);
         try wire.validate(lane.arena, raw, Snapshot.max_bytes);
         const record = try std.json.parseFromSliceLeaky(Deferred, lane.arena, raw, .{});
         if (record.provider != id) return error.RotationNeedsReview;
+        try validate(record.credential());
         return record;
     }
 };
@@ -237,9 +244,9 @@ const Guard = struct {
 pub const Store = struct {
     // Backups can restore old credentials and apparently clean locks. Never evict a suspect token.
     const Stamp = struct {
-        token: ?[32]u8 = null,
+        token: [32]u8,
         predecessor: [32]u8,
-        state: union(enum) { unknown, damaged, waiting: [32]u8, retired },
+        state: union(enum) { unknown, damaged, waiting: [32]u8, retired: [32]u8 },
     };
     const History = struct {
         stamps: [16]Stamp = undefined,
@@ -249,13 +256,24 @@ pub const Store = struct {
         // Learning about a new uncertain exchange is independent of whether we'd accept its input.
         fn record(self: *History, entry: Stamp) void {
             for (self.stamps[0..self.used]) |*old| {
-                if (std.mem.eql(u8, &old.predecessor, &entry.predecessor)) {
-                    if (old.state == .damaged or (old.state == .retired and entry.state == .unknown)) old.* = entry;
+                if (!std.mem.eql(u8, &old.token, &entry.token)) continue;
+                if (old.state == .unknown) return;
+                if (entry.state == .unknown) {
+                    old.state = .unknown;
                     return;
                 }
-                if (entry.token == null or old.token == null or !std.mem.eql(u8, &old.token.?, &entry.token.?)) continue;
-                if (old.state == .unknown) return;
-                if (old.state == .waiting and entry.state == .waiting and std.mem.eql(u8, &old.state.waiting, &entry.predecessor)) old.state = .retired;
+                if (std.mem.eql(u8, &old.predecessor, &entry.predecessor)) {
+                    if (old.state == .damaged) old.* = entry else if (entry.state == .waiting) {
+                        const expected = if (old.state == .retired) old.state.retired else old.state.waiting;
+                        // Two different receipts for the same input cannot both be authoritative.
+                        if (!std.mem.eql(u8, &expected, &entry.state.waiting)) old.state = .unknown;
+                    }
+                    return;
+                }
+                if (old.state == .waiting and entry.state == .waiting and std.mem.eql(u8, &old.state.waiting, &entry.predecessor)) {
+                    const expected = old.state.waiting;
+                    old.state = .{ .retired = expected };
+                }
             }
             if (self.used == self.stamps.len) {
                 self.overflow = true;
@@ -268,7 +286,7 @@ pub const Store = struct {
             var match: ?*Stamp = null;
             for (self.stamps[0..self.used]) |*item| {
                 if (std.mem.eql(u8, grant, &item.predecessor)) return true;
-                if (item.token == null or !std.mem.eql(u8, &item.token.?, digest)) continue;
+                if (!std.mem.eql(u8, &item.token, digest)) continue;
                 switch (item.state) {
                     .unknown, .damaged => return true,
                     .retired => {},
@@ -279,7 +297,8 @@ pub const Store = struct {
                 }
             }
             if (confirmed) if (match) |item| {
-                item.state = .retired;
+                const expected = item.state.waiting;
+                item.state = .{ .retired = expected };
             };
             return false;
         }
@@ -301,9 +320,8 @@ pub const Store = struct {
         const marked = observation != .check and observation != .confirmed;
         const current = value orelse return marked;
         if (current != .oauth) return marked;
-        var digest: [32]u8 = undefined;
+        var digest = Deferred.token(current.oauth);
         defer std.crypto.secureZero(u8, &digest);
-        std.crypto.hash.sha2.Sha256.hash(current.oauth.refresh, &digest, .{});
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
         const known = &self.uncertain[@backingInt(id)];
@@ -329,19 +347,22 @@ pub const Store = struct {
         if (!lane.pending()) return self.track(id, value, .confirmed);
         if (lane.length == 1 and lane.validHeader()) return self.suspect(id, value, true);
         // An unreadable backup is not evidence of a second exchange.
-        const saved = Deferred.read(lane, id) catch return self.track(id, value, .damaged);
-        const old = value orelse return true;
-        if (old != .oauth) return true;
-        if (old.same(saved.credential())) {
-            // The prior record is no longer on disk if publication won the race with shutdown.
-            self.reader.gate.lock();
-            defer self.reader.gate.unlock();
-            self.uncertain[@backingInt(id)].record(.{ .predecessor = saved.before, .state = .retired });
-            return true;
+        const saved = Deferred.read(lane, id, true) catch return self.track(id, value, .damaged);
+        // The verified record identifies the spent input even when auth.json is absent or newer.
+        const next = saved.credential().oauth;
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        const history = &self.uncertain[@backingInt(id)];
+        var entry = Stamp{ .token = saved.before_token, .predecessor = saved.before, .state = .unknown };
+        if (std.mem.eql(u8, &saved.before_token, &Deferred.token(next))) {
+            const after = Deferred.fingerprint(lane.arena, next) catch {
+                history.overflow = true;
+                return true;
+            };
+            entry.state = .{ .waiting = after };
         }
-        const before = Deferred.fingerprint(lane.arena, old.oauth) catch return true;
-        if (!std.mem.eql(u8, &before, &saved.before)) return true;
-        return self.track(id, old, .{ .deferred = saved.credential().oauth });
+        history.record(entry);
+        return true;
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
         if (try self.reader.borrow(cancel, true)) |lease| lease.close();
@@ -384,16 +405,18 @@ pub const Store = struct {
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        const lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], .inspect, cancel) catch |err| {
-            if (err == error.FileNotFound) return null;
-            return err;
+        const lane: ?Lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], .inspect, cancel) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
         };
-        defer lane.close();
+        defer if (lane) |lock| lock.close();
         try self.reader.verifyTarget(dir.root);
-        const lease = try self.reader.borrow(cancel, false) orelse return lane.pending();
-        defer lease.close();
-        try lease.check(cancel);
-        return self.blocked(&lane, id, lease.data.values[@backingInt(id)]);
+        const lease = try self.reader.borrow(cancel, false);
+        defer if (lease) |v| v.close();
+        if (lease) |v| try v.check(cancel);
+        const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
+        if (lane) |*lock| return self.blocked(lock, id, current);
+        return if (self.suspect(id, current, false)) true else null;
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);
@@ -424,10 +447,14 @@ pub const Store = struct {
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
         const uncertain = self.blocked(&lane, id, previous);
-        if (!lane.validHeader()) return error.RotationNeedsReview;
+        if (!lane.validHeader()) {
+            if (change == .recover) return error.RotationNeedsReview;
+            // Explicit replacement can discard a damaged signature, not an unrelated private file.
+            _ = Deferred.read(&lane, id, false) catch return error.RotationNeedsReview;
+        }
         if (change == .recover) {
             if (!lane.pending()) return if (uncertain) error.RotationNeedsReview else .unchanged;
-            const saved = Deferred.read(&lane, id) catch return error.RotationNeedsReview;
+            const saved = Deferred.read(&lane, id, true) catch return error.RotationNeedsReview;
             const old = previous orelse return error.RotationNeedsReview;
             const value = saved.credential();
             try validate(value);
@@ -437,7 +464,7 @@ pub const Store = struct {
                 _ = self.track(id, value, .confirmed);
                 return .unchanged;
             }
-            if (old != .oauth or !std.mem.eql(u8, &saved.before, &try Deferred.fingerprint(lane.arena, old.oauth))) return error.RotationNeedsReview;
+            if (old != .oauth or !std.mem.eql(u8, &saved.before_token, &Deferred.token(old.oauth)) or !std.mem.eql(u8, &saved.before, &try Deferred.fingerprint(lane.arena, old.oauth))) return error.RotationNeedsReview;
             draft.data.set(id, value);
         } else if (change == .modify) {
             const next = try change.modify.apply(change.modify.ctx, previous);
@@ -536,6 +563,22 @@ pub const Store = struct {
         return .committed;
     }
 };
+
+test "a repeated transition is idempotent but conflicting successors cannot authorize one another" {
+    var store = try Store.init(.{ .name = "/var/empty" });
+    defer store.deinit();
+    const old = Credential{ .oauth = .{ .access = "first", .refresh = "reusable", .expires = 1 } };
+    var next = old;
+    next.oauth.expires = 2;
+    var other = next;
+    other.oauth.access = "different";
+    try std.testing.expect(store.track(.openai, old, .{ .deferred = next.oauth }));
+    try std.testing.expect(!store.track(.openai, next, .confirmed));
+    try std.testing.expect(store.track(.openai, old, .{ .deferred = next.oauth }));
+    try std.testing.expect(!store.track(.openai, next, .confirmed));
+    try std.testing.expect(store.track(.openai, old, .{ .deferred = other.oauth }));
+    try std.testing.expect(store.track(.openai, next, .confirmed));
+}
 
 test "uncertain refresh history never evicts a token and exhaustion is provider-local" {
     var store = try Store.init(.{ .name = "/var/empty" });

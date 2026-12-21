@@ -147,9 +147,10 @@ def check_auth_alias(app,home,work):
 def check_saved_history(args,env,work,file,marker,previous,successor,record):
     # Independent, already running owners can see these disk revisions in different orders.
     def install(value,data):
-        file.write_text(pack(dict(openai=value)));marker.write_bytes(data)
+        file.write_text(pack(dict(openai=value)));file.chmod(0o600)
+        marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for case in ('magic','body','installed','retired','pending'):
+    for case in ('magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
         with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
@@ -162,9 +163,22 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
                     marker.write_bytes(b'');assert op('refresh')==pending,(case,'rollback')
                     marker.write_bytes(record);assert op('recover')['storage']=='committed'
                     assert json.loads(file.read_bytes())==dict(openai=successor)
-                elif case=='installed':
-                    install(successor,record);assert op('recover')['storage']=='unchanged'
+                elif case in ('other','absent'):
+                    install(dict(type='api_key',key='unrelated'),record)
+                    if case=='absent':file.unlink()
+                    assert op('recover')==denied
                     install(previous,b'');assert op('refresh')==pending,(case,'rollback')
+                elif case in ('installed','unlocked'):
+                    install(successor,record);assert op('recover')['storage']=='unchanged'
+                    install(previous,b'')
+                    if case=='unlocked':marker.unlink()
+                    assert op('refresh')==pending,(case,'rollback')
+                    if case=='unlocked':assert not marker.exists()
+                elif case in ('replace','remove'):
+                    install(previous,b'?'+record[1:]);assert op('recover')==denied
+                    action='login' if case=='replace' else 'logout'
+                    result=op(action);assert result.get('storage')=='committed',(case,result)
+                    assert marker.read_bytes()==b'' and bool(json.loads(file.read_bytes()))==(case=='replace')
                 else:
                     install(previous,record)
                     if case=='retired':
