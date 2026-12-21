@@ -45,8 +45,8 @@ const Peer = struct {
     fn rotate(ctx: *anyopaque, _: auth.OAuth) !auth.OAuth {
         const self: *Peer = @ptrCast(@alignCast(ctx));
         @import("replay_main.zig").barrier("RHO_TEST_ROTATE_FD");
-        if (self.renew) return .{ .access = "synthetic-third", .refresh = "synthetic-third", .expires = 3000 };
-        return .{ .access = "synthetic-renewed", .refresh = "synthetic-next", .expires = 2000 };
+        if (self.renew) return .{ .access = "synthetic-third-access-for-renewal", .refresh = "synthetic-third", .expires = 3000 };
+        return .{ .access = "synthetic-renewed-access-for-tests", .refresh = "synthetic-next", .expires = 2000 };
     }
     fn transaction(self: *Peer, a: std.mem.Allocator, cmd: Command) !Bytes {
         const id = std.meta.stringToEnum(auth.Provider, cmd.provider) orelse return error.InvalidProvider;

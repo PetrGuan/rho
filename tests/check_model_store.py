@@ -150,14 +150,23 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
         file.write_text(pack(dict(openai=value)));file.chmod(0o600)
         marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for case in ('unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
+    for case in ('independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
         with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
                     p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
-                if case=='unassociated':
+                if case=='independent_intent':
+                    install(previous,record);assert op('refresh')==pending
+                    marker.write_bytes(b'')
+                    command=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
+                    lost=sp.check_output(args,cwd=work,env=env,input=command,preexec_fn=short_auth_write,timeout=5)
+                    assert json.loads(lost)==dict(result='rotation_unsaved')
+                    assert op('refresh')==pending
+                    install(successor,record);assert op('recover')==denied
+                    assert marker.read_bytes()==record
+                elif case=='unassociated':
                     install(previous,record);assert op('recover')['storage']=='committed'
                     marker.write_bytes(b'\0');file.write_bytes(b'{');assert op('recover')==dict(result='not_committed')
                     install(successor,record);assert op('recover')==denied
@@ -215,7 +224,7 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
 
 def short_auth_write():
     # Let the exchange intent reach disk; fail the larger auth.json replacement.
-    short_write(96)
+    short_write(112)
 
 
 def check_exchange_evidence(args,env,work,file,marker,old,new,record):
@@ -269,8 +278,15 @@ def check_rotation(app,home,work):
     root=home/'rotation';root.mkdir(mode=0o700);file=root/'auth.json'
     args=[app,root];env=isolated(home);cmd=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
     old=dict(type='oauth',access='synthetic-old',refresh='synthetic-previous',expires=1000)
-    new=dict(type='oauth',access='synthetic-renewed',refresh='synthetic-next',expires=2000)
+    new=dict(type='oauth',access='synthetic-renewed-access-for-tests',refresh='synthetic-next',expires=2000)
     def reset():file.write_text(pack(dict(openai=old)));file.chmod(0o600);return stamp(file)
+    before=reset()
+    with tempfile.TemporaryFile() as trace:
+        failed=sp.check_output(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),
+                               pass_fds=(trace.fileno(),),input=cmd,timeout=5,preexec_fn=short_write)
+        trace.seek(0);assert not trace.read() and stamp(file)==before
+        assert json.loads(failed)==dict(result='not_committed') and (root/'.auth-openai.lock').read_bytes()==b''
+    assert json.loads(sp.check_output(args,cwd=work,env=env,input=cmd,timeout=6))['storage']=='committed'
     for phase in ('STORE_WAIT','ROTATE','STORE_SYNC'):
         before=reset();lock=os.open(root,os.O_RDONLY)
         try:
@@ -285,7 +301,7 @@ def check_rotation(app,home,work):
                         p.stdin.write(cmd);p.stdin.flush();assert parent.recv(1)==b'!'
                         assert bool(list(root.glob('.rho-*/data')))==(phase=='STORE_SYNC')
                         armed=(root/'.auth-openai.lock').read_bytes()
-                        assert len(armed)==(0 if phase=='STORE_WAIT' else 96) and b'synthetic' not in armed
+                        assert len(armed)==(0 if phase=='STORE_WAIT' else 112) and b'synthetic' not in armed
                         p.terminate();parent.close();out,err=p.communicate(timeout=6)
                         assert p.returncode==143 and not err and b'synthetic' not in out,(phase,p.returncode,out,err[:160])
                         trace.seek(0);assert trace.read()==(b'!' if phase=='STORE_SYNC' else b'')
@@ -460,7 +476,7 @@ def check_rotation(app,home,work):
     assert json.loads(sp.check_output(args,cwd=work,env=env,input=recovery,timeout=5))['storage']=='committed'
     before=reset();p=sp.run(args,cwd=work,env=env,input=cmd,capture_output=True,timeout=6,preexec_fn=short_auth_write,check=True)
     assert not p.stderr and json.loads(p.stdout)==dict(result='rotation_unsaved') and stamp(file)==before
-    intent=marker.read_bytes();assert len(intent)==96
+    intent=marker.read_bytes();assert len(intent)==112
     with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as peer:
         try:
             file.write_bytes(b'{');peer.stdin.write((pack(dict(op='recover',provider='openai'))+'\n').encode());peer.stdin.flush()

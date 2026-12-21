@@ -13,7 +13,9 @@ const Hash = std.crypto.hash.sha2.Sha256;
 const header = magic.len + Hash.digest_length;
 const limit = 256 * 1024;
 
+const Operation = @import("history.zig").Operation;
 const Intent = extern struct {
+    operation: Operation,
     before: [32]u8,
     token: [32]u8,
     checksum: [32]u8,
@@ -22,6 +24,7 @@ const Intent = extern struct {
         var out: [32]u8 = undefined;
         var hash = Hash.init(.{});
         hash.update("rho-rotation-intent-v1");
+        hash.update(&self.operation);
         hash.update(&self.before);
         hash.update(&self.token);
         hash.final(&out);
@@ -34,6 +37,7 @@ pub const Lane = struct {
     name: [:0]const u8,
     fd: c_int,
     length: usize,
+    active: ?Operation = null,
     credentials: tree.CredentialFiles,
     arena: Allocator,
 
@@ -90,6 +94,10 @@ pub const Lane = struct {
         try os.requireNoAcl(self.fd);
         try self.credentials.exclude(info);
         if (info.size != self.length) return error.InvalidCredentialLock;
+        if (self.active) |id| {
+            const armed = self.intent() orelse return error.InvalidCredentialLock;
+            if (!std.mem.eql(u8, &id, &armed.operation)) return error.FileChanged;
+        }
     }
     // A replacement operation can recreate a lost marker without having used the current token.
     pub fn placeholder(self: *const Lane) bool {
@@ -123,17 +131,20 @@ pub const Lane = struct {
     pub fn arm(self: *Lane, before: [32]u8, token: [32]u8) !void {
         try self.verify();
         if (self.pending()) return error.RotationNeedsReview;
-        var value = Intent{ .before = before, .token = token, .checksum = undefined };
+        var value = Intent{ .operation = undefined, .before = before, .token = token, .checksum = undefined };
+        c.arc4random_buf(&value.operation, value.operation.len);
         value.checksum = value.digest();
         const n = c.pwrite(self.fd, std.mem.asBytes(&value), @sizeOf(Intent), 0);
         if (n > 0) self.length = @intCast(n);
         if (self.length != @sizeOf(Intent)) return error.RotationMarkerFailed;
+        self.active = value.operation;
         try self.confirm();
     }
     pub fn clear(self: *Lane) !void {
         try self.verify();
         if (c.ftruncate(self.fd, 0) != 0) return error.RotationMarkerFailed;
         self.length = 0;
+        self.active = null;
         try self.confirm();
     }
     // Only on prolonged lock contention. No directory lock or second exchange is needed.
@@ -146,6 +157,7 @@ pub const Lane = struct {
         // The positional intent write left this descriptor at offset zero.
         try os.writeWith(self.fd, bytes, null);
         self.length = bytes.len;
+        self.active = null;
         try self.confirm();
     }
     /// Reading evidence doesn't authorize installation. Recovery must also check validHeader().

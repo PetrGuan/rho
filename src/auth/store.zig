@@ -161,7 +161,9 @@ pub const Rotation = struct {
 const Change = union(enum) { modify: Modify, delete: bool, rotate: Rotation, recover };
 
 // The deferred value is private. The fingerprint prevents installing it over a different login.
+const Operation = @import("history.zig").Operation;
 const Deferred = struct {
+    operation: Operation,
     provider: Provider,
     before: [32]u8,
     before_token: [32]u8,
@@ -182,7 +184,7 @@ const Deferred = struct {
         return digest;
     }
     fn save(lane: *Lane, id: Provider, previous: OAuth, value: OAuth) !void {
-        const record = Deferred{ .provider = id, .before = try fingerprint(lane.arena, previous), .before_token = token(previous), .access = value.access, .refresh = value.refresh, .expires = value.expires };
+        const record = Deferred{ .operation = lane.active orelse return error.InvalidCredentialLock, .provider = id, .before = try fingerprint(lane.arena, previous), .before_token = token(previous), .access = value.access, .refresh = value.refresh, .expires = value.expires };
         try lane.preserve(try wire.encode(lane.arena, record));
     }
     fn credential(self: Deferred) Credential {
@@ -282,6 +284,9 @@ pub const Store = struct {
         return self.track(id, value, if (marked) .uncertain else .check);
     }
     fn track(self: *Store, id: Provider, value: ?Credential, observation: Observation) bool {
+        return self.trackOperation(id, value, observation, null);
+    }
+    fn trackOperation(self: *Store, id: Provider, value: ?Credential, observation: Observation, operation: ?Operation) bool {
         const marked = observation != .check and observation != .confirmed;
         const current = value orelse return marked;
         if (current != .oauth) return marked;
@@ -297,7 +302,7 @@ pub const Store = struct {
             return true;
         };
         if (!marked) return known.rejects(&digest, &grant, observation == .confirmed);
-        known.record(private, .{ .token = digest, .predecessor = grant, .state = switch (observation) {
+        known.record(private, .{ .operation = operation, .token = digest, .predecessor = grant, .state = switch (observation) {
             .damaged => .damaged,
             .uncertain => .unknown,
             .deferred => |v| .{ .issued = .{
@@ -319,7 +324,7 @@ pub const Store = struct {
         if (lane.intent()) |intent| {
             self.reader.gate.lock();
             defer self.reader.gate.unlock();
-            self.uncertain[@backingInt(id)].record(private, .{ .token = intent.token, .predecessor = intent.before, .state = .unknown });
+            self.uncertain[@backingInt(id)].record(private, .{ .operation = intent.operation, .token = intent.token, .predecessor = intent.before, .state = .unknown });
             return null;
         }
         const saved = Deferred.read(lane, id) catch return null;
@@ -327,7 +332,7 @@ pub const Store = struct {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
         const history = &self.uncertain[@backingInt(id)];
-        history.record(private, .{ .token = saved.before_token, .predecessor = saved.before, .state = .{ .issued = .{
+        history.record(private, .{ .operation = saved.operation, .token = saved.before_token, .predecessor = saved.before, .state = .{ .issued = .{
             .changed_token = !std.mem.eql(u8, &saved.before_token, &Deferred.token(next)),
             .successor = Deferred.fingerprint(lane.arena, next) catch {
                 history.sealed = true;
@@ -505,7 +510,12 @@ pub const Store = struct {
             try self.uncertain[@backingInt(id)].reserve(private);
         }
         const input = try Deferred.fingerprint(lane.arena, previous.oauth);
-        lane.arm(input, Deferred.token(previous.oauth)) catch |err| return if (lane.pending()) error.RotationNeedsReview else err;
+        lane.arm(input, Deferred.token(previous.oauth)) catch |err| {
+            // No provider call yet. A partial intent must not look like an uncertain exchange.
+            lane.clear() catch return error.RotationNeedsReview;
+            return err;
+        };
+        const operation = lane.active.?;
         guard.verifyTarget(lane.dir.root) catch return error.RotationNeedsReview;
         cancel.check() catch |err| {
             lane.clear() catch return error.RotationNeedsReview;
@@ -513,16 +523,16 @@ pub const Store = struct {
         };
         self.requireMarker(id, true);
         const value = op.request(op.ctx, previous.oauth) catch {
-            _ = self.suspect(id, previous, true);
+            _ = self.trackOperation(id, previous, .uncertain, operation);
             return error.RotationOutcomeUnknown;
         };
         const next = Credential{ .oauth = value };
         validate(next) catch {
-            _ = self.suspect(id, previous, true);
+            _ = self.trackOperation(id, previous, .uncertain, operation);
             return error.RotationNotSaved;
         };
         // The provider response is a fact even if the filesystem later rejects the write.
-        _ = self.track(id, previous, .{ .deferred = value });
+        _ = self.trackOperation(id, previous, .{ .deferred = value }, operation);
         if (self.suspect(id, next, false)) return error.RotationNotSaved;
         return self.finishRotation(guard, id, previous, next) catch |err| switch (err) {
             error.RotationDeferred, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed => return err,

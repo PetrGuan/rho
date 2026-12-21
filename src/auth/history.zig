@@ -2,7 +2,10 @@
 const std = @import("std");
 const Digest = [32]u8;
 
+pub const Operation = [16]u8;
+
 pub const Stamp = struct {
+    operation: ?Operation = null,
     token: Digest,
     predecessor: Digest,
     state: union(enum) {
@@ -33,25 +36,35 @@ pub const History = struct {
     // An unknown exchange and a known transition are independent facts. Neither cancels the other.
     pub fn record(self: *History, a: std.mem.Allocator, entry: Stamp) void {
         // Check the complete set before upgrading a damaged observation in place.
-        if (entry.state == .issued) for (self.stamps.items) |*old| {
-            if (old.state != .issued) continue;
+        for (self.stamps.items) |*old| {
             const input = same(&entry.predecessor, &old.predecessor);
+            if (entry.operation != null and std.meta.eql(entry.operation, old.operation) and (!input or !same(&old.token, &entry.token))) {
+                self.sealed = true;
+                return;
+            }
+            if (entry.state != .issued or old.state != .issued) continue;
             const output = same(&entry.state.issued.successor, &old.state.issued.successor);
             if (input != output or (input and (!same(&old.token, &entry.token) or old.state.issued.changed_token != entry.state.issued.changed_token))) {
                 self.sealed = true;
                 return;
             }
-        };
+        }
+        var damaged: ?*Stamp = null;
         for (self.stamps.items) |*old| {
-            if (entry.state == .unknown and old.state == .unknown and same(&entry.token, &old.token)) return;
             if (!same(&entry.predecessor, &old.predecessor)) continue;
             if (entry.state == .damaged) return;
-            if (entry.state == .unknown and old.state == .issued and !old.state.issued.confirmed) return;
-            if (old.state == .damaged) {
-                old.* = entry;
-                return;
-            }
-            if (old.state == .issued and entry.state == .issued) return;
+            if (old.state == .damaged) damaged = old;
+            if (!std.meta.eql(entry.operation, old.operation)) continue;
+            if (std.meta.activeTag(entry.state) == std.meta.activeTag(old.state)) return;
+            if (entry.operation == null) continue;
+            // Only a receipt for this exact exchange explains an intent. A restored
+            // predecessor can have been submitted again by a different process.
+            if (entry.state == .issued) old.* = entry;
+            return;
+        }
+        if (damaged) |old| {
+            old.* = entry;
+            return;
         }
         // Never evict a suspect token to make room for another one.
         self.reserve(a) catch {
