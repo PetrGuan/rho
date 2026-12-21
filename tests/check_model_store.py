@@ -335,6 +335,24 @@ def check_exchange_evidence(args,env,work,file,marker,old,new,record):
         finally:
             if p.poll() is None:p.kill()
     marker.write_bytes(b'');marker.chmod(0o600)
+    for api in (True,False):
+        # A known spent OAuth credential is also ineligible without a provider-wide seal.
+        file.write_text(pack(dict(openai=old)))
+        a,b=socket.socketpair()
+        with a,b,sp.Popen(args,cwd=work,env=dict(env,RHO_TEST_AUTH_INSPECT_FD=str(b.fileno())),pass_fds=(b.fileno(),),
+                          stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(5)
+            try:
+                p.stdin.write((pack(dict(op='rotate',provider='openai'))+'\n').encode());p.stdin.flush()
+                assert a.recv(1)==b'!';a.sendall(b'!');assert select.select([p.stdout],[],[],4)[0]
+                assert json.loads(p.stdout.readline())['storage']=='committed'
+                if api:assert json.loads(sp.check_output(args,cwd=work,env=env,input=login,timeout=5))['storage']=='committed'
+                p.stdin.write(scan);p.stdin.flush();assert a.recv(1)==b'!'
+                file.write_text(pack(dict(openai=old)));a.close();out,err=p.communicate(scan,timeout=6)
+                assert p.returncode==0 and not err
+                assert list(map(json.loads,out.splitlines()))==[dict(failure='CredentialChanged'),dict(failure='RotationNeedsReview')],out
+            finally:
+                if p.poll() is None:p.kill()
 
 
 def check_rotation(app,home,work):

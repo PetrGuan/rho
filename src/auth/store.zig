@@ -9,6 +9,7 @@ const Bytes = []const u8;
 const Value = std.json.Value;
 const filename = "auth.json";
 const Target = @import("../platform/replace.zig").Target;
+const tree = @import("../platform/path.zig");
 
 // All parse and serialization arenas use this child. Resizing or moving a region
 // behind the allocator would bypass wiping the old bytes on release.
@@ -389,10 +390,38 @@ pub const Store = struct {
     pub fn logout(self: *Store, id: Provider, review: bool, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .delete = review }, cancel);
     }
+    /// Capture both revisions without keeping either lock across the host's local inspection.
+    pub const Check = struct {
+        pending: ?bool,
+        kind: ?Kind = null,
+        credentials: ?std.c.Stat = null,
+        marker: ?std.c.Stat = null,
+
+        fn same(before: ?std.c.Stat, after: ?std.c.Stat) bool {
+            if (before == null or after == null) return before == null and after == null;
+            return dirs.Directory.sameVersion(before.?, after.?);
+        }
+        pub fn verify(self: Check, store: *Store, id: Provider, inspected: ?Kind, cancel: *const os.Cancel) !void {
+            try cancel.check();
+            if (inspected == .oauth and store.oauthSealed(id)) return error.RotationNeedsReview;
+            if (inspected != self.kind) return error.CredentialChanged;
+            const dir = try store.reader.open(false) orelse {
+                if (self.credentials != null or self.marker != null) return error.CredentialChanged;
+                return;
+            };
+            defer dir.close();
+            if (!same(self.credentials, try tree.lookup(dir.root.fd, filename)) or
+                !same(self.marker, try tree.lookup(dir.root.fd, lock_names[@backingInt(id)].ptr))) return error.CredentialChanged;
+        }
+    };
+
     /// A missing lock is not evidence that a previously pending rotation was resolved.
     pub fn pending(self: *Store, id: Provider, cancel: *const os.Cancel) !?bool {
+        return (try self.check(id, cancel)).pending;
+    }
+    pub fn check(self: *Store, id: Provider, cancel: *const os.Cancel) !Check {
         try cancel.check();
-        const dir = try self.reader.open(false) orelse return if (self.needsMarker(id)) true else null;
+        const dir = try self.reader.open(false) orelse return .{ .pending = if (self.needsMarker(id)) true else null };
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
@@ -407,8 +436,12 @@ pub const Store = struct {
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
         const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
-        if (lane) |*lock| return self.blocked(lock, id, current);
-        return if (self.needsMarker(id) or self.suspect(id, current, false)) true else null;
+        return .{
+            .pending = if (lane) |*lock| self.blocked(lock, id, current) else if (self.needsMarker(id) or self.suspect(id, current, false)) true else null,
+            .kind = if (current) |v| std.meta.activeTag(v) else null,
+            .credentials = if (lease) |v| v.version() else null,
+            .marker = if (lane) |lock| try tree.stat(lock.fd) else null,
+        };
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);

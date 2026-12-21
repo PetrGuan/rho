@@ -174,14 +174,12 @@ pub const Runtime = struct {
     fn inspect(self: Runtime, job: *Job) !Availability {
         try job.cancel.check();
         const native = self.owner.storage.native;
-        if (!job.writer) {
-            const pending = if (native) |store| try store.pending(job.id, job.cancel) else null;
-            if (pending orelse job.review) return error.RotationNeedsReview;
-        }
+        const check = if (native) |store| try store.check(job.id, job.cancel) else auth.Store.Check{ .pending = null };
+        if (check.pending orelse (!job.writer and job.review)) return error.RotationNeedsReview;
         try job.cancel.check();
         const candidate = try self.local.inspect(self.local.ctx, job.id, job.cancel);
         // The inspector may see a replacement account after the provider lock was released.
-        if (native) |store| if (candidate.stored == .oauth and store.oauthSealed(job.id)) return error.RotationNeedsReview;
+        if (native) |store| try check.verify(store, job.id, candidate.stored, job.cancel);
         return candidate;
     }
     fn sync(self: Runtime, job: *Job) !Availability {

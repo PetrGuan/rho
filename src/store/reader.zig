@@ -25,6 +25,9 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
         pub const Lease = struct {
             owner: *Self,
             data: Snapshot,
+            pub fn version(self: Lease) std.c.Stat {
+                return self.owner.current.?.version;
+            }
             pub fn check(self: Lease, cancel: *const os.Cancel) !void {
                 try cancel.check();
                 if (self.owner.current.?.cancel.stopped()) return error.FileChanged;
