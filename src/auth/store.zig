@@ -237,8 +237,10 @@ pub const Store = struct {
     // Backups can restore old credentials and apparently clean locks. Never evict a suspect token.
     const Stamp = struct {
         token: [32]u8,
-        // A reusable refresh token is safe only with the exact successor access and expiry.
-        allowed: ?[32]u8,
+        // No predecessor means the exchange itself is uncertain. After a verified recovery
+        // only that predecessor is stale; another process may renew the successor normally.
+        predecessor: ?[32]u8 = null,
+        expected: ?[32]u8 = null,
         fn grant(value: OAuth) [32]u8 {
             var digest: [32]u8 = undefined;
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -258,10 +260,12 @@ pub const Store = struct {
         self.reader.deinit();
         std.crypto.secureZero(u8, std.mem.asBytes(&self.uncertain));
     }
+    const Observation = union(enum) { check, confirmed, uncertain, deferred: OAuth };
     fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
-        return self.track(id, value, marked, null);
+        return self.track(id, value, if (marked) .uncertain else .check);
     }
-    fn track(self: *Store, id: Provider, value: ?Credential, marked: bool, next: ?OAuth) bool {
+    fn track(self: *Store, id: Provider, value: ?Credential, observation: Observation) bool {
+        const marked = observation == .uncertain or observation == .deferred;
         const current = value orelse return marked;
         if (current != .oauth) return marked;
         var digest: [32]u8 = undefined;
@@ -271,36 +275,44 @@ pub const Store = struct {
         defer self.reader.gate.unlock();
         const known = &self.uncertain[@backingInt(id)];
         if (known.overflow) return true;
-        const permitted = if (next) |v| if (std.mem.eql(u8, v.refresh, current.oauth.refresh)) Stamp.grant(v) else null else null;
+        var match: ?*Stamp = null;
         for (known.stamps[0..known.used]) |*item| {
             if (!std.mem.eql(u8, &item.token, &digest)) continue;
-            if (marked and next == null) item.allowed = null;
-            const allowed = item.allowed orelse return true;
-            if (!std.mem.eql(u8, &allowed, &Stamp.grant(current.oauth))) return true;
-            if (next != null) item.allowed = permitted;
-            return marked;
+            const stale = item.predecessor orelse return true;
+            const grant = Stamp.grant(current.oauth);
+            if (std.mem.eql(u8, &grant, &stale)) return true;
+            if (item.expected) |expected| {
+                if (!std.mem.eql(u8, &grant, &expected)) return true;
+                match = item;
+            }
         }
+        if (observation != .check) if (match) |item| {
+            item.expected = null;
+        };
         if (!marked) return false;
         if (known.used == known.stamps.len) {
             known.overflow = true;
         } else {
-            known.stamps[known.used] = .{ .token = digest, .allowed = permitted };
+            var stamp = Stamp{ .token = digest };
+            if (observation == .deferred and std.mem.eql(u8, observation.deferred.refresh, current.oauth.refresh)) {
+                stamp.predecessor = Stamp.grant(current.oauth);
+                stamp.expected = Stamp.grant(observation.deferred);
+            }
+            known.stamps[known.used] = stamp;
             known.used += 1;
         }
         return true;
     }
     fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential) bool {
-        // A previous recovery may have committed, then stopped just before clearing the marker.
-        if (lane.length > 1) if (value) |old| {
-            const saved = Deferred.read(lane, id) catch return self.suspect(id, value, true);
-            if (old == .oauth and std.mem.eql(u8, old.oauth.refresh, saved.refresh)) {
-                const before = Deferred.fingerprint(lane.arena, old.oauth) catch return true;
-                if (old.same(saved.credential()) or std.mem.eql(u8, &before, &saved.before)) {
-                    return self.track(id, old, true, saved.credential().oauth);
-                }
-            }
-        };
-        return self.suspect(id, value, lane.pending());
+        if (!lane.pending()) return self.track(id, value, .confirmed);
+        if (lane.length == 1) return self.suspect(id, value, true);
+        // An unreadable backup is not evidence of a second exchange.
+        const saved = Deferred.read(lane, id) catch return true;
+        const old = value orelse return true;
+        if (old != .oauth or old.same(saved.credential())) return true;
+        const before = Deferred.fingerprint(lane.arena, old.oauth) catch return true;
+        if (!std.mem.eql(u8, &before, &saved.before)) return true;
+        return self.track(id, old, .{ .deferred = saved.credential().oauth });
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
         if (try self.reader.borrow(cancel, true)) |lease| lease.close();
@@ -392,6 +404,7 @@ pub const Store = struct {
             if (self.suspect(id, value, false)) return error.RotationNeedsReview;
             if (old.same(value)) {
                 try lane.mark(false);
+                _ = self.track(id, value, .confirmed);
                 return .unchanged;
             }
             if (old != .oauth or !std.mem.eql(u8, &saved.before, &try Deferred.fingerprint(lane.arena, old.oauth))) return error.RotationNeedsReview;
@@ -417,7 +430,7 @@ pub const Store = struct {
             }
             draft.data.values[@backingInt(id)] = null;
         }
-        return self.publish(guard, &draft, cancel);
+        return self.publish(guard, id, &draft, cancel);
     }
     fn exchange(self: *Store, guard: Guard, id: Provider, op: Rotation, cancel: *const os.Cancel) !Outcome {
         const lane = guard.lane;
@@ -444,15 +457,14 @@ pub const Store = struct {
             return error.RotationOutcomeUnknown;
         };
         const result = self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| {
-            if (err == error.RotationDeferred or err == error.AppliedButCleanupFailed) {
-                _ = self.track(id, previous, err == error.RotationDeferred, value);
-            } else _ = self.suspect(id, previous, true);
+            if (err == error.RotationDeferred) {
+                _ = self.track(id, previous, .{ .deferred = value });
+            } else if (err != error.AppliedButCleanupFailed) _ = self.suspect(id, previous, true);
             return switch (err) {
                 error.RotationDeferred, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed, error.StagingCleanupFailed => err,
                 else => error.RotationNotSaved,
             };
         };
-        _ = self.track(id, previous, false, value);
         return result;
     }
     fn finishRotation(self: *Store, guard: Guard, id: Provider, previous: Credential, next: Credential) !Outcome {
@@ -468,9 +480,9 @@ pub const Store = struct {
         defer draft.target.close();
         if (!previous.same(draft.data.values[@backingInt(id)] orelse return error.FileChanged)) return error.FileChanged;
         draft.data.set(id, next);
-        return self.publish(guard, &draft, null);
+        return self.publish(guard, id, &draft, null);
     }
-    fn publish(self: *Store, guard: Guard, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
+    fn publish(self: *Store, guard: Guard, id: Provider, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
         const a = guard.lane.arena;
         const target = draft.target;
         const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &draft.data }), "\n" });
@@ -489,6 +501,7 @@ pub const Store = struct {
         self.reader.invalidate();
         // Failure to remove the old staged file does not undo a confirmed publication.
         if (guard.lane.pending()) guard.lane.mark(false) catch return if (cleanup_failed) error.AppliedButCleanupAndMarkerFailed else error.AppliedButMarkerFailed;
+        _ = self.track(id, draft.data.values[@backingInt(id)], .confirmed);
         if (cleanup_failed) return error.AppliedButCleanupFailed;
         return .committed;
     }

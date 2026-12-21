@@ -260,8 +260,15 @@ def check_rotation(app,home,work):
             assert request(recover)==dict(result='review_required')
             assert request((pack(dict(op='refresh',provider='openai'))+'\n').encode())==dict(failure='RotationNeedsReview')
             assert request(cmd)==dict(result='review_required')
-            marker.write_bytes(held);assert request(recover)['storage']=='committed'
+            marker.write_bytes(held[:-1]+b'?');assert request(recover)==dict(result='review_required')
+            marker.write_bytes(held);saved=request(recover);assert saved.get('storage')=='committed',saved
             assert json.loads(file.read_bytes())==dict(openai=new) and request(cmd)['storage']=='unchanged'
+            scan=(pack(dict(op='refresh',provider='openai'))+'\n').encode()
+            # Simulate a subsequent successful rotation by a second host, with the same refresh token.
+            file.write_text(pack(dict(openai=dict(new,access='third',expires=3000))))
+            assert request(scan)['view']['configured']
+            file.write_text(pack(dict(openai=kept)))
+            assert request(scan)==dict(failure='RotationNeedsReview')
             p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
         finally:
             os.close(lock)
