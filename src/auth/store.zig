@@ -331,11 +331,8 @@ pub const Store = struct {
             self.reader.gate.lock();
             defer self.reader.gate.unlock();
             self.uncertain[@backingInt(id)].record(private, .{ .operation = prior.operation, .token = prior.token, .predecessor = prior.before, .state = .unknown });
-        }
-        const saved = Deferred.read(lane, id) catch {
-            if (intent == null) self.unidentified(id);
-            return null;
-        };
+        } else self.unidentified(id);
+        const saved = Deferred.read(lane, id) catch return null;
         const next = saved.credential().oauth;
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
@@ -352,14 +349,14 @@ pub const Store = struct {
         }
         return saved;
     }
-    fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential, saved: ?Deferred) bool {
+    fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential) bool {
         if (!lane.pending()) {
             if (self.lacksPredecessor(id)) return true;
             const denied = self.track(id, value, .confirmed);
             self.requireMarker(id, denied);
             return denied;
         }
-        if (saved != null or !lane.needsInput()) return true;
+        if (!lane.needsInput()) return true;
         if (value == null or value.? != .oauth) {
             self.unidentified(id);
             return true;
@@ -414,13 +411,13 @@ pub const Store = struct {
         };
         defer if (lane) |lock| lock.close();
         try self.reader.verifyTarget(dir.root);
-        const saved = if (lane) |*lock| self.observe(lock, id) else null;
-        errdefer if (lane != null and saved == null and lane.?.needsInput()) self.unidentified(id);
+        if (lane) |*lock| _ = self.observe(lock, id);
+        errdefer if (lane != null and lane.?.needsInput()) self.unidentified(id);
         const lease = try self.reader.borrow(cancel, false);
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
         const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
-        if (lane) |*lock| return self.blocked(lock, id, current, saved);
+        if (lane) |*lock| return self.blocked(lock, id, current);
         return if (self.needsMarker(id) or self.suspect(id, current, false)) true else null;
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
@@ -450,13 +447,13 @@ pub const Store = struct {
         const unrecognized = record == null and lane.needsInput() and (lane.length != 1 or !lane.validHeader());
         const guard = Guard{ .lane = &lane, .reader = &self.reader, .preserve_marker = unrecognized };
         if (change == .rotate and !lane.pending()) return self.exchange(guard, id, change.rotate, cancel);
-        var identify = record == null and lane.needsInput();
+        var identify = lane.needsInput();
         errdefer if (identify) self.unidentified(id);
         var draft = try guard.readLocked(cancel);
         defer draft.target.close();
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
-        const uncertain = self.blocked(&lane, id, previous, record);
+        const uncertain = self.blocked(&lane, id, previous);
         identify = false;
         if (change == .rotate) return error.RotationNeedsReview;
         if (unrecognized and (change != .delete or previous == null)) return error.RotationNeedsReview;
@@ -508,7 +505,7 @@ pub const Store = struct {
             const draft = try guard.readLocked(cancel);
             defer draft.target.close();
             const stored = draft.data.values[@backingInt(id)];
-            if (self.blocked(lane, id, stored, null)) return error.RotationNeedsReview;
+            if (self.blocked(lane, id, stored)) return error.RotationNeedsReview;
             const old = stored orelse return .unchanged;
             if (old != .oauth or old.oauth.expires > op.expires_by) return .unchanged;
             break :blk old;

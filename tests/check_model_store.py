@@ -150,7 +150,7 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
         file.write_text(pack(dict(openai=value)));file.chmod(0o600)
         marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for case in ('mixed_intent','one_byte','damaged_intent','independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
+    for case in (96,16,80,111,112,'one_byte','damaged_intent','independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
         with tempfile.TemporaryFile() as trace,sp.Popen(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),
                 pass_fds=(trace.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
@@ -158,7 +158,7 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
                     p.stdin.write((pack(dict(op=name,provider='openai',renew=True))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
-                if case in ('mixed_intent','one_byte','damaged_intent','independent_intent'):
+                if isinstance(case,int) or case in ('one_byte','damaged_intent','independent_intent'):
                     install(previous,record);assert op('refresh')==pending
                     marker.write_bytes(b'')
                     command=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
@@ -168,9 +168,9 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
                         damaged=bytearray(marker.read_bytes());damaged[-1]^=1;marker.write_bytes(damaged)
                     if case=='one_byte':
                         prefix=marker.read_bytes()[:1];assert prefix not in (b'\0',b'\x01');marker.write_bytes(prefix)
-                    if case=='mixed_intent':
-                        prefix=marker.read_bytes();assert len(prefix)==112 and prefix!=record[:112]
-                        marker.write_bytes(prefix+record[112:]);before=stamp(marker)
+                    if isinstance(case,int):
+                        prefix=marker.read_bytes();assert len(prefix)==112 and prefix[:16]!=record[:16]
+                        marker.write_bytes(prefix[:case]+record[case:]);before=stamp(marker)
                         assert op('recover')==denied and stamp(marker)==before
                     else:
                         assert op('refresh')==pending
@@ -199,7 +199,8 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
                     assert json.loads(file.read_bytes())=={} and stamp(marker)==before
                     assert op('refresh')==pending
                 elif case in ('magic','body'):
-                    broken=b'?'+record[1:] if case=='magic' else record[:-1]+b'?'
+                    # The receipt signature follows the independently checked intent.
+                    broken=record[:112]+b'?'+record[113:] if case=='magic' else record[:-1]+b'?'
                     install(previous,broken);assert op('recover')==denied,(case,'corrupt')
                     marker.write_bytes(b'');assert op('refresh')==pending,(case,'rollback')
                     marker.write_bytes(record);assert op('recover')['storage']=='committed'
