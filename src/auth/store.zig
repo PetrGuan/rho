@@ -278,6 +278,9 @@ pub const Store = struct {
         const history = &self.uncertain[@backingInt(id)];
         history.needs_marker = true;
         history.unidentified = true;
+        // A torn intent can name a different account than either the receipt or the current
+        // file. Never infer which OAuth token is safe from unchecked bytes, even after logout.
+        history.sealed = true;
     }
     const Observation = union(enum) { check, confirmed, uncertain, deferred: OAuth };
     fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
@@ -337,9 +340,6 @@ pub const Store = struct {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
         const history = &self.uncertain[@backingInt(id)];
-        // With a corrupt prefix, the receipt's input can justify denial, never clearance.
-        // The active account may have changed before this partial restore was noticed.
-        if (intent == null) history.record(private, .{ .token = saved.before_token, .predecessor = saved.before, .state = .unknown });
         history.record(private, .{ .operation = saved.operation, .token = saved.before_token, .predecessor = saved.before, .state = .{ .issued = .{
             .changed_token = !std.mem.eql(u8, &saved.before_token, &Deferred.token(next)),
             .successor = Deferred.fingerprint(lane.arena, next) catch {
