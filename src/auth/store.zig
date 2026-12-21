@@ -232,11 +232,33 @@ const Guard = struct {
 
 pub const Store = struct {
     reader: Reader,
+    // A backup can restore both the old credential and an apparently clean lock.
+    uncertain: [count]?[32]u8 = @splat(null),
     pub fn init(location: dirs.Location) !Store {
         return .{ .reader = try Reader.init(private, location) };
     }
     pub fn deinit(self: *Store) void {
         self.reader.deinit();
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.uncertain));
+    }
+    fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
+        const current = value orelse return marked;
+        if (current != .oauth) return marked;
+        var digest: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &digest);
+        std.crypto.hash.sha2.Sha256.hash(current.oauth.refresh, &digest, .{});
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        const known = &self.uncertain[@backingInt(id)];
+        if (marked and known.* == null) known.* = digest;
+        return marked or (known.* != null and std.mem.eql(u8, &known.*.?, &digest));
+    }
+    fn forget(self: *Store, id: Provider) void {
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        const known = &self.uncertain[@backingInt(id)];
+        if (known.*) |*digest| std.crypto.secureZero(u8, digest);
+        known.* = null;
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
         if (try self.reader.borrow(cancel, true)) |lease| lease.close();
@@ -282,8 +304,10 @@ pub const Store = struct {
         };
         defer lane.close();
         try self.reader.verifyTarget(dir.root);
-        try cancel.check();
-        return lane.pending();
+        const lease = try self.reader.borrow(cancel, false) orelse return lane.pending();
+        defer lease.close();
+        try lease.check(cancel);
+        return self.suspect(id, lease.data.values[@backingInt(id)], lane.pending());
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);
@@ -293,15 +317,13 @@ pub const Store = struct {
     }
     fn write(self: *Store, id: Provider, change: Change, cancel: *const os.Cancel) !Outcome {
         try cancel.check();
-        // Do not create an empty lock as evidence of recovery after a partial restore.
         const review = change == .modify and change.modify.review;
-        const existing = change == .recover or review;
-        const dir = try self.reader.open(change == .modify and !review) orelse return if (existing) error.RotationNeedsReview else .unchanged;
+        const dir = try self.reader.open(change == .modify) orelse return if (change == .recover) error.RotationNeedsReview else .unchanged;
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        var lane = Lane.acquire(pool.allocator(), dir, self.reader.location, lock_names[@backingInt(id)], if (existing) .recover else .create, cancel) catch |err| {
-            if (existing and err == error.FileNotFound) return error.RotationNeedsReview;
+        var lane = Lane.acquire(pool.allocator(), dir, self.reader.location, lock_names[@backingInt(id)], if (change == .recover) .recover else if (review) .restore else .create, cancel) catch |err| {
+            if (change == .recover and err == error.FileNotFound) return error.RotationNeedsReview;
             return err;
         };
         defer lane.close();
@@ -311,14 +333,16 @@ pub const Store = struct {
         defer draft.target.close();
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
+        const uncertain = self.suspect(id, previous, lane.pending());
         if (change == .recover) {
-            if (!lane.pending()) return .unchanged;
+            if (!lane.pending()) return if (uncertain) error.RotationNeedsReview else .unchanged;
             const saved = Deferred.read(&lane, id) catch return error.RotationNeedsReview;
             const old = previous orelse return error.RotationNeedsReview;
             const value = Credential{ .oauth = .{ .access = saved.access, .refresh = saved.refresh, .expires = saved.expires } };
             try validate(value);
             if (old.same(value)) {
                 try lane.mark(false);
+                self.forget(id);
                 return .unchanged;
             }
             if (old != .oauth or !std.mem.eql(u8, &saved.before, &try Deferred.fingerprint(lane.arena, old.oauth))) return error.RotationNeedsReview;
@@ -328,10 +352,12 @@ pub const Store = struct {
             try cancel.check();
             const value = next orelse return .unchanged;
             try validate(value);
+            if (self.suspect(id, value, false)) return error.RotationNeedsReview;
             if (previous) |old| {
-                if ((review or lane.pending()) and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
+                if ((review or uncertain) and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
                 if (old.same(value)) {
                     if (lane.pending()) try lane.mark(false);
+                    self.forget(id);
                     return .unchanged;
                 }
             }
@@ -339,19 +365,21 @@ pub const Store = struct {
         } else {
             if (previous == null) {
                 if (lane.pending()) try lane.mark(false);
+                self.forget(id);
                 return .unchanged;
             }
             draft.data.values[@backingInt(id)] = null;
         }
-        return self.publish(guard, &draft, cancel);
+        return self.publish(guard, id, &draft, cancel);
     }
     fn exchange(self: *Store, guard: Guard, id: Provider, op: Rotation, cancel: *const os.Cancel) !Outcome {
         const lane = guard.lane;
-        if (lane.pending()) return error.RotationNeedsReview;
         const previous = blk: {
             const draft = try guard.readLocked(cancel);
             defer draft.target.close();
-            const old = draft.data.values[@backingInt(id)] orelse return .unchanged;
+            const stored = draft.data.values[@backingInt(id)];
+            if (self.suspect(id, stored, lane.pending())) return error.RotationNeedsReview;
+            const old = stored orelse return .unchanged;
             if (old != .oauth or old.oauth.expires > op.expires_by) return .unchanged;
             break :blk old;
         };
@@ -364,6 +392,8 @@ pub const Store = struct {
             lane.mark(false) catch return error.RotationNeedsReview;
             return err;
         };
+        self.forget(id);
+        _ = self.suspect(id, previous, true);
         const value = op.request(op.ctx, previous.oauth) catch return error.RotationOutcomeUnknown;
         return self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| switch (err) {
             error.RotationDeferred, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed, error.StagingCleanupFailed => return err,
@@ -383,9 +413,9 @@ pub const Store = struct {
         defer draft.target.close();
         if (!previous.same(draft.data.values[@backingInt(id)] orelse return error.FileChanged)) return error.FileChanged;
         draft.data.set(id, next);
-        return self.publish(guard, &draft, null);
+        return self.publish(guard, id, &draft, null);
     }
-    fn publish(self: *Store, guard: Guard, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
+    fn publish(self: *Store, guard: Guard, id: Provider, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
         const a = guard.lane.arena;
         const target = draft.target;
         const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &draft.data }), "\n" });
@@ -404,6 +434,7 @@ pub const Store = struct {
         self.reader.invalidate();
         // Failure to remove the old staged file does not undo a confirmed publication.
         if (guard.lane.pending()) guard.lane.mark(false) catch return if (cleanup_failed) error.AppliedButCleanupAndMarkerFailed else error.AppliedButMarkerFailed;
+        self.forget(id);
         if (cleanup_failed) return error.AppliedButCleanupFailed;
         return .committed;
     }

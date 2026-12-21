@@ -19,19 +19,22 @@ pub const Lane = struct {
     credentials: tree.CredentialFiles,
     arena: Allocator,
 
-    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, name: [:0]const u8, mode: enum { create, inspect, recover }, cancel: *const os.Cancel) !Lane {
+    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, name: [:0]const u8, mode: enum { create, inspect, recover, restore }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), location, &.{});
         try credentials.checkWrite(a, dir.root, name, cancel);
-        if (try tree.lookup(dir.root.fd, name.ptr)) |old| try dir.validate(old);
+        const entry = try tree.lookup(dir.root.fd, name.ptr);
+        if (entry) |old| try dir.validate(old);
         try cancel.check();
-        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR, .CREAT = mode == .create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
+        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR, .CREAT = mode == .create or (mode == .restore and entry == null), .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
         const size = (try tree.stat(fd)).size;
         if (size < 0 or size > limit) return error.InvalidCredentialLock;
-        const result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
+        var result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
         try result.verify();
+        // A replacement may recreate a lost lock, but never leave it looking reconciled on failure.
+        if (mode == .restore and entry == null and !result.pending()) try result.mark(true);
         return result;
     }
     pub fn close(self: Lane) void {

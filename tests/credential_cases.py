@@ -379,6 +379,15 @@ class CredentialCases:
             self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
             self.assertEqual(self.search('grep',path=path,pattern='fixture')[0],'ProtectedCredential')
 
+    def test_credential_backup_writeback_uses_volume_identity_for_non_ascii_names(self):
+        self.resource_home();backup=self.wd/'backup/.rho/agent';backup.mkdir(mode=0o700,parents=True)
+        marker=backup/'.auth-openai.lock';marker.write_bytes(b'\0'+MARKER.encode());marker.chmod(0o600)
+        alias=backup/'.auth-openai.locK'
+        if not alias.exists():alias.write_text('separate file')
+        p,req,events=self.replay([batch(('read',dict(path=str(alias)))),CASES['read'][1]],['--no-session','-p','inspect'])
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+        self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential' if alias.samefile(marker) else 'separate file')
+
     def test_credential_moved_writeback_link_protects_the_single_link_destination(self):
         state=self.resource_home();marker=state/'.auth-openai.lock';target=self.wd/'ordinary.txt'
         target.write_bytes(b'\0'+MARKER.encode());target.chmod(0o600);marker.symlink_to(target)

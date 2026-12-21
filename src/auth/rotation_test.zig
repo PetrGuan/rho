@@ -168,6 +168,42 @@ test "a restored auth file without its marker cannot authorize replaying an unce
     try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
     try t.expect(r.change(.openai, issuer.action(), &cancel) == .review_required);
     try t.expectEqual(1, issuer.calls);
+    if (try store.pending(.openai, &cancel) != null) try t.expectEqual(0, std.c.unlinkat(dir.root.fd, ".auth-openai.lock", 0));
+    const replacement = sync.Change{ .login = .{ .oauth = .{ .access = "fresh", .refresh = "changed", .expires = 2000 } } };
+    const saved = r.change(.openai, replacement, &cancel);
+    try t.expect(saved == .synchronized and saved.synchronized == .committed);
+    try t.expect((try r.refresh(.openai, &cancel)).configured);
+}
+
+test "restoring an old empty marker cannot clear a lost exchange with the same refresh token" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try auth.Store.init(location);
+    defer store.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    const local = sync.Local{ .ctx = &store, .inspect = inspect };
+    const r = try owner.replace(local);
+    var cancel = os.Cancel{};
+    var issuer = Issuer{ .mode = .fail };
+    defer issuer.gate.deinit();
+    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
+    try t.expect(r.change(.openai, issuer.action(), &cancel) == .rotation_unsaved);
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    const marker = try std.posix.openat(dir.root.fd, ".auth-openai.lock", .{ .ACCMODE = .RDWR }, 0);
+    defer _ = std.c.close(marker);
+    try t.expectEqual(0, std.c.ftruncate(marker, 0));
+    const next = try owner.replace(local);
+    try t.expect(next.change(.openai, .recover, &cancel) == .review_required);
+    try t.expectError(error.RotationNeedsReview, next.refresh(.openai, &cancel));
+    try t.expect(next.change(.openai, issuer.action(), &cancel) == .review_required);
+    try t.expectEqual(1, issuer.calls);
+    var peer = try auth.Store.init(location);
+    defer peer.deinit();
+    try t.expectEqual(.committed, try peer.delete(.openai, &cancel));
+    try t.expect(!(try next.refresh(.openai, &cancel)).configured);
 }
 
 test "explicit login with the same API key reconciles a leftover pending marker" {

@@ -277,7 +277,10 @@ def check_rotation(app,home,work):
             # Process B confirms recovery. Process A can explicitly rescan without another mutation.
             assert json.loads(sp.check_output(args,cwd=work,env=env,input=recovery,timeout=5))['storage']=='committed'
             assert ask(refresh)==dict(view=dict(configured=False,available_models=0))
-            reset();assert ask(cmd)['storage']=='committed'
+            # Rolling the old credential back in after the other process logged out isn't a new login.
+            reset();assert ask(cmd)==dict(result='review_required')
+            file.write_text(pack(dict(openai=dict(old,refresh='synthetic-fresh'))))
+            assert ask(refresh)['view']['configured'] and ask(cmd)['storage']=='committed'
             p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
         finally:
             if p.poll() is None:p.kill()

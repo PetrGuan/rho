@@ -228,7 +228,8 @@ pub fn componentsOverlap(a: Bytes, b: Bytes) bool {
 
 /// Resolve identities at use, not when the tools were registered.
 pub const CredentialFiles = struct {
-    names: []const Name = &.{},
+    pub const Policy = struct { roots: []const Name, sidecars: []const [:0]const u8 };
+    policy: ?*const Policy = null,
 
     fn asciiName(name: Bytes) bool {
         for (name) |ch| if (!std.ascii.isAscii(ch)) return false;
@@ -238,7 +239,6 @@ pub const CredentialFiles = struct {
     pub const Name = struct {
         directory: Bytes,
         overridden: bool = false,
-        sidecars: []const [:0]const u8 = &.{},
 
         // The same policy applies whether a denial occurs at the root, the file or a later link.
         fn failure(self: Name, err: anyerror) anyerror {
@@ -249,7 +249,7 @@ pub const CredentialFiles = struct {
             };
         }
 
-        fn current(self: Name, protected: ?*const c.Stat) !?c.Stat {
+        fn current(self: Name, protected: ?*const c.Stat, sidecars: []const [:0]const u8) !?c.Stat {
             // A valid directory name may leave no room for /auth.json in a PATH_MAX buffer.
             var flags = os.search_dir;
             flags.NOFOLLOW = false;
@@ -259,7 +259,7 @@ pub const CredentialFiles = struct {
                 else => return self.failure(err),
             };
             defer _ = c.close(dir);
-            if (protected) |input| for (self.sidecars) |leaf| {
+            if (protected) |input| for (sidecars) |leaf| {
                 const lock = self.resolveFile(dir, leaf.ptr) catch |err| switch (err) {
                     error.NoCredentialTarget => continue,
                     else => return err,
@@ -280,11 +280,11 @@ pub const CredentialFiles = struct {
         }
 
         pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
-            return self.overlaps(a, try Future.resolve(a, file));
+            return self.overlaps(a, try Future.resolve(a, file), &.{});
         }
 
-        fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
-            if (try self.current(if (ours.tail.len == 0) &ours.base else null)) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
+        fn overlaps(self: Name, a: Allocator, ours: Future, sidecars: []const [:0]const u8) !bool {
+            if (try self.current(if (ours.tail.len == 0) &ours.base else null, sidecars)) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
             // A dangling file or directory link can redirect a future write, even through a Data alias.
             const file = try std.fs.path.join(a, &.{ self.directory, "auth.json" });
             const dest = Future.resolve(a, file) catch |err| return self.failure(err);
@@ -380,10 +380,10 @@ pub const CredentialFiles = struct {
     };
 
     pub fn checkWrite(self: CredentialFiles, a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !void {
-        if (self.names.len == 0) return;
+        const policy = self.policy orelse return;
         const file = try Future.inTree(a, root, name, cancel);
-        for (self.names) |entry| {
-            const match = entry.overlaps(a, file) catch |err| switch (err) {
+        for (policy.roots) |entry| {
+            const match = entry.overlaps(a, file, policy.sidecars) catch |err| switch (err) {
                 error.NoCredentialTarget => continue,
                 else => return err,
             };
@@ -393,8 +393,9 @@ pub const CredentialFiles = struct {
 
     pub fn exclude(self: CredentialFiles, info: c.Stat) !void {
         // A link *from* a credential path does not change the destination's name or link count.
-        for (self.names) |name| {
-            const file = name.current(&info) catch |err| switch (err) {
+        const policy = self.policy orelse return;
+        for (policy.roots) |name| {
+            const file = name.current(&info, policy.sidecars) catch |err| switch (err) {
                 error.NoCredentialTarget => continue,
                 else => return err,
             };
@@ -406,7 +407,14 @@ pub const CredentialFiles = struct {
         const ascii = asciiName(leaf);
         const sidecar = std.ascii.startsWithIgnoreCase(leaf, ".auth-") and std.ascii.endsWithIgnoreCase(leaf, ".lock");
         try self.exclude(info);
-        const auth = if (ascii) sidecar or std.ascii.eqlIgnoreCase(leaf, "auth.json") else if (try lookup(dir, "auth.json")) |f| sameFile(info, f) else false;
+        const auth = if (ascii) sidecar or std.ascii.eqlIgnoreCase(leaf, "auth.json") else blk: {
+            // A backup outside the configured roots can use a volume-equivalent spelling.
+            if (try lookup(dir, "auth.json")) |f| if (sameFile(info, f)) break :blk true;
+            if (self.policy) |policy| for (policy.sidecars) |name| {
+                if (try lookup(dir, name.ptr)) |f| if (sameFile(info, f)) break :blk true;
+            };
+            break :blk false;
+        };
         const data = if (ascii) std.ascii.eqlIgnoreCase(leaf, "data") else if (try lookup(dir, "data")) |f| sameFile(info, f) else false;
         if (auth or data) {
             var buf: os.DirectoryName = undefined;
