@@ -230,7 +230,7 @@ pub fn escape(a: Allocator, out: *std.ArrayList(u8), text: Bytes) !void {
     };
 }
 
-pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd: Bytes, user: ?tree.Root, bound: ?Bytes) !void {
+pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd: Bytes, user: ?tree.Root, bound: ?Bytes, credentials: tree.CredentialFiles) !void {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const a = pool.allocator();
@@ -264,7 +264,10 @@ pub fn append(owned: Allocator, gpa: Allocator, system: *std.ArrayList(u8), cwd:
     var section: std.ArrayList(u8) = .empty;
     try section.appendSlice(a, "\n\n<project_context>\nProject-specific instructions and guidelines:");
     var left: usize = budget;
-    for (list.items) |scope| if (scope.selected) |file| try render(a, &section, scope, file, &left);
+    for (list.items) |scope| if (scope.selected) |file| {
+        try credentials.exclude(file.info);
+        try render(a, &section, scope, file, &left);
+    };
     try limits.append(a, &section, "\n</project_context>", limits.max.frame);
     for (list.items) |scope| {
         try scope.root.verify();

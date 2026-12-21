@@ -147,6 +147,27 @@ test "failed explicit reload preserves prior metadata, never authorizes with sta
     try t.expect(store.lastList() == null);
 }
 
+test "a failed revision check drops secret data even when no replacement can be loaded" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try Store.init(location);
+    defer store.deinit();
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    var edit = Change{ .next = sample };
+    _ = try store.modify(.openai, edit.make(), &.{});
+    try expectKey(&store);
+    const fd = try std.posix.openat(dir.root.fd, file, .{}, 0);
+    defer _ = std.c.close(fd);
+    try t.expectEqual(0, std.c.fchmod(fd, 0o644));
+    try t.expectError(error.UnsafeStateFile, store.reload(&.{}));
+    try t.expect(store.reader.current == null);
+    try t.expectEqual(.openai, store.lastList().?.rows[0].providerId);
+    try t.expectEqual(0, std.c.fchmod(fd, 0o600));
+    try expectKey(&store);
+}
+
 test "cancellation and invalid changes return without publishing a replacement" {
     const path = try temp.directory();
     defer temp.cleanup(path);

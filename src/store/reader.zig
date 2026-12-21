@@ -98,7 +98,6 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             self.gate.wake();
         }
         fn discard(self: *Self) void {
-            if (retain) self.last = null;
             if (self.current) |*job| {
                 if (job.readers == 0) {
                     job.pool.deinit();
@@ -110,6 +109,7 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             self.gate.lock();
             defer self.gate.unlock();
             self.generation +%= 1;
+            if (retain) self.last = null;
             self.discard();
             self.gate.wake();
         }
@@ -119,13 +119,19 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
                 self.gate.lock();
                 const generation = self.generation;
                 self.gate.unlock();
-                const version = try self.revision();
+                const observed = self.revision();
                 self.gate.lock();
                 defer self.gate.unlock();
                 try cancel.check();
                 // A slower stat must not evict a newer load installed while the gate was free.
                 if (generation != self.generation) continue;
+                const version = observed catch |err| {
+                    // A revoked or unverifiable revision can still supply last-known labels, not secrets.
+                    if (retain) self.discard();
+                    return err;
+                };
                 const info = version orelse {
+                    if (retain) self.last = null;
                     self.discard();
                     return null;
                 };

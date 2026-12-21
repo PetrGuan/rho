@@ -366,15 +366,15 @@ fn stateNames() [4]?Bytes {
 
 /// Even a disabled or overridden user root can still contain credentials.
 pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location) !path.CredentialFiles {
-    var files: std.ArrayList([:0]const u8) = .empty;
-    if (user) |active| try files.append(a, try a.printSentinel("{s}/auth.json", .{active.name}, 0));
-    for (stateNames()) |raw| {
+    var files: std.ArrayList(path.CredentialFiles.Name) = .empty;
+    if (user) |active| try files.append(a, .{ .path = try a.printSentinel("{s}/auth.json", .{active.name}, 0) });
+    for (stateNames(), 0..) |raw, i| {
         const dir = resolve(a, cwd, raw orelse continue) catch |err| switch (err) {
             error.InvalidAgentDir, error.NoHome => continue,
             else => return err,
         };
         if (user) |active| if (std.mem.eql(u8, active.name, dir)) continue;
-        try files.append(a, try a.printSentinel("{s}/auth.json", .{dir}, 0));
+        try files.append(a, .{ .path = try a.printSentinel("{s}/auth.json", .{dir}, 0), .overridden = i == 1 });
     }
     return .{ .names = files.items };
 }

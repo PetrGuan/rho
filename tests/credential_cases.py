@@ -130,6 +130,35 @@ class CredentialCases:
         text,_,failed=self.search('grep',path='.',pattern='fixture|visible')
         self.assertFalse(failed);self.assertNotIn(MARKER,text);self.assertIn('source:',text)
 
+    def test_credential_excludes_symlink_destination_even_with_an_unrelated_basename(self):
+        state=self.resource_home();other=state.parent.parent/'.pi/agent';other.mkdir(parents=True,mode=0o700)
+        folder=self.wd/'dotfiles';folder.mkdir(mode=0o700)
+        path=save(folder/'credentials.json',dict(openai=dict(type='api_key',key=MARKER)))
+        (folder/'visible.txt').write_text('fixture-visible')
+        for root in (state,other):
+            link=root/'auth.json';link.symlink_to(path)
+            self.assertEqual(path.stat().st_nlink,1)
+            p,req,events=self.replay([batch(('read',dict(path=str(path)))),CASES['read'][1]],['--no-session','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+            self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+            text,_,failed=self.search('grep',path=str(path),pattern='fixture')
+            self.assertTrue(failed);self.assertEqual(text,'ProtectedCredential')
+            text,_,failed=self.search('grep',path=str(folder),pattern='fixture')
+            self.assertFalse(failed);self.assertNotIn(MARKER,text);self.assertIn('visible.txt:',text)
+            link.unlink()
+
+    def test_credential_linked_instruction_or_template_is_not_model_context(self):
+        state=self.resource_home();link=state/'auth.json'
+        for name in ('AGENTS.md','prompts/book.md','skills/hello/SKILL.md'):
+            f=state/name;f.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            save(f,dict(openai=dict(type='api_key',key=MARKER)));link.symlink_to(f)
+            with Server([]) as server:
+                p=sp.run([self.app,'--base-url',server.url,'--model','mock','-p','inspect'],env=self.env,cwd=self.wd,
+                         input=b'',capture_output=True,timeout=5)
+                self.assertFalse(bool(server.requests));self.assertEqual(p.returncode,1)
+                self.assertNotIn(MARKER.encode(),p.stdout+p.stderr)
+            link.unlink();f.unlink()
+
     def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
         state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
         os.link(src,self.wd/'other.txt')

@@ -171,10 +171,25 @@ pub fn checkModelWrite(name: Bytes) !void {
 
 /// Model-selected content only. Resolve identities at use, not when the tools were registered.
 pub const CredentialFiles = struct {
-    names: []const [:0]const u8 = &.{},
+    pub const Name = struct { path: [:0]const u8, overridden: bool = false };
+    names: []const Name = &.{},
+
+    pub fn exclude(self: CredentialFiles, info: c.Stat) !void {
+        // A link *from* a credential path does not change the destination's name or link count.
+        for (self.names) |name| {
+            var file: c.Stat = undefined;
+            if (c.fstatat(c.AT.FDCWD, name.path.ptr, &file, 0) != 0) switch (c.errno(-1)) {
+                .NOENT, .NOTDIR => continue,
+                // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
+                .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (name.overridden) continue else return error.CredentialLookupFailed,
+                else => return error.CredentialLookupFailed,
+            };
+            if (sameFile(info, file)) return error.ProtectedCredential;
+        }
+    }
 
     pub fn check(self: CredentialFiles, dir: c_int, leaf: Bytes, info: c.Stat) !void {
-        // Ordinary single-link project files need no extra system calls in a directory grep.
+        try self.exclude(info);
         const ascii = for (leaf) |ch| {
             if (!std.ascii.isAscii(ch)) break false;
         } else true;
@@ -186,19 +201,9 @@ pub const CredentialFiles = struct {
             const parent = std.mem.sliceTo(&buf, 0);
             // The displaced copy can survive an interrupted cleanup after RENAME_SWAP.
             const stage = std.fs.path.basename(parent);
-            if (data and stage.len == 37 and std.ascii.startsWithIgnoreCase(stage, ".rho-")) return error.ProtectedCredential;
+            if (data and stage.len == ".rho-".len + 32 and std.ascii.startsWithIgnoreCase(stage, ".rho-")) return error.ProtectedCredential;
             if (auth) checkModelWrite(parent) catch return error.ProtectedCredential;
         }
-        if (!auth and info.nlink == 1 and ascii) return;
-        // Only hard links or an auth.json candidate need to consult the configured names.
-        if (auth or info.nlink != 1) for (self.names) |name| {
-            var file: c.Stat = undefined;
-            if (c.fstatat(c.AT.FDCWD, name.ptr, &file, 0) != 0) switch (c.errno(-1)) {
-                .NOENT, .NOTDIR => continue,
-                else => return error.ProtectedCredential,
-            };
-            if (sameFile(info, file)) return error.ProtectedCredential;
-        };
         // Don't let an exchange between open and the identity checks expose the old descriptor.
         const name = try std.posix.toPosixPath(leaf);
         if (!sameFile(info, try lookup(dir, &name) orelse return error.FileChanged)) return error.FileChanged;
