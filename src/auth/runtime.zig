@@ -52,7 +52,7 @@ pub const Storage = struct {
                 var value = credential;
                 break :blk store.modify(id, .{ .ctx = &value, .apply = assign, .review = review }, cancel);
             },
-            .logout => store.delete(id, cancel),
+            .logout => store.logout(id, review, cancel),
             .rotate => |rotation| store.rotate(id, rotation, cancel),
             .recover => store.recover(id, cancel),
         };

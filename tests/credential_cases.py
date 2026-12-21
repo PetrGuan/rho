@@ -400,6 +400,16 @@ class CredentialCases:
         text,_,failed=self.search('grep',path='.',pattern='fixture')
         self.assertFalse(failed);self.assertIn('visible:',text);self.assertNotIn('ordinary.txt',text)
 
+    def test_credential_dangling_writeback_blocks_related_creations_and_sibling_effects(self):
+        state=self.resource_home();alias=state/'.auth-openai.lock';dest=self.wd/'missing/keys'
+        alias.symlink_to(dest)
+        for name in ('missing','missing/keys','missing/keys/more'):
+            ops=batch(('write',dict(path='note',content='x')),('write',dict(path=name,content='x')))
+            p,req,_=self.replay([ops,CASES['read'][1]],['--no-session','--allow-effects','write','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2))
+            self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+            self.assertFalse(dest.parent.exists());self.assertFalse((self.wd/'note').exists())
+
     def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
         state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
         os.link(src,self.wd/'other.txt')

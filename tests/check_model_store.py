@@ -244,6 +244,28 @@ def check_rotation(app,home,work):
         assert saved['result']=='synchronized' and saved['storage']=='committed'
         assert repeated==dict(saved,storage='unchanged'),repeated
         assert json.loads(file.read_bytes())==dict(openai=new,google=other) and marker.read_bytes()==b''
+    # A valid response may keep the refresh token while changing access and expiry.
+    # An old empty lock must not authorize a repeat of that already deferred exchange.
+    kept=dict(old,refresh=new['refresh']);file.write_text(pack(dict(openai=kept)))
+    a,b=socket.socketpair();lock=os.open(root,os.O_RDONLY)
+    with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
+        a.settimeout(4)
+        try:
+            def request(data):
+                p.stdin.write(data);p.stdin.flush();assert select.select([p.stdout],[],[],6)[0]
+                return json.loads(p.stdout.readline())
+            assert a.recv(1)==b'!';fcntl.flock(lock,fcntl.LOCK_EX);a.close()
+            assert select.select([p.stdout],[],[],6)[0] and json.loads(p.stdout.readline())==dict(result='deferred')
+            fcntl.flock(lock,fcntl.LOCK_UN);held=marker.read_bytes();marker.write_bytes(b'')
+            assert request(recover)==dict(result='review_required')
+            assert request((pack(dict(op='refresh',provider='openai'))+'\n').encode())==dict(failure='RotationNeedsReview')
+            assert request(cmd)==dict(result='review_required')
+            marker.write_bytes(held);assert request(recover)['storage']=='committed'
+            assert json.loads(file.read_bytes())==dict(openai=new) and request(cmd)['storage']=='unchanged'
+            p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
+        finally:
+            os.close(lock)
+            if p.poll() is None:p.kill()
     # The output of a stale deferred record may itself have since been spent. Test both
     # the apply and the already-installed shortcut with the same live owner.
     file.write_text(pack(dict(openai=dict(new,expires=0))))
@@ -261,21 +283,22 @@ def check_rotation(app,home,work):
         finally:
             if p.poll() is None:p.kill()
     marker.write_bytes(b'')
-    # Restoring a missing marker must not expose an empty inode if login is interrupted.
-    before=reset();a,b=socket.socketpair();cfg=dict(env,RHO_TEST_STORE_SYNC_FD=str(b.fileno()))
-    with a,b,sp.Popen(args,cwd=work,env=cfg,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,pass_fds=(b.fileno(),),preexec_fn=short_write) as p:
-        b.close();a.settimeout(4)
-        try:
-            p.stdin.write(cmd);p.stdin.flush();assert select.select([p.stdout],[],[],5)[0]
-            assert json.loads(p.stdout.readline())==dict(result='rotation_unsaved');marker.unlink()
-            p.stdin.write((pack(dict(op='login',provider='openai'))+'\n').encode());p.stdin.flush()
-            assert a.recv(1)==b'!' and not marker.exists()
-            staged,=root.glob('.rho-*/data');assert staged.read_bytes()==b'\0'
-            p.terminate();a.close();out,err=p.communicate(timeout=6)
-            assert p.returncode==143 and not err and json.loads(out)==dict(result='not_committed')
-            assert stamp(file)==before and not marker.exists() and not list(root.glob('.rho-*'))
-        finally:
-            if p.poll() is None:p.kill()
+    # Restoring a missing marker must not expose an empty inode on cancellation.
+    for action in ('login','logout'):
+        before=reset();a,b=socket.socketpair();cfg=dict(env,RHO_TEST_STORE_SYNC_FD=str(b.fileno()))
+        with a,b,sp.Popen(args,cwd=work,env=cfg,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,pass_fds=(b.fileno(),),preexec_fn=short_write) as p:
+            b.close();a.settimeout(4)
+            try:
+                p.stdin.write(cmd);p.stdin.flush();assert select.select([p.stdout],[],[],5)[0]
+                assert json.loads(p.stdout.readline())==dict(result='rotation_unsaved');marker.unlink()
+                p.stdin.write((pack(dict(op=action,provider='openai'))+'\n').encode());p.stdin.flush()
+                assert a.recv(1)==b'!' and not marker.exists()
+                staged,=root.glob('.rho-*/data');assert staged.read_bytes()==b'\0'
+                p.terminate();a.close();out,err=p.communicate(timeout=6)
+                assert p.returncode==143 and not err and json.loads(out)==dict(result='not_committed')
+                assert stamp(file)==before and not marker.exists() and not list(root.glob('.rho-*'))
+            finally:
+                if p.poll() is None:p.kill()
     # A non-cooperating replacement during the exchange must win over the late response.
     reset();a,b=socket.socketpair()
     with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
