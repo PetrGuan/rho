@@ -239,16 +239,23 @@ pub const CredentialFiles = struct {
         directory: Bytes,
         overridden: bool = false,
 
+        // The same policy applies whether a denial occurs at the root, the file or a later link.
+        fn failure(self: Name, err: anyerror) anyerror {
+            return switch (err) {
+                error.NotDir, error.SymLinkLoop => error.NoCredentialTarget,
+                error.AccessDenied, error.PermissionDenied => if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
+                else => err,
+            };
+        }
+
         fn current(self: Name) !?c.Stat {
             // A valid directory name may leave no room for /auth.json in a PATH_MAX buffer.
             var flags = os.search_dir;
             flags.NOFOLLOW = false;
             const dir = std.posix.openat(c.AT.FDCWD, self.directory, flags, 0) catch |err| switch (err) {
                 error.FileNotFound => return null,
-                error.NotDir, error.SymLinkLoop => return error.NoCredentialTarget,
-                // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
-                error.AccessDenied, error.PermissionDenied, error.NameTooLong => return if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
-                else => return err,
+                error.NameTooLong => return if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
+                else => return self.failure(err),
             };
             defer _ = c.close(dir);
             var file: c.Stat = undefined;
@@ -256,7 +263,7 @@ pub const CredentialFiles = struct {
             return switch (c.errno(-1)) {
                 .NOENT => null,
                 .NOTDIR, .LOOP => error.NoCredentialTarget,
-                .ACCES, .PERM => if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
+                .ACCES, .PERM => self.failure(error.AccessDenied),
                 else => error.CredentialLookupFailed,
             };
         }
@@ -268,7 +275,8 @@ pub const CredentialFiles = struct {
         fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
             if (try self.current()) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
             // A dangling file or directory link can redirect a future write, even through a Data alias.
-            const dest = try Future.resolve(a, try std.fs.path.join(a, &.{ self.directory, "auth.json" }));
+            const file = try std.fs.path.join(a, &.{ self.directory, "auth.json" });
+            const dest = Future.resolve(a, file) catch |err| return self.failure(err);
             return sameFile(dest.base, ours.base) and componentsOverlap(ours.tail, dest.tail);
         }
     };
@@ -331,11 +339,15 @@ pub const CredentialFiles = struct {
                     return missing(a, dir, try std.fs.path.resolveAlloc(a, &.{rest}));
                 };
                 if (c.S.ISLNK(info.mode)) {
-                    if (links == 32) return error.CredentialLookupFailed;
+                    if (links == 32) return error.SymLinkLoop;
                     links += 1;
                     var buf: [std.posix.PATH_MAX]u8 = undefined;
                     const n = c.readlinkat(dir, &z, &buf, buf.len);
-                    if (n <= 0 or n >= buf.len) return error.CredentialLookupFailed;
+                    if (n < 0) return switch (c.errno(-1)) {
+                        .ACCES, .PERM => error.AccessDenied,
+                        else => error.CredentialLookupFailed,
+                    };
+                    if (n == 0 or n >= buf.len) return error.CredentialLookupFailed;
                     const dest = buf[0..@intCast(n)];
                     if (!std.unicode.utf8ValidateSlice(dest)) return error.CredentialLookupFailed;
                     if (std.fs.path.isAbsolute(dest)) {

@@ -306,6 +306,25 @@ class CredentialCases:
                 self.assertEqual([m['content'] for m in req[-1]['messages'] if m['role']=='tool'],want)
         finally:archive.chmod(0o700)
 
+    def test_credential_projected_denial_respects_only_the_overridden_root_exception(self):
+        state=self.resource_home();old=state.parent.parent/'old';old.mkdir(mode=0o700)
+        archive=old/'archive';archive.mkdir(mode=0o700);alias=old/'auth.json';alias.symlink_to('pending/../archive/keys')
+        self.env['RHO_CODING_AGENT_DIR']=str(old)
+        readme=self.wd/'README.md';note=self.wd/'note';readme.write_text('before')
+        ops=batch(('write',dict(path='note',content='ok')),('edit',dict(path='README.md',oldText='before',newText='after')))
+        archive.chmod(0)
+        try:
+            for current in (old,state):
+                flags=['--agent-dir',str(current),'--no-session','--allow-effects','write','-p','inspect']
+                p,req,events=self.replay([ops,CASES['read'][1]],flags)
+                self.assertEqual((p.returncode,len(req)),(0,2))
+                self.assertEqual([e['isError'] for e in events if e['type']=='tool_execution_end'],[current==old]*2)
+                if current==old:
+                    self.assertEqual(readme.read_text(),'before');self.assertFalse(note.exists())
+                else:
+                    self.assertEqual(readme.read_text(),'after');self.assertEqual(note.read_text(),'ok')
+        finally:archive.chmod(0o700)
+
     def test_credential_future_targets_use_the_destination_volumes_case_policy(self):
         state=self.resource_home();alias=state/'auth.json';alias.symlink_to(self.wd/'Keys')
         probe=self.wd/'UPPER';probe.touch();sensitive=not (self.wd/'upper').exists();probe.unlink()
