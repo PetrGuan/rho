@@ -139,6 +139,7 @@ pub fn checkPublicMetadata(row: Value) !void {
     var costs: Rates = .{};
     try rates(&costs, wire.field(row, "cost") orelse return error.InvalidModelCost, true);
     if (wire.field(row, "compat")) |value| {
+        if (!eq(try field(row, "type") orelse return error.InvalidModelType, "chat")) return error.InvalidCompat;
         var options: Compat = .{};
         try compat(&options, value, true);
     }

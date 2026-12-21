@@ -51,7 +51,7 @@ const Peer = struct {
         self.conditional = validator != null;
         if (self.block == .fetch) self.stall();
         if (self.fetch_error) return error.MirrorFailed;
-        if (self.revalidate) return .not_modified;
+        if (self.revalidate) return .{ .not_modified = null };
         return .{ .catalog = .{ .body = self.payload, .etag = self.tag, .modified = 1893456000000 } };
     }
     fn run(self: *Peer) void {
@@ -160,6 +160,53 @@ test "late availability, late body and late errors cannot revert a faster public
         try t.expectEqual(@as(usize, @intFromBool(n >= 2)), old.calls);
         try expectModel(&cache, if (n % 2 == 0) "even" else "odd");
     }
+}
+
+test "an invalid cached projection cannot skip a fetch or provide its validator" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var cache = try Store.init(t.allocator, .{ .name = path });
+    defer cache.deinit();
+    var r = Runtime{ .cache = &cache };
+    defer r.deinit();
+    const bad = comptime "{\"models\":[{\"provider\":\"local\",\"baseUrl\":\"fixture\"," ++ catalog("bad\\u009b")[2..] ++ ",\"source\":\"fixture\",\"lastModified\":0,\"etag\":\"\\\"bad\\\"\",\"checkedAt\":";
+    const body = try t.allocator.print("{s}{d}}}", .{ bad, os.nowMs(.REALTIME) });
+    defer t.allocator.free(body);
+    try cache.update("local", body, &.{});
+    var peer = Peer{ .runtime = &r };
+    try t.expectEqual(.updated, try r.refresh(peer.remote(), false, &.{}));
+    try t.expect(!peer.conditional and peer.observed.cache == .invalid);
+    try expectModel(&cache, "first");
+}
+
+test "superseded checks occupy their own provider slots until their callbacks exit" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var cache = try Store.init(t.allocator, .{ .name = path });
+    defer cache.deinit();
+    var r = Runtime{ .cache = &cache };
+    defer r.deinit();
+    var a = Peer{ .runtime = &r, .block = .check };
+    defer a.gate.deinit();
+    var b = Peer{ .runtime = &r, .block = .check };
+    defer b.gate.deinit();
+    var next = Peer{ .runtime = &r, .payload = catalog("latest") };
+    {
+        const first = try a.start();
+        defer a.finish(first);
+        const second = try b.start();
+        defer b.finish(second);
+        const before = r.state(.local);
+        try t.expectError(error.CatalogBusy, r.refresh(next.remote(), true, &.{}));
+        try t.expectEqual(before, r.state(.local));
+        try t.expectEqual(0, next.checks);
+        var other = Peer{ .runtime = &r, .provider = .openai };
+        try t.expectEqual(.updated, try r.refresh(other.remote(), true, &.{}));
+    }
+    try t.expectError(error.Superseded, a.result);
+    try t.expectEqual(.updated, try b.result);
+    try t.expectEqual(.updated, try r.refresh(next.remote(), true, &.{}));
+    try expectModel(&cache, "latest");
 }
 
 test "a new check waits for an accepted save, but can withdraw independently" {

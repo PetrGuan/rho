@@ -55,7 +55,7 @@ const Mirror = struct {
             else => return error.HttpTransport,
         }
         if (!state.complete) return error.InvalidCatalogResponse;
-        if (try state.status() == 304) return .not_modified;
+        if (try state.status() == 304) return .{ .not_modified = state.etag };
         if (try state.status() != 200) return error.InvalidCatalogResponse;
         return .{ .catalog = .{ .body = state.data.items, .modified = state.modified, .etag = state.etag } };
     }

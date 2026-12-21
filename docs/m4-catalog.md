@@ -53,13 +53,13 @@ rho --list-models --base-url http://127.0.0.1:8080/v1 --mode json
 
 `provider` 和 `baseUrl` 可省略，提供时必须与当前 provider 和显式基址相同。列表项必须包含完整类型和基础计费字段；不猜测服务协议或费率，明确的 0 才是免费。没有声明类型的旧本地缓存仍可读。拒绝请求头、动态授权及不支持的扩展元数据。最多 1,024 项，响应、规范化后条目及整个缓存各受 8 MiB 与 JSON 预算约束。模型元数据和 URL 以明文保存在用户私有目录，不要把密钥放入 URL、标识或名称。
 
-只有原始来源完全一致、存在非空列表、有效修改时间字段和单个合法带引号 ETag，才带 `If-None-Match`。`304` 必须对应本次发出的验证器，只更新 `checkedAt`。完整响应中缺省 `Last-Modified` 记为 0；已知修改时间不能倒退。不同于上游，错误、短正文、拒绝和非法目录不替换旧条目，也不推进检查时间。每个 provider 使用一个缓存项，显式改换来源会替换该 provider 的旧数据，不合并账号目录。
+只有原始来源完全一致、存在非空列表、有效修改时间字段和单个合法带引号 ETag，才带 `If-None-Match`。`304` 必须对应本次发出的验证器，响应若带 ETag，去掉 `W/` 前缀后须逐字节相同。只更新 `checkedAt`。不能形成有效目录的缓存不提供验证器，也不能让宿主跳过检查。完整响应中缺省 `Last-Modified` 记为 0；已知修改时间不能倒退。不同于上游，错误、短正文、拒绝和非法目录不替换旧条目，也不推进检查时间。每个 provider 使用一个缓存项，显式改换来源会替换该 provider 的旧数据，不合并账号目录。
 
 ### 分代与取消
 
 Zig 宿主在一个 `Store` 上共享 [Runtime](../src/models/refresh.zig)。先恢复该 provider 对应来源的缓存状态和条目数，再询问宿主是否已配置；失败时旧数据仍可读取，缺少配置不会取网络数据。宿主可在 `force=false` 时使用四小时窗口跳过新鲜的同来源检查；CLI 的显式刷新总是强制检查。只处理公共元数据；不代管凭据、不发起 OAuth 轮换，不把可用性当成某个账号的授权列表。
 
-每个 provider 单独分代，宿主回调在锁外执行，只借用参数直到返回。后发请求不等待前一次的慢认证或慢网络，过期回调不能记录结果或错误。`Superseded`（已有更新一代）与 `Aborted`（调用方撤销）分开；不强杀不可取消的宿主回调。已经进入发布的写入先收尾，下一代才能读取基线。跨进程在目录锁内比对该 provider 的原始条目，并核对已有用户目录身份；内容冲突返回 `CatalogChanged`，不覆盖已发布数据。不同 provider 的并发写入保留，不在持锁时调用镜像。已同步发布不因迟到的取消回滚。交换和清理状态见下方替换边界。
+每个 provider 单独分代，宿主回调在锁外执行，只借用参数直到返回。后发请求不等待前一次的慢认证或慢网络，过期回调不能记录结果或错误。`Superseded`（已有更新一代）与 `Aborted`（调用方撤销）分开；不强杀不可取消的宿主回调。同一 provider 最多有两个尚未退出的调用（包括被取代但卡住的旧回调），再提交返回 `CatalogBusy`，不取代已受理的请求；回调退出且缓冲区释放后才归还名额。已经进入发布的写入先收尾，下一代才能读取基线。跨进程在目录锁内比对该 provider 的原始条目，并核对已有用户目录身份；内容冲突返回 `CatalogChanged`，不覆盖已发布数据。不同 provider 的并发写入保留，不在持锁时调用镜像。已同步发布不因迟到的取消回滚。交换和清理状态见下方替换边界。
 
 对照 [Pi 的两阶段刷新与按代发布](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/models.ts#L546-L663)、[公开增量协议](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/remote-catalog-provider.ts#L81-L191)和[旧请求迟到用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/remote-catalog-provider.test.ts#L246-L286)。`python3 -B tests/compare_refresh.py /path/to/pinned-pi zig-out/bin/rho` 用模拟 fetch 执行 Pi 路径、回环服务器执行 Rho，比较类型参数、条件请求、修改时间、验证器和分类型数据。服务路径、身份、来源及本地时钟不作等同。
 

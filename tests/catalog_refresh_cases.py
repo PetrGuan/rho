@@ -95,12 +95,38 @@ class CatalogRefreshCases:
             self.assertEqual(self.inventory('--base-url',b.url)['providers'][0]['cachedModels'],0)
             self.assertEqual(len(a.requests),3)
 
+    def test_catalog_refresh_304_compares_the_returned_opaque_tag_weakly(self):
+        state=self.resource_home();file=state/'models-store.json'
+        def serve(peer,i):
+            if i==0:reply(peer,[item()],tag='W/"v1"');return
+            self.assertEqual(peer.headers.get('If-None-Match'),'W/"v1"')
+            reply(peer,status=304,tag=['','"v1"','"v2"','W/"V1"'][i])
+        with mirror(serve) as srv:
+            self.refresh(srv.url);self.refresh(srv.url);prior=stamp(file)
+            for _ in range(2):
+                self.refresh(srv.url,err='CatalogTagMismatch');self.assertEqual(stamp(file),prior)
+            self.assertEqual(srv.requests,[PATH]*4)
+
+    def test_catalog_refresh_does_not_revalidate_an_unusable_cache_projection(self):
+        state=self.resource_home();file=state/'models-store.json'
+        tags=[]
+        def serve(peer,i):
+            tags.append(peer.headers.get('If-None-Match'));reply(peer,[item('corrected')])
+        with mirror(serve) as srv:
+            bad=dict(item(),name='invalid\x9b',provider='local',baseUrl=srv.url)
+            save(file,dict(local=dict(source=srv.url,checkedAt=int(time.time()*1000),lastModified=0,models=[bad],etag='"bad"')))
+            self.assertEqual(self.inventory('--base-url',srv.url,problem='InvalidModelCache')['models'],[])
+            self.refresh(srv.url)
+            self.assertEqual(tags,[None])
+            self.assertEqual([row['id'] for row in self.inventory('--base-url',srv.url)['models']],['corrected'])
+
     def test_catalog_refresh_bad_responses_do_not_replace_the_stored_entry(self):
         cases=[(dict(rows=dict(data=[dict(id='m')])), 'MissingModelMetadata'),
                (dict(rows=dict(models=[],error=FAKE)),'InvalidCatalogResponse'),
                (dict(rows=[dict(item(),baseUrl='https://example.invalid')]),'CatalogSourceMismatch'),
                (dict(rows=[dict(item(),provider='openai')]),'CatalogSourceMismatch'),
                (dict(rows=[dict(item(),headers={'Authorization':FAKE})]),'UnknownModelField'),
+               (dict(rows=[dict(item(kind='image'),compat=dict(supportsStore=True))]),'InvalidCompat'),
                (dict(rows=[dict(item(),compat=dict(apiKey=FAKE))]),'UnknownCompatField'),
                (dict(rows=[dict(item(),cost=dict(input=0,output=1,cacheRead=0,cacheWrite=0,body=FAKE))]),'UnknownCostField'),
                (dict(rows=[item(),item()]),'DuplicateModel'),

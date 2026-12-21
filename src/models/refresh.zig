@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
 pub const Reply = union(enum) {
-    not_modified,
+    not_modified: ?Bytes,
     catalog: struct { body: Bytes, modified: ?u64 = null, etag: ?Bytes = null },
 };
 pub const Remote = struct {
@@ -34,10 +34,21 @@ pub const State = struct {
 const Slot = struct {
     gate: Gate = .{},
     state: State = .{},
+    active: usize = 0,
 
+    fn release(self: *Slot) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.active -= 1;
+    }
     fn begin(self: *Slot, cancel: *const os.Cancel) !Ticket {
         self.gate.lock();
         defer self.gate.unlock();
+        try cancel.check();
+        // One stalled call and its successor. Superseding a callback does not release its memory.
+        if (self.active >= 2) return error.CatalogBusy;
+        self.active += 1;
+        errdefer self.active -= 1;
         // A fetch never holds the publication slot. An accepted write, on the other
         // hand, must finish before the next generation restores its baseline.
         while (self.state.phase == .publishing) try self.gate.waitCancellable(cancel);
@@ -76,10 +87,14 @@ fn now() u64 {
 /// Never reflect an arbitrary saved string into a request header.
 pub fn validTag(value: Bytes) bool {
     if (value.len > 256) return false;
-    const tag = std.mem.cutPrefix(u8, value, "W/") orelse value;
+    const tag = opaqueTag(value);
     if (tag.len < 2 or tag[0] != '"' or tag[tag.len - 1] != '"') return false;
     for (tag[1 .. tag.len - 1]) |ch| if (ch < 0x21 or ch > 0x7e or ch == '"') return false;
     return true;
+}
+
+fn opaqueTag(value: Bytes) Bytes {
+    return std.mem.cutPrefix(u8, value, "W/") orelse value;
 }
 
 fn validator(entry: Value) !?Bytes {
@@ -125,7 +140,10 @@ pub const Runtime = struct {
     slots: [std.enums.values(models.Provider).len]Slot = @splat(.{}),
 
     pub fn deinit(self: *Runtime) void {
-        for (&self.slots) |*slot| slot.gate.deinit();
+        for (&self.slots) |*slot| {
+            std.debug.assert(slot.active == 0);
+            slot.gate.deinit();
+        }
     }
     pub fn state(self: *Runtime, provider: models.Provider) State {
         const slot = &self.slots[@backingInt(provider)];
@@ -137,6 +155,7 @@ pub const Runtime = struct {
         if (!@import("../protocol/message.zig").validModel(remote.source)) return error.InvalidModelSource;
         const slot = &self.slots[@backingInt(remote.provider)];
         const ticket = try slot.begin(cancel);
+        defer slot.release();
         var pool = std.heap.ArenaAllocator.init(self.cache.gpa);
         defer pool.deinit();
         var next = State{ .generation = ticket.generation };
@@ -167,12 +186,12 @@ pub const Runtime = struct {
         var modified: ?u64 = null;
         if (prior.bytes) |raw| {
             const entry = try store.decode(tmp, provider, raw);
-            const status = try models.cacheStatus(remote.provider, entry, remote.source, now());
+            const status = (try models.compose(tmp, remote.provider, entry, null, remote.source, now())).status;
             next.cache = status.cache;
-            next.count = status.cachedModels;
+            next.count = if (status.problem == null) status.cachedModels else null;
             if (try wire.str(entry, "source")) |name| if (std.mem.eql(u8, name, remote.source)) {
                 modified = try wire.number(entry, "lastModified");
-                if (modified != null and status.cache != .superseded) if (try validator(entry)) |v| {
+                if (modified != null and (status.cache == .fresh or status.cache == .stale)) if (try validator(entry)) |v| {
                     tag = try a.dupe(u8, v);
                 };
             };
@@ -191,7 +210,12 @@ pub const Runtime = struct {
         if (response == .catalog and (response.catalog.modified orelse 0) < (modified orelse 0)) return error.StaleCatalogDate;
         const checked = now();
         const raw = switch (response) {
-            .not_modified => if (tag != null) try revalidate(a, tmp, prior.bytes.?, checked) else return error.UnexpectedNotModified,
+            .not_modified => |returned| blk: {
+                const sent = tag orelse return error.UnexpectedNotModified;
+                // If-None-Match uses weak comparison; the opaque bytes are case-sensitive.
+                if (returned) |value| if (!validTag(value) or !std.mem.eql(u8, opaqueTag(value), opaqueTag(sent))) return error.CatalogTagMismatch;
+                break :blk try revalidate(a, tmp, prior.bytes.?, checked);
+            },
             .catalog => try pack(a, tmp, provider, remote.source, response, checked),
         };
         const result: Result = if (response == .not_modified) .revalidated else .updated;
