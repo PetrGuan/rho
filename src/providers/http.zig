@@ -23,6 +23,10 @@ pub const Timeouts = struct {
 
 /// Rebuild the authority rather than trusting two URL parsers to interpret it identically.
 pub fn loopback(a: Allocator, supplied: Bytes) ![:0]const u8 {
+    return localUrl(a, supplied, .chat);
+}
+
+pub fn localUrl(a: Allocator, supplied: Bytes, purpose: enum { chat, catalog }) ![:0]const u8 {
     const tls = std.mem.startsWith(u8, supplied, "https://");
     const scheme: Bytes = if (tls) "https://" else "http://";
     const rest = std.mem.cutPrefix(u8, supplied, scheme) orelse return error.LoopbackOnly;
@@ -35,7 +39,8 @@ pub fn loopback(a: Allocator, supplied: Bytes) ![:0]const u8 {
     for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_/.", ch) == null) return error.InvalidBaseUrl;
     if (std.mem.find(u8, path, "..") != null) return error.InvalidBaseUrl;
     const slash: Bytes = if (path.len == 0) "" else "/";
-    return a.printSentinel("{s}127.0.0.1:{d}{s}{s}/chat/completions", .{ scheme, port, slash, path }, 0);
+    const route: Bytes = if (purpose == .chat) "/chat/completions" else "/models?types=chat%2Cimage%2Cclassifier";
+    return a.printSentinel("{s}127.0.0.1:{d}{s}{s}{s}", .{ scheme, port, slash, path, route }, 0);
 }
 
 fn validateKey(key: Bytes) !void {
@@ -136,11 +141,11 @@ pub const Http = struct {
     }
 };
 
-fn set(handle: *c.CURL, option: c.CURLoption, value: anytype) !void {
+pub fn set(handle: *c.CURL, option: c.CURLoption, value: anytype) !void {
     if (c.curl_easy_setopt(handle, option, value) != c.CURLE_OK) return error.HttpSetup;
 }
 
-fn post(handle: *c.CURL, url: [:0]const u8, headers: [*c]c.struct_curl_slist, body: Bytes, timeouts: Timeouts) !void {
+pub fn setup(handle: *c.CURL, url: [:0]const u8, headers: [*c]c.struct_curl_slist, timeouts: Timeouts) !void {
     try set(handle, c.CURLOPT_URL, url.ptr);
     try set(handle, c.CURLOPT_USERAGENT, @as([*:0]const u8, @import("../identity.zig").user_agent));
     try set(handle, c.CURLOPT_PROXY, @as([*:0]const u8, ""));
@@ -151,6 +156,9 @@ fn post(handle: *c.CURL, url: [:0]const u8, headers: [*c]c.struct_curl_slist, bo
     try set(handle, c.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, timeouts.connect));
     try set(handle, c.CURLOPT_TIMEOUT_MS, @as(c_long, timeouts.total));
     try set(handle, c.CURLOPT_HTTPHEADER, headers);
+}
+fn post(handle: *c.CURL, url: [:0]const u8, headers: [*c]c.struct_curl_slist, body: Bytes, timeouts: Timeouts) !void {
+    try setup(handle, url, headers, timeouts);
     try set(handle, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(body.len)));
     try set(handle, c.CURLOPT_POSTFIELDS, body.ptr);
 }
@@ -236,24 +244,7 @@ const State = struct {
         return try self.check();
     }
     fn perform(self: *State) !void {
-        // Callbacks run synchronously on this request's worker. No shared easy handles,
-        // retained pointers or callbacks can outlive remove_handle and the worker join.
-        const multi = c.curl_multi_init() orelse return error.HttpSetup;
-        defer _ = c.curl_multi_cleanup(multi);
-        if (c.curl_multi_add_handle(multi, self.handle) != c.CURLM_OK) return error.HttpSetup;
-        defer _ = c.curl_multi_remove_handle(multi, self.handle);
-        var running: c_int = 0;
-        while (true) {
-            _ = try self.check();
-            if (c.curl_multi_perform(multi, &running) != c.CURLM_OK) return error.HttpTransport;
-            const wait = try self.afterPerform(running) orelse break;
-            var ready: c_int = 0;
-            if (c.curl_multi_poll(multi, null, 0, wait, &ready) != c.CURLM_OK) return error.HttpTransport;
-        }
-        var remaining: c_int = 0;
-        const record = c.curl_multi_info_read(multi, &remaining);
-        if (record == null or record.*.msg != c.CURLMSG_DONE or record.*.easy_handle != self.handle) return error.HttpTransport;
-        switch (record.*.data.result) {
+        switch (try transfer(self)) {
             c.CURLE_OK => {
                 const code = try self.status();
                 if (self.refusal) |body| {
@@ -277,6 +268,27 @@ const State = struct {
     }
 };
 
+// Callbacks run synchronously on this request's worker. No shared easy handles,
+// retained pointers or callbacks can outlive remove_handle and the worker join.
+pub fn transfer(state: anytype) !c.CURLcode {
+    const multi = c.curl_multi_init() orelse return error.HttpSetup;
+    defer _ = c.curl_multi_cleanup(multi);
+    if (c.curl_multi_add_handle(multi, state.handle) != c.CURLM_OK) return error.HttpSetup;
+    defer _ = c.curl_multi_remove_handle(multi, state.handle);
+    var running: c_int = 0;
+    while (true) {
+        _ = try state.check();
+        if (c.curl_multi_perform(multi, &running) != c.CURLM_OK) return error.HttpTransport;
+        const wait = try state.afterPerform(running) orelse break;
+        var ready: c_int = 0;
+        if (c.curl_multi_poll(multi, null, 0, wait, &ready) != c.CURLM_OK) return error.HttpTransport;
+    }
+    var remaining: c_int = 0;
+    const record = c.curl_multi_info_read(multi, &remaining);
+    if (record == null or record.*.msg != c.CURLMSG_DONE or record.*.easy_handle != state.handle) return error.HttpTransport;
+    return record.*.data.result;
+}
+
 // Only a complete, bounded HTTP rejection is evidence. Never surface or log the body.
 const max_refusal = 8192;
 fn overflowCode(a: Allocator, body: Bytes) bool {
@@ -287,7 +299,7 @@ fn overflowCode(a: Allocator, body: Bytes) bool {
     return std.mem.eql(u8, code orelse "", "context_length_exceeded");
 }
 
-fn success(status: c_long) !void {
+pub fn success(status: c_long) !void {
     switch (status) {
         200...299 => {},
         300...399 => return error.RedirectRejected,

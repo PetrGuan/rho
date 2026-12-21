@@ -23,12 +23,17 @@ class Exchange(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        self.exchange(True)
+
+    def do_GET(self):
+        self.exchange(False)
+
+    def exchange(self,post):
         server=self.server
         try:
-            payload=self.rfile.read(int(self.headers['Content-Length']))
-            assert self.path==server.expected_path
-            self.payload=payload
-            server.requests.append(json.loads(payload))
+            assert self.path==server.expected_path and self.command==server.expected_method
+            self.payload=self.rfile.read(int(self.headers['Content-Length'])) if post else b''
+            server.requests.append(json.loads(self.payload) if post else self.path)
             server.auth.append(self.headers.get_all('Authorization',[]))
             server.entered.set()
             server.respond(self,len(server.requests)-1)
@@ -54,9 +59,10 @@ class Exchange(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def endpoint(respond,cert=None,*,path='/v1/chat/completions'):
+def endpoint(respond,cert=None,*,path='/v1/chat/completions',method='POST'):
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Exchange)
     server.expected_path=path
+    server.expected_method=method
     server.daemon_threads=False
     server.respond=respond
     server.requests=[]

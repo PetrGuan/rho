@@ -11,6 +11,8 @@ pub const help =
     \\       rho -p prompt --model openai/ID    (HTTPS; uses OPENAI_API_KEY)
     \\       rho --mode json --model ID --base-url URL prompt
     \\       rho --mode rpc       JSONL commands, responses and live session events
+    \\       rho --refresh-models --base-url URL [--agent-dir DIR]
+    \\                         Fetch one typed public local catalog; update the private cache
     \\       rho --bug-report [--submit PORT [--confirm DIGEST]] < events.jsonl
     \\                         Redacted JSON preview; confirmed delivery to 127.0.0.1 only
     \\  -p, --print            Print the last answer and exit; also used with pipes
@@ -98,6 +100,7 @@ pub const Options = struct {
     selected: ?Mode = null,
     model: ?Bytes = null,
     list_models: ?Bytes = null,
+    refresh_models: bool = false,
     provider: ?@import("protocol/message.zig").ProviderId = null,
     openai_shorthand: bool = false,
     expected_model: ?Bytes = null,
@@ -214,6 +217,11 @@ pub fn toolList(list: Bytes, exclude: bool, base: Tools) !Tools {
 
 /// Lists live in arena, individual arguments borrow argv.
 pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
+    // A metadata GET and cache publication require this complete direct invocation.
+    if (argv.len != 0 and eql(argv[0], "--refresh-models")) {
+        if ((argv.len != 3 and argv.len != 5) or !eql(argv[1], "--base-url") or argv[2].len == 0 or (argv.len == 5 and (!eql(argv[3], "--agent-dir") or argv[4].len == 0))) return error.InvalidCatalogCommand;
+        return .{ .refresh_models = true, .base_url = argv[2], .agent_dir = if (argv.len == 5) argv[4] else null };
+    }
     var o: Options = .{};
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {

@@ -58,7 +58,7 @@ const Seed = struct {
     maxTokens: ?u32 = null,
     reasoning: ?bool = null,
     compat: *const Compat = &.{},
-    cost: struct { input: f64, output: f64, cacheRead: f64, cacheWrite: f64 },
+    cost: *const struct { input: f64, output: f64, cacheRead: f64, cacheWrite: f64 },
 };
 const Group = struct { type: Kind, api: Bytes, input: []const Modality, models: []const Seed };
 pub const builtin: struct { generatedAt: u64, groups: []const Group } = @import("openai.generated.zon");
@@ -131,6 +131,17 @@ fn compat(target: *Compat, value: Value, strict: bool) !void {
             .maxTokensField => target.maxTokensField = std.meta.stringToEnum(TokensField, try text(v)) orelse return error.InvalidCompat,
             inline else => |tag| @field(target, @tagName(tag)) = if (v == .bool) v.bool else return error.InvalidCompat,
         }
+    }
+}
+
+// Public network input must not smuggle arbitrary nested fields into the cache.
+pub fn checkPublicMetadata(row: Value) !void {
+    var costs: Rates = .{};
+    try rates(&costs, wire.field(row, "cost") orelse return error.InvalidModelCost, true);
+    if (wire.field(row, "compat")) |value| {
+        if (!eq(try field(row, "type") orelse return error.InvalidModelType, "chat")) return error.InvalidCompat;
+        var options: Compat = .{};
+        try compat(&options, value, true);
     }
 }
 
@@ -215,22 +226,8 @@ const Builder = struct {
         if (prev) |old| old.* = m else try self.insert(m);
     }
     fn overlay(self: *Builder, entry: Value, status: *Status, source: ?Bytes, now: u64) !void {
-        if (try wire.str(entry, "source")) |origin| {
-            if (source == null or !eq(origin, source.?)) {
-                status.cache = .other_source;
-                return;
-            }
-        }
-        const models = entry.object.get("models").?.array.items;
-        status.cachedModels = models.len;
-        const modified = try wire.number(entry, "lastModified");
-        if (self.provider == .openai and (modified orelse 0) <= builtin.generatedAt) {
-            status.cache = .superseded;
-            return;
-        }
-        const checked = try wire.number(entry, "checkedAt");
-        status.cache = if (modified != null and checked != null and checked.? <= now and now - checked.? < 4 * std.time.ms_per_hour) .fresh else .stale;
-        for (models) |m| try self.add(m, .cache, null, .{});
+        status.* = try cacheStatus(self.provider, entry, source, now);
+        if (status.cache == .stale or status.cache == .fresh) for (entry.object.get("models").?.array.items) |m| try self.add(m, .cache, null, .{});
     }
     fn configure(self: *Builder, config: Value) !void {
         if (config != .object) return error.InvalidModelConfig;
@@ -263,6 +260,18 @@ const Builder = struct {
         }
     }
 };
+
+pub fn cacheStatus(provider: Provider, entry: Value, source: ?Bytes, now: u64) !Status {
+    var status = Status{ .provider = provider };
+    if (try wire.str(entry, "source")) |origin| {
+        if (source == null or !eq(origin, source.?)) return .{ .provider = provider, .cache = .other_source };
+    }
+    status.cachedModels = entry.object.get("models").?.array.items.len;
+    const modified = try wire.number(entry, "lastModified");
+    const checked = try wire.number(entry, "checkedAt");
+    status.cache = if (provider == .openai and (modified orelse 0) <= builtin.generatedAt) .superseded else if (modified != null and checked != null and checked.? <= now and now - checked.? < 4 * std.time.ms_per_hour) .fresh else .stale;
+    return status;
+}
 
 /// Only validated public entries from Store.read reach this boundary. No account filtering here.
 pub fn compose(a: Allocator, provider: Provider, entry: ?Value, config: ?Value, source: ?Bytes, now: u64) !View {

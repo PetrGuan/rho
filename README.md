@@ -37,7 +37,7 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 ./zig-out/bin/rho --list-models 'local' --mode json
 ```
 
-列出[内置快照、同来源缓存和用户模型声明](docs/m4-catalog.md)。`adapter` 只表示该类型和 API 在 Rho 有适配器，不代表账号能用。列表不验证密钥、不联网，也不替你选择模型。
+列出[内置快照、同来源缓存和用户模型声明](docs/m4-catalog.md)。`adapter` 只表示该类型和 API 在 Rho 有适配器，不代表账号能用。列表不验证密钥、不联网，也不替你选择模型。若有返回完整带类型元数据的本机镜像，可另行[显式刷新](docs/m4-catalog.md#显式刷新本地公共目录)；普通只含 ID 的 `/models` 结果不能作为能力声明。
 
 ### 选择 OpenAI（可选，可能产生费用）
 

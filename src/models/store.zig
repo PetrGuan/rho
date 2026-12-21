@@ -51,7 +51,7 @@ fn index(a: Allocator, bytes: Bytes, comptime writing: bool) !Table {
     return table;
 }
 
-fn decode(a: Allocator, provider: Bytes, bytes: Bytes) !Value {
+pub fn decode(a: Allocator, provider: Bytes, bytes: Bytes) !Value {
     const entry = try wire.parse(a, bytes);
     const models = wire.field(entry, "models") orelse return error.MissingModels;
     for (entry.object.keys()) |key| {
@@ -210,18 +210,34 @@ pub const Store = struct {
         }
         self.gate.wake();
     }
+    fn wait(self: *Store, job: *Load, cancel: *const os.Cancel) !Snapshot {
+        self.gate.lock();
+        defer self.gate.unlock();
+        while (!job.done) try self.gate.waitCancellable(cancel);
+        try cancel.check();
+        return job.result;
+    }
+    /// Retain only the selected provider's original bytes while a remote check runs.
+    pub fn prior(self: *Store, a: Allocator, provider: Bytes, cancel: *const os.Cancel) !Prior {
+        if (!catalog.slug(provider)) return error.InvalidProvider;
+        try cancel.check();
+        const dir = try self.open(false) orelse return .{};
+        errdefer dir.close();
+        var result = Prior{ .directory = dir };
+        if (try self.acquire(cancel)) |job| {
+            defer self.release(job);
+            const loaded = try self.wait(job, cancel);
+            if (loaded.table.map.get(provider)) |bytes| result.bytes = try a.dupe(u8, bytes);
+        }
+        try self.verifyTarget(dir.root);
+        return result;
+    }
     /// Materialize just this entry in the caller's arena, never a view into cached bytes.
     pub fn read(self: *Store, a: Allocator, provider: Bytes, cancel: *const os.Cancel) !?Value {
         if (!catalog.slug(provider)) return error.InvalidProvider;
         const job = try self.acquire(cancel) orelse return null;
         defer self.release(job);
-        const loaded = blk: {
-            self.gate.lock();
-            defer self.gate.unlock();
-            while (!job.done) try self.gate.waitCancellable(cancel);
-            try cancel.check();
-            break :blk try job.result;
-        };
+        const loaded = try self.wait(job, cancel);
         const detached = try loaded.read(a, provider);
         try cancel.check();
         return detached;
@@ -229,6 +245,20 @@ pub const Store = struct {
 
     /// Null deletes a provider. Never merge against the reader's cached revision.
     pub fn update(self: *Store, provider: Bytes, entry: ?Bytes, cancel: *const os.Cancel) !void {
+        return self.change(provider, entry, null, cancel);
+    }
+    pub const Prior = struct {
+        directory: ?dirs.Directory = null,
+        bytes: ?Bytes = null,
+        pub fn close(self: Prior) void {
+            if (self.directory) |dir| dir.close();
+        }
+        fn matches(self: Prior, current: ?Bytes) bool {
+            if (self.bytes == null or current == null) return self.bytes == null and current == null;
+            return std.mem.eql(u8, self.bytes.?, current.?);
+        }
+    };
+    pub fn change(self: *Store, provider: Bytes, entry: ?Bytes, prior_value: ?Prior, cancel: *const os.Cancel) !void {
         try cancel.check();
         if (!catalog.slug(provider)) return error.InvalidProvider;
         var pool = std.heap.ArenaAllocator.init(self.gpa);
@@ -239,8 +269,13 @@ pub const Store = struct {
             _ = pool.reset(.free_all);
         }
         try cancel.check();
-        const dir = try self.open(entry != null) orelse return;
+        const original = if (prior_value) |before| before.directory else null;
+        const dir = try self.open(entry != null and original == null) orelse {
+            if (original != null) return error.CatalogChanged;
+            return;
+        };
         defer dir.close();
+        if (original) |pinned| if (!tree.sameFile(try tree.stat(pinned.root.fd), try tree.stat(dir.root.fd))) return error.CatalogChanged;
         try dir.lockWith(cancel);
         try self.verifyTarget(dir.root);
         const target = try @import("../platform/replace.zig").Target.open(dir.root, filename, true, cancel);
@@ -250,6 +285,8 @@ pub const Store = struct {
             try os.requireNoAcl(file.fd);
             break :blk try index(a, try target.read(a, cancel), true);
         } else .{};
+        // Compare under the directory lock. A different provider's edit is not a conflict.
+        if (prior_value) |before| if (!before.matches(table.map.get(provider))) return error.CatalogChanged;
         if (entry) |bytes| {
             const raw = std.mem.trim(u8, bytes, " \r\n\t");
             if (table.map.get(provider)) |old| if (std.mem.eql(u8, old, raw)) {
