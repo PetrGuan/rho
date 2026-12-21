@@ -217,6 +217,13 @@ pub fn identity(name: Bytes, alternate: bool) !?c.Stat {
     };
 }
 
+/// Creating a/b may create the directory a. Sibling names still run independently.
+pub fn componentsOverlap(a: Bytes, b: Bytes) bool {
+    const short, const long = if (a.len < b.len) .{ a, b } else .{ b, a };
+    const tail = std.mem.cutPrefix(u8, long, short) orelse return false;
+    return tail.len == 0 or tail[0] == '/';
+}
+
 /// Resolve identities at use, not when the tools were registered.
 pub const CredentialFiles = struct {
     names: []const Name = &.{},
@@ -234,36 +241,33 @@ pub const CredentialFiles = struct {
             var file: c.Stat = undefined;
             if (c.fstatat(c.AT.FDCWD, self.path.ptr, &file, 0) == 0) return file;
             return switch (c.errno(-1)) {
-                .NOENT, .NOTDIR => null,
-                .LOOP => error.SymLinkLoop,
+                .NOENT => null,
+                .NOTDIR, .LOOP => error.NoCredentialTarget,
                 // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
-                .ACCES, .PERM, .NAMETOOLONG => if (self.overridden) null else error.CredentialLookupFailed,
+                .ACCES, .PERM, .NAMETOOLONG => if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
                 else => error.CredentialLookupFailed,
             };
         }
 
         pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
             if (try self.current()) |target| return sameFile(target, try identity(file, false) orelse return false);
-            // Without a final link, creating a different basename cannot populate auth.json.
-            if (try lookup(c.AT.FDCWD, self.path.ptr) == null) {
-                if (asciiName(file) and std.ascii.findIgnoreCase(file, "auth.json") == null) return false;
-                if (try identity(file, false) != null) return false;
-            }
-            // A dangling file link can redirect a future write, even through a Data alias.
-            const dest = try Future.resolve(a, try canonical(a, self.path));
-            const ours = try Future.resolve(a, file);
-            if (!sameFile(dest.base, ours.base)) return false;
-            const rest = std.mem.cutPrefix(u8, ours.tail, dest.tail) orelse return false;
-            return rest.len == 0 or rest[0] == '/';
+            // A dangling file or directory link can redirect a future write, even through a Data alias.
+            const dest = try Future.resolve(a, self.path, true);
+            const ours = try Future.resolve(a, file, false);
+            return sameFile(dest.base, ours.base) and componentsOverlap(ours.tail, dest.tail);
         }
     };
     const Future = struct {
         base: c.Stat,
         tail: Bytes,
-        fn resolve(a: Allocator, file: Bytes) !Future {
+        fn resolve(a: Allocator, file: Bytes, comptime follow: bool) !Future {
             var base = file;
             while (true) {
-                if (try identity(base, false)) |info| return .{ .base = info, .tail = try unicode.normalize(a, file[base.len..], .path_key) };
+                const entry = if (follow) try lookup(c.AT.FDCWD, &(try std.posix.toPosixPath(base))) else try identity(base, false);
+                if (entry) |info| {
+                    if (follow and c.S.ISLNK(info.mode)) return resolve(a, try canonical(a, file), false);
+                    return .{ .base = info, .tail = try unicode.normalize(a, file[base.len..], .path_key) };
+                }
                 base = std.fs.path.dirname(base) orelse return error.CredentialLookupFailed;
             }
         }
@@ -274,7 +278,7 @@ pub const CredentialFiles = struct {
         const file = try std.fs.path.resolveAlloc(a, &.{ root.cwd, name });
         for (self.names) |entry| {
             const match = entry.protects(a, file) catch |err| switch (err) {
-                error.SymLinkLoop => continue,
+                error.NoCredentialTarget => continue,
                 else => return err,
             };
             if (match) return error.ProtectedCredential;
@@ -285,7 +289,7 @@ pub const CredentialFiles = struct {
         // A link *from* a credential path does not change the destination's name or link count.
         for (self.names) |name| {
             const file = name.current() catch |err| switch (err) {
-                error.SymLinkLoop => continue,
+                error.NoCredentialTarget => continue,
                 else => return err,
             };
             if (sameFile(info, file orelse continue)) return error.ProtectedCredential;

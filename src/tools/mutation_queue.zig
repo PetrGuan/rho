@@ -23,12 +23,7 @@ pub fn keys(a: std.mem.Allocator, cwd: Bytes, names: []const Bytes) ![]const Byt
     return result.items;
 }
 
-/// Creating a/b may create the directory a. Sibling names still run independently.
-fn conflict(a: Bytes, b: Bytes) bool {
-    const short, const long = if (a.len < b.len) .{ a, b } else .{ b, a };
-    const tail = std.mem.cutPrefix(u8, long, short) orelse return false;
-    return tail.len == 0 or tail[0] == '/';
-}
+const conflict = @import("../platform/path.zig").componentsOverlap;
 
 pub const Entry = struct { names: ?[]const Bytes = null };
 

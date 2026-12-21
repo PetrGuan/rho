@@ -189,6 +189,27 @@ class CredentialCases:
                 self.assertFalse(target.parent.exists());self.assertFalse((self.wd/'sibling').exists())
             alias.unlink()
 
+    def test_credential_future_parent_and_descendant_are_not_project_write_targets(self):
+        state=self.resource_home();alias=state/'auth.json';target=self.wd/'dotfiles'/'keys'
+        alias.symlink_to(target)
+        for name in ('dotfiles','dotfiles/keys/more','dotfiles2','dotfiles/keys2'):
+            write=batch(('write',dict(path=name,content='ok')))
+            p,req,_=self.replay([write,CASES['read'][1]],['--no-session','--allow-effects','write','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2))
+            if name.endswith('2'):self.assertEqual((self.wd/name).read_text(),'ok')
+            else:
+                self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+                self.assertFalse(target.parent.exists())
+
+    def test_credential_obsolete_environment_file_does_not_block_writes_with_explicit_state(self):
+        state=self.resource_home();obsolete=state.parent.parent/'old';obsolete.write_text('obsolete')
+        self.env['RHO_CODING_AGENT_DIR']=str(obsolete)
+        ops=batch(('write',dict(path='README.md',content='before')),('edit',dict(path='README.md',oldText='before',newText='after')))
+        p,_,events=self.replay([ops,CASES['read'][1]],['--agent-dir',str(state),'--no-session','--allow-effects','write','-p','inspect'])
+        self.assertEqual(p.returncode,0)
+        self.assertEqual([e['isError'] for e in events if e['type']=='tool_execution_end'],[False,False])
+        self.assertEqual((self.wd/'README.md').read_text(),'after');self.assertEqual(obsolete.read_text(),'obsolete')
+
     def test_credential_link_appearing_during_file_sync_prevents_model_publication(self):
         self.resource_home();pi=Path(self.env['PI_CODING_AGENT_DIR']);pi.mkdir(mode=0o700)
         target=self.wd/'keys.json';alias=pi/'auth.json'
