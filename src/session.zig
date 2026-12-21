@@ -678,7 +678,8 @@ pub const Session = struct {
         var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
         decoder.check_overflow = self.compaction.enabled;
         defer decoder.deinit();
-        const start = rt.Timing.begin(self.clock);
+        // A later wall-clock sample can mistake this fresh stream for a cached response.
+        const start: rt.Timing = .{ .wall = decoder.timestamp, .ticks = self.clock.now() };
         var m = request.send(self, arena, &decoder, .request) catch |err| blk: {
             // Keep this independent of history and listener success. A completed
             // response followed by an interrupted tool is not an uncertain POST.
