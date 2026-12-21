@@ -389,7 +389,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     }
     if (o.warming != null and (o.provider != .local or o.model == null or o.base_url == null)) return error.InvalidCacheRoute;
     try o.selectTools(defaults);
-    if (o.list_models != null and (o.management != null or o.session != null or o.selected == .rpc or o.print or o.model != null or o.session_name != null or o.files.items.len != 0 or o.messages.items.len != 0 or o.explicit_thinking or o.system != null or o.append.items.len != 0 or o.allow_write or o.allow_shell or o.warming != null)) return error.InvalidManagementOptions;
+    if (o.list_models != null and (o.management != null or o.session != null or o.selected == .rpc or o.print or o.model != null or o.session_name != null or o.files.items.len != 0 or o.messages.items.len != 0 or o.explicit_thinking or o.invalid_thinking or o.system != null or o.append.items.len != 0 or o.allow_write or o.allow_shell or o.warming != null)) return error.InvalidManagementOptions;
     if (o.management != null and o.session != null) return error.InvalidManagementOptions;
     if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
     if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;

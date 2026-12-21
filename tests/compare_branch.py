@@ -44,7 +44,8 @@ def main(pi,app):
         });
     })));'''
     expected_count=len(keys)*len(bodies)
-    with tempfile.TemporaryDirectory() as tmp,Server([stream([dict(content='summary')])]*expected_count) as peer:
+    # Avoid the shared user-owned TMPDIR: unrelated sibling churn can invalidate the pinned Pi alias.
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp,Server([stream([dict(content='summary')])]*expected_count) as peer:
         home=Path(tmp).resolve();cwd=home/'work';cwd.mkdir(mode=0o700);env=isolated(home)
         references=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',source],input=pack(dict(bodies=bodies,keys=keys)).encode(),env=env,cwd=pi,timeout=30))
         cases=0
@@ -63,6 +64,9 @@ def main(pi,app):
                     try:
                         result=c.call('rho_navigate_tree',entryId=key,summarize=True)
                         c.finish();assert not proc.stderr.read()
+                    except Exception:
+                        if proc.poll() is not None:print(name,key,proc.returncode,proc.stderr.read(512),file=sys.stderr)
+                        raise
                     finally:
                         if proc.poll() is None:proc.kill()
                 assert result.get('editorText')==want['draft'] and not result['cancelled']

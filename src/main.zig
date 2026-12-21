@@ -27,7 +27,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
 pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
     os.installSignals();
-    const status = run(init, replay) catch |err| blk: {
+    var parsing = true;
+    const status = run(init, replay, &parsing) catch |err| blk: {
         const message: Bytes = switch (err) {
             error.SessionBusy => "another process holds the session; no changes made",
             error.SessionWriteOutcomeUnknown => cli.outcome_text.SessionWriteOutcomeUnknown,
@@ -68,7 +69,9 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             else => @errorName(err),
         };
         var buf: [512]u8 = undefined;
-        diagnostic(std.fmt.bufPrint(&buf, "rho: {s}\n", .{message}) catch "rho: error\n");
+        const line = std.fmt.bufPrint(&buf, "rho: {s}\n", .{message}) catch "rho: error\n";
+        // Even an invalid option can arrive with an inherited, undrained stderr pipe.
+        if (parsing) @import("platform/listing.zig").send(2, &.{line}, 200) catch {} else diagnostic(line);
         break :blk @as(u8, 1);
     };
     const sig = os.signalStatus();
@@ -91,7 +94,7 @@ fn piped(a: std.mem.Allocator, tty: bool) !Bytes {
     return cli.trimPipe(data.items);
 }
 
-fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
+fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u8 {
     const gpa = std.heap.c_allocator;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
@@ -102,7 +105,10 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
         if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidUtf8;
         s.* = v;
     }
-    if (args.len != 0 and std.mem.eql(u8, args[0], "--bug-report")) return @import("bug_report.zig").run(a, gpa, args[1..], replay);
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--bug-report")) {
+        parsing.* = false;
+        return @import("bug_report.zig").run(a, gpa, args[1..], replay);
+    }
     var options = try cli.parse(a, args);
     if (options.show_version or options.show_help) {
         try os.write(1, if (options.show_version) cli.version else cli.help);
@@ -111,6 +117,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     }
     try options.resolveFlags(&.{});
     if (options.warming != null and options.selected != .rpc) return error.InvalidCacheRoute;
+    parsing.* = false;
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);

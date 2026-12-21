@@ -213,12 +213,13 @@ class InventoryCases:
                 while True:os.write(write,b'!'*4096)
             except BlockingIOError:pass
             os.set_blocking(write,True)
-            with sp.Popen([self.app,'--list-models'],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=write) as p:
-                try:
-                    self.assertEqual(p.wait(timeout=4),1)
-                    self.assertEqual(p.stdout.read(),b'');self.assertTrue(os.get_blocking(write))
-                finally:
-                    if p.poll() is None:p.kill()
+            for args in [[],['--thinking','typo'],['--thinking','medium'],['--unknown']]:
+                with sp.Popen([self.app,'--list-models',*args],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=write) as p:
+                    try:
+                        self.assertEqual(p.wait(timeout=4),1)
+                        self.assertEqual(p.stdout.read(),b'');self.assertTrue(os.get_blocking(write))
+                    finally:
+                        if p.poll() is None:p.kill()
         finally:os.close(fd);os.close(read);os.close(write)
 
     def test_inventory_shared_pipe_does_not_change_a_peer_or_block_on_its_exit(self):
@@ -279,6 +280,7 @@ class InventoryCases:
 
     def test_inventory_management_mode_cannot_start_other_actions(self):
         for flags in [('--mode','rpc'),('--list-sessions',),('--model','x'),('--list-models',),('--set-settings','{}'),
+                      ('--thinking','typo'),('--thinking','medium'),
                       ('--allow-effects','write'),('-p','not-sent'),('@secret',),('x','y')]:
             self.assertIn('InvalidManagementOptions',self.manage('--list-models',*flags,fail=True))
         self.assertIn('InvalidModelFilter',self.manage('--list-models','x'*129,fail=True))
