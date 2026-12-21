@@ -51,13 +51,48 @@ const Slot = struct {
         errdefer self.active -= 1;
         // A fetch never holds the publication slot. An accepted write, on the other
         // hand, must finish before the next generation restores its baseline.
-        while (self.state.phase == .publishing) try self.gate.waitCancellable(cancel);
+        const observed = self.state.generation;
+        while (self.state.generation == observed and self.state.phase == .publishing) try self.gate.waitCancellable(cancel);
+        if (self.state.generation != observed) return error.Superseded;
         try cancel.check();
-        const generation = try std.math.add(u64, self.state.generation, 1);
+        const generation = try std.math.add(u64, observed, 1);
         self.state = .{ .generation = generation, .phase = .restoring };
         return .{ .slot = self, .generation = generation, .cancel = cancel };
     }
 };
+test "a publication waiter cannot overtake a generation admitted before it reacquires the gate" {
+    const Waiter = struct {
+        slot: *Slot,
+        result: anyerror!void = undefined,
+        fn run(self: *@This()) void {
+            _ = self.slot.begin(&.{}) catch |err| {
+                self.result = err;
+                return;
+            };
+            self.slot.release();
+            self.result = {};
+        }
+    };
+    var slot = Slot{ .active = 1, .state = .{ .generation = 1, .phase = .publishing } };
+    defer slot.gate.deinit();
+    var waiter = Waiter{ .slot = &slot };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const start = os.nowMs(.MONOTONIC);
+    slot.gate.lock();
+    while (slot.active != 2 and os.nowMs(.MONOTONIC) - start < 1000) slot.gate.waitCancellable(&.{}) catch break;
+    const waiting = slot.active == 2;
+    // Hold the mutex across the exact schedule: A releases its slot and C takes it before B wakes.
+    slot.state = .{ .generation = 2, .phase = .checking };
+    slot.gate.wake();
+    slot.gate.unlock();
+    thread.join();
+    try std.testing.expect(waiting);
+    try std.testing.expectError(error.Superseded, waiter.result);
+    try std.testing.expectEqual(1, slot.active);
+    try std.testing.expectEqual(2, slot.state.generation);
+    try std.testing.expectEqual(.checking, slot.state.phase);
+}
+
 pub const Ticket = struct {
     slot: *Slot,
     generation: u64,
