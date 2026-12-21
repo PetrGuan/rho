@@ -125,6 +125,11 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
     if (options.list_models != null) return @import("models/inventory.zig").list(a, gpa, cwd, &options);
+    if (options.refresh_models) {
+        if (replay) return error.CatalogRefreshUnavailable;
+        try @import("providers/catalog_http.zig").run(a, gpa, cwd, options.agent_dir, options.base_url.?);
+        return 0;
+    }
     parsing.* = false;
     if (options.export_name) |name| {
         try @import("store/export.zig").offline(a, gpa, cwd, options.agent_dir, options.session.?.open, name, options.presentation);
@@ -322,6 +327,7 @@ test {
     _ = @import("store/memory.zig");
     _ = @import("models/store_test.zig");
     _ = @import("models/compose.zig");
+    _ = @import("models/refresh_test.zig");
     _ = @import("export_html.zig");
     _ = @import("compaction.zig");
     _ = @import("retry.zig");

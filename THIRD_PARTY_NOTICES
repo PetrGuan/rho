@@ -21,7 +21,8 @@ nested tool usage, session statistics, response model cost groups and
 OpenRouter accounting, cache warming decisions, expiry margins and cache miss estimates,
 model request observation and in-memory span lifecycle, offline model catalog
 grouping and manifest validation, shared model store reads and per-provider updates,
-public model overlays and typed configuration overrides, tool and validation
+public model overlays, typed configuration overrides, conditional catalog
+refresh and provider publication ordering, tool and validation
 pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command, client and session replacement contracts, fork paths, tree navigation,

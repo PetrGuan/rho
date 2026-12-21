@@ -36,6 +36,33 @@ python3 -B tests/compare_inventory.py /path/to/pinned-pi zig-out/bin/rho zig-out
 
 差分对照固定 [Pi 缓存恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/remote-catalog-provider.ts#L111-L149)、[用户模型合成](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/provider-composer.ts#L731-L768)和[分类型覆盖](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/provider-composer.ts#L215-L291)，仅在测试时用 Node 加载固定 TypeScript。需要上述发布包位于该检出的 `node_modules/@earendil-works/pi-ai`。没有连接上游目录服务。
 
+## 显式刷新本地公共目录
+
+```sh
+rho --refresh-models --base-url http://127.0.0.1:8080/v1
+rho --list-models --base-url http://127.0.0.1:8080/v1 --mode json
+```
+
+只有第一条命令授权这次 GET 和更新用户的 `models-store.json`；`--refresh-models` 必须是第一项，`--base-url URL` 必填，其后可追加 `--agent-dir DIR`，不接受其他选项。成功无输出。第二条只读目录，用相同的 URL 字符串选择缓存来源。普通启动、`--list-models` 和资源重载都不联网查目录。不接入 Pi 目录服务，不从项目或缓存决定请求地址。
+
+镜像协议是**带类型的公共元数据**，不是普通 OpenAI 仅有 ID 的列表。在明确指定的回环 HTTP(S) 基址后附加 `/models?types=chat%2Cimage%2Cclassifier`，只发一次 GET，连接 1 秒、总计 4 秒，无代理、凭据、跳转或自动重试。只允许 `local`，`localhost` 连接到 `127.0.0.1`。`200` 的 JSON 正文是数组或仅含 `models` 数组的对象，例如：
+
+```json
+{"models":[{"type":"chat","id":"example","name":"Example","api":"openai-completions","input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"reasoning":false,"contextWindow":8192,"maxTokens":2048}]}
+```
+
+`provider` 和 `baseUrl` 可省略，提供时必须与当前 provider 和显式基址相同。列表项必须包含完整类型和基础计费字段；不猜测服务协议或费率，明确的 0 才是免费。没有声明类型的旧本地缓存仍可读。拒绝请求头、动态授权及不支持的扩展元数据。最多 1,024 项，响应、规范化后条目及整个缓存各受 8 MiB 与 JSON 预算约束。模型元数据和 URL 以明文保存在用户私有目录，不要把密钥放入 URL、标识或名称。
+
+只有原始来源完全一致、存在非空列表、有效修改时间字段和单个合法带引号 ETag，才带 `If-None-Match`。`304` 必须对应本次发出的验证器，只更新 `checkedAt`。完整响应中缺省 `Last-Modified` 记为 0；已知修改时间不能倒退。不同于上游，错误、短正文、拒绝和非法目录不替换旧条目，也不推进检查时间。每个 provider 使用一个缓存项，显式改换来源会替换该 provider 的旧数据，不合并账号目录。
+
+### 分代与取消
+
+Zig 宿主在一个 `Store` 上共享 [Runtime](../src/models/refresh.zig)。先恢复该 provider 对应来源的缓存状态和条目数，再询问宿主是否已配置；失败时旧数据仍可读取，缺少配置不会取网络数据。宿主可在 `force=false` 时使用四小时窗口跳过新鲜的同来源检查；CLI 的显式刷新总是强制检查。只处理公共元数据；不代管凭据、不发起 OAuth 轮换，不把可用性当成某个账号的授权列表。
+
+每个 provider 单独分代，宿主回调在锁外执行，只借用参数直到返回。后发请求不等待前一次的慢认证或慢网络，过期回调不能记录结果或错误。`Superseded`（已有更新一代）与 `Aborted`（调用方撤销）分开；不强杀不可取消的宿主回调。已经进入发布的写入先收尾，下一代才能读取基线。跨进程在目录锁内比对该 provider 的原始条目，并核对已有用户目录身份；内容冲突返回 `CatalogChanged`，不覆盖已发布数据。不同 provider 的并发写入保留，不在持锁时调用镜像。已同步发布不因迟到的取消回滚。交换和清理状态见下方替换边界。
+
+对照 [Pi 的两阶段刷新与按代发布](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/models.ts#L546-L663)、[公开增量协议](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/remote-catalog-provider.ts#L81-L191)和[旧请求迟到用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/remote-catalog-provider.test.ts#L246-L286)。`python3 -B tests/compare_refresh.py /path/to/pinned-pi zig-out/bin/rho` 用模拟 fetch 执行 Pi 路径、回环服务器执行 Rho，比较类型参数、条件请求、修改时间、验证器和分类型数据。服务路径、身份、来源及本地时钟不作等同。
+
 ## 离线生成
 
 [#133](https://github.com/PetrGuan/rho/issues/133) 是 [#13](https://github.com/PetrGuan/rho/issues/13) 的构建步骤。目录记录名称、类型和模型元数据，不证明当前账号有权访问、不选择请求协议、不提供凭据，也不把 `baseUrl` 交给传输层。**生成文件不是用户设置或会话日志。**
@@ -73,7 +100,7 @@ Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8
 - `read(arena, provider, cancel)` 先重新验证用户根与文件版本（设备、inode、长度、mtime、ctime）。文件不存在或没有该 provider 返回 `null`，与显式 `models: []` 不同。修订未变时复用原始字节和索引，每个读者只在自己的 arena 中解析并校验所需的条目。修改返回值不会写回缓存；某个 provider 的语义错误也不阻止读取其他合法条目。损坏的顶层 JSON、重复 provider、权限失败、锁超时等直接返回错误，不拿旧成功值掩盖。
 - 一个 Store 同时只保留一个修订。并发读者等待同一个读取任务；每人用独立的取消标记，最后一人离开时才停止未完成的读取，收回线程再释放缓冲区。新修订等待旧借用归还，不把旧文件内容发到新版本下。锁等待每 10 ms 检查取消，目录锁约 1 秒无进展返回 `StateBusy`。取消不强行中断正在执行的系统调用或 JSON 解析。
 - `update(provider, bytes, cancel)` 接受一个 provider 的 JSON 对象，传 `null` 则删除该项。先验证新值，再在用户目录锁内重读最新全表，保留其他 provider 的未知字段和数字写法。剥去外层 JSON 空白后逐字节相同的条目不换版。等待锁后重开目录，核对目录身份、私有权限以及默认和显式的 Pi 路径。离线生成和运行时写缓存都在暂存同步完成后、交换之前再次检查各自的写入范围。缺少 `HOME` 时无法排除默认 Pi 目录，`generate` 和缓存读写均返回 `NoHome`，即使明确指定了缓存目录。整表发布前还要核对 8 MiB、131072 个 JSON token 和深度 128 上限。没有在本地缓存上推算或合并新版本。与设置相同，用户目录为私有目录，拒绝共享文件、链接和 ACL；不照搬 Pi 保留组可写 `0660` 的行为。写入结果不明不能自动重复。
-- 条目字段限 `models` 和可选的 `checkedAt`、`lastModified`、`etag`、`source`。模型字段沿用离线校验，旧缓存未给出类型时只在读取副本中补上 `chat`。不根据这些时间戳猜测模型是否可用。`source` 和 `etag` 仅作为元数据保存，不用作网络参数。
+- 条目字段限 `models` 和可选的 `checkedAt`、`lastModified`、`etag`、`source`。模型字段沿用离线校验，旧缓存未给出类型时只在读取副本中补上 `chat`。不根据这些时间戳猜测模型是否可用。`source` 只能约束复用，不能选择网络目标；`etag` 仅可按[显式刷新](#显式刷新本地公共目录)的验证器规则使用。
 
 参照 Pi [存储接口](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/models-store.ts#L3-L31)、[合并读取和更新](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/models-store.ts#L52-L141)、[争用与取消用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/models-store.test.ts#L68-L148)。`zig build test` 同时跑 Zig 并发测试及独立进程读写检查。也可用 `zig build store-probe` 后运行 `python3 -B tests/check_model_store.py zig-out/test/rho-store-test /path/to/pinned-pi`，在临时目录与固定 Pi `FileModelsStore` 比对。测试驱动不安装到正式包。
 

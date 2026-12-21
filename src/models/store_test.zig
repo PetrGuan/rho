@@ -14,7 +14,7 @@ const two =
 const name = "models-store.json";
 
 // A real user Location must be outside the checkout, including its .zig-cache/tmp.
-fn directory() ![:0]u8 {
+pub fn directory() ![:0]u8 {
     var salt: [16]u8 = undefined;
     std.c.arc4random_buf(&salt, salt.len);
     const path = try t.allocator.printSentinel("/private/tmp/rho-models-{s}", .{std.fmt.bytesToHex(salt, .lower)}, 0);
@@ -22,7 +22,7 @@ fn directory() ![:0]u8 {
     if (std.c.mkdir(path.ptr, 0o700) != 0) return error.CreateDirectoryFailed;
     return path;
 }
-fn cleanup(path: [:0]u8) void {
+pub fn cleanup(path: [:0]u8) void {
     defer t.allocator.free(path);
     std.Io.Dir.cwd().deleteTree(t.io, path) catch @panic("test store cleanup");
 }
