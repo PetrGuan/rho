@@ -21,11 +21,13 @@ const Peer = struct {
     credentials: auth.Store,
     runtime: sync.Runtime = undefined,
     fail_scan: bool = false,
+    renew: bool = false,
     const Command = struct {
         op: enum { read, update, delete, auth_list, auth_delete, auth_create, login, logout, rotate, recover, refresh },
         provider: Bytes,
         data: ?wire.Span = null,
         fail_scan: bool = false,
+        renew: bool = false,
     };
 
     // A synthetic provider exposes one local model iff its record exists.
@@ -36,19 +38,22 @@ const Peer = struct {
         for (list.rows[0..list.len]) |info| if (info.providerId == id) return .{ .stored = info.type, .configured = true, .available_models = 1 };
         return .{};
     }
-    fn rotate(_: *anyopaque, _: auth.OAuth) !auth.OAuth {
+    fn rotate(ctx: *anyopaque, _: auth.OAuth) !auth.OAuth {
+        const self: *Peer = @ptrCast(@alignCast(ctx));
         @import("replay_main.zig").barrier("RHO_TEST_ROTATE_FD");
+        if (self.renew) return .{ .access = "synthetic-third", .refresh = "synthetic-third", .expires = 3000 };
         return .{ .access = "synthetic-new", .refresh = "synthetic-next", .expires = 2000 };
     }
     fn transaction(self: *Peer, a: std.mem.Allocator, cmd: Command) !Bytes {
         const id = std.meta.stringToEnum(auth.Provider, cmd.provider) orelse return error.InvalidProvider;
         self.fail_scan = cmd.fail_scan;
+        self.renew = cmd.renew;
         var cancel = os.Cancel{};
         const action: sync.Change = switch (cmd.op) {
             .login => .{ .login = .{ .api_key = "synthetic-only" } },
             .logout => .logout,
             .recover => .recover,
-            .rotate => .{ .rotate = .{ .ctx = self, .expires_by = 1000, .request = rotate } },
+            .rotate => .{ .rotate = .{ .ctx = self, .expires_by = if (cmd.renew) 2000 else 1000, .request = rotate } },
             .refresh => return if (self.runtime.refresh(id, &cancel)) |view| wire.encode(a, .{ .view = view }) else |err| wire.encode(a, .{ .failure = @errorName(err) }),
             else => unreachable,
         };

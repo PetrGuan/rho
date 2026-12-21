@@ -17,13 +17,21 @@ fn same(a: *const Digest, b: *const Digest) bool {
 }
 
 pub const History = struct {
-    stamps: [16]Stamp = undefined,
-    used: usize = 0,
+    pub const limit = 1024;
+    stamps: std.ArrayList(Stamp) = .empty,
     sealed: bool = false,
+    needs_marker: bool = false,
+
+    pub fn reserve(self: *History, a: std.mem.Allocator) !void {
+        if (self.sealed or self.stamps.items.len == limit) return error.CredentialHistoryFull;
+        if (self.stamps.items.len == self.stamps.capacity) {
+            try self.stamps.ensureTotalCapacityPrecise(a, @min(limit, @max(4, self.stamps.capacity * 2)));
+        }
+    }
 
     // An unknown exchange and a known transition are independent facts. Neither cancels the other.
-    pub fn record(self: *History, entry: Stamp) void {
-        for (self.stamps[0..self.used]) |*old| {
+    pub fn record(self: *History, a: std.mem.Allocator, entry: Stamp) void {
+        for (self.stamps.items) |*old| {
             if (entry.state == .unknown and old.state == .unknown and same(&entry.token, &old.token)) return;
             if (!same(&entry.predecessor, &old.predecessor)) continue;
             if (entry.state == .damaged) return;
@@ -38,20 +46,19 @@ pub const History = struct {
             }
         }
         // Never evict a suspect token to make room for another one.
-        if (self.used == self.stamps.len) {
+        self.reserve(a) catch {
             self.sealed = true;
             return;
-        }
-        self.stamps[self.used] = entry;
-        self.used += 1;
+        };
+        self.stamps.appendAssumeCapacity(entry);
     }
     fn consumed(self: *const History, grant: *const Digest) bool {
-        for (self.stamps[0..self.used]) |*item| if (same(grant, &item.predecessor)) return true;
+        for (self.stamps.items) |*item| if (same(grant, &item.predecessor)) return true;
         return false;
     }
     pub fn rejects(self: *History, token: *const Digest, grant: *const Digest, confirmed: bool) bool {
         if (self.sealed or self.consumed(grant)) return true;
-        for (self.stamps[0..self.used]) |*item| {
+        for (self.stamps.items) |*item| {
             if (!same(&item.token, token)) continue;
             if (item.state != .issued or item.state.issued.changed_token) return true;
             const issued = &item.state.issued;
@@ -59,7 +66,7 @@ pub const History = struct {
             if (issued.confirmed or self.consumed(&issued.successor)) continue;
             if (!same(grant, &issued.successor)) return true;
         }
-        if (confirmed) for (self.stamps[0..self.used]) |*item| {
+        if (confirmed) for (self.stamps.items) |*item| {
             if (item.state == .issued and same(grant, &item.state.issued.successor)) item.state.issued.confirmed = true;
         };
         return false;

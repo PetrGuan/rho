@@ -207,6 +207,35 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
     install(previous,record)
 
 
+def check_exchange_evidence(args,env,work,file,marker,old,new,record):
+    # In one live owner, observe a provider response even when auth.json cannot record it.
+    for case in ('write_failed','normal','missing_lock'):
+        with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,
+                      preexec_fn=short_write if case=='write_failed' else None) as p:
+            try:
+                def call(name):
+                    p.stdin.write((pack(dict(op=name,provider='openai',renew=True))+'\n').encode());p.stdin.flush()
+                    assert select.select([p.stdout],[],[],4)[0];return json.loads(p.stdout.readline())
+                file.write_text(pack(dict(openai=old)));marker.write_bytes(record);marker.chmod(0o600)
+                if case=='missing_lock':
+                    file.write_bytes(b'{');assert call('recover')==dict(result='not_committed')
+                    file.write_text(pack(dict(openai=new)));marker.unlink()
+                    assert call('refresh')==dict(failure='RotationNeedsReview') and not marker.exists()
+                    assert call('rotate')==dict(result='review_required') and not marker.exists()
+                else:
+                    if case=='normal':
+                        assert call('recover')['storage']=='committed' and call('rotate')['storage']=='committed'
+                    else:
+                        marker.write_bytes(b'');assert call('rotate')==dict(result='rotation_unsaved')
+                    file.write_text(pack(dict(openai=old)));marker.write_bytes(record);before=stamp(file)
+                    outcome=call('recover');assert outcome==dict(result='review_required'),(case,outcome)
+                    assert stamp(file)==before and marker.read_bytes()==record
+                p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
+            finally:
+                if p.poll() is None:p.kill()
+    marker.write_bytes(b'');marker.chmod(0o600)
+
+
 def check_rotation(app,home,work):
     root=home/'rotation';root.mkdir(mode=0o700);file=root/'auth.json'
     args=[app,root];env=isolated(home);cmd=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
@@ -307,6 +336,7 @@ def check_rotation(app,home,work):
         assert saved['result']=='synchronized' and saved['storage']=='committed'
         assert repeated==dict(saved,storage='unchanged'),repeated
         assert json.loads(file.read_bytes())==dict(openai=new,google=other) and marker.read_bytes()==b''
+    check_exchange_evidence(args,env,work,file,marker,old,new,record)
     # A valid response may keep the refresh token while changing access and expiry.
     # An old empty lock must not authorize a repeat of that already deferred exchange.
     kept=dict(old,refresh=new['refresh']);file.write_text(pack(dict(openai=kept)))

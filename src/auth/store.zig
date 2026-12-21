@@ -251,7 +251,17 @@ pub const Store = struct {
     }
     pub fn deinit(self: *Store) void {
         self.reader.deinit();
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.uncertain));
+        for (&self.uncertain) |*history| history.stamps.deinit(private);
+    }
+    fn needsMarker(self: *Store, id: Provider) bool {
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        return self.uncertain[@backingInt(id)].needs_marker;
+    }
+    fn requireMarker(self: *Store, id: Provider, needed: bool) void {
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        self.uncertain[@backingInt(id)].needs_marker = needed;
     }
     const Observation = union(enum) { check, confirmed, uncertain, damaged, deferred: OAuth };
     fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
@@ -267,13 +277,13 @@ pub const Store = struct {
         defer self.reader.gate.unlock();
         const known = &self.uncertain[@backingInt(id)];
         if (known.sealed) return true;
-        if (known.used == 0 and !marked) return false;
+        if (known.stamps.items.len == 0 and !marked) return false;
         const grant = Deferred.fingerprint(private, current.oauth) catch {
             if (marked) known.sealed = true;
             return true;
         };
         if (!marked) return known.rejects(&digest, &grant, observation == .confirmed);
-        known.record(.{ .token = digest, .predecessor = grant, .state = switch (observation) {
+        known.record(private, .{ .token = digest, .predecessor = grant, .state = switch (observation) {
             .damaged => .damaged,
             .uncertain => .unknown,
             .deferred => |v| .{ .issued = .{
@@ -290,13 +300,14 @@ pub const Store = struct {
     // Observe the receipt before parsing auth.json. A damaged prefix forbids installation,
     // but doesn't erase evidence from an intact, checksummed body.
     fn observe(self: *Store, lane: *const Lane, id: Provider) ?Deferred {
+        if (lane.pending()) self.requireMarker(id, true);
         if (lane.length <= 1) return null;
         const saved = Deferred.read(lane, id) catch return null;
         const next = saved.credential().oauth;
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
         const history = &self.uncertain[@backingInt(id)];
-        history.record(.{ .token = saved.before_token, .predecessor = saved.before, .state = .{ .issued = .{
+        history.record(private, .{ .token = saved.before_token, .predecessor = saved.before, .state = .{ .issued = .{
             .changed_token = !std.mem.eql(u8, &saved.before_token, &Deferred.token(next)),
             .successor = Deferred.fingerprint(lane.arena, next) catch {
                 history.sealed = true;
@@ -306,7 +317,11 @@ pub const Store = struct {
         return saved;
     }
     fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential, saved: ?Deferred) bool {
-        if (!lane.pending()) return self.track(id, value, .confirmed);
+        if (!lane.pending()) {
+            const denied = self.track(id, value, .confirmed);
+            self.requireMarker(id, denied);
+            return denied;
+        }
         if (saved != null) return true;
         return self.track(id, value, if (lane.length == 1 and lane.validHeader()) .uncertain else .damaged);
     }
@@ -347,7 +362,7 @@ pub const Store = struct {
     /// A missing lock is not evidence that a previously pending rotation was resolved.
     pub fn pending(self: *Store, id: Provider, cancel: *const os.Cancel) !?bool {
         try cancel.check();
-        const dir = try self.reader.open(false) orelse return null;
+        const dir = try self.reader.open(false) orelse return if (self.needsMarker(id)) true else null;
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
@@ -363,7 +378,7 @@ pub const Store = struct {
         if (lease) |v| try v.check(cancel);
         const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
         if (lane) |*lock| return self.blocked(lock, id, current, saved);
-        return if (self.suspect(id, current, false)) true else null;
+        return if (self.needsMarker(id) or self.suspect(id, current, false)) true else null;
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);
@@ -373,12 +388,13 @@ pub const Store = struct {
     }
     fn write(self: *Store, id: Provider, change: Change, cancel: *const os.Cancel) !Outcome {
         try cancel.check();
-        const review = switch (change) {
+        const review = self.needsMarker(id) or switch (change) {
             .modify => change.modify.review,
             .delete => change.delete,
             else => false,
         };
-        const dir = try self.reader.open(change == .modify) orelse return if (change == .recover) error.RotationNeedsReview else .unchanged;
+        if (change == .rotate and review) return error.RotationNeedsReview;
+        const dir = try self.reader.open(change == .modify) orelse return if (change == .recover or review) error.RotationNeedsReview else .unchanged;
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
@@ -411,6 +427,7 @@ pub const Store = struct {
             if (old.same(value)) {
                 try lane.mark(false);
                 _ = self.track(id, value, .confirmed);
+                self.requireMarker(id, false);
                 return .unchanged;
             }
             if (old != .oauth or !std.mem.eql(u8, &saved.before_token, &Deferred.token(old.oauth)) or !std.mem.eql(u8, &saved.before, &try Deferred.fingerprint(lane.arena, old.oauth))) return error.RotationNeedsReview;
@@ -425,6 +442,7 @@ pub const Store = struct {
                 if ((review or uncertain) and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
                 if (old.same(value)) {
                     if (lane.pending()) try lane.mark(false);
+                    self.requireMarker(id, false);
                     return .unchanged;
                 }
             }
@@ -432,6 +450,7 @@ pub const Store = struct {
         } else {
             if (previous == null) {
                 if (lane.pending()) try lane.mark(false);
+                self.requireMarker(id, false);
                 return .unchanged;
             }
             draft.data.values[@backingInt(id)] = null;
@@ -452,31 +471,42 @@ pub const Store = struct {
         // Release both the file and directory locks. Only this provider is busy during the exchange.
         if (std.c.flock(lane.dir.root.fd, std.c.LOCK.UN) != 0) return error.StateLockFailed;
         try cancel.check();
+        {
+            self.reader.gate.lock();
+            defer self.reader.gate.unlock();
+            try self.uncertain[@backingInt(id)].reserve(private);
+        }
         lane.mark(true) catch |err| return if (lane.pending()) error.RotationNeedsReview else err;
         guard.verifyTarget(lane.dir.root) catch return error.RotationNeedsReview;
         cancel.check() catch |err| {
             lane.mark(false) catch return error.RotationNeedsReview;
             return err;
         };
+        self.requireMarker(id, true);
         const value = op.request(op.ctx, previous.oauth) catch {
             _ = self.suspect(id, previous, true);
             return error.RotationOutcomeUnknown;
         };
-        const result = self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| {
-            if (err == error.RotationDeferred) {
-                _ = self.track(id, previous, .{ .deferred = value });
-            } else if (err != error.AppliedButCleanupFailed) _ = self.suspect(id, previous, true);
-            return switch (err) {
-                error.RotationDeferred, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed, error.StagingCleanupFailed => err,
-                else => error.RotationNotSaved,
-            };
+        const next = Credential{ .oauth = value };
+        validate(next) catch {
+            _ = self.suspect(id, previous, true);
+            return error.RotationNotSaved;
         };
-        return result;
+        // The provider response is a fact even if the filesystem later rejects the write.
+        _ = self.track(id, previous, .{ .deferred = value });
+        if (self.suspect(id, next, false)) return error.RotationNotSaved;
+        return self.finishRotation(guard, id, previous, next) catch |err| switch (err) {
+            error.RotationDeferred, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed => return err,
+            else => {
+                // The response is known, but there is no confirmed handoff for a reusable token.
+                _ = self.suspect(id, previous, true);
+                if (err == error.WriteOutcomeUnknown or err == error.StagingCleanupFailed) return err;
+                return error.RotationNotSaved;
+            },
+        };
     }
     fn finishRotation(self: *Store, guard: Guard, id: Provider, previous: Credential, next: Credential) !Outcome {
         // Nothing after the single-use exchange borrows the caller's cancellation source.
-        try validate(next);
-        if (previous.same(next)) return error.RotationNotSaved;
         var draft = guard.afterExchange() catch |err| {
             if (err != error.StateBusy) return err;
             try guard.verifyTarget(guard.lane.dir.root);
@@ -510,6 +540,7 @@ pub const Store = struct {
         if (guard.preserve_marker) return marker_failure;
         if (guard.lane.pending()) guard.lane.mark(false) catch return marker_failure;
         _ = self.track(id, draft.data.values[@backingInt(id)], .confirmed);
+        self.requireMarker(id, false);
         if (cleanup_failed) return error.AppliedButCleanupFailed;
         return .committed;
     }
@@ -567,7 +598,7 @@ test "uncertain refresh history never evicts a token and exhaustion is provider-
     defer store.deinit();
     var value = Credential{ .oauth = .{ .access = "example", .refresh = "", .expires = 1 } };
     var buf: [16]u8 = undefined;
-    for (0..17) |i| {
+    for (0..Store.History.limit + 1) |i| {
         value.oauth.refresh = try std.fmt.bufPrint(&buf, "test-{d}", .{i});
         try std.testing.expect(store.suspect(.openai, value, true));
     }
