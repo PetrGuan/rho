@@ -55,7 +55,7 @@ const Inputs = struct {
 
 fn matches(row: models.Model, filter: Bytes) bool {
     // Search never breaks a tie for an actual request. Keep non-ASCII code points intact.
-    var words = std.mem.tokenizeAny(u8, filter, " \t\n\r");
+    var words = std.mem.tokenizeAny(u8, filter, &std.ascii.whitespace);
     while (words.next()) |word| {
         for ([_]Bytes{ @tagName(row.provider), row.id, row.name, @tagName(row.type), row.api }) |label| {
             if (std.ascii.findIgnoreCase(label, word) != null) break;

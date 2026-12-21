@@ -47,6 +47,8 @@ class InventoryCases:
         self.assertTrue(all('baseUrl' not in m and 'headers' not in m for m in models.values()))
         filtered=self.manage('--list-models','Classifier LUNA')
         self.assertEqual(len(filtered.splitlines()),2)
+        for separator in ' \t\r\n\v\f':
+            self.assertEqual(self.manage('--list-models','luna'+separator+'classifier'),filtered)
         self.assertIn('openai\tclassifier\tgpt-6-luna\topenai-decisions\tno\t',filtered)
         self.assertEqual(self.inventory('--provider','local')['models'],[])
         self.assertEqual(self.inventory('no-match')['models'],[])
