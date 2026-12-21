@@ -80,11 +80,13 @@ const Query = struct {
     }
 };
 
-fn checkedInput(dir: c_int, leaf: [*:0]const u8, entry: c.Stat) !c_int {
+fn checkedInput(dir: c_int, leaf: [*:0]const u8, entry: c.Stat, credentials: tree.CredentialFiles) !c_int {
     if (!c.S.ISREG(entry.mode)) return error.NotRegularFile;
     const fd = try std.posix.openatZ(dir, leaf, .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
     errdefer _ = c.close(fd);
-    if (!tree.sameFile(entry, try tree.stat(fd))) return error.FileChanged;
+    const actual = try tree.stat(fd);
+    if (!tree.sameFile(entry, actual)) return error.FileChanged;
+    try credentials.check(dir, std.mem.span(leaf), actual);
     return fd;
 }
 
@@ -96,14 +98,15 @@ test "a candidate replaced after listing cannot redirect grep through a symlink"
     const listed = (try tree.lookup(tmp.dir.handle, "found")).?;
     try tmp.dir.rename("found", tmp.dir, "other", t.io);
     try tmp.dir.symLink(t.io, "other", "found", .{});
-    try t.expectError(error.SymLinkLoop, checkedInput(tmp.dir.handle, "found", listed));
+    try t.expectError(error.SymLinkLoop, checkedInput(tmp.dir.handle, "found", listed, .{}));
     try tmp.dir.deleteFile(t.io, "found");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "found", .data = "new" });
-    try t.expectError(error.FileChanged, checkedInput(tmp.dir.handle, "found", listed));
+    try t.expectError(error.FileChanged, checkedInput(tmp.dir.handle, "found", listed, .{}));
 }
 
 const Target = struct {
     dir: c_int,
+    credentials: tree.CredentialFiles = .{},
     input: ?c_int = null,
     file: ?Bytes = null,
 
@@ -112,14 +115,14 @@ const Target = struct {
         _ = c.close(self.dir);
     }
 
-    fn open(a: Allocator, root: tree.Root, kind: Kind, path: Bytes, cancel: *const os.Cancel) !Target {
+    fn open(a: Allocator, root: tree.Root, kind: Kind, path: Bytes, credentials: tree.CredentialFiles, cancel: *const os.Cancel) !Target {
         try cancel.check();
         const flags: c.O = .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
         const raw = if (std.mem.cutPrefix(u8, path, "file://")) |url| try tree.fileUrl(a, url) else path;
         var cleaned = std.mem.trimEnd(u8, raw, "/");
         while (std.mem.cutSuffix(u8, cleaned, "/.")) |tail| cleaned = std.mem.trimEnd(u8, tail, "/");
         if (raw.len == 0 or std.mem.eql(u8, cleaned, ".") or std.mem.eql(u8, cleaned, root.cwd) or (cleaned.len == 0 and root.cwd.len == 1)) {
-            return .{ .dir = try std.posix.openat(root.fd, ".", flags, 0) };
+            return .{ .dir = try std.posix.openat(root.fd, ".", flags, 0), .credentials = credentials };
         }
         if (cleaned.len == 0) return error.OutsideWorktree;
         const target = try tree.Path.parse(a, root.cwd, cleaned);
@@ -136,10 +139,10 @@ const Target = struct {
                 const fd = try std.posix.openatZ(parent.dir, &z, flags, 0);
                 errdefer _ = c.close(fd);
                 if (!tree.sameFile(entry, try tree.stat(fd))) return error.FileChanged;
-                return .{ .dir = fd };
+                return .{ .dir = fd, .credentials = credentials };
             }
             if (kind != .grep or !c.S.ISREG(entry.mode) or std.mem.endsWith(u8, raw, "/")) return error.NotDir;
-            const input = try checkedInput(parent.dir, &z, entry);
+            const input = try checkedInput(parent.dir, &z, entry, credentials);
             errdefer _ = c.close(input);
             return .{ .dir = try std.posix.openat(parent.dir, ".", os.search_dir, 0), .input = input, .file = parent.leaf };
         }
@@ -388,7 +391,10 @@ fn grepBatch(gpa: Allocator, root: tree.Root, binary: Binary, target: Target, qu
         defer parent.close();
         const z = try std.posix.toPosixPath(parent.leaf);
         const item = try tree.lookup(parent.dir, &z) orelse return error.FileChanged;
-        const fd = try checkedInput(parent.dir, &z, item);
+        const fd = checkedInput(parent.dir, &z, item, target.credentials) catch |err| {
+            if (err == error.ProtectedCredential) continue;
+            return err;
+        };
         descriptors[n] = fd;
         n += 1;
         const label = try scratch.printSentinel("/dev/fd/{d}", .{fd}, 0);
@@ -442,23 +448,23 @@ pub const Program = struct {
         return .{ .kind = kind, .binary = file };
     }
 
-    pub fn preflight(self: Program, a: Allocator, args: Value, cwd: Bytes, cancel: *const os.Cancel) !void {
+    pub fn preflight(self: Program, a: Allocator, args: Value, cwd: Bytes, credentials: tree.CredentialFiles, cancel: *const os.Cancel) !void {
         const query = try Query.parse(self.kind, args);
         const root = try tree.Root.launch(cwd);
         defer root.close();
-        const target = Target.open(a, root, self.kind, query.path, cancel) catch |err| {
+        const target = Target.open(a, root, self.kind, query.path, credentials, cancel) catch |err| {
             if (err == error.FileNotFound) return;
             return err;
         };
         target.close();
     }
 
-    pub fn run(self: Program, a: Allocator, gpa: Allocator, args: Value, cwd: Bytes, cancel: *const os.Cancel) !rt.Result {
+    pub fn run(self: Program, a: Allocator, gpa: Allocator, args: Value, cwd: Bytes, credentials: tree.CredentialFiles, cancel: *const os.Cancel) !rt.Result {
         const query = try Query.parse(self.kind, args);
         try cancel.check();
         const root = try tree.Root.launch(cwd);
         defer root.close();
-        const target = try Target.open(a, root, self.kind, query.path, cancel);
+        const target = try Target.open(a, root, self.kind, query.path, credentials, cancel);
         defer target.close();
         var rows: output.Rows = .{ .a = a, .kind = self.kind, .limit = query.limit };
         if (self.kind == .ls) {

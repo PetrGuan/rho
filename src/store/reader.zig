@@ -9,7 +9,8 @@ const Allocator = std.mem.Allocator;
 
 /// Snapshot.parse owns its result in the supplied arena. Keep the reader, allocator and
 /// resolved user path alive at stable addresses until all calls and leases have ended.
-pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime retain: bool) type {
+pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime Metadata: type) type {
+    const retain = Metadata != void;
     return struct {
         const Self = @This();
         const Load = struct {
@@ -21,7 +22,6 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             done: bool = false,
             result: anyerror!Snapshot = undefined,
         };
-        const Saved = struct { pool: std.heap.ArenaAllocator, data: Snapshot };
         pub const Lease = struct {
             owner: *Self,
             data: Snapshot,
@@ -37,25 +37,19 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
         location: dirs.Location,
         gate: Gate = .{},
         current: ?Load = null,
-        previous: if (retain) ?Saved else void = if (retain) null else {},
+        // By value only: a failed reload must not keep the old secret arena alive.
+        last: if (retain) ?Metadata else void = if (retain) null else {},
         generation: u64 = 0,
 
         pub fn init(gpa: Allocator, user: dirs.Location) !Self {
             if (user.project) return error.InvalidAgentDir;
             return .{ .gpa = gpa, .location = user };
         }
-        fn forget(self: *Self) void {
-            if (retain) if (self.previous) |old| {
-                old.pool.deinit();
-                self.previous = null;
-            };
-        }
         pub fn deinit(self: *Self) void {
             if (self.current) |*job| {
                 std.debug.assert(job.readers == 0 and job.thread == null);
                 job.pool.deinit();
             }
-            self.forget();
             self.gate.deinit();
         }
         pub fn open(self: *Self, create: bool) !?dirs.Directory {
@@ -99,11 +93,12 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             self.gate.lock();
             defer self.gate.unlock();
             job.result = result;
+            if (retain and !job.cancel.stopped() and !std.meta.isError(result)) self.last = (result catch unreachable).metadata;
             job.done = true;
             self.gate.wake();
         }
         fn discard(self: *Self) void {
-            self.forget();
+            if (retain) self.last = null;
             if (self.current) |*job| {
                 if (job.readers == 0) {
                     job.pool.deinit();
@@ -117,12 +112,6 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             self.generation +%= 1;
             self.discard();
             self.gate.wake();
-        }
-        /// Call only while holding the gate. This view is for metadata, never authorization.
-        pub fn lastLocked(self: *Self) ?Snapshot {
-            if (self.current) |*job| if (job.done and !job.cancel.stopped() and !std.meta.isError(job.result)) return job.result catch unreachable;
-            if (retain) if (self.previous) |old| return old.data;
-            return null;
         }
         fn acquire(self: *Self, cancel: *const os.Cancel, force: bool) !?*Load {
             while (true) {
@@ -149,10 +138,7 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
                         while (generation == self.generation and self.current != null and self.current.?.readers != 0) try self.gate.waitCancellable(cancel);
                         continue;
                     }
-                    if (retain) {
-                        self.forget();
-                        self.previous = .{ .pool = job.pool, .data = job.result catch unreachable };
-                    } else job.pool.deinit();
+                    job.pool.deinit();
                     self.current = null;
                 }
                 self.generation = try std.math.add(u64, self.generation, 1);
@@ -180,7 +166,7 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             if (job.cancel.stopped() or std.meta.isError(job.result)) {
                 job.pool.deinit();
                 self.current = null;
-            } else self.forget();
+            }
             self.gate.wake();
         }
         pub fn borrow(self: *Self, cancel: *const os.Cancel, force: bool) !?Lease {

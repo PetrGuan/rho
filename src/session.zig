@@ -95,6 +95,7 @@ pub const Session = struct {
     model: chat.Model,
     provider: Provider,
     registry: []const tools.Tool = &.{tools.read},
+    credential_files: tools.CredentialFiles = .{},
     writes: ?*tools.WriteScope = null,
     hooks: Hooks = .{},
     tool_hooks: tools.Hooks = .{},
@@ -750,6 +751,7 @@ pub const Session = struct {
         var runner: tools.Runner = .{
             .gpa = self.gpa,
             .binding = binding,
+            .credential_files = self.credential_files,
             .retain_structured = false,
             .tools = &self.registry,
             .cancel = &self.cancel,

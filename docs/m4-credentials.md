@@ -13,11 +13,13 @@ rho auth list --agent-dir /path/to/private-rho-directory
 
 文件最大 256 KiB，支持 UTF-8 BOM，单个 API 键不超过 4 KiB，单个 OAuth 字段不超过 16 KiB。用户根需私有（通常 `0700`），凭据是权限受限的**明文**文件（通常 `0600`），不在项目配置、会话或模型缓存内。拒绝链接、共享权限、ACL、非本地或忽略所有权的卷，并重新确认显式和默认的 Pi 排除路径。不会迁移或读取 Pi 用户凭据。解析和序列化使用单独的分配器，在归还底层内存前清零。不承诺防止同 UID 进程读取、文件系统快照、系统缓存和交换空间中的副本。请勿在工作目录中放置秘密文件或主动授权模型读取它们。
 
+`read`、`grep` 对实际打开的文件检查设备号和 inode，包括默认、显式和被覆盖的 Rho/Pi 凭据路径。从 HOME 启动导致默认状态目录停用也不会放开 `auth.json`。单文件访问被拒绝时返回 `ProtectedCredential`，目录搜索跳过，不把描述符交给 `rg`。`edit` 生成补丁前也检查。另保留 `.rho-<32 位随机名>/data` 暂存文件。这不是内容脱敏，不能保护任意副本、其他路径下的秘密、显式 `@file` 附件或已授权的任意 Shell 命令。
+
 ## Zig 宿主
 
 - 在同一个解析后的 `Location.agent` 上共享一份 [Store](../src/auth/store.zig)。它和模型缓存使用[同一个修订读取器](../src/store/reader.zig)，不共享文件、缓冲区或读取代次。同一修订只需要一项在途加载，每个调用者可以撤销自己的等待。最后一个读者退出时才撤销仍在运行的共享读取，并等线程收回。
-- `reload` 强制重读。在坏文件或取消后可以用 `lastList()` 提示上次有效的**元数据**；`list`、`readKey` 不会以旧成功结果冒充当前值。`readKey` 返回的独立副本必须 `deinit()`，不能打印或保存在会话。保持 Store 与路径地址有效，收回所有调用者后销毁。
-- `modify` 在目录锁内重新解析完整内容再调用一次同步回调；回调不得保留借用、重入同一目录的锁或发起不可撤销的轮换。返回 `null` 即保留，不是删除。`delete` 是独立操作。锁定需要时可创建私有目录；无变化不创建或替换 `auth.json`。拒绝覆盖损坏的数据。在暂存同步和最终交换之间再次确认目录权限、身份和 Pi 排除；不确定的结果不得自动重试。
+- `reload` 强制重读。换代时释放旧解析内存，只按值保留 `lastList()` 所需的**元数据**用于重载失败或取消后的提示；`list`、`readKey` 不会以旧成功结果冒充当前值。`readKey` 返回的独立副本必须 `deinit()`，不能打印或保存在会话。保持 Store 与路径地址有效，收回所有调用者后销毁。
+- `modify` 在目录锁内重新解析完整内容再调用一次同步回调；回调不得保留借用、重入同一目录的锁或发起不可撤销的轮换。返回 `null` 或同类型同内容即保留，不是删除，也不中断同版读取。`delete` 是独立操作。锁定需要时可创建私有目录；无变化不创建或替换 `auth.json`。拒绝覆盖损坏的数据。在暂存同步和最终交换之间再次确认目录权限、身份和 Pi 排除；不确定的结果不得自动重试。
 
 参照固定 Pi 的[共享重载](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/auth-storage.ts#L378-L440)、[修改与枚举](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/auth-storage.ts#L443-L495)、[运行时覆盖层](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/runtime-credentials.ts#L24-L62)、[损坏文件测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/auth-storage.test.ts#L667-L672)。不照搬环境/命令执行、凭据输出或跟随符号链接。
 

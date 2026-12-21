@@ -35,6 +35,7 @@ pub const Scope = struct {
 
 pub const Request = struct {
     scope: *Scope,
+    credential_files: tree.CredentialFiles = .{},
     entry: queue.Entry = .{},
     path: tree.Path,
     approved_name: ?Bytes = null,
@@ -105,6 +106,7 @@ pub const Request = struct {
             };
         } else return error.FileNotFound;
         defer target.close();
+        if (target.original) |src| try self.credential_files.check(target.parent.dir, target.parent.leaf, src.info);
         try cancel.check();
         // Original and normalized buffers live only through this worker's commit, not the batch.
         var scratch = std.heap.ArenaAllocator.init(gpa);

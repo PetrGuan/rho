@@ -355,17 +355,36 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
     return reserved;
 }
 
-/// A fixed build output may have state directories as siblings. It must not be inside
-/// one, or prevent a missing one from being created through another volume spelling.
-pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
-    const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
-    try path.checkModelWrite(file);
-    const names = [_]?Bytes{
+fn stateNames() [4]?Bytes {
+    return .{
         "~/.rho/agent",
         if (c.getenv("RHO_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
         "~/.pi/agent",
         if (c.getenv("PI_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
     };
+}
+
+/// Even a disabled or overridden user root can still contain credentials.
+pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location) !path.CredentialFiles {
+    var files: std.ArrayList([:0]const u8) = .empty;
+    if (user) |active| try files.append(a, try a.printSentinel("{s}/auth.json", .{active.name}, 0));
+    for (stateNames()) |raw| {
+        const dir = resolve(a, cwd, raw orelse continue) catch |err| switch (err) {
+            error.InvalidAgentDir, error.NoHome => continue,
+            else => return err,
+        };
+        if (user) |active| if (std.mem.eql(u8, active.name, dir)) continue;
+        try files.append(a, try a.printSentinel("{s}/auth.json", .{dir}, 0));
+    }
+    return .{ .names = files.items };
+}
+
+/// A fixed build output may have state directories as siblings. It must not be inside
+/// one, or prevent a missing one from being created through another volume spelling.
+pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
+    const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
+    try path.checkModelWrite(file);
+    const names = stateNames();
     var protected: [names.len]?c.Stat = @splat(null);
     const here = try path.stat(root.fd);
     for (names, 0..) |raw, i| {

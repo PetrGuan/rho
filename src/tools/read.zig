@@ -16,40 +16,41 @@ pub const File = struct {
         _ = std.c.close(self.fd);
     }
 
-    fn regular(fd: c_int) !File {
+    fn regular(fd: c_int, parent: ?tree.Parent, credentials: tree.CredentialFiles) !File {
         errdefer _ = std.c.close(fd);
         var info: std.c.Stat = undefined;
         if (std.c.fstat(fd, &info) != 0) return error.StatFailed;
         if (!std.c.S.ISREG(info.mode)) return error.NotRegularFile;
+        if (parent) |p| try credentials.check(p.dir, p.leaf, info);
         return .{ .fd = fd, .remaining = if (info.size > 0) @intCast(info.size) else null };
     }
 
     /// @file is explicit user input; opening it does not grant the model access to its directory.
     pub fn explicit(path: Bytes) !File {
         if (std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
-        return regular(try std.posix.openat(std.c.AT.FDCWD, path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0));
+        return regular(try std.posix.openat(std.c.AT.FDCWD, path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0), null, .{});
     }
 
     pub fn inTree(root: c_int, cwd: Bytes, path: Bytes) !File {
-        return openRelative(root, try tree.relative(cwd, path), &.{});
+        return openRelative(root, try tree.relative(cwd, path), .{}, &.{});
     }
 
-    fn openRelative(root: c_int, name: Bytes, cancel: *const os.Cancel) !File {
+    fn openRelative(root: c_int, name: Bytes, credentials: tree.CredentialFiles, cancel: *const os.Cancel) !File {
         const parent = try tree.Parent.open(root, name, false, cancel);
         defer parent.close();
-        return regular(try std.posix.openat(parent.dir, parent.leaf, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0));
+        return regular(try std.posix.openat(parent.dir, parent.leaf, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0), parent, credentials);
     }
 
-    fn find(a: Allocator, cwd: Bytes, path: Bytes, cancel: *const os.Cancel) !File {
+    fn find(a: Allocator, cwd: Bytes, path: Bytes, credentials: tree.CredentialFiles, cancel: *const os.Cancel) !File {
         const target = try tree.Path.parse(a, cwd, path);
         var absolute: [std.posix.PATH_MAX]u8 = undefined;
         const root = try tree.Root.launch(if (std.mem.eql(u8, cwd, ".")) try os.cwd(&absolute) else cwd);
         defer root.close();
-        return openRelative(root.fd, target.name, cancel) catch |err| {
+        return openRelative(root.fd, target.name, credentials, cancel) catch |err| {
             if (err != error.FileNotFound) return err;
             const variants = try target.candidates(a);
             for (variants[1..]) |name| {
-                return openRelative(root.fd, name, cancel) catch |e| {
+                return openRelative(root.fd, name, credentials, cancel) catch |e| {
                     if (e != error.FileNotFound) return e;
                     continue;
                 };
@@ -168,9 +169,9 @@ pub fn snapshot(a: Allocator, text: Bytes, range: Range, cancel: *const os.Cance
 }
 
 /// Returned text is owned by arena. The descriptor never escapes the call, even on cancellation.
-pub fn read(arena: Allocator, cwd: Bytes, path: Bytes, range: Range, cancel: *const os.Cancel) !Result {
+pub fn read(arena: Allocator, cwd: Bytes, path: Bytes, range: Range, credentials: tree.CredentialFiles, cancel: *const os.Cancel) !Result {
     try cancel.check();
-    var file = try File.find(arena, cwd, path, cancel);
+    var file = try File.find(arena, cwd, path, credentials, cancel);
     defer file.close();
     return select(arena, &file, range, cancel);
 }

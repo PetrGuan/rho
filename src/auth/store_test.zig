@@ -76,6 +76,43 @@ test "modify returning null preserves the file and the old provider, delete is s
     try t.expectEqual(0, (try store.list(&.{})).len);
 }
 
+test "unchanged API keys and OAuth values preserve the revision, a changed field commits" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try Store.init(location);
+    defer store.deinit();
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    var edit = Change{ .next = sample };
+    const changes = [_]auth.Credential{
+        sample,                                                                .{ .api_key = "synthetic-next" },
+        .{ .oauth = .{ .access = "first", .refresh = "abc", .expires = 20 } }, .{ .oauth = .{ .access = "first", .refresh = "abc", .expires = 21 } },
+        .{ .oauth = .{ .access = "other", .refresh = "abc", .expires = 21 } }, .{ .oauth = .{ .access = "other", .refresh = "def", .expires = 21 } },
+    };
+    for (changes) |value| {
+        edit.next = value;
+        try t.expectEqual(.committed, try store.modify(.openai, edit.make(), &.{}));
+        const before = (try tree.lookup(dir.root.fd, file)).?;
+        try t.expectEqual(.unchanged, try store.modify(.openai, edit.make(), &.{}));
+        try t.expect(dirs.Directory.sameVersion(before, (try tree.lookup(dir.root.fd, file)).?));
+    }
+}
+
+test "deleting a missing credential never invalidates an unrelated active reader" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var store = try Store.init(.{ .name = path });
+    defer store.deinit();
+    var edit = Change{ .next = sample };
+    _ = try store.modify(.openai, edit.make(), &.{});
+    const lease = (try store.reader.borrow(&.{}, false)).?;
+    defer lease.close();
+    try t.expectEqual(.unchanged, try store.delete(.google, &.{}));
+    try lease.check(&.{});
+    try t.expectEqual(1, store.lastList().?.len);
+}
+
 test "failed explicit reload preserves prior metadata, never authorizes with stale bytes or overwrites corruption" {
     const path = try temp.directory();
     defer temp.cleanup(path);
@@ -92,6 +129,7 @@ test "failed explicit reload preserves prior metadata, never authorizes with sta
         try replace(dir, bad);
         const before = (try tree.lookup(dir.root.fd, file)).?;
         try t.expectError(error.InvalidCredentialStore, store.reload(&.{}));
+        try t.expect(store.reader.current == null);
         try t.expectError(error.InvalidCredentialStore, store.list(&.{}));
         try t.expectError(error.InvalidCredentialStore, store.readKey(.openai, &.{}));
         try t.expectError(error.InvalidCredentialStore, store.modify(.openai, edit.make(), &.{}));

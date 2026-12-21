@@ -3,10 +3,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess as sp
 from check_catalog import stamp
-from contract import Server,pack
+from contract import CASES,Server,batch,pack
 from inventory_cases import save
 
 
@@ -75,6 +76,68 @@ class CredentialCases:
         self.auth_list(err='PiStateIsReadOnly');self.assertEqual(stamp(path),before)
         del self.env['PI_CODING_AGENT_DIR'];default=state.parent.parent/'.pi/agent';default.parent.mkdir(mode=0o700);default.symlink_to(state)
         self.auth_list(err='PiStateIsReadOnly');self.assertEqual(stamp(path),before)
+
+    def test_credential_default_store_inside_cwd_is_excluded_from_model_content(self):
+        self.env['HOME']=str(self.wd)
+        state=self.wd/'.rho/agent';state.mkdir(parents=True,mode=0o700)
+        raw=dict(openai=dict(type='api_key',key=MARKER));secret=save(state/'auth.json',raw)
+        stage=state/('.rho-'+'0'*32);stage.mkdir(mode=0o700);save(stage/'data',raw)
+        save(self.wd/'auth.json',dict(project='visible'))
+        pi=self.wd/'.pi/agent';pi.mkdir(parents=True,mode=0o700);other=save(pi/'auth.json',raw)
+        paths=[str(f.relative_to(self.wd)) for f in (secret,other,stage/'data')]+[secret.as_uri(),'~/.rho/agent/auth.json']
+        if (state/'AUTH.JSON').exists():paths.append('.rho/agent/AUTH.JSON')
+        for path in paths:
+            p,requests,events=self.replay([batch(('read',dict(path=path))),CASES['read'][1]],['--no-session','-p','inspect'])
+            self.assertEqual(p.returncode,0);self.assertEqual(len(requests),2)
+            self.assertFalse(MARKER in pack([requests,events]))
+            self.assertEqual(requests[-1]['messages'][-1]['content'],'ProtectedCredential')
+        p,requests,_=self.replay([batch(('read',dict(path='auth.json'))),CASES['read'][1]],['--no-session','-p','inspect'])
+        self.assertEqual(p.returncode,0);self.assertEqual(json.loads(requests[-1]['messages'][-1]['content']),dict(project='visible'))
+
+    def test_credential_grep_skips_protected_fds_but_returns_other_matches(self):
+        self.env['HOME']=str(self.wd)
+        state=self.wd/'.rho/agent';state.mkdir(parents=True,mode=0o700)
+        secret=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
+        (self.wd/'normal.txt').write_text('fixture-visible')
+        text,_,failed=self.search('grep',path=str(secret),pattern='fixture')
+        self.assertTrue(failed);self.assertEqual(text,'ProtectedCredential')
+        for path in ('.',str(state)):
+            text,_,failed=self.search('grep',path=path,pattern='fixture',glob='*.json' if path!='.' else '*')
+            self.assertFalse(failed);self.assertNotIn(MARKER,text)
+            if path=='.':self.assertIn('normal.txt',text)
+
+    def test_credential_model_reads_check_configured_hardlink_aliases_by_identity(self):
+        state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
+        alias=self.wd/'other.txt';os.link(src,alias)
+        rg=shutil.which('rg')
+        if not rg:self.skipTest('optional ripgrep not installed')
+        self.env['PATH']=str(Path(rg).resolve().parent)
+        alternate=state.parent.parent/'alternate';alternate.mkdir(mode=0o700)
+        for custom in (False,True):
+            if custom:
+                self.env['RHO_CODING_AGENT_DIR']='/System/Volumes/Data'+str(state)
+                flags=['--agent-dir',str(alternate)]
+            else:
+                self.env['HOME']=str(alternate)
+                flags=['--agent-dir',str(state)]
+            p,requests,events=self.replay([batch(('read',dict(path='other.txt')),('grep',dict(path='other.txt',pattern='fixture'))),CASES['read'][1]],
+                                          [*flags,'--no-session','-t','read,grep','-p','inspect'])
+            self.assertEqual((p.returncode,len(requests)),(0,2))
+            self.assertFalse(MARKER in pack([requests,events]))
+            self.assertEqual([r['content'] for r in requests[-1]['messages'] if r['role']=='tool'],['ProtectedCredential']*2)
+
+        allowed=save(self.wd/'ordinary',dict(project='visible'));os.link(allowed,self.wd/'source')
+        text,_,failed=self.search('grep',path='.',pattern='fixture|visible')
+        self.assertFalse(failed);self.assertNotIn(MARKER,text);self.assertIn('source:',text)
+
+    def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
+        state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
+        os.link(src,self.wd/'other.txt')
+        ops=batch(('write',dict(path='should-not-exist',content='x')),('read',dict(path='other.txt')))
+        p,requests,events=self.replay([ops,CASES['read'][1]],['--allow-effects','write','-p','inspect'])
+        self.assertEqual((p.returncode,len(requests)),(0,2));self.assertFalse((self.wd/'should-not-exist').exists())
+        self.assertFalse(MARKER in pack([requests,events]))
+        self.assertEqual(requests[-1]['messages'][-1]['content'],'ProtectedCredential')
 
     def test_credential_load_rechecks_privacy_after_waiting_for_the_directory_lock(self):
         state=self.resource_home();path=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))

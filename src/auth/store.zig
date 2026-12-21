@@ -28,6 +28,13 @@ const count = std.enums.values(Provider).len;
 pub const Credential = union(Kind) {
     api_key: Bytes,
     oauth: struct { access: Bytes, refresh: Bytes, expires: u64 },
+    fn same(self: Credential, other: Credential) bool {
+        if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
+        return switch (self) {
+            .api_key => |key| std.mem.eql(u8, key, other.api_key),
+            .oauth => |v| v.expires == other.oauth.expires and std.mem.eql(u8, v.access, other.oauth.access) and std.mem.eql(u8, v.refresh, other.oauth.refresh),
+        };
+    }
     pub fn jsonStringify(_: Credential, _: *std.json.Stringify) !void {
         @compileError("Only credential metadata can be serialized outside auth storage");
     }
@@ -79,7 +86,7 @@ fn parseCredential(v: Value) !Credential {
 
 const Snapshot = struct {
     pub const max_bytes = 256 * 1024;
-    list: List = .{},
+    metadata: List = .{},
     values: [count]?Credential = @splat(null),
     pub fn parse(a: Allocator, raw: Bytes) !Snapshot {
         return parseFile(a, raw) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCredentialStore;
@@ -96,12 +103,12 @@ const Snapshot = struct {
     }
     fn set(self: *Snapshot, id: Provider, v: Credential) void {
         self.values[@backingInt(id)] = v;
-        for (self.list.rows[0..self.list.len]) |*info| if (info.providerId == id) {
+        for (self.metadata.rows[0..self.metadata.len]) |*info| if (info.providerId == id) {
             info.type = std.meta.activeTag(v);
             return;
         };
-        self.list.rows[self.list.len] = .{ .providerId = id, .type = std.meta.activeTag(v) };
-        self.list.len += 1;
+        self.metadata.rows[self.metadata.len] = .{ .providerId = id, .type = std.meta.activeTag(v) };
+        self.metadata.len += 1;
     }
 };
 
@@ -109,7 +116,7 @@ const Disk = struct {
     data: *const Snapshot,
     pub fn jsonStringify(self: Disk, w: *std.json.Stringify) !void {
         try w.beginObject();
-        for (self.data.list.rows[0..self.data.list.len]) |info| {
+        for (self.data.metadata.rows[0..self.data.metadata.len]) |info| {
             const value = self.data.values[@backingInt(info.providerId)] orelse continue;
             try w.objectField(@tagName(info.providerId));
             switch (value) {
@@ -121,7 +128,7 @@ const Disk = struct {
     }
 };
 
-const Reader = @import("../store/reader.zig").Reader(Snapshot, filename, true);
+const Reader = @import("../store/reader.zig").Reader(Snapshot, filename, List);
 pub const Outcome = enum { unchanged, committed };
 pub const Modify = struct {
     ctx: *anyopaque,
@@ -145,14 +152,13 @@ pub const Store = struct {
         const lease = try self.reader.borrow(cancel, false) orelse return .{};
         defer lease.close();
         try lease.check(cancel);
-        return lease.data.list;
+        return lease.data.metadata;
     }
     /// For showing last-known metadata after reload fails. Not evidence of current access.
     pub fn lastList(self: *Store) ?List {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
-        const previous = self.reader.lastLocked() orelse return null;
-        return previous.list;
+        return self.reader.last;
     }
     pub fn readKey(self: *Store, id: Provider, cancel: *const os.Cancel) !?Key {
         const lease = try self.reader.borrow(cancel, false) orelse return null;
@@ -172,10 +178,7 @@ pub const Store = struct {
     }
     fn write(self: *Store, id: Provider, change: ?Modify, cancel: *const os.Cancel) !Outcome {
         try cancel.check();
-        const dir = try self.reader.open(change != null) orelse {
-            self.reader.invalidate();
-            return .unchanged;
-        };
+        const dir = try self.reader.open(change != null) orelse return .unchanged;
         defer dir.close();
         try dir.lockWith(cancel);
         try self.reader.verifyTarget(dir.root);
@@ -197,12 +200,10 @@ pub const Store = struct {
             try cancel.check();
             const value = next orelse return .unchanged;
             try validate(value);
+            if (previous) |old| if (old.same(value)) return .unchanged;
             current.set(id, value);
         } else {
-            if (previous == null) {
-                self.reader.invalidate();
-                return .unchanged;
-            }
+            if (previous == null) return .unchanged;
             current.values[@backingInt(id)] = null;
         }
         const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &current }), "\n" });

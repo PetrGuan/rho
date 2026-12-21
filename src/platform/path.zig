@@ -69,7 +69,7 @@ pub const Path = struct {
 
     /// A forbidden existing target invalidates sibling effects. Missing names may be
     /// created by an earlier call. No path selected here is trusted at execution time.
-    pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, cancel: *const os.Cancel) !void {
+    pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, credentials: CredentialFiles, cancel: *const os.Cancel) !void {
         const names: []const Bytes = if (access == .write) &.{self.name} else try self.candidates(a);
         for (names) |name| {
             const parent = Parent.walk(root.fd, name, if (access == .write) .preflight else .existing, cancel) catch |err| {
@@ -81,6 +81,7 @@ pub const Path = struct {
             if (access != .read) _ = try os.requireWriteDirectory(parent.dir);
             const info = try lookup(parent.dir, &z) orelse continue;
             if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+            try credentials.check(parent.dir, parent.leaf, info);
             if (access != .read) try checkReplaceable(info);
             const mode: c_uint = if (access == .read) c.R_OK else c.R_OK | c.W_OK;
             if (c.faccessat(parent.dir, &z, mode, c.AT.SYMLINK_NOFOLLOW) != 0) return error.AccessDenied;
@@ -167,6 +168,42 @@ pub fn checkModelWrite(name: Bytes) !void {
         rho = std.ascii.eqlIgnoreCase(part, ".rho");
     }
 }
+
+/// Model-selected content only. Resolve identities at use, not when the tools were registered.
+pub const CredentialFiles = struct {
+    names: []const [:0]const u8 = &.{},
+
+    pub fn check(self: CredentialFiles, dir: c_int, leaf: Bytes, info: c.Stat) !void {
+        // Ordinary single-link project files need no extra system calls in a directory grep.
+        const ascii = for (leaf) |ch| {
+            if (!std.ascii.isAscii(ch)) break false;
+        } else true;
+        const auth = if (ascii) std.ascii.eqlIgnoreCase(leaf, "auth.json") else if (try lookup(dir, "auth.json")) |f| sameFile(info, f) else false;
+        const data = if (ascii) std.ascii.eqlIgnoreCase(leaf, "data") else if (try lookup(dir, "data")) |f| sameFile(info, f) else false;
+        if (auth or data) {
+            var buf: [std.posix.PATH_MAX]u8 = undefined;
+            if (c.fcntl(dir, c.F.GETPATH, &buf) < 0) return error.WorkingDirectoryUnavailable;
+            const parent = std.mem.sliceTo(&buf, 0);
+            // The displaced copy can survive an interrupted cleanup after RENAME_SWAP.
+            const stage = std.fs.path.basename(parent);
+            if (data and stage.len == 37 and std.ascii.startsWithIgnoreCase(stage, ".rho-")) return error.ProtectedCredential;
+            if (auth) checkModelWrite(parent) catch return error.ProtectedCredential;
+        }
+        if (!auth and info.nlink == 1 and ascii) return;
+        // Only hard links or an auth.json candidate need to consult the configured names.
+        if (auth or info.nlink != 1) for (self.names) |name| {
+            var file: c.Stat = undefined;
+            if (c.fstatat(c.AT.FDCWD, name.ptr, &file, 0) != 0) switch (c.errno(-1)) {
+                .NOENT, .NOTDIR => continue,
+                else => return error.ProtectedCredential,
+            };
+            if (sameFile(info, file)) return error.ProtectedCredential;
+        };
+        // Don't let an exchange between open and the identity checks expose the old descriptor.
+        const name = try std.posix.toPosixPath(leaf);
+        if (!sameFile(info, try lookup(dir, &name) orelse return error.FileChanged)) return error.FileChanged;
+    }
+};
 
 pub fn checkReplaceable(info: c.Stat) !void {
     if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
