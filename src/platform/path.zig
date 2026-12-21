@@ -235,30 +235,38 @@ pub const CredentialFiles = struct {
     }
 
     pub const Name = struct {
-        path: [:0]const u8,
+        directory: Bytes,
         overridden: bool = false,
 
         fn current(self: Name) !?c.Stat {
+            // A valid directory name may leave no room for /auth.json in a PATH_MAX buffer.
+            var flags = os.search_dir;
+            flags.NOFOLLOW = false;
+            const dir = std.posix.openat(c.AT.FDCWD, self.directory, flags, 0) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                error.NotDir, error.SymLinkLoop => return error.NoCredentialTarget,
+                // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
+                error.AccessDenied, error.PermissionDenied, error.NameTooLong => return if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
+                else => return err,
+            };
+            defer _ = c.close(dir);
             var file: c.Stat = undefined;
-            if (c.fstatat(c.AT.FDCWD, self.path.ptr, &file, 0) == 0) return file;
+            if (c.fstatat(dir, "auth.json", &file, 0) == 0) return file;
             return switch (c.errno(-1)) {
                 .NOENT => null,
                 .NOTDIR, .LOOP => error.NoCredentialTarget,
-                // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
-                .ACCES, .PERM, .NAMETOOLONG => if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
                 else => error.CredentialLookupFailed,
             };
         }
 
         pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
-            const ours = if (try identity(file, false)) |here| Future{ .base = here, .tail = "" } else try Future.resolve(a, file);
-            return self.overlaps(a, ours);
+            return self.overlaps(a, try Future.resolve(a, file));
         }
 
         fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
             if (try self.current()) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
             // A dangling file or directory link can redirect a future write, even through a Data alias.
-            const dest = try Future.resolve(a, self.path);
+            const dest = try Future.resolve(a, try std.fs.path.join(a, &.{ self.directory, "auth.json" }));
             return sameFile(dest.base, ours.base) and componentsOverlap(ours.tail, dest.tail);
         }
     };
@@ -297,16 +305,28 @@ pub const CredentialFiles = struct {
             defer _ = c.close(dir);
             var rest = file[base.len..];
             var links: usize = 0;
-            while (true) {
+            walk: while (true) {
                 rest = std.mem.trimStart(u8, rest, "/");
                 if (rest.len == 0) return .{ .base = try stat(dir), .tail = "" };
                 const part = std.mem.sliceTo(rest, '/');
                 const z = try std.posix.toPosixPath(part);
                 const info = try lookup(dir, &z) orelse {
-                    const clean = try std.fs.path.resolveAlloc(a, &.{rest});
-                    if (std.mem.eql(u8, rest, clean)) return missing(a, dir, rest);
-                    rest = clean;
-                    continue;
+                    // Once '..' cancels the missing suffix, the next component can be a real link.
+                    var depth: usize = 1;
+                    var parts = std.mem.tokenizeScalar(u8, rest[part.len..], '/');
+                    while (parts.next()) |component| {
+                        if (std.mem.eql(u8, component, ".")) continue;
+                        if (!std.mem.eql(u8, component, "..")) {
+                            depth += 1;
+                            continue;
+                        }
+                        depth -= 1;
+                        if (depth == 0) {
+                            rest = parts.rest();
+                            continue :walk;
+                        }
+                    }
+                    return missing(a, dir, try std.fs.path.resolveAlloc(a, &.{rest}));
                 };
                 if (c.S.ISLNK(info.mode)) {
                     if (links == 32) return error.CredentialLookupFailed;

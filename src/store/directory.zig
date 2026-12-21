@@ -59,12 +59,15 @@ pub const Location = struct {
     pub fn openUserFile(self: Location, a: Allocator, cwd: Bytes, leaf: Bytes, create: bool) !?Directory {
         if (self.project) return error.InvalidAgentDir;
         const file = try std.fs.path.join(a, &.{ self.name, leaf });
+        // Check credentials relative to the directory even if the joined name exceeds PATH_MAX.
+        const auth = std.mem.eql(u8, leaf, "auth.json");
+        const scope = if (auth) self.name else file;
         var live = self;
-        live.pi = try protectPi(a, cwd, file);
+        live.pi = try protectPi(a, cwd, scope);
         // An override need not be permanent. Don't publish into the default state either.
         const base = try resolve(a, cwd, "~/.pi/agent");
-        const standard = try protectRoot(a, file, base);
-        if (std.mem.eql(u8, leaf, "auth.json")) {
+        const standard = try protectRoot(a, scope, base);
+        if (auth) {
             try protectCredential(a, file, base);
             if (c.getenv("PI_CODING_AGENT_DIR")) |raw| if (raw[0] != 0) {
                 try protectCredential(a, file, try resolve(a, cwd, std.mem.span(raw)));
@@ -155,7 +158,7 @@ fn protectRoot(a: Allocator, name: Bytes, base: Bytes) !?c.Stat {
 }
 
 fn protectCredential(a: Allocator, file: Bytes, pi: Bytes) !void {
-    const name = path.CredentialFiles.Name{ .path = try a.printSentinel("{s}/auth.json", .{pi}, 0) };
+    const name = path.CredentialFiles.Name{ .directory = pi };
     if (try name.protects(a, file)) return error.PiStateIsReadOnly;
 }
 
@@ -334,14 +337,14 @@ fn stateNames() [4]?Bytes {
 /// Even a disabled or overridden user root can still contain credentials.
 pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location) !path.CredentialFiles {
     var files: std.ArrayList(path.CredentialFiles.Name) = .empty;
-    if (user) |active| try files.append(a, .{ .path = try a.printSentinel("{s}/auth.json", .{active.name}, 0) });
+    if (user) |active| try files.append(a, .{ .directory = active.name });
     for (stateNames(), 0..) |raw, i| {
         const dir = resolve(a, cwd, raw orelse continue) catch |err| switch (err) {
             error.InvalidAgentDir, error.NoHome => continue,
             else => return err,
         };
         if (user) |active| if (std.mem.eql(u8, active.name, dir)) continue;
-        try files.append(a, .{ .path = try a.printSentinel("{s}/auth.json", .{dir}, 0), .overridden = i == 1 });
+        try files.append(a, .{ .directory = dir, .overridden = i == 1 });
     }
     return .{ .names = files.items };
 }

@@ -242,6 +242,42 @@ class CredentialCases:
         self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
         self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
 
+    def test_credential_leaf_past_path_max_uses_the_active_or_overridden_directory(self):
+        state=self.resource_home();old=state.parent.parent
+        for letter in 'abcd':old=old/(letter*200)
+        old=old/('x'*(1017-len(bytes(old))));old.mkdir(parents=True,mode=0o700)
+        self.assertEqual(len(bytes(old)),1018)
+        target=save(self.wd/'keys.json',dict(openai=dict(type='api_key',key=MARKER)))
+        fd=os.open(old,os.O_RDONLY)
+        try:os.symlink(target,'auth.json',dir_fd=fd)
+        finally:os.close(fd)
+        (self.wd/'visible').write_text('normal')
+        rg=shutil.which('rg')
+        if not rg:self.skipTest('optional ripgrep not installed')
+        self.env.update(PATH=str(Path(rg).resolve().parent),RHO_CODING_AGENT_DIR=str(old))
+        ops=batch(('read',dict(path='keys.json')),('grep',dict(path='keys.json',pattern='fixture')),('read',dict(path='visible')))
+        for active in (state,old):
+            p,req,events=self.replay([ops,CASES['read'][1]],['--agent-dir',str(active),'--no-session','-t','read,grep','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+            self.assertEqual([m['content'] for m in req[-1]['messages'] if m['role']=='tool'],['ProtectedCredential']*2+['normal'])
+        fd=os.open(old,os.O_RDONLY)
+        try:
+            os.unlink('auth.json',dir_fd=fd)
+            with os.fdopen(os.open('auth.json',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=fd),'wb') as f:f.write(target.read_bytes())
+        finally:os.close(fd)
+        self.assertEqual(self.auth_list('--agent-dir',str(old)),[dict(providerId='openai',type='api_key')])
+
+    def test_credential_resumes_physical_resolution_after_a_missing_component_is_cancelled(self):
+        state=self.resource_home();(self.wd/'other/sub').mkdir(parents=True,mode=0o700)
+        (self.wd/'alias').symlink_to('other/sub');(state/'auth.json').symlink_to(self.wd/'pending/../alias/../keys')
+        for name in ('keys','other/keys'):
+            p,req,_=self.replay([batch(('write',dict(path=name,content='ok'))),CASES['read'][1]],
+                                ['--no-session','--allow-effects','write','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2))
+            want='Successfully wrote to keys' if name=='keys' else 'ProtectedCredential'
+            self.assertEqual(req[-1]['messages'][-1]['content'],want)
+        self.assertFalse((self.wd/'other/keys').exists())
+
     def test_credential_future_targets_use_the_destination_volumes_case_policy(self):
         state=self.resource_home();alias=state/'auth.json';alias.symlink_to(self.wd/'Keys')
         probe=self.wd/'UPPER';probe.touch();sensitive=not (self.wd/'upper').exists();probe.unlink()
