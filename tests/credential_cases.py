@@ -280,10 +280,11 @@ class CredentialCases:
 
     def test_credential_edit_preflight_checks_the_selected_future_target_before_sibling_effects(self):
         state=self.resource_home();(self.wd/'other/sub').mkdir(parents=True,mode=0o700)
-        (self.wd/'alias').symlink_to('other/sub');target=self.wd/'other/keys'
+        (self.wd/'alias').symlink_to('other/sub');target=self.wd/'other/key’s'
         target.write_text('initial');before=stamp(target)
-        (state/'auth.json').symlink_to(self.wd/'pending/../alias/../keys')
-        ops=batch(('write',dict(path='note',content='x')),('edit',dict(path='other/keys',oldText='initial',newText='changed')))
+        (state/'auth.json').symlink_to(self.wd/'pending/../alias/../key’s')
+        request="other/key's";self.assertFalse((self.wd/request).exists())
+        ops=batch(('write',dict(path='note',content='x')),('edit',dict(path=request,oldText='initial',newText='changed')))
         p,req,_=self.replay([ops,CASES['read'][1]],['--no-session','--allow-effects','write','-p','inspect'])
         self.assertEqual((p.returncode,len(req)),(0,2));self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
         self.assertEqual(stamp(target),before);self.assertFalse((self.wd/'note').exists())
