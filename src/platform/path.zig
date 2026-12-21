@@ -229,7 +229,6 @@ pub fn componentsOverlap(a: Bytes, b: Bytes) bool {
 /// Resolve identities at use, not when the tools were registered.
 pub const CredentialFiles = struct {
     names: []const Name = &.{},
-    sidecars: []const [:0]const u8 = &.{},
 
     fn asciiName(name: Bytes) bool {
         for (name) |ch| if (!std.ascii.isAscii(ch)) return false;
@@ -239,6 +238,7 @@ pub const CredentialFiles = struct {
     pub const Name = struct {
         directory: Bytes,
         overridden: bool = false,
+        sidecars: []const [:0]const u8 = &.{},
 
         // The same policy applies whether a denial occurs at the root, the file or a later link.
         fn failure(self: Name, err: anyerror) anyerror {
@@ -249,7 +249,7 @@ pub const CredentialFiles = struct {
             };
         }
 
-        fn current(self: Name, protected: ?c.Stat, sidecars: []const [:0]const u8) !?c.Stat {
+        fn current(self: Name, protected: ?*const c.Stat) !?c.Stat {
             // A valid directory name may leave no room for /auth.json in a PATH_MAX buffer.
             var flags = os.search_dir;
             flags.NOFOLLOW = false;
@@ -259,12 +259,12 @@ pub const CredentialFiles = struct {
                 else => return self.failure(err),
             };
             defer _ = c.close(dir);
-            if (protected) |input| for (sidecars) |leaf| {
+            if (protected) |input| for (self.sidecars) |leaf| {
                 const lock = self.resolveFile(dir, leaf.ptr) catch |err| switch (err) {
                     error.NoCredentialTarget => continue,
                     else => return err,
                 };
-                if (sameFile(input, lock orelse continue)) return error.ProtectedCredential;
+                if (sameFile(input.*, lock orelse continue)) return error.ProtectedCredential;
             };
             return self.resolveFile(dir, "auth.json");
         }
@@ -280,11 +280,11 @@ pub const CredentialFiles = struct {
         }
 
         pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
-            return self.overlaps(a, try Future.resolve(a, file), &.{});
+            return self.overlaps(a, try Future.resolve(a, file));
         }
 
-        fn overlaps(self: Name, a: Allocator, ours: Future, sidecars: []const [:0]const u8) !bool {
-            if (try self.current(if (ours.tail.len == 0) ours.base else null, sidecars)) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
+        fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
+            if (try self.current(if (ours.tail.len == 0) &ours.base else null)) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
             // A dangling file or directory link can redirect a future write, even through a Data alias.
             const file = try std.fs.path.join(a, &.{ self.directory, "auth.json" });
             const dest = Future.resolve(a, file) catch |err| return self.failure(err);
@@ -383,7 +383,7 @@ pub const CredentialFiles = struct {
         if (self.names.len == 0) return;
         const file = try Future.inTree(a, root, name, cancel);
         for (self.names) |entry| {
-            const match = entry.overlaps(a, file, self.sidecars) catch |err| switch (err) {
+            const match = entry.overlaps(a, file) catch |err| switch (err) {
                 error.NoCredentialTarget => continue,
                 else => return err,
             };
@@ -394,7 +394,7 @@ pub const CredentialFiles = struct {
     pub fn exclude(self: CredentialFiles, info: c.Stat) !void {
         // A link *from* a credential path does not change the destination's name or link count.
         for (self.names) |name| {
-            const file = name.current(info, self.sidecars) catch |err| switch (err) {
+            const file = name.current(&info) catch |err| switch (err) {
                 error.NoCredentialTarget => continue,
                 else => return err,
             };

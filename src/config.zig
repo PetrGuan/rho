@@ -266,8 +266,8 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
         },
         .project => {},
     };
-    var result: Startup = .{ .user = user, .credential_files = try @import("store/directory.zig").credentialFiles(owned, cwd, user) };
-    result.credential_files.sidecars = &@import("auth/store.zig").lock_names;
+    const files = try @import("store/directory.zig").credentialFiles(owned, cwd, user, &@import("auth/store.zig").lock_names);
+    var result: Startup = .{ .user = user, .credential_files = files };
     errdefer result.close();
     var view: View = .{};
     result.global = document.Pin.open(user, options.trust == null) catch |err| return source(err, error.InvalidUserSettings);

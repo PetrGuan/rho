@@ -21,7 +21,7 @@ pub const Lane = struct {
 
     pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, name: [:0]const u8, mode: enum { create, inspect, recover }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
-        const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), location);
+        const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), location, &.{});
         try credentials.checkWrite(a, dir.root, name, cancel);
         if (try tree.lookup(dir.root.fd, name.ptr)) |old| try dir.validate(old);
         try cancel.check();
