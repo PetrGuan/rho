@@ -18,7 +18,7 @@ import tempfile
 import threading
 import unittest
 
-from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream
+from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream, temporary_home
 from search_cases import SearchCases
 from config_cases import ConfigCases
 from instruction_cases import InstructionCases
@@ -119,7 +119,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
     headless = HEADLESS
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = temporary_home()
         self.addCleanup(directory.cleanup)
         home = Path(directory.name).resolve()
         self.wd = home/'project'

@@ -4,10 +4,9 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
-import tempfile
 
 from context_cases import edit,message
-from contract import PI_SHA,Server,isolated,pack,stream
+from contract import PI_SHA,Server,isolated,pack,stream,temporary_home
 from rpc_cases import Client
 
 
@@ -44,8 +43,7 @@ def main(pi,app):
         });
     })));'''
     expected_count=len(keys)*len(bodies)
-    # Avoid the shared user-owned TMPDIR: unrelated sibling churn can invalidate the pinned Pi alias.
-    with tempfile.TemporaryDirectory(dir='/tmp') as tmp,Server([stream([dict(content='summary')])]*expected_count) as peer:
+    with temporary_home() as tmp,Server([stream([dict(content='summary')])]*expected_count) as peer:
         home=Path(tmp).resolve();cwd=home/'work';cwd.mkdir(mode=0o700);env=isolated(home)
         references=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',source],input=pack(dict(bodies=bodies,keys=keys)).encode(),env=env,cwd=pi,timeout=30))
         cases=0

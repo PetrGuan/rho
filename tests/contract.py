@@ -4,6 +4,7 @@ import http.server
 import json
 from pathlib import Path
 import re
+import tempfile
 import threading
 
 if not __debug__:
@@ -63,6 +64,12 @@ CASES = {
     'eof': [stream([dict(content='partial')], None)],
     'cancel': [''],
 }
+
+
+def temporary_home():
+    # Private mkdtemp leaf under a root-owned sticky directory. macOS's user-owned TMPDIR
+    # changes ctime when unrelated apps work, invalidating an explicitly pinned Pi alias.
+    return tempfile.TemporaryDirectory(dir='/tmp')
 
 
 def isolated(path):
