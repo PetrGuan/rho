@@ -117,7 +117,6 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     }
     try options.resolveFlags(&.{});
     if (options.warming != null and options.selected != .rpc) return error.InvalidCacheRoute;
-    parsing.* = false;
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
@@ -126,6 +125,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
     if (options.list_models != null) return @import("models/inventory.zig").list(a, gpa, cwd, &options);
+    parsing.* = false;
     if (options.export_name) |name| {
         try @import("store/export.zig").offline(a, gpa, cwd, options.agent_dir, options.session.?.open, name, options.presentation);
         return 0;

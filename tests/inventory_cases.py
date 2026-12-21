@@ -213,8 +213,11 @@ class InventoryCases:
                 while True:os.write(write,b'!'*4096)
             except BlockingIOError:pass
             os.set_blocking(write,True)
-            for args in [[],['--thinking','typo'],['--thinking','medium'],['--unknown']]:
-                with sp.Popen([self.app,'--list-models',*args],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=write) as p:
+            gone=self.wd/'removed';gone.mkdir()
+            for args in [[],['--thinking','typo'],['--thinking','medium'],['--unknown'],None]:
+                cwd=gone if args is None else self.wd
+                remove=(lambda:os.rmdir(gone)) if args is None else None
+                with sp.Popen([self.app,'--list-models',*(args or [])],cwd=cwd,preexec_fn=remove,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=write) as p:
                     try:
                         self.assertEqual(p.wait(timeout=4),1)
                         self.assertEqual(p.stdout.read(),b'');self.assertTrue(os.get_blocking(write))
