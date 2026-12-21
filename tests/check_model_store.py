@@ -144,6 +144,34 @@ def check_auth_alias(app,home,work):
     print('Credential store: default and explicit Pi file aliases blocked at cache hit, delete, create and post-sync')
 
 
+def check_saved_history(args,env,work,file,marker,previous,successor,record):
+    # Independent, already running owners can see these disk revisions in different orders.
+    def install(value,data):
+        file.write_text(pack(dict(openai=value)));marker.write_bytes(data)
+    denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
+    for damaged in (True,False):
+        with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            try:
+                def op(name):
+                    p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
+                    assert select.select([p.stdout],[],[],4)[0]
+                    return json.loads(p.stdout.readline())
+                if damaged:
+                    install(previous,record[:-1]+b'?');assert op('recover')==denied
+                    marker.write_bytes(b'');assert op('refresh')==pending
+                    marker.write_bytes(record);assert op('recover')['storage']=='committed'
+                    assert json.loads(file.read_bytes())==dict(openai=successor)
+                else:
+                    install(previous,record);assert op('refresh')==pending
+                    install(dict(successor,access='third',expires=3000),b'\0');assert op('refresh')==pending
+                    assert op('logout')['storage']=='committed'
+                    install(successor,b'');assert op('refresh')==pending
+                p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
+            finally:
+                if p.poll() is None:p.kill()
+    install(previous,record)
+
+
 def check_rotation(app,home,work):
     root=home/'rotation';root.mkdir(mode=0o700);file=root/'auth.json'
     args=[app,root];env=isolated(home);cmd=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
@@ -261,7 +289,8 @@ def check_rotation(app,home,work):
             assert request((pack(dict(op='refresh',provider='openai'))+'\n').encode())==dict(failure='RotationNeedsReview')
             assert request(cmd)==dict(result='review_required')
             marker.write_bytes(held[:-1]+b'?');assert request(recover)==dict(result='review_required')
-            marker.write_bytes(held);saved=request(recover);assert saved.get('storage')=='committed',saved
+            check_saved_history(args,env,work,file,marker,kept,new,held)
+            saved=request(recover);assert saved.get('storage')=='committed',saved
             assert json.loads(file.read_bytes())==dict(openai=new) and request(cmd)['storage']=='unchanged'
             scan=(pack(dict(op='refresh',provider='openai'))+'\n').encode()
             # Simulate a subsequent successful rotation by a second host, with the same refresh token.

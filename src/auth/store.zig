@@ -237,10 +237,8 @@ pub const Store = struct {
     // Backups can restore old credentials and apparently clean locks. Never evict a suspect token.
     const Stamp = struct {
         token: [32]u8,
-        // No predecessor means the exchange itself is uncertain. After a verified recovery
-        // only that predecessor is stale; another process may renew the successor normally.
-        predecessor: ?[32]u8 = null,
-        expected: ?[32]u8 = null,
+        predecessor: [32]u8,
+        state: union(enum) { unknown, damaged, waiting: [32]u8, retired },
         fn grant(value: OAuth) [32]u8 {
             var digest: [32]u8 = undefined;
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -250,7 +248,49 @@ pub const Store = struct {
             return digest;
         }
     };
-    const History = struct { stamps: [16]Stamp = undefined, used: usize = 0, overflow: bool = false };
+    const History = struct {
+        stamps: [16]Stamp = undefined,
+        used: usize = 0,
+        overflow: bool = false,
+
+        // Learning about a new uncertain exchange is independent of whether we'd accept its input.
+        fn record(self: *History, entry: Stamp) void {
+            for (self.stamps[0..self.used]) |*old| {
+                if (!std.mem.eql(u8, &old.token, &entry.token)) continue;
+                if (old.state == .unknown) return;
+                if (std.mem.eql(u8, &old.predecessor, &entry.predecessor)) {
+                    if (old.state == .damaged and entry.state != .damaged) old.state = entry.state;
+                    return;
+                }
+                if (old.state == .waiting and entry.state == .waiting and std.mem.eql(u8, &old.state.waiting, &entry.predecessor)) old.state = .retired;
+            }
+            if (self.used == self.stamps.len) {
+                self.overflow = true;
+                return;
+            }
+            self.stamps[self.used] = entry;
+            self.used += 1;
+        }
+        fn rejects(self: *History, digest: *const [32]u8, grant: *const [32]u8, confirmed: bool) bool {
+            var match: ?*Stamp = null;
+            for (self.stamps[0..self.used]) |*item| {
+                if (!std.mem.eql(u8, &item.token, digest)) continue;
+                if (std.mem.eql(u8, grant, &item.predecessor)) return true;
+                switch (item.state) {
+                    .unknown, .damaged => return true,
+                    .retired => {},
+                    .waiting => |expected| {
+                        if (!std.mem.eql(u8, grant, &expected)) return true;
+                        match = item;
+                    },
+                }
+            }
+            if (confirmed) if (match) |item| {
+                item.state = .retired;
+            };
+            return false;
+        }
+    };
     reader: Reader,
     uncertain: [count]History = @splat(.{}),
     pub fn init(location: dirs.Location) !Store {
@@ -260,12 +300,12 @@ pub const Store = struct {
         self.reader.deinit();
         std.crypto.secureZero(u8, std.mem.asBytes(&self.uncertain));
     }
-    const Observation = union(enum) { check, confirmed, uncertain, deferred: OAuth };
+    const Observation = union(enum) { check, confirmed, uncertain, damaged, deferred: OAuth };
     fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
         return self.track(id, value, if (marked) .uncertain else .check);
     }
     fn track(self: *Store, id: Provider, value: ?Credential, observation: Observation) bool {
-        const marked = observation == .uncertain or observation == .deferred;
+        const marked = observation != .check and observation != .confirmed;
         const current = value orelse return marked;
         if (current != .oauth) return marked;
         var digest: [32]u8 = undefined;
@@ -275,39 +315,21 @@ pub const Store = struct {
         defer self.reader.gate.unlock();
         const known = &self.uncertain[@backingInt(id)];
         if (known.overflow) return true;
-        var match: ?*Stamp = null;
-        for (known.stamps[0..known.used]) |*item| {
-            if (!std.mem.eql(u8, &item.token, &digest)) continue;
-            const stale = item.predecessor orelse return true;
-            const grant = Stamp.grant(current.oauth);
-            if (std.mem.eql(u8, &grant, &stale)) return true;
-            if (item.expected) |expected| {
-                if (!std.mem.eql(u8, &grant, &expected)) return true;
-                match = item;
-            }
-        }
-        if (observation != .check) if (match) |item| {
-            item.expected = null;
-        };
-        if (!marked) return false;
-        if (known.used == known.stamps.len) {
-            known.overflow = true;
-        } else {
-            var stamp = Stamp{ .token = digest };
-            if (observation == .deferred and std.mem.eql(u8, observation.deferred.refresh, current.oauth.refresh)) {
-                stamp.predecessor = Stamp.grant(current.oauth);
-                stamp.expected = Stamp.grant(observation.deferred);
-            }
-            known.stamps[known.used] = stamp;
-            known.used += 1;
-        }
+        const grant = Stamp.grant(current.oauth);
+        if (!marked) return known.rejects(&digest, &grant, observation == .confirmed);
+        known.record(.{ .token = digest, .predecessor = grant, .state = switch (observation) {
+            .damaged => .damaged,
+            .uncertain => .unknown,
+            .deferred => |v| if (std.mem.eql(u8, v.refresh, current.oauth.refresh)) .{ .waiting = Stamp.grant(v) } else .unknown,
+            else => unreachable,
+        } });
         return true;
     }
     fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential) bool {
         if (!lane.pending()) return self.track(id, value, .confirmed);
         if (lane.length == 1) return self.suspect(id, value, true);
         // An unreadable backup is not evidence of a second exchange.
-        const saved = Deferred.read(lane, id) catch return true;
+        const saved = Deferred.read(lane, id) catch return self.track(id, value, .damaged);
         const old = value orelse return true;
         if (old != .oauth or old.same(saved.credential())) return true;
         const before = Deferred.fingerprint(lane.arena, old.oauth) catch return true;
