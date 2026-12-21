@@ -379,6 +379,18 @@ class CredentialCases:
             self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
             self.assertEqual(self.search('grep',path=path,pattern='fixture')[0],'ProtectedCredential')
 
+    def test_credential_moved_writeback_link_protects_the_single_link_destination(self):
+        state=self.resource_home();marker=state/'.auth-openai.lock';target=self.wd/'ordinary.txt'
+        target.write_bytes(b'\0'+MARKER.encode());target.chmod(0o600);marker.symlink_to(target)
+        self.assertEqual(target.stat().st_nlink,1)
+        p,req,events=self.replay([batch(('read',dict(path='ordinary.txt'))),CASES['read'][1]],['--no-session','-p','inspect'])
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+        self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+        self.assertEqual(self.search('grep',path=target,pattern='fixture')[0],'ProtectedCredential')
+        (self.wd/'visible').write_text('fixture-visible')
+        text,_,failed=self.search('grep',path='.',pattern='fixture')
+        self.assertFalse(failed);self.assertIn('visible:',text);self.assertNotIn('ordinary.txt',text)
+
     def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
         state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
         os.link(src,self.wd/'other.txt')

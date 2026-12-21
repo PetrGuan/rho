@@ -146,6 +146,7 @@ const Reader = @import("../store/reader.zig").Reader(Snapshot, filename, List);
 pub const Outcome = enum { unchanged, committed };
 pub const Modify = struct {
     ctx: *anyopaque,
+    review: bool = false,
     // Synchronous, under the directory lock. Borrow current only for this call;
     // return null to leave it untouched, or supply bytes valid through modify().
     apply: *const fn (*anyopaque, ?Credential) anyerror!?Credential,
@@ -292,12 +293,15 @@ pub const Store = struct {
     }
     fn write(self: *Store, id: Provider, change: Change, cancel: *const os.Cancel) !Outcome {
         try cancel.check();
-        const dir = try self.reader.open(change == .modify) orelse return if (change == .recover) error.RotationNeedsReview else .unchanged;
+        // Do not create an empty lock as evidence of recovery after a partial restore.
+        const review = change == .modify and change.modify.review;
+        const existing = change == .recover or review;
+        const dir = try self.reader.open(change == .modify and !review) orelse return if (existing) error.RotationNeedsReview else .unchanged;
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        var lane = Lane.acquire(pool.allocator(), dir, self.reader.location, lock_names[@backingInt(id)], if (change == .recover) .recover else .create, cancel) catch |err| {
-            if (change == .recover and err == error.FileNotFound) return error.RotationNeedsReview;
+        var lane = Lane.acquire(pool.allocator(), dir, self.reader.location, lock_names[@backingInt(id)], if (existing) .recover else .create, cancel) catch |err| {
+            if (existing and err == error.FileNotFound) return error.RotationNeedsReview;
             return err;
         };
         defer lane.close();
@@ -308,6 +312,7 @@ pub const Store = struct {
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
         if (change == .recover) {
+            if (!lane.pending()) return .unchanged;
             const saved = Deferred.read(&lane, id) catch return error.RotationNeedsReview;
             const old = previous orelse return error.RotationNeedsReview;
             const value = Credential{ .oauth = .{ .access = saved.access, .refresh = saved.refresh, .expires = saved.expires } };
@@ -324,7 +329,7 @@ pub const Store = struct {
             const value = next orelse return .unchanged;
             try validate(value);
             if (previous) |old| {
-                if (lane.pending() and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
+                if ((review or lane.pending()) and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
                 if (old.same(value)) {
                     if (lane.pending()) try lane.mark(false);
                     return .unchanged;

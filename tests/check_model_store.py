@@ -237,11 +237,12 @@ def check_rotation(app,home,work):
         assert json.loads(sp.check_output(args,cwd=work,env=env,input=recover,timeout=5))==dict(result='review_required')
         assert stamp(file)==modified and marker.read_bytes()==record
         file.write_text(pack(dict(openai=old,google=other)))
-        p=sp.run(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),input=cmd+recover,
+        p=sp.run(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),input=cmd+recover+recover,
                  pass_fds=(trace.fileno(),),capture_output=True,timeout=6,check=True)
         trace.seek(0);assert not trace.read() and not p.stderr and b'synthetic' not in p.stdout
-        blocked,saved=map(json.loads,p.stdout.splitlines());assert blocked==dict(result='review_required')
+        blocked,saved,repeated=map(json.loads,p.stdout.splitlines());assert blocked==dict(result='review_required')
         assert saved['result']=='synchronized' and saved['storage']=='committed'
+        assert repeated==dict(saved,storage='unchanged'),repeated
         assert json.loads(file.read_bytes())==dict(openai=new,google=other) and marker.read_bytes()==b''
     # A non-cooperating replacement during the exchange must win over the late response.
     reset();a,b=socket.socketpair()

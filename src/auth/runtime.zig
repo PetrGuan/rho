@@ -31,7 +31,7 @@ pub const Receipt = union(enum) {
 pub const Storage = struct {
     ctx: *anyopaque,
     // Once committed, return the storage outcome even if cancelled before returning.
-    write: *const fn (*anyopaque, Provider, Change, *const os.Cancel) anyerror!auth.Outcome,
+    write: *const fn (*anyopaque, Provider, Change, bool, *const os.Cancel) anyerror!auth.Outcome,
     pending: ?*const fn (*anyopaque, Provider, *const os.Cancel) anyerror!?bool = null,
 
     pub fn file(store: *auth.Store) Storage {
@@ -45,12 +45,12 @@ pub const Storage = struct {
         const credential: *const auth.Credential = @ptrCast(@alignCast(ctx));
         return credential.*;
     }
-    fn persist(ctx: *anyopaque, id: Provider, change: Change, cancel: *const os.Cancel) !auth.Outcome {
+    fn persist(ctx: *anyopaque, id: Provider, change: Change, review: bool, cancel: *const os.Cancel) !auth.Outcome {
         const store: *auth.Store = @ptrCast(@alignCast(ctx));
         return switch (change) {
             .login => |credential| blk: {
                 var value = credential;
-                break :blk store.modify(id, .{ .ctx = &value, .apply = assign }, cancel);
+                break :blk store.modify(id, .{ .ctx = &value, .apply = assign, .review = review }, cancel);
             },
             .logout => store.delete(id, cancel),
             .rotate => |rotation| store.rotate(id, rotation, cancel),
@@ -154,7 +154,6 @@ pub const Runtime = struct {
         defer owner.gate.unlock();
         try self.live();
         try job.cancel.check();
-        job.review = owner.review.contains(job.id);
         if (owner.len == owner.jobs.len) return error.CredentialBusy;
         var scans: usize = 0;
         for (owner.jobs[0..owner.len]) |other| {
@@ -168,6 +167,8 @@ pub const Runtime = struct {
         while (owner.blocked(job)) try owner.gate.waitCancellable(job.cancel);
         try self.live();
         try job.cancel.check();
+        // The preceding writer may have discovered an uncertain exchange while we waited.
+        job.review = owner.review.contains(job.id);
         // A mutation supersedes every earlier scan, even if its own local sync fails.
         const slot = &owner.slots[@backingInt(job.id)];
         if (slot.current) |old| old.cancel.stop();
@@ -228,12 +229,12 @@ pub const Runtime = struct {
             owner.gate.lock();
             defer owner.gate.unlock();
             job.cancel.check() catch |err| return .{ .not_committed = err };
-            if (action == .rotate and owner.review.contains(job.id)) return .review_required;
+            if (action == .rotate and job.review) return .review_required;
             // An abandoned prompt didn't change the account. Invalidate only at the storage boundary.
             owner.slots[@backingInt(job.id)].view = null;
         }
         const store = owner.storage;
-        const outcome = store.write(store.ctx, job.id, action, job.cancel) catch |err| {
+        const outcome = store.write(store.ctx, job.id, action, job.review, job.cancel) catch |err| {
             const result: Receipt = switch (err) {
                 error.RotationNeedsReview => .review_required,
                 error.RotationDeferred => .deferred,

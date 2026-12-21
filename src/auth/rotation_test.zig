@@ -147,6 +147,29 @@ test "an already queued rotation cannot resubmit a credential whose exchange out
     try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
 }
 
+test "a restored auth file without its marker cannot authorize replaying an uncertain token" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try auth.Store.init(location);
+    defer store.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    const r = try owner.replace(.{ .ctx = &store, .inspect = inspect });
+    var cancel = os.Cancel{};
+    var issuer = Issuer{ .mode = .fail };
+    defer issuer.gate.deinit();
+    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
+    try t.expect(r.change(.openai, issuer.action(), &cancel) == .rotation_unsaved);
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    try t.expectEqual(0, std.c.unlinkat(dir.root.fd, ".auth-openai.lock", 0));
+    try t.expect(r.change(.openai, expired, &cancel) == .review_required);
+    try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
+    try t.expect(r.change(.openai, issuer.action(), &cancel) == .review_required);
+    try t.expectEqual(1, issuer.calls);
+}
+
 test "explicit login with the same API key reconciles a leftover pending marker" {
     const path = try temp.directory();
     defer temp.cleanup(path);

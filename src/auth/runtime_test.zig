@@ -60,7 +60,7 @@ const Fake = struct {
     fn local(self: *Fake) sync.Local {
         return .{ .ctx = self, .inspect = inspect };
     }
-    fn write(ctx: *anyopaque, id: Provider, op: sync.Change, cancel: *const os.Cancel) !auth.Outcome {
+    fn write(ctx: *anyopaque, id: Provider, op: sync.Change, _: bool, cancel: *const os.Cancel) !auth.Outcome {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         try cancel.check();
         const i = @backingInt(id);
