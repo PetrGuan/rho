@@ -106,6 +106,12 @@ Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8
 
 ## 实测
 
+### 显式刷新 · `e4bad5f`
+
+macOS arm64、Zig 0.17.1。[标准版](measurements/m4-refresh-macos-arm64.json) ReleaseSmall 1,015,344 B（相对 `8c4deb3` 增加 3.71%）、ReleaseFast 1,592,592 B；[headless](measurements/m4-refresh-headless-macos-arm64.json) 958,336 B（增加 3.94%）。[交错各 150 次](measurements/m4-refresh-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.4175/3.7633 → 3.4447/3.7994 ms，PTY 首帧 4.5640/5.0522 → 4.5853/5.0700 ms。
+
+[回环测量](measurements/m4-refresh-loop-macos-arm64.json)从进程创建到退出，含加载旧缓存、GET、检查与同步。交替测两种操作，分别预热 5 次、测量 50 次；另外各测 5 次 `/usr/bin/time -lp`。1,024 个模型、215,052 B 完整应答的 P50/P95 为 26.4910/27.1990 ms，峰值 physical footprint 中位数 9,208,312 B。条件请求收到 `304` 时为 25.1441/25.9039 ms、8,405,496 B。`304` 节省传输正文，但仍要验证和写回检查时间。以上并非线上延迟。
+
 ### 离线清单 · `fcf18c2`
 
 macOS arm64，Zig 0.17.1。[标准版](measurements/m4-inventory-macos-arm64.json) ReleaseSmall 979,024 B（比 `b0c15de` 多 4.03%），ReleaseFast 1,559,728 B；[headless](measurements/m4-inventory-headless-macos-arm64.json) 921,984 B（多 4.32%）。内置数据按 API 组共享类型、输入模态和兼容表，查询与更新复用分片索引；只有写入才保留原键序。单个空闲 RPC 的 physical footprint 为 1,884,160 B。
