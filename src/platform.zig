@@ -107,6 +107,23 @@ pub fn cwd(buf: *[std.posix.PATH_MAX]u8) ![]const u8 {
     return std.mem.sliceTo(path[0..buf.len], 0);
 }
 
+// F_GETPATH cannot represent a directory reached through a very deep openat chain.
+pub const DirectoryName = extern struct {
+    size: u32,
+    ref: sys.attrreference_t,
+    data: [std.posix.PATH_MAX]u8,
+
+    pub fn get(self: *DirectoryName, fd: c_int) ![]const u8 {
+        var attrs: sys.struct_attrlist = .{ .bitmapcount = sys.ATTR_BIT_MAP_COUNT, .commonattr = sys.ATTR_CMN_NAME };
+        if (sys.fgetattrlist(fd, &attrs, self, @sizeOf(DirectoryName), 0) != 0) return error.WorkingDirectoryUnavailable;
+        if (self.size < @offsetOf(DirectoryName, "data") or self.size > @sizeOf(DirectoryName)) return error.WorkingDirectoryUnavailable;
+        const n = self.ref.attr_length;
+        if (self.ref.attr_dataoffset != @sizeOf(sys.attrreference_t) or n == 0 or n > self.data.len or
+            self.size < @offsetOf(DirectoryName, "data") + n or self.data[n - 1] != 0) return error.WorkingDirectoryUnavailable;
+        return self.data[0 .. n - 1];
+    }
+};
+
 // Lookup of a known child requires directory search, not permission to list names.
 pub const search_dir: c.O = @bitCast(@as(u32, sys.O_SEARCH | sys.O_CLOEXEC | sys.O_NOFOLLOW));
 

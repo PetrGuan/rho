@@ -201,6 +201,22 @@ class CredentialCases:
                 self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
                 self.assertFalse(target.parent.exists())
 
+    def test_credential_guard_uses_relative_descriptors_beyond_absolute_path_limit(self):
+        state=self.resource_home();self.wd=self.wd/('w'*230);self.wd.mkdir(mode=0o700)
+        parts=[letter*205 for letter in 'abcd'];path='/'.join([*parts,'note'])
+        limit=os.pathconf(self.wd,'PC_PATH_MAX');self.assertLess(len(path),limit);self.assertGreater(len(str(self.wd/path)),limit)
+        flags=['--no-session','--allow-effects','write','-p','inspect']
+        write=('write',dict(path=path,content='first'))
+        alias=state/'auth.json';alias.symlink_to(self.wd/parts[0])
+        p,req,_=self.replay([batch(write),CASES['read'][1]],flags)
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+        self.assertFalse((self.wd/parts[0]).exists());alias.unlink()
+        for leaf in ('note','data','auth.json'):
+            path='/'.join([*parts,leaf])
+            ops=batch(('write',dict(path=path,content='first')),('edit',dict(path=path,oldText='first',newText='later')))
+            p,req,_=self.replay([ops,batch(('read',dict(path=path))),CASES['read'][1]],flags)
+            self.assertEqual((p.returncode,len(req)),(0,3));self.assertEqual(req[-1]['messages'][-1]['content'],'later')
+
     def test_credential_obsolete_environment_file_does_not_block_writes_with_explicit_state(self):
         state=self.resource_home();obsolete=state.parent.parent/'old';obsolete.write_text('obsolete')
         self.env['RHO_CODING_AGENT_DIR']=str(obsolete)

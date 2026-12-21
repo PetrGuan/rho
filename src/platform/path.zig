@@ -70,7 +70,7 @@ pub const Path = struct {
     /// A forbidden existing target invalidates sibling effects. Missing names may be
     /// created by an earlier call. No path selected here is trusted at execution time.
     pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, credentials: CredentialFiles, cancel: *const os.Cancel) !void {
-        if (access == .write) try credentials.checkWrite(a, root, self.name);
+        if (access == .write) try credentials.checkWrite(a, root, self.name, cancel);
         const names: []const Bytes = if (access == .write) &.{self.name} else try self.candidates(a);
         for (names) |name| {
             const parent = Parent.walk(root.fd, name, if (access == .write) .preflight else .existing, cancel) catch |err| {
@@ -250,34 +250,50 @@ pub const CredentialFiles = struct {
         }
 
         pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
-            if (try self.current()) |target| return sameFile(target, try identity(file, false) orelse return false);
+            return self.overlaps(a, try Future.resolve(a, file, false));
+        }
+
+        fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
+            if (try self.current()) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
             // A dangling file or directory link can redirect a future write, even through a Data alias.
             const dest = try Future.resolve(a, self.path, true);
-            const ours = try Future.resolve(a, file, false);
             return sameFile(dest.base, ours.base) and componentsOverlap(ours.tail, dest.tail);
         }
     };
     const Future = struct {
         base: c.Stat,
         tail: Bytes,
+
+        fn inTree(a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !Future {
+            // cwd + name can exceed PATH_MAX even when both are individually valid.
+            const parent = try Parent.walk(root.fd, name, .nearest, cancel);
+            defer parent.close();
+            if (std.mem.findScalar(u8, parent.leaf, '/') == null) {
+                const z = try std.posix.toPosixPath(parent.leaf);
+                if (try lookup(parent.dir, &z)) |info| return .{ .base = info, .tail = "" };
+            }
+            const missing = try std.fs.path.resolveAlloc(a, &.{ "/", parent.leaf });
+            return .{ .base = try stat(parent.dir), .tail = try unicode.normalize(a, missing[1..], .path_key) };
+        }
+
         fn resolve(a: Allocator, file: Bytes, comptime follow: bool) !Future {
             var base = file;
             while (true) {
                 const entry = if (follow) try lookup(c.AT.FDCWD, &(try std.posix.toPosixPath(base))) else try identity(base, false);
                 if (entry) |info| {
                     if (follow and c.S.ISLNK(info.mode)) return resolve(a, try canonical(a, file), false);
-                    return .{ .base = info, .tail = try unicode.normalize(a, file[base.len..], .path_key) };
+                    return .{ .base = info, .tail = try unicode.normalize(a, std.mem.trimStart(u8, file[base.len..], "/"), .path_key) };
                 }
                 base = std.fs.path.dirname(base) orelse return error.CredentialLookupFailed;
             }
         }
     };
 
-    pub fn checkWrite(self: CredentialFiles, a: Allocator, root: Root, name: Bytes) !void {
+    pub fn checkWrite(self: CredentialFiles, a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !void {
         if (self.names.len == 0) return;
-        const file = try std.fs.path.resolveAlloc(a, &.{ root.cwd, name });
+        const file = try Future.inTree(a, root, name, cancel);
         for (self.names) |entry| {
-            const match = entry.protects(a, file) catch |err| switch (err) {
+            const match = entry.overlaps(a, file) catch |err| switch (err) {
                 error.NoCredentialTarget => continue,
                 else => return err,
             };
@@ -302,13 +318,16 @@ pub const CredentialFiles = struct {
         const auth = if (ascii) std.ascii.eqlIgnoreCase(leaf, "auth.json") else if (try lookup(dir, "auth.json")) |f| sameFile(info, f) else false;
         const data = if (ascii) std.ascii.eqlIgnoreCase(leaf, "data") else if (try lookup(dir, "data")) |f| sameFile(info, f) else false;
         if (auth or data) {
-            var buf: [std.posix.PATH_MAX]u8 = undefined;
-            if (c.fcntl(dir, c.F.GETPATH, &buf) < 0) return error.WorkingDirectoryUnavailable;
-            const parent = std.mem.sliceTo(&buf, 0);
+            var buf: os.DirectoryName = undefined;
+            const parent = try buf.get(dir);
             // The displaced copy can survive an interrupted cleanup after RENAME_SWAP.
-            const stage = std.fs.path.basename(parent);
-            if (data and stage.len == ".rho-".len + 32 and std.ascii.startsWithIgnoreCase(stage, ".rho-")) return error.ProtectedCredential;
-            if (auth) checkModelWrite(parent) catch return error.ProtectedCredential;
+            if (data and parent.len == ".rho-".len + 32 and std.ascii.startsWithIgnoreCase(parent, ".rho-")) return error.ProtectedCredential;
+            if (auth and std.ascii.eqlIgnoreCase(parent, "agent")) {
+                const up = try std.posix.openat(dir, "..", os.search_dir, 0);
+                defer _ = c.close(up);
+                const base = try buf.get(up);
+                if (std.ascii.eqlIgnoreCase(base, ".rho") or std.ascii.eqlIgnoreCase(base, ".pi")) return error.ProtectedCredential;
+            }
         }
         // Don't let an exchange between open and the identity checks expose the old descriptor.
         const name = try std.posix.toPosixPath(leaf);
@@ -361,7 +380,7 @@ pub const Parent = struct {
         return walk(root, name, if (create) .create else .existing, cancel);
     }
 
-    fn walk(root: c_int, name: Bytes, mode: enum { existing, preflight, create }, cancel: ?*const os.Cancel) !Parent {
+    fn walk(root: c_int, name: Bytes, mode: enum { existing, preflight, create, nearest }, cancel: ?*const os.Cancel) !Parent {
         try validate(name);
         var dir = root;
         errdefer if (dir != root) {
@@ -374,6 +393,8 @@ pub const Parent = struct {
             if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
             const child = std.posix.openat(dir, part, os.search_dir, 0) catch |err| blk: {
                 if (mode == .existing or err != error.FileNotFound) return err;
+                // For identity comparisons keep the entire missing suffix, including this component.
+                if (mode == .nearest) return .{ .dir = dir, .owned = dir != root, .leaf = name[it.index.? - 1 - part.len ..] };
                 _ = try os.requireWriteDirectory(dir);
                 if (mode == .preflight) return err;
                 const z = try std.posix.toPosixPath(part);
