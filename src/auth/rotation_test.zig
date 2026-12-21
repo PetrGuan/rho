@@ -11,6 +11,7 @@ const expired = sync.Change{ .login = .{ .oauth = .{ .access = "first", .refresh
 const Issuer = struct {
     gate: Gate = .{},
     calls: usize = 0,
+    expected: []const u8 = "previous",
     mode: enum { pause, fail, invalid, success } = .pause,
     fn action(self: *Issuer) sync.Change {
         return .{ .rotate = .{ .ctx = self, .expires_by = 10, .request = exchange } };
@@ -21,7 +22,7 @@ const Issuer = struct {
         defer self.gate.unlock();
         self.calls += 1;
         self.gate.wake();
-        if (!std.mem.eql(u8, current.refresh, "previous")) return error.UnexpectedCredential;
+        if (!std.mem.eql(u8, current.refresh, self.expected)) return error.UnexpectedCredential;
         const start = os.nowMs(.MONOTONIC);
         while (self.mode == .pause) {
             if (os.nowMs(.MONOTONIC) - start > 3000) return error.IssuerTimeout;
@@ -206,6 +207,43 @@ test "restoring an old empty marker cannot clear a lost exchange with the same r
     try t.expect(!(try next.refresh(.openai, &cancel)).configured);
 }
 
+test "two observed uncertain exchanges are both remembered across a backup restore" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try auth.Store.init(location);
+    defer store.deinit();
+    var peer = try auth.Store.init(location);
+    defer peer.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    var other = sync.Owner{ .storage = .file(&peer) };
+    defer other.deinit();
+    const r = try owner.replace(.{ .ctx = &store, .inspect = inspect });
+    const b = try other.replace(.{ .ctx = &peer, .inspect = inspect });
+    var cancel = os.Cancel{};
+    var issuer = Issuer{ .mode = .fail };
+    defer issuer.gate.deinit();
+    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
+    try t.expect(r.change(.openai, issuer.action(), &cancel) == .rotation_unsaved);
+    var second = expired;
+    second.login.oauth.refresh = "another";
+    issuer.expected = "another";
+    try t.expectEqual(.committed, b.change(.openai, second, &cancel).synchronized);
+    try t.expect((try r.refresh(.openai, &cancel)).configured);
+    try t.expect(b.change(.openai, issuer.action(), &cancel) == .rotation_unsaved);
+    try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    const marker = try std.posix.openat(dir.root.fd, ".auth-openai.lock", .{ .ACCMODE = .RDWR }, 0);
+    defer _ = std.c.close(marker);
+    try t.expectEqual(0, std.c.ftruncate(marker, 0));
+    try t.expect(r.change(.openai, .recover, &cancel) == .review_required);
+    try t.expect(r.change(.openai, expired, &cancel) == .review_required);
+    try t.expect(r.change(.openai, issuer.action(), &cancel) == .review_required);
+    try t.expectEqual(2, issuer.calls);
+}
+
 test "explicit login with the same API key reconciles a leftover pending marker" {
     const path = try temp.directory();
     defer temp.cleanup(path);
@@ -246,7 +284,10 @@ test "a failed or invalid rotation never becomes an ordinary retryable pre-commi
     try t.expect(try r.view(.openai) == null);
     try t.expect(r.change(.openai, expired, &cancel) == .review_required);
     try t.expectEqual(.committed, r.change(.openai, .logout, &cancel).synchronized);
-    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
+    var fresh = expired;
+    fresh.login.oauth.refresh = "different";
+    issuer.expected = "different";
+    try t.expectEqual(.committed, r.change(.openai, fresh, &cancel).synchronized);
     issuer.mode = .invalid;
     try t.expectEqual(error.RotationNotSaved, r.change(.openai, issuer.action(), &cancel).rotation_unsaved);
     try t.expectEqual(2, issuer.calls);

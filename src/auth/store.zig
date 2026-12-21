@@ -178,7 +178,10 @@ const Deferred = struct {
         const record = Deferred{ .provider = id, .before = try fingerprint(lane.arena, previous), .access = value.access, .refresh = value.refresh, .expires = value.expires };
         try lane.preserve(try wire.encode(lane.arena, record));
     }
-    fn read(lane: *Lane, id: Provider) !Deferred {
+    fn credential(self: Deferred) Credential {
+        return .{ .oauth = .{ .access = self.access, .refresh = self.refresh, .expires = self.expires } };
+    }
+    fn read(lane: *const Lane, id: Provider) !Deferred {
         const raw = try lane.saved();
         try wire.validate(lane.arena, raw, Snapshot.max_bytes);
         const record = try std.json.parseFromSliceLeaky(Deferred, lane.arena, raw, .{});
@@ -231,9 +234,10 @@ const Guard = struct {
 };
 
 pub const Store = struct {
+    // Backups can restore old credentials and apparently clean locks. Never evict a suspect token.
+    const History = struct { stamps: [16][32]u8 = undefined, used: usize = 0, overflow: bool = false };
     reader: Reader,
-    // A backup can restore both the old credential and an apparently clean lock.
-    uncertain: [count]?[32]u8 = @splat(null),
+    uncertain: [count]History = @splat(.{}),
     pub fn init(location: dirs.Location) !Store {
         return .{ .reader = try Reader.init(private, location) };
     }
@@ -250,15 +254,24 @@ pub const Store = struct {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
         const known = &self.uncertain[@backingInt(id)];
-        if (marked and known.* == null) known.* = digest;
-        return marked or (known.* != null and std.mem.eql(u8, &known.*.?, &digest));
+        if (known.overflow) return true;
+        for (known.stamps[0..known.used]) |*item| if (std.mem.eql(u8, item, &digest)) return true;
+        if (!marked) return false;
+        if (known.used == known.stamps.len) {
+            known.overflow = true;
+        } else {
+            known.stamps[known.used] = digest;
+            known.used += 1;
+        }
+        return true;
     }
-    fn forget(self: *Store, id: Provider) void {
-        self.reader.gate.lock();
-        defer self.reader.gate.unlock();
-        const known = &self.uncertain[@backingInt(id)];
-        if (known.*) |*digest| std.crypto.secureZero(u8, digest);
-        known.* = null;
+    fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential) bool {
+        // A previous recovery may have committed, then stopped just before clearing the marker.
+        if (lane.length > 1) if (value) |old| {
+            const saved = Deferred.read(lane, id) catch return self.suspect(id, value, true);
+            if (old == .oauth and std.mem.eql(u8, old.oauth.refresh, saved.refresh)) return true;
+        };
+        return self.suspect(id, value, lane.pending());
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
         if (try self.reader.borrow(cancel, true)) |lease| lease.close();
@@ -298,7 +311,7 @@ pub const Store = struct {
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        const lane = Lane.acquire(pool.allocator(), dir, self.reader.location, lock_names[@backingInt(id)], .inspect, cancel) catch |err| {
+        const lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], .inspect, cancel) catch |err| {
             if (err == error.FileNotFound) return null;
             return err;
         };
@@ -307,7 +320,7 @@ pub const Store = struct {
         const lease = try self.reader.borrow(cancel, false) orelse return lane.pending();
         defer lease.close();
         try lease.check(cancel);
-        return self.suspect(id, lease.data.values[@backingInt(id)], lane.pending());
+        return self.blocked(&lane, id, lease.data.values[@backingInt(id)]);
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);
@@ -322,7 +335,7 @@ pub const Store = struct {
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        var lane = Lane.acquire(pool.allocator(), dir, self.reader.location, lock_names[@backingInt(id)], if (change == .recover) .recover else if (review) .restore else .create, cancel) catch |err| {
+        var lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], if (change == .recover) .recover else if (review) .restore else .create, cancel) catch |err| {
             if (change == .recover and err == error.FileNotFound) return error.RotationNeedsReview;
             return err;
         };
@@ -333,16 +346,16 @@ pub const Store = struct {
         defer draft.target.close();
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
-        const uncertain = self.suspect(id, previous, lane.pending());
+        const uncertain = self.blocked(&lane, id, previous);
         if (change == .recover) {
             if (!lane.pending()) return if (uncertain) error.RotationNeedsReview else .unchanged;
             const saved = Deferred.read(&lane, id) catch return error.RotationNeedsReview;
             const old = previous orelse return error.RotationNeedsReview;
-            const value = Credential{ .oauth = .{ .access = saved.access, .refresh = saved.refresh, .expires = saved.expires } };
+            const value = saved.credential();
             try validate(value);
+            if (self.suspect(id, value, false)) return error.RotationNeedsReview;
             if (old.same(value)) {
                 try lane.mark(false);
-                self.forget(id);
                 return .unchanged;
             }
             if (old != .oauth or !std.mem.eql(u8, &saved.before, &try Deferred.fingerprint(lane.arena, old.oauth))) return error.RotationNeedsReview;
@@ -357,7 +370,6 @@ pub const Store = struct {
                 if ((review or uncertain) and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
                 if (old.same(value)) {
                     if (lane.pending()) try lane.mark(false);
-                    self.forget(id);
                     return .unchanged;
                 }
             }
@@ -365,12 +377,11 @@ pub const Store = struct {
         } else {
             if (previous == null) {
                 if (lane.pending()) try lane.mark(false);
-                self.forget(id);
                 return .unchanged;
             }
             draft.data.values[@backingInt(id)] = null;
         }
-        return self.publish(guard, id, &draft, cancel);
+        return self.publish(guard, &draft, cancel);
     }
     fn exchange(self: *Store, guard: Guard, id: Provider, op: Rotation, cancel: *const os.Cancel) !Outcome {
         const lane = guard.lane;
@@ -378,7 +389,7 @@ pub const Store = struct {
             const draft = try guard.readLocked(cancel);
             defer draft.target.close();
             const stored = draft.data.values[@backingInt(id)];
-            if (self.suspect(id, stored, lane.pending())) return error.RotationNeedsReview;
+            if (self.blocked(lane, id, stored)) return error.RotationNeedsReview;
             const old = stored orelse return .unchanged;
             if (old != .oauth or old.oauth.expires > op.expires_by) return .unchanged;
             break :blk old;
@@ -392,12 +403,17 @@ pub const Store = struct {
             lane.mark(false) catch return error.RotationNeedsReview;
             return err;
         };
-        self.forget(id);
-        _ = self.suspect(id, previous, true);
-        const value = op.request(op.ctx, previous.oauth) catch return error.RotationOutcomeUnknown;
-        return self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| switch (err) {
-            error.RotationDeferred, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed, error.StagingCleanupFailed => return err,
-            else => return error.RotationNotSaved,
+        const value = op.request(op.ctx, previous.oauth) catch {
+            _ = self.suspect(id, previous, true);
+            return error.RotationOutcomeUnknown;
+        };
+        return self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| {
+            const same_token = std.mem.eql(u8, previous.oauth.refresh, value.refresh);
+            if (err != error.AppliedButCleanupFailed and !(err == error.RotationDeferred and same_token)) _ = self.suspect(id, previous, true);
+            return switch (err) {
+                error.RotationDeferred, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed, error.StagingCleanupFailed => err,
+                else => error.RotationNotSaved,
+            };
         };
     }
     fn finishRotation(self: *Store, guard: Guard, id: Provider, previous: Credential, next: Credential) !Outcome {
@@ -413,9 +429,9 @@ pub const Store = struct {
         defer draft.target.close();
         if (!previous.same(draft.data.values[@backingInt(id)] orelse return error.FileChanged)) return error.FileChanged;
         draft.data.set(id, next);
-        return self.publish(guard, id, &draft, null);
+        return self.publish(guard, &draft, null);
     }
-    fn publish(self: *Store, guard: Guard, id: Provider, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
+    fn publish(self: *Store, guard: Guard, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
         const a = guard.lane.arena;
         const target = draft.target;
         const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &draft.data }), "\n" });
@@ -434,8 +450,22 @@ pub const Store = struct {
         self.reader.invalidate();
         // Failure to remove the old staged file does not undo a confirmed publication.
         if (guard.lane.pending()) guard.lane.mark(false) catch return if (cleanup_failed) error.AppliedButCleanupAndMarkerFailed else error.AppliedButMarkerFailed;
-        self.forget(id);
         if (cleanup_failed) return error.AppliedButCleanupFailed;
         return .committed;
     }
 };
+
+test "uncertain refresh history never evicts a token and exhaustion is provider-local" {
+    var store = try Store.init(.{ .name = "/var/empty" });
+    defer store.deinit();
+    var value = Credential{ .oauth = .{ .access = "example", .refresh = "", .expires = 1 } };
+    var buf: [16]u8 = undefined;
+    for (0..17) |i| {
+        value.oauth.refresh = try std.fmt.bufPrint(&buf, "test-{d}", .{i});
+        try std.testing.expect(store.suspect(.openai, value, true));
+    }
+    value.oauth.refresh = "outside-budget";
+    try std.testing.expect(store.suspect(.openai, value, false));
+    try std.testing.expect(!store.suspect(.google, value, false));
+    try std.testing.expect(!store.suspect(.openai, .{ .api_key = "example" }, false));
+}

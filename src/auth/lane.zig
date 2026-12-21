@@ -4,6 +4,7 @@ const c = std.c;
 const os = @import("../platform.zig");
 const tree = @import("../platform/path.zig");
 const dirs = @import("../store/directory.zig");
+const Target = @import("../platform/replace.zig").Target;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const magic = "\x00rho-rotation-v1\n";
@@ -19,22 +20,41 @@ pub const Lane = struct {
     credentials: tree.CredentialFiles,
     arena: Allocator,
 
-    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, name: [:0]const u8, mode: enum { create, inspect, recover, restore }, cancel: *const os.Cancel) !Lane {
+    pub fn acquire(a: Allocator, dir: dirs.Directory, reader: anytype, name: [:0]const u8, mode: enum { create, inspect, recover, restore }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
-        const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), location, &.{});
+        const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), reader.location, &.{});
         try credentials.checkWrite(a, dir.root, name, cancel);
         const entry = try tree.lookup(dir.root.fd, name.ptr);
         if (entry) |old| try dir.validate(old);
+        if (mode == .restore and entry == null) {
+            // Never publish a clean-looking empty inode while an earlier result is uncertain.
+            const target = try Target.open(dir.root, name, true, cancel);
+            defer target.close();
+            if (target.original != null) return error.FileChanged;
+            const Install = struct {
+                owner: @TypeOf(reader),
+                policy: tree.CredentialFiles,
+                allocator: Allocator,
+                leaf: Bytes,
+                token: *const os.Cancel,
+                pub fn verifyTarget(self: @This(), root: tree.Root) !void {
+                    try self.owner.verifyTarget(root);
+                    try self.policy.checkWrite(self.allocator, root, self.leaf, self.token);
+                }
+            };
+            target.commitGuarded("\x00", cancel, Install{ .owner = reader, .policy = credentials, .allocator = a, .leaf = name, .token = cancel }) catch |err| return switch (err) {
+                error.AppliedButCleanupFailed, error.WriteOutcomeUnknown => error.RotationNeedsReview,
+                else => err,
+            };
+        }
         try cancel.check();
-        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR, .CREAT = mode == .create or (mode == .restore and entry == null), .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
+        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR, .CREAT = mode == .create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
         const size = (try tree.stat(fd)).size;
         if (size < 0 or size > limit) return error.InvalidCredentialLock;
-        var result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
+        const result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
         try result.verify();
-        // A replacement may recreate a lost lock, but never leave it looking reconciled on failure.
-        if (mode == .restore and entry == null and !result.pending()) try result.mark(true);
         return result;
     }
     pub fn close(self: Lane) void {
