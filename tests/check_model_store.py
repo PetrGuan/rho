@@ -144,6 +144,63 @@ def check_auth_alias(app,home,work):
     print('Credential store: default and explicit Pi file aliases blocked at cache hit, delete, create and post-sync')
 
 
+def check_rotation(app,home,work):
+    root=home/'rotation';root.mkdir(mode=0o700);file=root/'auth.json'
+    args=[app,root];env=isolated(home);cmd=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
+    old=dict(type='oauth',access='synthetic-old',refresh='synthetic-previous',expires=1000)
+    new=dict(type='oauth',access='synthetic-new',refresh='synthetic-next',expires=2000)
+    def reset():file.write_text(pack(dict(openai=old)));file.chmod(0o600);return stamp(file)
+    for phase in ('STORE_WAIT','ROTATE','STORE_SYNC'):
+        before=reset();lock=os.open(root,os.O_RDONLY)
+        try:
+            if phase=='STORE_WAIT':fcntl.flock(lock,fcntl.LOCK_EX)
+            parent,child=socket.socketpair()
+            with parent,child,tempfile.TemporaryFile() as trace:
+                cfg=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno()))
+                cfg['RHO_TEST_'+phase+'_FD']=str(child.fileno())
+                with sp.Popen(args,env=cfg,cwd=work,pass_fds=(trace.fileno(),child.fileno()),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                    child.close();parent.settimeout(4)
+                    try:
+                        p.stdin.write(cmd);p.stdin.flush();assert parent.recv(1)==b'!'
+                        assert bool(list(root.glob('.rho-*/data')))==(phase=='STORE_SYNC')
+                        p.terminate();parent.close();out,err=p.communicate(timeout=6)
+                        assert p.returncode==143 and not err and b'synthetic' not in out,(phase,p.returncode,out,err[:160])
+                        trace.seek(0);assert trace.read()==(b'!' if phase=='STORE_SYNC' else b'')
+                        if phase=='STORE_WAIT':
+                            assert json.loads(out)==dict(result='not_committed') and stamp(file)==before
+                        else:
+                            assert json.loads(out)==dict(result='unsynchronized',storage='committed')
+                            assert json.loads(file.read_bytes())==dict(openai=new)
+                    finally:
+                        if p.poll() is None:p.kill()
+            assert list(root.iterdir())==[file]
+        finally:os.close(lock)
+    # Keep the first exchange paused under the file lock until a second process actually waits.
+    reset();a,b=socket.socketpair();c,d=socket.socketpair()
+    def start(control,phase,trace):
+        cfg=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno()));cfg['RHO_TEST_'+phase+'_FD']=str(control.fileno())
+        p=sp.Popen(args,cwd=work,env=cfg,pass_fds=(control.fileno(),trace.fileno()),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE)
+        control.close();p.stdin.write(cmd);p.stdin.flush();return p
+    with a,b,c,d,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
+        a.settimeout(4);c.settimeout(4)
+        try:
+            assert a.recv(1)==b'!'
+            with start(d,'STORE_WAIT',trace) as q:
+                try:
+                    assert c.recv(1)==b'!';a.close();c.close()
+                    for proc,storage in ((p,'committed'),(q,'unchanged')):
+                        out,err=proc.communicate(timeout=6);assert proc.returncode==0 and not err and b'synthetic' not in out
+                        assert json.loads(out)==dict(result='synchronized',storage=storage,view=dict(stored='oauth',configured=True,available_models=1))
+                finally:
+                    if q.poll() is None:q.kill()
+        finally:
+            if p.poll() is None:p.kill()
+        trace.seek(0);assert not trace.read() and json.loads(file.read_bytes())==dict(openai=new)
+    before=reset();p=sp.run(args,cwd=work,env=env,input=cmd,capture_output=True,timeout=6,preexec_fn=short_write,check=True)
+    assert not p.stderr and json.loads(p.stdout)==dict(result='rotation_unsaved') and stamp(file)==before
+    print('Credential rotation: TERM at lock/exchange/sync, cross-process double-check and short write passed')
+
+
 def main(app,pi=None):
     app=Path(app).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -155,6 +212,7 @@ def main(app,pi=None):
             return [json.loads(line) for line in p.stdout.splitlines()]
         if pi:return compare(pi,run,home)
         check_auth_alias(app,home,work)
+        check_rotation(app,home,work)
         assert run([command('a'),dict(op='delete',provider='a')])==[dict(generation=0)]*2
         assert not state.exists()
         no_home(app,work,state)

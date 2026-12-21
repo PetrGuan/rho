@@ -1,0 +1,212 @@
+//! One owner per credential store, across replacements of a host's model runtime.
+//! Pi core/{model-runtime,runtime-credentials,agent-session-runtime}.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const os = @import("../platform.zig");
+const Gate = @import("../runtime.zig").Gate;
+const auth = @import("store.zig");
+const Provider = auth.Provider;
+
+pub const Change = union(enum) { login: auth.Credential, logout, rotate: auth.Rotation };
+/// A host interaction without a file lock. Borrow its result through loginWith().
+pub const Login = struct {
+    ctx: *anyopaque,
+    acquire: *const fn (*anyopaque, Provider, *const os.Cancel) anyerror!auth.Credential,
+};
+pub const Availability = struct {
+    stored: ?auth.Kind = null,
+    configured: bool = false,
+    available_models: u32 = 0,
+};
+pub const Receipt = union(enum) {
+    not_started: anyerror,
+    not_committed: anyerror,
+    unknown,
+    rotation_unsaved: anyerror,
+    unsynchronized: struct { storage: auth.Outcome, cause: anyerror },
+    synchronized: auth.Outcome,
+};
+
+pub const Storage = struct {
+    ctx: *anyopaque,
+    // Once committed, return the storage outcome even if cancelled before returning.
+    write: *const fn (*anyopaque, Provider, Change, *const os.Cancel) anyerror!auth.Outcome,
+
+    pub fn file(store: *auth.Store) Storage {
+        return .{ .ctx = store, .write = persist };
+    }
+    fn assign(ctx: *anyopaque, _: ?auth.Credential) !?auth.Credential {
+        const credential: *const auth.Credential = @ptrCast(@alignCast(ctx));
+        return credential.*;
+    }
+    fn persist(ctx: *anyopaque, id: Provider, change: Change, cancel: *const os.Cancel) !auth.Outcome {
+        const store: *auth.Store = @ptrCast(@alignCast(ctx));
+        return switch (change) {
+            .login => |credential| blk: {
+                var value = credential;
+                break :blk store.modify(id, .{ .ctx = &value, .apply = assign }, cancel);
+            },
+            .logout => store.delete(id, cancel),
+            .rotate => |rotation| store.rotate(id, rotation, cancel),
+        };
+    }
+};
+
+/// Local provider composition only. No requests, writes or publication inside the callback.
+pub const Local = struct {
+    ctx: *anyopaque,
+    inspect: *const fn (*anyopaque, Provider, *const os.Cancel) anyerror!Availability,
+};
+
+const Job = struct { id: Provider, writer: bool, cancel: *os.Cancel };
+const Slot = struct { current: ?*Job = null, view: ?Availability = null };
+
+pub const Owner = struct {
+    storage: Storage,
+    gate: Gate = .{},
+    epoch: u64 = 0,
+    closed: bool = false,
+    slots: [std.enums.values(Provider).len]Slot = @splat(.{}),
+    // Bounded FIFO of borrowed calls. Removal on cancellation cannot leave a ticket gap.
+    jobs: [32]*Job = undefined,
+    len: usize = 0,
+
+    pub fn deinit(self: *Owner) void {
+        std.debug.assert(self.len == 0);
+        self.gate.deinit();
+    }
+    fn retire(self: *Owner) void {
+        for (self.jobs[0..self.len]) |job| job.cancel.stop();
+        self.slots = @splat(.{});
+        self.gate.wake();
+    }
+    /// Reuse a Runtime for a shared session service. Replace only when its bindings change.
+    pub fn replace(self: *Owner, local: Local) !Runtime {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if (self.closed) return error.RuntimeClosed;
+        self.epoch = try std.math.add(u64, self.epoch, 1);
+        self.retire();
+        return .{ .owner = self, .epoch = self.epoch, .local = local };
+    }
+    /// Exit waits for all generations, including rotations that can no longer be cancelled.
+    pub fn close(self: *Owner) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.closed = true;
+        self.retire();
+        while (self.len != 0) self.gate.wait();
+    }
+    fn remove(self: *Owner, job: *Job) void {
+        const slot = &self.slots[@backingInt(job.id)];
+        if (slot.current == job) slot.current = null;
+        for (self.jobs[0..self.len], 0..) |other, i| {
+            if (other != job) continue;
+            self.len -= 1;
+            std.mem.copyForwards(*Job, self.jobs[i..self.len], self.jobs[i + 1 .. self.len + 1]);
+            self.gate.wake();
+            return;
+        }
+        unreachable;
+    }
+    fn leave(self: *Owner, job: *Job) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.remove(job);
+    }
+    fn blocked(self: *Owner, job: *Job) bool {
+        for (self.jobs[0..self.len]) |other| {
+            if (other == job) break;
+            if (other.writer and other.id == job.id) return true;
+        }
+        return false;
+    }
+};
+
+/// Each call borrows a dedicated cancellation flag. Retirement can stop that flag too.
+pub const Runtime = struct {
+    owner: *Owner,
+    epoch: u64,
+    local: Local,
+
+    fn live(self: Runtime) !void {
+        if (self.owner.closed) return error.RuntimeClosed;
+        if (self.owner.epoch != self.epoch) return error.RuntimeRetired;
+    }
+    pub fn view(self: Runtime, id: Provider) !?Availability {
+        const owner = self.owner;
+        owner.gate.lock();
+        defer owner.gate.unlock();
+        try self.live();
+        return owner.slots[@backingInt(id)].view;
+    }
+    fn enter(self: Runtime, job: *Job) !void {
+        const owner = self.owner;
+        owner.gate.lock();
+        defer owner.gate.unlock();
+        try self.live();
+        try job.cancel.check();
+        if (owner.len == owner.jobs.len) return error.CredentialBusy;
+        var scans: usize = 0;
+        for (owner.jobs[0..owner.len]) |other| {
+            if (other.cancel == job.cancel) return error.CancelInUse;
+            if (other.id == job.id and !other.writer) scans += 1;
+        }
+        if (!job.writer and (scans >= 2 or owner.blocked(job))) return error.CredentialBusy;
+        owner.jobs[owner.len] = job;
+        owner.len += 1;
+        errdefer owner.remove(job);
+        while (owner.blocked(job)) try owner.gate.waitCancellable(job.cancel);
+        try self.live();
+        try job.cancel.check();
+        // A mutation supersedes every earlier scan, even if its own local sync fails.
+        const slot = &owner.slots[@backingInt(job.id)];
+        if (slot.current) |old| old.cancel.stop();
+        slot.* = .{ .current = job };
+    }
+    fn sync(self: Runtime, job: *Job) !Availability {
+        const outcome = if (job.cancel.stopped()) error.Aborted else self.local.inspect(self.local.ctx, job.id, job.cancel);
+        const owner = self.owner;
+        owner.gate.lock();
+        defer owner.gate.unlock();
+        try self.live();
+        const slot = &owner.slots[@backingInt(job.id)];
+        if (slot.current != job) return error.Superseded;
+        try job.cancel.check();
+        const result = try outcome;
+        if (!result.configured and result.available_models != 0) return error.InvalidAvailability;
+        slot.view = result;
+        return result;
+    }
+    pub fn refresh(self: Runtime, id: Provider, cancel: *os.Cancel) !Availability {
+        var job = Job{ .id = id, .writer = false, .cancel = cancel };
+        try self.enter(&job);
+        defer self.owner.leave(&job);
+        return self.sync(&job);
+    }
+    /// Queue before prompting. A later logout must not slip ahead of an unfinished login.
+    pub fn loginWith(self: Runtime, id: Provider, flow: Login, cancel: *os.Cancel) Receipt {
+        var job = Job{ .id = id, .writer = true, .cancel = cancel };
+        self.enter(&job) catch |err| return .{ .not_started = err };
+        defer self.owner.leave(&job);
+        const value = flow.acquire(flow.ctx, id, cancel) catch |err| return .{ .not_committed = err };
+        return self.apply(&job, .{ .login = value });
+    }
+    pub fn change(self: Runtime, id: Provider, action: Change, cancel: *os.Cancel) Receipt {
+        var job = Job{ .id = id, .writer = true, .cancel = cancel };
+        self.enter(&job) catch |err| return .{ .not_started = err };
+        defer self.owner.leave(&job);
+        return self.apply(&job, action);
+    }
+    fn apply(self: Runtime, job: *Job, action: Change) Receipt {
+        job.cancel.check() catch |err| return .{ .not_committed = err };
+        const store = self.owner.storage;
+        const outcome = store.write(store.ctx, job.id, action, job.cancel) catch |err| return switch (err) {
+            error.WriteOutcomeUnknown => .unknown,
+            error.AppliedButCleanupFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
+            error.RotationOutcomeUnknown, error.RotationNotSaved => .{ .rotation_unsaved = err },
+            else => .{ .not_committed = err },
+        };
+        _ = self.sync(job) catch |err| return .{ .unsynchronized = .{ .storage = outcome, .cause = err } };
+        return .{ .synchronized = outcome };
+    }
+};

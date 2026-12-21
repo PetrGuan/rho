@@ -1,5 +1,5 @@
 //! Private Rho credentials. No command evaluation, environment expansion or network access.
-//! Pi core/auth-storage.ts and ai/src/auth/credential-store.ts (MIT, Earendil Inc.).
+//! Pi core/auth-storage.ts and ai/src/auth/{credential-store,resolve}.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const os = @import("../platform.zig");
 const dirs = @import("../store/directory.zig");
@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
 const filename = "auth.json";
+const Target = @import("../platform/replace.zig").Target;
 
 // All parse and serialization arenas use this child. Resizing or moving a region
 // behind the allocator would bypass wiping the old bytes on release.
@@ -25,9 +26,17 @@ fn free(_: *anyopaque, region: []u8, alignment: std.mem.Alignment, ra: usize) vo
 pub const Provider = enum { openai, anthropic, google, @"github-copilot", openrouter };
 pub const Kind = enum { api_key, oauth };
 const count = std.enums.values(Provider).len;
+pub const OAuth = struct {
+    access: Bytes,
+    refresh: Bytes,
+    expires: u64,
+    pub fn jsonStringify(_: OAuth, _: *std.json.Stringify) !void {
+        @compileError("OAuth credentials are not output values");
+    }
+};
 pub const Credential = union(Kind) {
     api_key: Bytes,
-    oauth: struct { access: Bytes, refresh: Bytes, expires: u64 },
+    oauth: OAuth,
     fn same(self: Credential, other: Credential) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
         return switch (self) {
@@ -137,6 +146,14 @@ pub const Modify = struct {
     apply: *const fn (*anyopaque, ?Credential) anyerror!?Credential,
 };
 
+/// A trusted provider supplies a bounded rotation. Its output must live through rotate().
+pub const Rotation = struct {
+    ctx: *anyopaque,
+    expires_by: u64,
+    request: *const fn (*anyopaque, OAuth) anyerror!OAuth,
+};
+const Change = union(enum) { modify: Modify, delete, rotate: Rotation };
+
 pub const Store = struct {
     reader: Reader,
     pub fn init(location: dirs.Location) !Store {
@@ -171,18 +188,21 @@ pub const Store = struct {
         return .{ .bytes = bytes };
     }
     pub fn modify(self: *Store, id: Provider, change: Modify, cancel: *const os.Cancel) !Outcome {
-        return self.write(id, change, cancel);
+        return self.write(id, .{ .modify = change }, cancel);
     }
     pub fn delete(self: *Store, id: Provider, cancel: *const os.Cancel) !Outcome {
-        return self.write(id, null, cancel);
+        return self.write(id, .delete, cancel);
     }
-    fn write(self: *Store, id: Provider, change: ?Modify, cancel: *const os.Cancel) !Outcome {
+    pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
+        return self.write(id, .{ .rotate = rotation }, cancel);
+    }
+    fn write(self: *Store, id: Provider, change: Change, cancel: *const os.Cancel) !Outcome {
         try cancel.check();
-        const dir = try self.reader.open(change != null) orelse return .unchanged;
+        const dir = try self.reader.open(change == .modify) orelse return .unchanged;
         defer dir.close();
         try dir.lockWith(cancel);
         try self.reader.verifyTarget(dir.root);
-        const target = try @import("../platform/replace.zig").Target.open(dir.root, filename, true, cancel);
+        const target = try Target.open(dir.root, filename, true, cancel);
         defer target.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
@@ -195,21 +215,37 @@ pub const Store = struct {
         } else .{};
         try cancel.check();
         const previous = current.values[@backingInt(id)];
-        if (change) |edit| {
-            const next = try edit.apply(edit.ctx, previous);
-            try cancel.check();
-            const value = next orelse return .unchanged;
+        const next: ?Credential = switch (change) {
+            .delete => if (previous != null) null else return .unchanged,
+            .modify => |edit| blk: {
+                const value = try edit.apply(edit.ctx, previous);
+                try cancel.check();
+                break :blk value orelse return .unchanged;
+            },
+            .rotate => |op| blk: {
+                // Re-read under the lock: a different process may have logged out or rotated already.
+                const old = previous orelse return .unchanged;
+                if (old != .oauth or old.oauth.expires > op.expires_by) return .unchanged;
+                try cancel.check();
+                break :blk .{ .oauth = op.request(op.ctx, old.oauth) catch return error.RotationOutcomeUnknown };
+            },
+        };
+        // The provider may have consumed a single-use token. Don't discard its replacement on abort.
+        return self.publish(a, target, &current, id, next, if (change == .rotate) null else cancel) catch |err| switch (err) {
+            error.WriteOutcomeUnknown, error.AppliedButCleanupFailed => return err,
+            else => return if (change == .rotate) error.RotationNotSaved else err,
+        };
+    }
+    fn publish(self: *Store, a: Allocator, target: Target, current: *Snapshot, id: Provider, next: ?Credential, cancel: ?*const os.Cancel) !Outcome {
+        if (next) |value| {
             try validate(value);
-            if (previous) |old| if (old.same(value)) return .unchanged;
+            if (current.values[@backingInt(id)]) |old| if (old.same(value)) return .unchanged;
             current.set(id, value);
-        } else {
-            if (previous == null) return .unchanged;
-            current.values[@backingInt(id)] = null;
-        }
-        const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &current }), "\n" });
+        } else current.values[@backingInt(id)] = null;
+        const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = current }), "\n" });
         if (bytes.len > Snapshot.max_bytes) return error.LimitExceeded;
         _ = try Snapshot.parse(a, bytes);
-        try self.reader.verifyTarget(dir.root);
+        try self.reader.verifyTarget(target.root);
         target.commitGuarded(bytes, cancel, &self.reader) catch |err| {
             if (err == error.WriteOutcomeUnknown or err == error.AppliedButCleanupFailed) self.reader.invalidate();
             return err;

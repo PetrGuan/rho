@@ -175,6 +175,10 @@ pub fn read(fd: c_int, buf: []u8) !usize {
 }
 
 pub fn write(fd: c_int, data: []const u8) !void {
+    return writeWith(fd, data, &.{});
+}
+
+pub fn writeWith(fd: c_int, data: []const u8, cancel: ?*const Cancel) !void {
     var remaining = data;
     while (remaining.len != 0) {
         const n = c.write(fd, remaining.ptr, remaining.len);
@@ -184,7 +188,7 @@ pub fn write(fd: c_int, data: []const u8) !void {
         }
         if (n == 0) return error.WriteFailed;
         switch (c.errno(n)) {
-            .INTR => if (signalStatus() != 0) return error.Aborted,
+            .INTR => if (cancel) |token| try token.check(),
             .AGAIN => {
                 var p = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
                 if (try std.posix.poll(&p, 5000) == 0) return error.OutputStalled;

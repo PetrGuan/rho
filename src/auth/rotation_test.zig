@@ -1,0 +1,134 @@
+const std = @import("std");
+const t = std.testing;
+const os = @import("../platform.zig");
+const temp = @import("../store/fixture.zig");
+const dirs = @import("../store/directory.zig");
+const auth = @import("store.zig");
+const sync = @import("runtime.zig");
+const Gate = @import("../runtime.zig").Gate;
+
+const expired = sync.Change{ .login = .{ .oauth = .{ .access = "first", .refresh = "previous", .expires = 10 } } };
+const Issuer = struct {
+    gate: Gate = .{},
+    calls: usize = 0,
+    mode: enum { pause, fail, invalid, success } = .pause,
+    fn action(self: *Issuer) sync.Change {
+        return .{ .rotate = .{ .ctx = self, .expires_by = 10, .request = exchange } };
+    }
+    fn exchange(ctx: *anyopaque, current: auth.OAuth) !auth.OAuth {
+        const self: *Issuer = @ptrCast(@alignCast(ctx));
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.calls += 1;
+        self.gate.wake();
+        if (!std.mem.eql(u8, current.refresh, "previous")) return error.UnexpectedCredential;
+        const start = os.nowMs(.MONOTONIC);
+        while (self.mode == .pause) {
+            if (os.nowMs(.MONOTONIC) - start > 3000) return error.IssuerTimeout;
+            try self.gate.waitCancellable(&.{});
+        }
+        if (self.mode == .fail) return error.FakeTransport;
+        return .{ .access = "second", .refresh = if (self.mode == .invalid) "" else "replacement", .expires = 20 };
+    }
+    fn wait(self: *Issuer) !void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        const start = os.nowMs(.MONOTONIC);
+        while (self.calls == 0) {
+            if (os.nowMs(.MONOTONIC) - start > 1000) return error.IssuerTimeout;
+            try self.gate.waitCancellable(&.{});
+        }
+    }
+    fn release(self: *Issuer) void {
+        self.gate.lock();
+        defer self.gate.unlock();
+        self.mode = .success;
+        self.gate.wake();
+    }
+};
+
+fn inspect(ctx: *anyopaque, id: auth.Provider, cancel: *const os.Cancel) !sync.Availability {
+    const store: *auth.Store = @ptrCast(@alignCast(ctx));
+    const list = try store.list(cancel);
+    for (list.rows[0..list.len]) |info| if (info.providerId == id) return .{ .stored = info.type, .configured = true, .available_models = 1 };
+    return .{};
+}
+
+const Worker = struct {
+    old: sync.Runtime,
+    issuer: *Issuer,
+    cancel: os.Cancel = .{},
+    result: sync.Receipt = undefined,
+    fn run(self: *Worker) void {
+        self.result = self.old.change(.openai, self.issuer.action(), &self.cancel);
+    }
+};
+
+test "retirement cannot cancel a rotation after exchange starts; the replacement observes the new disk value" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try auth.Store.init(location);
+    defer store.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    const local = sync.Local{ .ctx = &store, .inspect = inspect };
+    const first = try owner.replace(local);
+    var cancel = os.Cancel{};
+    try t.expectEqual(.committed, first.change(.openai, expired, &cancel).synchronized);
+    var issuer = Issuer{};
+    defer issuer.gate.deinit();
+    var w = Worker{ .old = first, .issuer = &issuer };
+    var next: sync.Runtime = undefined;
+    {
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&w});
+        defer thread.join();
+        defer issuer.release();
+        try issuer.wait();
+        next = try owner.replace(local);
+        try t.expect(w.cancel.stopped());
+        try t.expectError(error.CredentialBusy, next.refresh(.openai, &cancel));
+        try t.expect(try next.view(.openai) == null);
+    }
+    try t.expectEqual(.committed, w.result.unsynchronized.storage);
+    try t.expectEqual(error.RuntimeRetired, w.result.unsynchronized.cause);
+    try t.expectEqual(.unchanged, next.change(.openai, issuer.action(), &cancel).synchronized);
+    try t.expectEqual(.oauth, (try next.view(.openai)).?.stored.?);
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    {
+        var pool = std.heap.ArenaAllocator.init(t.allocator);
+        defer pool.deinit();
+        const bytes = (try dir.read(pool.allocator(), "auth.json")).?;
+        try t.expect(std.mem.find(u8, bytes, "replacement") != null and std.mem.find(u8, bytes, "previous") == null);
+    }
+    try t.expectEqual(.committed, next.change(.openai, .logout, &cancel).synchronized);
+    try t.expectEqual(.unchanged, next.change(.openai, issuer.action(), &cancel).synchronized);
+    try t.expectEqual(1, issuer.calls);
+    try t.expectEqual(sync.Availability{}, (try next.view(.openai)).?);
+    owner.close();
+}
+
+test "a failed or invalid rotation never becomes an ordinary retryable pre-commit cancellation" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var store = try auth.Store.init(.{ .name = path });
+    defer store.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    const r = try owner.replace(.{ .ctx = &store, .inspect = inspect });
+    var cancel = os.Cancel{};
+    var issuer = Issuer{ .mode = .fail };
+    defer issuer.gate.deinit();
+    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
+    try t.expectEqual(error.RotationOutcomeUnknown, r.change(.openai, issuer.action(), &cancel).rotation_unsaved);
+    try t.expectEqual(1, issuer.calls);
+    try t.expect(try r.view(.openai) == null);
+    issuer.mode = .invalid;
+    try t.expectEqual(error.RotationNotSaved, r.change(.openai, issuer.action(), &cancel).rotation_unsaved);
+    try t.expectEqual(2, issuer.calls);
+    try t.expect(try r.view(.openai) == null);
+    cancel.stop();
+    try t.expectEqual(error.Aborted, r.change(.openai, issuer.action(), &cancel).not_started);
+    try t.expectEqual(2, issuer.calls);
+}
