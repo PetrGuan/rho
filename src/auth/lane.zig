@@ -52,7 +52,7 @@ pub const Lane = struct {
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
         const size = (try tree.stat(fd)).size;
-        if (size < 0 or size > limit) return error.InvalidCredentialLock;
+        if (size < 0) return error.InvalidCredentialLock;
         const result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
         try result.verify();
         return result;
@@ -73,20 +73,25 @@ pub const Lane = struct {
         try os.requireNoAcl(self.fd);
         try self.credentials.exclude(info);
         if (info.size != self.length) return error.InvalidCredentialLock;
-        if (self.pending()) {
-            var bytes: [magic.len]u8 = undefined;
-            const n = @min(self.length, bytes.len);
-            if (c.pread(self.fd, &bytes, n, 0) != n or !std.mem.eql(u8, bytes[0..n], magic[0..n])) return error.InvalidCredentialLock;
-        }
+    }
+    // A malformed record still quarantines the account. Identity checks must precede decoding.
+    pub fn validHeader(self: *const Lane) bool {
+        if (!self.pending()) return true;
+        if (self.length > limit or (self.length != 1 and self.length <= header)) return false;
+        var bytes: [magic.len]u8 = undefined;
+        const n = @min(self.length, bytes.len);
+        return c.pread(self.fd, &bytes, n, 0) == n and std.mem.eql(u8, bytes[0..n], magic[0..n]);
     }
     fn confirm(self: *const Lane) !void {
         while (c.fsync(self.fd) != 0) {
             if (c.errno(-1) != .INTR) return error.RotationMarkerFailed;
         }
         try self.verify();
+        if (!self.validHeader()) return error.InvalidCredentialLock;
     }
     pub fn mark(self: *Lane, active: bool) !void {
         try self.verify();
+        if (!self.validHeader()) return error.InvalidCredentialLock;
         if (c.ftruncate(self.fd, @intFromBool(active)) != 0) return error.RotationMarkerFailed;
         self.length = @intFromBool(active);
         try self.confirm();
@@ -104,10 +109,10 @@ pub const Lane = struct {
         try self.confirm();
     }
     pub fn saved(self: *const Lane) !Bytes {
-        if (self.length <= header) return error.RotationNeedsReview;
+        if (self.length <= header or self.length > limit) return error.RotationNeedsReview;
         try self.verify();
         const bytes = try self.arena.alloc(u8, self.length);
-        if (c.pread(self.fd, bytes.ptr, bytes.len, 0) != bytes.len) return error.RotationNeedsReview;
+        if (c.pread(self.fd, bytes.ptr, bytes.len, 0) != bytes.len or !std.mem.startsWith(u8, bytes, magic)) return error.RotationNeedsReview;
         var digest: [Hash.digest_length]u8 = undefined;
         Hash.hash(bytes[header..], &digest, .{});
         if (!std.mem.eql(u8, bytes[magic.len..header], &digest)) return error.RotationNeedsReview;

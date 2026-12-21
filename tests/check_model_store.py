@@ -149,23 +149,31 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
     def install(value,data):
         file.write_text(pack(dict(openai=value)));marker.write_bytes(data)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for damaged in (True,False):
+    for case in ('magic','body','installed','retired','pending'):
         with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
                     p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
-                if damaged:
-                    install(previous,record[:-1]+b'?');assert op('recover')==denied
-                    marker.write_bytes(b'');assert op('refresh')==pending
+                if case in ('magic','body'):
+                    broken=b'?'+record[1:] if case=='magic' else record[:-1]+b'?'
+                    install(previous,broken);assert op('recover')==denied,(case,'corrupt')
+                    marker.write_bytes(b'');assert op('refresh')==pending,(case,'rollback')
                     marker.write_bytes(record);assert op('recover')['storage']=='committed'
                     assert json.loads(file.read_bytes())==dict(openai=successor)
+                elif case=='installed':
+                    install(successor,record);assert op('recover')['storage']=='unchanged'
+                    install(previous,b'');assert op('refresh')==pending,(case,'rollback')
                 else:
-                    install(previous,record);assert op('refresh')==pending
-                    install(dict(successor,access='third',expires=3000),b'\0');assert op('refresh')==pending
+                    install(previous,record)
+                    if case=='retired':
+                        assert op('recover')['storage']=='committed';install(previous,b'\0')
+                    else:
+                        assert op('refresh')==pending;install(dict(successor,access='third',expires=3000),b'\0')
+                    assert op('refresh')==pending
                     assert op('logout')['storage']=='committed'
-                    install(successor,b'');assert op('refresh')==pending
+                    install(successor,b'');assert op('refresh')==pending,(case,'replay')
                 p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
             finally:
                 if p.poll() is None:p.kill()
