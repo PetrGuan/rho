@@ -193,6 +193,34 @@ class InventoryCases:
                         if p.poll() is None:p.kill()
             finally:os.close(read);os.close(write)
 
+    def test_inventory_inherited_deadline_survives_blocked_listing(self):
+        state=self.resource_home()
+        save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id=str(i),name='x'*3000) for i in range(512)]))))
+        with sp.Popen([self.app,'--list-models','--mode','json'],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,
+                      stdout=sp.PIPE,stderr=sp.PIPE,preexec_fn=lambda:signal.alarm(1)) as p:
+            try:
+                self.assertTrue(select.select([p.stdout],[],[],3)[0]);self.assertTrue(os.read(p.stdout.fileno(),1))
+                self.assertEqual(p.wait(timeout=3),142)
+            finally:
+                if p.poll() is None:p.kill()
+
+    def test_inventory_busy_cache_and_full_stderr_terminate_without_stdout(self):
+        state=self.resource_home();save(state/'models-store.json',dict(local=dict(models=[])))
+        fd=os.open(state,os.O_RDONLY);read,write=os.pipe()
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX);os.set_blocking(write,False)
+            try:
+                while True:os.write(write,b'!'*4096)
+            except BlockingIOError:pass
+            os.set_blocking(write,True)
+            with sp.Popen([self.app,'--list-models'],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=write) as p:
+                try:
+                    self.assertEqual(p.wait(timeout=4),1)
+                    self.assertEqual(p.stdout.read(),b'');self.assertTrue(os.get_blocking(write))
+                finally:
+                    if p.poll() is None:p.kill()
+        finally:os.close(fd);os.close(read);os.close(write)
+
     def test_inventory_shared_pipe_does_not_change_a_peer_or_block_on_its_exit(self):
         state=self.resource_home()
         save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id=str(i),name='x'*3000) for i in range(512)]))))

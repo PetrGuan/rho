@@ -157,51 +157,6 @@ pub fn read(fd: c_int, buf: []u8) !usize {
     return error.Aborted;
 }
 
-/// Only for the single-threaded listing command's final output, never a session.
-/// Another process may share the pipe's open file description. Interrupt blocking
-/// writes periodically instead of changing O_NONBLOCK underneath that process.
-pub const ListingOutput = struct {
-    fd: c_int,
-
-    fn tick(_: c.SIG) callconv(.c) void {}
-    pub fn open(fd: c_int) !ListingOutput {
-        std.posix.sigaction(.ALRM, &.{ .handler = .{ .handler = tick }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
-        var mask = std.posix.sigemptyset();
-        std.posix.sigaddset(&mask, .ALRM);
-        std.posix.sigprocmask(sys.SIG_UNBLOCK, &mask, null);
-        const pulse = sys.struct_timeval{ .tv_usec = 50000 };
-        if (sys.setitimer(sys.ITIMER_REAL, &.{ .it_interval = pulse, .it_value = pulse }, null) != 0) return error.WriteFailed;
-        return .{ .fd = fd };
-    }
-    pub fn close(_: ListingOutput) void {
-        _ = sys.setitimer(sys.ITIMER_REAL, &.{}, null);
-    }
-    pub fn send(self: ListingOutput, data: []const u8, budget: i64) !void {
-        var rest = data;
-        var last = nowMs(.MONOTONIC);
-        while (rest.len != 0) {
-            if (signalStatus() != 0) return error.Aborted;
-            if (nowMs(.MONOTONIC) -| last >= budget) return error.OutputStalled;
-            const n = c.write(self.fd, rest.ptr, rest.len);
-            if (n > 0) {
-                rest = rest[@intCast(n)..];
-                last = nowMs(.MONOTONIC);
-                continue;
-            }
-            if (n == 0) return error.WriteFailed;
-            switch (c.errno(n)) {
-                .INTR => continue,
-                .AGAIN => {
-                    var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.OUT, .revents = 0 }};
-                    const ready = c.poll(&fds, 1, 50);
-                    if (ready < 0 and c.errno(ready) != .INTR) return error.WriteFailed;
-                },
-                else => return error.WriteFailed,
-            }
-        }
-    }
-};
-
 pub fn write(fd: c_int, data: []const u8) !void {
     var remaining = data;
     while (remaining.len != 0) {

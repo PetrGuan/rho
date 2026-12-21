@@ -1,6 +1,7 @@
 //! Offline metadata only. Never construct a provider, inspect credentials or load project data.
 const std = @import("std");
 const os = @import("../platform.zig");
+const listing = @import("../platform/listing.zig");
 const dirs = @import("../store/directory.zig");
 const wire = @import("../protocol/wire.zig");
 const cli = @import("../cli.zig");
@@ -63,22 +64,22 @@ fn matches(row: models.Model, filter: Bytes) bool {
     return true;
 }
 
-fn printText(a: Allocator, out: os.ListingOutput, rows: []const models.Model) !void {
-    try out.send("provider\ttype\tid\tapi\tadapter\tcontext\tmax-out\torigin\tname\n", 5000);
-    for (rows) |m| {
+fn printText(a: Allocator, rows: []const models.Model) !void {
+    const parts = try a.alloc(Bytes, rows.len + 1);
+    parts[0] = "provider\ttype\tid\tapi\tadapter\tcontext\tmax-out\torigin\tname\n";
+    for (rows, parts[1..]) |m, *part| {
         const context = if (m.contextWindow) |n| try a.print("{d}", .{n}) else "-";
         const maximum = if (m.maxTokens) |n| try a.print("{d}", .{n}) else "-";
-        try out.send(try a.print("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}{s}\t{s}\n", .{ @tagName(m.provider), @tagName(m.type), m.id, m.api, if (m.adapter) "yes" else "no", context, maximum, @tagName(m.origin), if (m.overridden) "+override" else "", m.name }), 5000);
+        part.* = try a.print("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}{s}\t{s}\n", .{ @tagName(m.provider), @tagName(m.type), m.id, m.api, if (m.adapter) "yes" else "no", context, maximum, @tagName(m.origin), if (m.overridden) "+override" else "", m.name });
     }
+    try listing.send(1, parts, 5000);
 }
 
 fn warn(s: Bytes) void {
-    const err = os.ListingOutput.open(2) catch return;
-    defer err.close();
-    err.send(s, 200) catch {};
+    listing.send(2, &.{s}, 200) catch {};
 }
 
-pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u8 {
+pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) u8 {
     return run(a, gpa, cwd, options) catch |err| switch (err) {
         error.Aborted => 1,
         error.OutputStalled, error.WriteFailed => blk: {
@@ -86,7 +87,11 @@ pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
             warn("rho: model list output incomplete\n");
             break :blk 1;
         },
-        else => return err,
+        else => blk: {
+            var buf: [192]u8 = undefined;
+            warn(std.fmt.bufPrint(&buf, "rho: {s}\n", .{@errorName(err)}) catch "rho: model list failed\n");
+            break :blk 1;
+        },
     };
 }
 fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u8 {
@@ -143,13 +148,10 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
     defer latest.close();
     try inputs.verify(latest);
     try cancel.check();
-    const out = try os.ListingOutput.open(1);
-    defer out.close();
     if (options.selected == .json) {
         const result = .{ .providers = statuses.items, .models = rows.items, .unsupportedProviders = unsupported };
         try wire.checkFrame(gpa, result);
-        try out.send(try wire.encode(a, result), 5000);
-        try out.send("\n", 5000);
-    } else try printText(a, out, rows.items);
+        try listing.send(1, &.{ try wire.encode(a, result), "\n" }, 5000);
+    } else try printText(a, rows.items);
     return if (partial) 1 else 0;
 }
