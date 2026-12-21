@@ -8,6 +8,10 @@ const sync = @import("auth/runtime.zig");
 const Location = @import("store/directory.zig").Location;
 const Bytes = []const u8;
 
+pub fn intentSynced() void {
+    @import("replay_main.zig").barrier("RHO_TEST_INTENT_FD");
+}
+
 pub fn rejectDeferredSync() bool {
     return std.c.getenv("RHO_TEST_DEFERRED_SYNC_FAIL") != null;
 }

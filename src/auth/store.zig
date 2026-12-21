@@ -321,13 +321,21 @@ pub const Store = struct {
     fn observe(self: *Store, lane: *const Lane, id: Provider) ?Deferred {
         if (lane.pending()) self.requireMarker(id, true);
         if (lane.length <= 1) return null;
-        if (lane.intent()) |intent| {
-            self.reader.gate.lock();
-            defer self.reader.gate.unlock();
-            self.uncertain[@backingInt(id)].record(private, .{ .operation = intent.operation, .token = intent.token, .predecessor = intent.before, .state = .unknown });
+        const intent = lane.intent();
+        const saved = Deferred.read(lane, id) catch {
+            if (intent) |prior| {
+                self.reader.gate.lock();
+                defer self.reader.gate.unlock();
+                self.uncertain[@backingInt(id)].record(private, .{ .operation = prior.operation, .token = prior.token, .predecessor = prior.before, .state = .unknown });
+            } else self.unidentified(id);
             return null;
+        };
+        if (intent) |prior| {
+            if (!std.mem.eql(u8, &prior.operation, &saved.operation) or !std.mem.eql(u8, &prior.token, &saved.before_token) or !std.mem.eql(u8, &prior.before, &saved.before)) {
+                self.unidentified(id);
+                return null;
+            }
         }
-        const saved = Deferred.read(lane, id) catch return null;
         const next = saved.credential().oauth;
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
@@ -516,7 +524,10 @@ pub const Store = struct {
             return err;
         };
         const operation = lane.active.?;
-        guard.verifyTarget(lane.dir.root) catch return error.RotationNeedsReview;
+        guard.verifyTarget(lane.dir.root) catch |err| {
+            lane.clear() catch return error.RotationNeedsReview;
+            return err;
+        };
         cancel.check() catch |err| {
             lane.clear() catch return error.RotationNeedsReview;
             return err;

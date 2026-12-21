@@ -10,7 +10,7 @@ const Bytes = []const u8;
 const magic = "\x00rho-rotation-v1\n";
 const quarantine = "\x01";
 const Hash = std.crypto.hash.sha2.Sha256;
-const header = magic.len + Hash.digest_length;
+const header = @sizeOf(Intent) + magic.len + Hash.digest_length;
 const limit = 256 * 1024;
 
 const Operation = @import("history.zig").Operation;
@@ -106,7 +106,7 @@ pub const Lane = struct {
     }
     pub fn intent(self: *const Lane) ?Intent {
         var value: Intent = undefined;
-        if (self.length != @sizeOf(Intent) or c.pread(self.fd, std.mem.asBytes(&value), self.length, 0) != self.length) return null;
+        if (self.length < @sizeOf(Intent) or c.pread(self.fd, std.mem.asBytes(&value), @sizeOf(Intent), 0) != @sizeOf(Intent)) return null;
         return if (std.mem.eql(u8, &value.checksum, &value.digest())) value else null;
     }
     pub fn needsInput(self: *const Lane) bool {
@@ -114,11 +114,15 @@ pub const Lane = struct {
     }
     // A malformed record still quarantines the account. Identity checks must precede decoding.
     pub fn validHeader(self: *const Lane) bool {
-        if (!self.pending() or self.intent() != null) return true;
-        if (self.length > limit or (self.length != 1 and self.length <= header)) return false;
+        if (!self.pending()) return true;
+        if (self.length == 1) {
+            var byte: [1]u8 = undefined;
+            return c.pread(self.fd, &byte, 1, 0) == 1 and (byte[0] == 0 or byte[0] == quarantine[0]);
+        }
+        if (self.length > limit or self.intent() == null) return false;
+        if (self.length == @sizeOf(Intent)) return true;
         var bytes: [magic.len]u8 = undefined;
-        const n = @min(self.length, bytes.len);
-        return c.pread(self.fd, &bytes, n, 0) == n and (std.mem.eql(u8, bytes[0..n], magic[0..n]) or (n == 1 and bytes[0] == quarantine[0]));
+        return self.length > header and c.pread(self.fd, &bytes, bytes.len, @sizeOf(Intent)) == bytes.len and std.mem.eql(u8, &bytes, magic);
     }
     fn confirm(self: *const Lane) !void {
         if (@hasDecl(@import("root"), "rejectDeferredSync") and self.length > @sizeOf(Intent) and @import("root").rejectDeferredSync()) return error.RotationMarkerFailed;
@@ -139,6 +143,7 @@ pub const Lane = struct {
         if (self.length != @sizeOf(Intent)) return error.RotationMarkerFailed;
         self.active = value.operation;
         try self.confirm();
+        if (@hasDecl(@import("root"), "intentSynced")) @import("root").intentSynced();
     }
     pub fn clear(self: *Lane) !void {
         try self.verify();
@@ -149,14 +154,15 @@ pub const Lane = struct {
     }
     // Only on prolonged lock contention. No directory lock or second exchange is needed.
     pub fn preserve(self: *Lane, body: Bytes) !void {
-        if (self.intent() == null or body.len <= @sizeOf(Intent) or body.len > limit - header) return error.InvalidCredentialLock;
+        if (self.length != @sizeOf(Intent) or self.intent() == null or body.len > limit - header) return error.InvalidCredentialLock;
         var digest: [Hash.digest_length]u8 = undefined;
         Hash.hash(body, &digest, .{});
         const bytes = try std.mem.concat(self.arena, u8, &.{ magic, &digest, body });
         try self.verify();
-        // The positional intent write left this descriptor at offset zero.
+        // A short receipt must not overwrite the already synchronized exchange identity.
+        if (c.lseek(self.fd, 0, c.SEEK.END) != @sizeOf(Intent)) return error.InvalidCredentialLock;
         try os.writeWith(self.fd, bytes, null);
-        self.length = bytes.len;
+        self.length += bytes.len;
         self.active = null;
         try self.confirm();
     }
@@ -168,7 +174,7 @@ pub const Lane = struct {
         if (c.pread(self.fd, bytes.ptr, bytes.len, 0) != bytes.len) return error.RotationNeedsReview;
         var digest: [Hash.digest_length]u8 = undefined;
         Hash.hash(bytes[header..], &digest, .{});
-        if (!std.mem.eql(u8, bytes[magic.len..header], &digest)) return error.RotationNeedsReview;
+        if (!std.mem.eql(u8, bytes[header - Hash.digest_length .. header], &digest)) return error.RotationNeedsReview;
         try self.verify();
         return bytes[header..];
     }

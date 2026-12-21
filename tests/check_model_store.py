@@ -150,19 +150,21 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
         file.write_text(pack(dict(openai=value)));file.chmod(0o600)
         marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for case in ('independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
+    for case in ('damaged_intent','independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
         with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
                     p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
-                if case=='independent_intent':
+                if case in ('damaged_intent','independent_intent'):
                     install(previous,record);assert op('refresh')==pending
                     marker.write_bytes(b'')
                     command=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
                     lost=sp.check_output(args,cwd=work,env=env,input=command,preexec_fn=short_auth_write,timeout=5)
                     assert json.loads(lost)==dict(result='rotation_unsaved')
+                    if case=='damaged_intent':
+                        damaged=bytearray(marker.read_bytes());damaged[-1]^=1;marker.write_bytes(damaged)
                     assert op('refresh')==pending
                     install(successor,record);assert op('recover')==denied
                     assert marker.read_bytes()==record
@@ -286,6 +288,21 @@ def check_rotation(app,home,work):
                                pass_fds=(trace.fileno(),),input=cmd,timeout=5,preexec_fn=short_write)
         trace.seek(0);assert not trace.read() and stamp(file)==before
         assert json.loads(failed)==dict(result='not_committed') and (root/'.auth-openai.lock').read_bytes()==b''
+    # The final authority check can fail after the intent was flushed but before exchange.
+    marker=root/'.auth-openai.lock';alias=Path(env['PI_CODING_AGENT_DIR'])/'auth.json'
+    a,b=socket.socketpair()
+    with a,b,tempfile.TemporaryFile() as trace:
+        cfg=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno()),RHO_TEST_INTENT_FD=str(b.fileno()))
+        with sp.Popen(args,cwd=work,env=cfg,pass_fds=(b.fileno(),trace.fileno()),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(4)
+            try:
+                p.stdin.write(cmd);p.stdin.flush();assert a.recv(1)==b'!' and marker.stat().st_size==112
+                alias.symlink_to(file);a.close();out,err=p.communicate(timeout=6);trace.seek(0)
+                assert not err and not trace.read() and stamp(file)==before
+                assert json.loads(out)==dict(result='not_committed') and marker.read_bytes()==b'',out
+            finally:
+                alias.unlink(missing_ok=True)
+                if p.poll() is None:p.kill()
     assert json.loads(sp.check_output(args,cwd=work,env=env,input=cmd,timeout=6))['storage']=='committed'
     for phase in ('STORE_WAIT','ROTATE','STORE_SYNC'):
         before=reset();lock=os.open(root,os.O_RDONLY)
