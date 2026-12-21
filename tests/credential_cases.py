@@ -320,6 +320,7 @@ class CredentialCases:
                 self.assertEqual((p.returncode,len(req)),(0,2))
                 self.assertEqual([e['isError'] for e in events if e['type']=='tool_execution_end'],[current==old]*2)
                 if current==old:
+                    self.assertEqual([m['content'] for m in req[-1]['messages'] if m['role']=='tool'],['CredentialLookupFailed']*2)
                     self.assertEqual(readme.read_text(),'before');self.assertFalse(note.exists())
                 else:
                     self.assertEqual(readme.read_text(),'after');self.assertEqual(note.read_text(),'ok')

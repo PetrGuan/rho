@@ -31,3 +31,11 @@ python3 -B tests/compare_credentials.py /path/to/pinned-pi zig-out/bin/rho
 ```
 
 差分只比较临时合成文件中的元数据，不调用 `read` 解析命令。锁争用、取消、损坏和恢复、重复读取隔离以及无变化/删除语义另用 Zig 与进程测试验证。
+
+## 实测 · `6a97aa9`
+
+Apple M5、macOS arm64 27.3，Zig 0.17.1。[标准版](measurements/m4-credentials-macos-arm64.json) ReleaseSmall 1,016,016 B（相对 `94dde31` 增加 672 B）、ReleaseFast 1,625,536 B；[headless](measurements/m4-credentials-headless-macos-arm64.json) ReleaseSmall 959,200 B（增加 864 B）。不同写入策略共用一份原子发布实现，只在同步检查点调用各自的策略。
+
+[`auth list` 专项](measurements/m4-credentials-loop-macos-arm64.json)从进程启动到退出并读完 stdout，预热 5 次、测量 50 次，另用 `/usr/bin/time -lp` 各测 5 次。目录不存在时 P50/P95 为 3.5631/3.8107 ms，峰值 physical footprint 中位数 1,835,416 B；8,779 B 合成文件（3 项 API key、2 项 OAuth）为 3.9346/4.1493 ms、1,884,568 B。这不是冷盘、登录、刷新或网络延迟。
+
+[同机交错各 150 次](measurements/m4-credentials-ab-macos-arm64.json)，首次 `get_state` P50/P95 为 3.2988/3.5707 → 3.3254/3.5610 ms，PTY 首帧 4.3314/4.6115 → 4.3905/4.6557 ms。普通启动不解析凭据文件。
