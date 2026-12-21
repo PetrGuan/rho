@@ -14,14 +14,14 @@ pub const Lane = struct {
     credentials: tree.CredentialFiles,
     arena: Allocator,
 
-    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, id: []const u8, cancel: *const os.Cancel) !Lane {
+    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, id: []const u8, create: bool, cancel: *const os.Cancel) !Lane {
         const name = try a.printSentinel(".auth-{s}.lock", .{id}, 0);
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), location);
         try credentials.checkWrite(a, dir.root, name, cancel);
         if (try tree.lookup(dir.root.fd, name.ptr)) |old| try dir.validate(old);
         try cancel.check();
-        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
+        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (create) .RDWR else .RDONLY, .CREAT = create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
         const result = Lane{ .dir = dir, .name = name, .fd = fd, .pending = (try tree.stat(fd)).size == 1, .credentials = credentials, .arena = a };

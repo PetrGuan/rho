@@ -218,6 +218,22 @@ pub const Store = struct {
     pub fn delete(self: *Store, id: Provider, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .delete, cancel);
     }
+    /// A missing lock is not evidence that a previously pending rotation was resolved.
+    pub fn pending(self: *Store, id: Provider, cancel: *const os.Cancel) !?bool {
+        try cancel.check();
+        const dir = try self.reader.open(false) orelse return null;
+        defer dir.close();
+        var pool = std.heap.ArenaAllocator.init(private);
+        defer pool.deinit();
+        const lane = Lane.acquire(pool.allocator(), dir, self.reader.location, @tagName(id), false, cancel) catch |err| {
+            if (err == error.FileNotFound) return null;
+            return err;
+        };
+        defer lane.close();
+        try self.reader.verifyTarget(dir.root);
+        try cancel.check();
+        return lane.pending;
+    }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);
     }
@@ -227,7 +243,7 @@ pub const Store = struct {
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        var lane = try Lane.acquire(pool.allocator(), dir, self.reader.location, @tagName(id), cancel);
+        var lane = try Lane.acquire(pool.allocator(), dir, self.reader.location, @tagName(id), true, cancel);
         defer lane.close();
         const guard = Guard{ .lane = &lane, .reader = &self.reader };
         if (change == .rotate) return self.exchange(guard, id, change.rotate, cancel);
@@ -275,7 +291,7 @@ pub const Store = struct {
         };
         const value = op.request(op.ctx, previous.oauth) catch return error.RotationOutcomeUnknown;
         return self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| switch (err) {
-            error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => return err,
+            error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed, error.StagingCleanupFailed => return err,
             else => return error.RotationNotSaved,
         };
     }
@@ -296,12 +312,19 @@ pub const Store = struct {
         if (bytes.len > Snapshot.max_bytes) return error.LimitExceeded;
         _ = try Snapshot.parse(a, bytes);
         try guard.verifyTarget(target.root);
-        target.commitGuarded(bytes, cancel, guard) catch |err| {
-            if (err == error.WriteOutcomeUnknown or err == error.AppliedButCleanupFailed) self.reader.invalidate();
-            return err;
+        var cleanup_failed = false;
+        target.commitGuarded(bytes, cancel, guard) catch |err| switch (err) {
+            error.AppliedButCleanupFailed => cleanup_failed = true,
+            error.WriteOutcomeUnknown => {
+                self.reader.invalidate();
+                return err;
+            },
+            else => return err,
         };
         self.reader.invalidate();
-        if (guard.lane.pending) guard.lane.mark(false) catch return error.AppliedButCleanupFailed;
+        // Failure to remove the old staged file does not undo a confirmed publication.
+        if (guard.lane.pending) guard.lane.mark(false) catch return if (cleanup_failed) error.AppliedButCleanupAndMarkerFailed else error.AppliedButMarkerFailed;
+        if (cleanup_failed) return error.AppliedButCleanupFailed;
         return .committed;
     }
 };

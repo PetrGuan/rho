@@ -31,9 +31,14 @@ pub const Storage = struct {
     ctx: *anyopaque,
     // Once committed, return the storage outcome even if cancelled before returning.
     write: *const fn (*anyopaque, Provider, Change, *const os.Cancel) anyerror!auth.Outcome,
+    pending: ?*const fn (*anyopaque, Provider, *const os.Cancel) anyerror!?bool = null,
 
     pub fn file(store: *auth.Store) Storage {
-        return .{ .ctx = store, .write = persist };
+        return .{ .ctx = store, .write = persist, .pending = checkMarker };
+    }
+    fn checkMarker(ctx: *anyopaque, id: Provider, cancel: *const os.Cancel) !?bool {
+        const store: *auth.Store = @ptrCast(@alignCast(ctx));
+        return store.pending(id, cancel);
     }
     fn assign(ctx: *anyopaque, _: ?auth.Credential) !?auth.Credential {
         const credential: *const auth.Credential = @ptrCast(@alignCast(ctx));
@@ -58,7 +63,7 @@ pub const Local = struct {
     inspect: *const fn (*anyopaque, Provider, *const os.Cancel) anyerror!Availability,
 };
 
-const Job = struct { id: Provider, writer: bool, cancel: *os.Cancel };
+const Job = struct { id: Provider, writer: bool, cancel: *os.Cancel, review: bool = false };
 const Slot = struct { current: ?*Job = null, view: ?Availability = null };
 
 pub const Owner = struct {
@@ -147,7 +152,7 @@ pub const Runtime = struct {
         defer owner.gate.unlock();
         try self.live();
         try job.cancel.check();
-        if (!job.writer and owner.review.contains(job.id)) return error.RotationNeedsReview;
+        job.review = owner.review.contains(job.id);
         if (owner.len == owner.jobs.len) return error.CredentialBusy;
         var scans: usize = 0;
         for (owner.jobs[0..owner.len]) |other| {
@@ -167,8 +172,18 @@ pub const Runtime = struct {
         slot.current = job;
         if (!job.writer) slot.view = null;
     }
+    fn inspect(self: Runtime, job: *Job) !Availability {
+        try job.cancel.check();
+        if (!job.writer) {
+            const store = self.owner.storage;
+            const pending = if (store.pending) |check| try check(store.ctx, job.id, job.cancel) else null;
+            if (pending orelse job.review) return error.RotationNeedsReview;
+        }
+        try job.cancel.check();
+        return self.local.inspect(self.local.ctx, job.id, job.cancel);
+    }
     fn sync(self: Runtime, job: *Job) !Availability {
-        const outcome = if (job.cancel.stopped()) error.Aborted else self.local.inspect(self.local.ctx, job.id, job.cancel);
+        const outcome = self.inspect(job);
         const owner = self.owner;
         owner.gate.lock();
         defer owner.gate.unlock();
@@ -176,8 +191,12 @@ pub const Runtime = struct {
         const slot = &owner.slots[@backingInt(job.id)];
         if (slot.current != job) return error.Superseded;
         try job.cancel.check();
-        const result = try outcome;
+        const result = outcome catch |err| {
+            if (err == error.RotationNeedsReview) owner.review.insert(job.id);
+            return err;
+        };
         if (!result.configured and result.available_models != 0) return error.InvalidAvailability;
+        if (!job.writer) owner.review.remove(job.id);
         slot.view = result;
         return result;
     }
@@ -216,15 +235,17 @@ pub const Runtime = struct {
             const result: Receipt = switch (err) {
                 error.RotationNeedsReview => .review_required,
                 error.WriteOutcomeUnknown => .unknown,
-                error.AppliedButCleanupFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
+                error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
                 error.RotationOutcomeUnknown, error.RotationNotSaved => .{ .rotation_unsaved = err },
                 error.StagingCleanupFailed => if (action == .rotate) .{ .rotation_unsaved = err } else .{ .not_committed = err },
                 else => .{ .not_committed = err },
             };
-            if (result == .review_required or (action == .rotate and result != .not_committed)) {
-                owner.gate.lock();
+            owner.gate.lock();
+            defer owner.gate.unlock();
+            if (err == error.AppliedButCleanupFailed) {
+                owner.review.remove(job.id);
+            } else if (result == .review_required or result == .unsynchronized or (action == .rotate and result != .not_committed)) {
                 owner.review.insert(job.id);
-                owner.gate.unlock();
             }
             return result;
         };

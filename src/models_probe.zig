@@ -48,7 +48,7 @@ const Peer = struct {
             .login => .{ .login = .{ .api_key = "synthetic-only" } },
             .logout => .logout,
             .rotate => .{ .rotate = .{ .ctx = self, .expires_by = 1000, .request = rotate } },
-            .refresh => return wire.encode(a, .{ .view = try self.runtime.refresh(id, &cancel) }),
+            .refresh => return if (self.runtime.refresh(id, &cancel)) |view| wire.encode(a, .{ .view = view }) else |err| wire.encode(a, .{ .failure = @errorName(err) }),
             else => unreachable,
         };
         const result = self.runtime.change(id, action, &cancel);
@@ -57,7 +57,11 @@ const Peer = struct {
             .unsynchronized => |v| v.storage,
             else => null,
         };
-        const cleanup: ?bool = if (result == .rotation_unsaved and result.rotation_unsaved == error.StagingCleanupFailed) true else null;
+        const cleanup: ?bool = switch (result) {
+            .rotation_unsaved => |err| if (err == error.StagingCleanupFailed) true else null,
+            .unsynchronized => |v| if (v.cause == error.AppliedButCleanupFailed or v.cause == error.AppliedButCleanupAndMarkerFailed) true else null,
+            else => null,
+        };
         return wire.encode(a, .{ .result = @tagName(result), .storage = outcome, .view = try self.runtime.view(id), .cleanup_required = cleanup });
     }
 

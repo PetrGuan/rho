@@ -69,7 +69,7 @@ const Fake = struct {
         const next = op != .logout;
         const err = self.write_error;
         self.writes[i] += 1;
-        if (err == null or err.? == error.AppliedButCleanupFailed) self.saved[i] = next;
+        if (err == null or err.? == error.AppliedButCleanupFailed or err.? == error.AppliedButMarkerFailed or err.? == error.AppliedButCleanupAndMarkerFailed) self.saved[i] = next;
         const delay = self.post_commit[i];
         self.post_commit[i] = null;
         self.gate.unlock();
@@ -353,6 +353,24 @@ test "write, unknown outcome, cleanup and post-commit failures are distinct; rec
     fake.scan_error = null;
     try t.expectEqual(sync.Availability{}, try r.refresh(.openai, &fake.foreground));
     try t.expectEqual(5, fake.writes[0]);
+}
+
+test "an unconfirmed marker clear never turns a confirmed publication into a safe retry" {
+    var fake = Fake{};
+    defer fake.gate.deinit();
+    var owner = fake.owner();
+    defer owner.deinit();
+    const r = try owner.replace(fake.local());
+    for ([_]anyerror{ error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed }) |problem| {
+        fake.write_error = problem;
+        const failure = r.change(.openai, login, &fake.foreground).unsynchronized;
+        try t.expectEqual(.committed, failure.storage);
+        try t.expectEqual(problem, failure.cause);
+        try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &fake.foreground));
+        fake.write_error = null;
+        try t.expectEqual(.committed, r.change(.openai, .logout, &fake.foreground).synchronized);
+        try t.expectEqual(sync.Availability{}, try r.refresh(.openai, &fake.foreground));
+    }
 }
 
 test "shutdown waits for writes of the current runtime and two replacements ago" {

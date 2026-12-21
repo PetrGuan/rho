@@ -427,15 +427,22 @@ pub const Directory = struct {
         try self.root.verify();
     }
     pub fn lockFd(fd: c_int, cancel: ?*const os.Cancel) !void {
+        // After an exchange, a busy directory is not a reason to lose the only replacement token.
+        const token = cancel orelse {
+            while (c.flock(fd, c.LOCK.EX) != 0) {
+                if (c.errno(-1) != .INTR) return error.StateLockFailed;
+            }
+            return;
+        };
         for (0..100) |i| {
-            if (cancel) |token| try token.check();
+            try token.check();
             if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) == 0) return;
             if (c.errno(-1) != .AGAIN) return error.StateLockFailed;
             if (i == 0 and @hasDecl(@import("root"), "storeContended")) @import("root").storeContended();
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);
         }
-        if (cancel) |token| try token.check();
+        try token.check();
         return error.StateBusy;
     }
 

@@ -202,6 +202,18 @@ def check_rotation(app,home,work):
         finally:
             if p.poll() is None:p.kill()
         trace.seek(0);assert not trace.read() and json.loads(file.read_bytes())==dict(openai=new)
+    # Hold the directory past its normal 1 s admission timeout after the exchange has started.
+    reset();a,b=socket.socketpair();lock=os.open(root,os.O_RDONLY)
+    with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
+        a.settimeout(4)
+        try:
+            assert a.recv(1)==b'!';fcntl.flock(lock,fcntl.LOCK_EX);a.close()
+            assert not select.select([p.stdout],[],[],2)[0], 'post-exchange write abandoned at the admission timeout'
+            fcntl.flock(lock,fcntl.LOCK_UN);out,err=p.communicate(timeout=6)
+            assert not err and json.loads(out)['storage']=='committed' and json.loads(file.read_bytes())==dict(openai=new)
+        finally:
+            os.close(lock)
+            if p.poll() is None:p.kill()
     # A non-cooperating replacement during the exchange must win over the late response.
     reset();a,b=socket.socketpair()
     with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
@@ -221,7 +233,31 @@ def check_rotation(app,home,work):
         p=sp.run(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),input=cmd,
                  pass_fds=(trace.fileno(),),capture_output=True,timeout=5,check=True)
         trace.seek(0);assert not trace.read() and stamp(file)==before and json.loads(p.stdout)==dict(result='review_required')
-    assert json.loads(sp.check_output(args,cwd=work,env=env,input=recovery,timeout=5))['storage']=='committed'
+    refresh=(pack(dict(op='refresh',provider='openai'))+'\n').encode()
+    with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+        try:
+            def ask(data):
+                p.stdin.write(data);p.stdin.flush();assert select.select([p.stdout],[],[],4)[0]
+                return json.loads(p.stdout.readline())
+            assert ask(cmd)==dict(result='review_required')
+            assert ask(refresh)==dict(failure='RotationNeedsReview')
+            held=root/'held';marker.rename(held)
+            try:assert ask(refresh)==dict(failure='RotationNeedsReview') and not marker.exists()
+            finally:held.rename(marker)
+            # Process B confirms recovery. Process A can explicitly rescan without another mutation.
+            assert json.loads(sp.check_output(args,cwd=work,env=env,input=recovery,timeout=5))['storage']=='committed'
+            assert ask(refresh)==dict(view=dict(configured=False,available_models=0))
+            reset();assert ask(cmd)['storage']=='committed'
+            p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
+        finally:
+            if p.poll() is None:p.kill()
+    reset();deny_cleanup=['/usr/bin/sandbox-exec','-p','(version 1)(allow default)(deny file-write-unlink (regex #"/[.]rho-[a-f0-9]+$"))']
+    p=sp.run([*deny_cleanup,*args],cwd=work,env=env,input=cmd+refresh,capture_output=True,timeout=6)
+    assert p.returncode==0 and not p.stderr and json.loads(file.read_bytes())==dict(openai=new)
+    assert marker.read_bytes()==b''
+    failed,checked=map(json.loads,p.stdout.splitlines())
+    assert failed==dict(result='unsynchronized',storage='committed',cleanup_required=True) and checked['view']['configured']
+    leftover,=root.glob('.rho-*');leftover.rmdir()
     before=reset()
     deny=['/usr/bin/sandbox-exec','-D','DEST='+str(file),'-p',
           '(version 1)(allow default)(deny file-write-unlink (literal (param "DEST")) (regex #"/[.]rho-[a-f0-9]+/data$"))']
