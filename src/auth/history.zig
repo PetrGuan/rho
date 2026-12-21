@@ -10,7 +10,6 @@ pub const Stamp = struct {
     predecessor: Digest,
     state: union(enum) {
         unknown,
-        damaged,
         issued: struct { successor: Digest, changed_token: bool, confirmed: bool = false },
     },
 };
@@ -35,7 +34,7 @@ pub const History = struct {
 
     // An unknown exchange and a known transition are independent facts. Neither cancels the other.
     pub fn record(self: *History, a: std.mem.Allocator, entry: Stamp) void {
-        // Check the complete set before upgrading a damaged observation in place.
+        // Check the complete set before explaining an observed intent with a receipt.
         for (self.stamps.items) |*old| {
             const input = same(&entry.predecessor, &old.predecessor);
             if (entry.operation != null and std.meta.eql(entry.operation, old.operation) and (!input or !same(&old.token, &entry.token))) {
@@ -49,21 +48,14 @@ pub const History = struct {
                 return;
             }
         }
-        var damaged: ?*Stamp = null;
         for (self.stamps.items) |*old| {
             if (!same(&entry.predecessor, &old.predecessor)) continue;
-            if (entry.state == .damaged) return;
-            if (old.state == .damaged) damaged = old;
             if (!std.meta.eql(entry.operation, old.operation)) continue;
             if (std.meta.activeTag(entry.state) == std.meta.activeTag(old.state)) return;
             if (entry.operation == null) continue;
             // Only a receipt for this exact exchange explains an intent. A restored
             // predecessor can have been submitted again by a different process.
             if (entry.state == .issued) old.* = entry;
-            return;
-        }
-        if (damaged) |old| {
-            old.* = entry;
             return;
         }
         // Never evict a suspect token to make room for another one.

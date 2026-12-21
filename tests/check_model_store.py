@@ -151,10 +151,11 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
         marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
     for case in ('one_byte','damaged_intent','independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
-        with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+        with tempfile.TemporaryFile() as trace,sp.Popen(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),
+                pass_fds=(trace.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
-                    p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
+                    p.stdin.write((pack(dict(op=name,provider='openai',renew=True))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
                 if case in ('one_byte','damaged_intent','independent_intent'):
@@ -170,6 +171,9 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
                     assert op('refresh')==pending
                     install(successor,record);assert op('recover')==denied
                     assert marker.read_bytes()==record
+                    assert op('logout')['storage']=='committed'
+                    install(successor,b'');assert op('refresh')==pending,(case,'after logout')
+                    assert op('rotate')==denied;trace.seek(0);assert not trace.read()
                 elif case=='unassociated':
                     install(previous,record);assert op('recover')['storage']=='committed'
                     marker.write_bytes(b'\0');file.write_bytes(b'{');assert op('recover')==dict(result='not_committed')

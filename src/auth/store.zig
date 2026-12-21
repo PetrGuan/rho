@@ -279,7 +279,7 @@ pub const Store = struct {
         history.needs_marker = true;
         history.unidentified = true;
     }
-    const Observation = union(enum) { check, confirmed, uncertain, damaged, deferred: OAuth };
+    const Observation = union(enum) { check, confirmed, uncertain, deferred: OAuth };
     fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
         return self.track(id, value, if (marked) .uncertain else .check);
     }
@@ -303,7 +303,6 @@ pub const Store = struct {
         };
         if (!marked) return known.rejects(&digest, &grant, observation == .confirmed);
         known.record(private, .{ .operation = operation, .token = digest, .predecessor = grant, .state = switch (observation) {
-            .damaged => .damaged,
             .uncertain => .unknown,
             .deferred => |v| .{ .issued = .{
                 .changed_token = !std.mem.eql(u8, v.refresh, current.oauth.refresh),
@@ -365,7 +364,8 @@ pub const Store = struct {
             self.unidentified(id);
             return true;
         }
-        return self.track(id, value, if (lane.length == 1 and lane.validHeader()) .uncertain else .damaged);
+        // An unidentified exchange can't be explained by an older receipt with the same input.
+        return self.suspect(id, value, true);
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
         if (try self.reader.borrow(cancel, true)) |lease| lease.close();
@@ -643,15 +643,16 @@ test "observing B to C then A to B does not strand the confirmed C" {
     try std.testing.expect(!store.track(.openai, c, .confirmed));
 }
 
-test "repairing a damaged transition still checks later receipts for conflicting inputs" {
+test "explaining an observed intent still checks later receipts for conflicting inputs" {
     var store = try Store.init(.{ .name = "/var/empty" });
     defer store.deinit();
     const a = Credential{ .oauth = .{ .access = "a", .refresh = "first", .expires = 1 } };
     const b = Credential{ .oauth = .{ .access = "b", .refresh = "second", .expires = 2 } };
     const c = Credential{ .oauth = .{ .access = "c", .refresh = "third", .expires = 3 } };
-    try std.testing.expect(store.track(.openai, a, .damaged));
+    const op: Operation = @splat(7);
+    try std.testing.expect(store.trackOperation(.openai, a, .uncertain, op));
     try std.testing.expect(store.track(.openai, c, .{ .deferred = b.oauth }));
-    try std.testing.expect(store.track(.openai, a, .{ .deferred = b.oauth }));
+    try std.testing.expect(store.trackOperation(.openai, a, .{ .deferred = b.oauth }, op));
     try std.testing.expect(store.track(.openai, b, .confirmed));
 }
 
