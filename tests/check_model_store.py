@@ -152,6 +152,16 @@ def main(app,pi=None):
                 for peer in (p,q):
                     if peer.poll() is None:peer.kill()
         assert json.loads(path.read_bytes())=={k:entry(k,i) for i,k in enumerate('abc',1)}
+        # Decoded provider keys, original ordering and opaque entry bytes survive unrelated edits.
+        untouched=b'{\r\n"future":9007199254740993.0,"raw":23e-1\n}'
+        path.write_bytes(b'{"future":'+untouched+b',"\\u0061":{"models":[]}}')
+        assert run([command('a')])==[dict(generation=1,value=dict(models=[]))]
+        assert run([command('a',one),command('b',entry('b',2)),dict(op='delete',provider='a')])==[dict(generation=0)]*3
+        assert path.read_bytes().startswith(b'{"future":'+untouched+b',"b":')
+        assert list(json.loads(path.read_bytes()))==['future','b']
+        path.write_bytes(b'{"a":{},"\\u0061":{}}');prior=stamp(path)
+        assert run([command('b'),command('a',one)])==[dict(failure='DuplicateField')]*2
+        assert stamp(path)==prior
         path.chmod(0o644);before=stamp(path)
         assert run([command('a'),command('d',entry('d',4))])==[dict(failure='UnsafeStateFile')]*2
         assert stamp(path)==before

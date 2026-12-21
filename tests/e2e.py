@@ -18,7 +18,7 @@ import tempfile
 import threading
 import unittest
 
-from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream
+from contract import CASES, SYSTEM, Server, batch, isolated, load, normalized, pack, read_call, stream, temporary_home
 from search_cases import SearchCases
 from config_cases import ConfigCases
 from instruction_cases import InstructionCases
@@ -30,6 +30,7 @@ from warming_cases import WarmingCases
 from identity_cases import IdentityCases
 from export_cases import ExportCases
 from trace_cases import TraceCases
+from inventory_cases import InventoryCases
 from session_cases import SessionCases
 from context_cases import ContextCases
 from fork_cases import ForkCases
@@ -110,7 +111,7 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, ExportCases, TraceCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, ExportCases, TraceCases, InventoryCases, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE
@@ -118,7 +119,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
     headless = HEADLESS
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = temporary_home()
         self.addCleanup(directory.cleanup)
         home = Path(directory.name).resolve()
         self.wd = home/'project'
@@ -157,6 +158,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
         self.assertNotIn(b'RHO_TEST_SPANS_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_STORE_WAIT_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_STORE_SYNC_FD', APP.read_bytes())
+        self.assertNotIn(b'RHO_TEST_INVENTORY_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_CHECKPOINT_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_STATS_FD', APP.read_bytes())
         self.assertNotIn(b'RHO_TEST_EXPORT_FD', APP.read_bytes())

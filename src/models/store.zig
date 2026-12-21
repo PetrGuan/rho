@@ -11,25 +11,44 @@ const Gate = @import("../runtime.zig").Gate;
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
-const filename = "models-store.json";
+pub const filename = "models-store.json";
 
 // Preserve unrelated provider data, including numbers outside binary64 precision.
-const Entry = struct {
-    bytes: Bytes,
-    pub fn jsonParse(a: Allocator, scan: *std.json.Scanner, opts: std.json.ParseOptions) !Entry {
-        return .{ .bytes = (try wire.Span.jsonParse(a, scan, opts)).bytes };
-    }
-    pub fn jsonStringify(self: Entry, w: *std.json.Stringify) !void {
-        try w.beginWriteRaw();
-        try w.writer.writeAll(self.bytes);
-        w.endWriteRaw();
+const Table = struct {
+    map: std.StringHashMapUnmanaged(Bytes) = .empty,
+    // Only edits need the original key order. Readers retain byte spans, not JSON trees.
+    order: std.ArrayList(Bytes) = .empty,
+    pub fn jsonStringify(self: Table, w: *std.json.Stringify) !void {
+        try w.beginObject();
+        for (self.order.items) |key| {
+            const value = self.map.get(key) orelse continue;
+            try w.objectField(key);
+            try w.beginWriteRaw();
+            try w.writer.writeAll(value);
+            w.endWriteRaw();
+        }
+        try w.endObject();
     }
 };
-const Table = std.json.ArrayHashMap(Entry);
-fn index(a: Allocator, bytes: Bytes) !Table {
+fn index(a: Allocator, bytes: Bytes, comptime writing: bool) !Table {
     const raw = std.mem.cutPrefix(u8, bytes, "\xef\xbb\xbf") orelse bytes;
     try wire.validate(a, raw, limits.max.frame);
-    return std.json.parseFromSliceLeaky(Table, a, raw, .{});
+    var s = std.json.Scanner.initCompleteInput(a, raw);
+    defer s.deinit();
+    if (try s.next() != .object_begin) return error.InvalidModelCache;
+    var table: Table = .{};
+    while (true) {
+        const key = switch (try s.nextAlloc(a, .alloc_if_needed)) {
+            .object_end => break,
+            .string, .allocated_string => |k| k,
+            else => return error.InvalidModelCache,
+        };
+        const item = try table.map.getOrPut(a, key);
+        if (item.found_existing) return error.DuplicateField;
+        item.value_ptr.* = (try wire.Span.jsonParse(a, &s, .{})).bytes;
+        if (writing) try table.order.append(a, key);
+    }
+    return table;
 }
 
 fn decode(a: Allocator, provider: Bytes, bytes: Bytes) !Value {
@@ -50,6 +69,15 @@ fn decode(a: Allocator, provider: Bytes, bytes: Bytes) !Value {
     return entry;
 }
 
+/// The index borrows the snapshot arena. Decode each provider into its consumer's own arena.
+pub const Snapshot = struct {
+    table: Table = .{},
+    pub fn read(self: Snapshot, a: Allocator, provider: Bytes) !?Value {
+        const entry = self.table.map.get(provider) orelse return null;
+        return try decode(a, provider, entry);
+    }
+};
+
 const Load = struct {
     version: std.c.Stat,
     pool: std.heap.ArenaAllocator,
@@ -57,7 +85,7 @@ const Load = struct {
     thread: ?std.Thread = null,
     readers: usize = 1,
     done: bool = false,
-    result: anyerror!Table = undefined,
+    result: anyerror!Snapshot = undefined,
 };
 
 pub const Store = struct {
@@ -99,23 +127,25 @@ pub const Store = struct {
         try dir.validate(info);
         return info;
     }
-    fn load(self: *Store, job: *Load) !Table {
+    /// One-shot inventory and the coalesced reader use the same locked, revision-bound load.
+    pub fn snapshot(self: *Store, a: Allocator, root: ?tree.Root, version: std.c.Stat, cancel: *const os.Cancel) !Snapshot {
         const dir = try self.open(false) orelse return error.FileChanged;
         defer dir.close();
-        try dir.lockWith(&job.cancel);
+        if (root) |pinned| if (!tree.sameFile(try tree.stat(pinned.fd), try tree.stat(dir.root.fd))) return error.FileChanged;
+        try dir.lockWith(cancel);
         try self.verifyTarget(dir.root);
-        try job.cancel.check();
-        const a = job.pool.allocator();
-        const bytes = try dir.readVersion(a, filename, job.version);
-        try job.cancel.check();
-        const table = try index(a, bytes);
+        try cancel.check();
+        const bytes = dir.readVersion(a, filename, version) catch |err| return if (err == error.FileNotFound) error.FileChanged else err;
+        try cancel.check();
+        const table = try index(a, bytes, false);
         try self.verifyTarget(dir.root);
         const actual = try tree.lookup(dir.root.fd, filename) orelse return error.FileChanged;
-        if (!dirs.Directory.sameVersion(job.version, actual)) return error.FileChanged;
-        return table;
+        if (!dirs.Directory.sameVersion(version, actual)) return error.FileChanged;
+        try cancel.check();
+        return .{ .table = table };
     }
     fn worker(self: *Store, job: *Load) void {
-        const result = self.load(job);
+        const result = self.snapshot(job.pool.allocator(), null, job.version, &job.cancel);
         self.gate.lock();
         defer self.gate.unlock();
         job.result = result;
@@ -185,14 +215,14 @@ pub const Store = struct {
         if (!catalog.slug(provider)) return error.InvalidProvider;
         const job = try self.acquire(cancel) orelse return null;
         defer self.release(job);
-        const item = blk: {
+        const loaded = blk: {
             self.gate.lock();
             defer self.gate.unlock();
             while (!job.done) try self.gate.waitCancellable(cancel);
             try cancel.check();
-            break :blk (try job.result).map.get(provider) orelse return null;
+            break :blk try job.result;
         };
-        const detached = try decode(a, provider, item.bytes);
+        const detached = try loaded.read(a, provider);
         try cancel.check();
         return detached;
     }
@@ -218,19 +248,20 @@ pub const Store = struct {
         var table: Table = if (target.original) |file| blk: {
             try dir.validate(file.info);
             try os.requireNoAcl(file.fd);
-            break :blk try index(a, try target.read(a, cancel));
+            break :blk try index(a, try target.read(a, cancel), true);
         } else .{};
         if (entry) |bytes| {
             const raw = std.mem.trim(u8, bytes, " \r\n\t");
-            if (table.map.get(provider)) |old| if (std.mem.eql(u8, old.bytes, raw)) {
+            if (table.map.get(provider)) |old| if (std.mem.eql(u8, old, raw)) {
                 try cancel.check();
                 try self.verifyTarget(dir.root);
                 const current = try tree.lookup(dir.root.fd, filename) orelse return error.FileChanged;
                 if (!dirs.Directory.sameVersion(target.original.?.info, current)) return error.FileChanged;
                 return;
             };
-            try table.map.put(a, provider, .{ .bytes = raw });
-        } else if (!table.map.orderedRemove(provider)) return;
+            if (!table.map.contains(provider)) try table.order.append(a, provider);
+            try table.map.put(a, provider, raw);
+        } else if (!table.map.remove(provider)) return;
         const data = try std.mem.concat(a, u8, &.{ try wire.encode(a, table), "\n" });
         try wire.validate(a, data, limits.max.frame);
         try self.verifyTarget(dir.root);

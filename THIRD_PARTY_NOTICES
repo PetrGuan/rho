@@ -21,7 +21,7 @@ nested tool usage, session statistics, response model cost groups and
 OpenRouter accounting, cache warming decisions, expiry margins and cache miss estimates,
 model request observation and in-memory span lifecycle, offline model catalog
 grouping and manifest validation, shared model store reads and per-provider updates,
-tool and validation
+public model overlays and typed configuration overrides, tool and validation
 pipelines, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command, client and session replacement contracts, fork paths, tree navigation,
@@ -31,6 +31,11 @@ terminal keyboard negotiation, input framing, history, program status and
 resume reporting, and terminal lifecycle. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
 indexes the upstream repository; an index entry does not imply redistribution.
+
+src/models/openai.generated.zon is a projection of OpenAI model data from
+@earendil-works/pi-ai 1.10.0, dist/providers/data/openai.json (MIT, same
+copyright and license as Pi above). It contains metadata, not an OAuth client,
+account entitlement, or a bundled service.
 
 Zig 0.17.1 (standard library and compiler-provided runtime code)
 https://ziglang.org/download/
