@@ -1,35 +1,44 @@
-//! Advisory per-provider lock. Never unlink it: another process may be waiting on this inode.
+//! Per-provider advisory lock. Never unlink it: other processes can be waiting on this inode.
 const std = @import("std");
 const c = std.c;
 const os = @import("../platform.zig");
 const tree = @import("../platform/path.zig");
 const dirs = @import("../store/directory.zig");
 const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const magic = "\x00rho-rotation-v1\n";
+const Hash = std.crypto.hash.sha2.Sha256;
+const header = magic.len + Hash.digest_length;
+const limit = 256 * 1024;
 
 pub const Lane = struct {
     dir: dirs.Directory,
     name: [:0]const u8,
     fd: c_int,
-    pending: bool,
+    length: usize,
     credentials: tree.CredentialFiles,
     arena: Allocator,
 
-    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, id: []const u8, create: bool, cancel: *const os.Cancel) !Lane {
-        const name = try a.printSentinel(".auth-{s}.lock", .{id}, 0);
+    pub fn acquire(a: Allocator, dir: dirs.Directory, location: dirs.Location, name: [:0]const u8, mode: enum { create, inspect, recover }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), location);
         try credentials.checkWrite(a, dir.root, name, cancel);
         if (try tree.lookup(dir.root.fd, name.ptr)) |old| try dir.validate(old);
         try cancel.check();
-        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (create) .RDWR else .RDONLY, .CREAT = create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
+        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR, .CREAT = mode == .create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
-        const result = Lane{ .dir = dir, .name = name, .fd = fd, .pending = (try tree.stat(fd)).size == 1, .credentials = credentials, .arena = a };
+        const size = (try tree.stat(fd)).size;
+        if (size < 0 or size > limit) return error.InvalidCredentialLock;
+        const result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
         try result.verify();
         return result;
     }
     pub fn close(self: Lane) void {
         _ = c.close(self.fd);
+    }
+    pub fn pending(self: *const Lane) bool {
+        return self.length != 0;
     }
     pub fn verify(self: *const Lane) !void {
         const root = self.dir.root;
@@ -39,21 +48,47 @@ pub const Lane = struct {
         if (!tree.sameFile(info, try tree.lookup(root.fd, self.name.ptr) orelse return error.FileChanged)) return error.FileChanged;
         try self.dir.validate(info);
         try os.requireNoAcl(self.fd);
-        if (info.size != @as(i64, @intFromBool(self.pending))) return error.InvalidCredentialLock;
-        if (self.pending) {
-            var byte: [1]u8 = undefined;
-            if (c.pread(self.fd, &byte, 1, 0) != 1 or byte[0] != 0) return error.InvalidCredentialLock;
-        }
         try self.credentials.exclude(info);
+        if (info.size != self.length) return error.InvalidCredentialLock;
+        if (self.pending()) {
+            var bytes: [magic.len]u8 = undefined;
+            const n = @min(self.length, bytes.len);
+            if (c.pread(self.fd, &bytes, n, 0) != n or !std.mem.eql(u8, bytes[0..n], magic[0..n])) return error.InvalidCredentialLock;
+        }
     }
-    /// Zero or one NUL byte. No digest or credential material is stored in the lock.
-    pub fn mark(self: *Lane, pending: bool) !void {
-        try self.verify();
-        if (c.ftruncate(self.fd, @intFromBool(pending)) != 0) return error.RotationMarkerFailed;
-        self.pending = pending;
+    fn confirm(self: *const Lane) !void {
         while (c.fsync(self.fd) != 0) {
             if (c.errno(-1) != .INTR) return error.RotationMarkerFailed;
         }
         try self.verify();
+    }
+    pub fn mark(self: *Lane, active: bool) !void {
+        try self.verify();
+        if (c.ftruncate(self.fd, @intFromBool(active)) != 0) return error.RotationMarkerFailed;
+        self.length = @intFromBool(active);
+        try self.confirm();
+    }
+    // Only on prolonged lock contention. No directory lock or second exchange is needed.
+    pub fn preserve(self: *Lane, body: Bytes) !void {
+        if (self.length != 1 or body.len > limit - header) return error.InvalidCredentialLock;
+        var digest: [Hash.digest_length]u8 = undefined;
+        Hash.hash(body, &digest, .{});
+        const bytes = try std.mem.concat(self.arena, u8, &.{ magic, &digest, body });
+        try self.verify();
+        // This descriptor is freshly opened, and all earlier reads use pread.
+        try os.writeWith(self.fd, bytes, null);
+        self.length = bytes.len;
+        try self.confirm();
+    }
+    pub fn saved(self: *const Lane) !Bytes {
+        if (self.length <= header) return error.RotationNeedsReview;
+        try self.verify();
+        const bytes = try self.arena.alloc(u8, self.length);
+        if (c.pread(self.fd, bytes.ptr, bytes.len, 0) != bytes.len) return error.RotationNeedsReview;
+        var digest: [Hash.digest_length]u8 = undefined;
+        Hash.hash(bytes[header..], &digest, .{});
+        if (!std.mem.eql(u8, bytes[magic.len..header], &digest)) return error.RotationNeedsReview;
+        try self.verify();
+        return bytes[header..];
     }
 };

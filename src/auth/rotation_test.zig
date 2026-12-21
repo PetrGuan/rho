@@ -147,6 +147,29 @@ test "an already queued rotation cannot resubmit a credential whose exchange out
     try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
 }
 
+test "explicit login with the same API key reconciles a leftover pending marker" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try auth.Store.init(location);
+    defer store.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    const r = try owner.replace(.{ .ctx = &store, .inspect = inspect });
+    var cancel = os.Cancel{};
+    const login = sync.Change{ .login = .{ .api_key = "synthetic-only" } };
+    try t.expectEqual(.committed, r.change(.openai, login, &cancel).synchronized);
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    const marker = try std.posix.openat(dir.root.fd, ".auth-openai.lock", .{ .ACCMODE = .RDWR }, 0);
+    defer _ = std.c.close(marker);
+    try t.expectEqual(0, std.c.ftruncate(marker, 1));
+    try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
+    try t.expectEqual(.unchanged, r.change(.openai, login, &cancel).synchronized);
+    try t.expect((try r.refresh(.openai, &cancel)).configured);
+    try t.expectEqual(false, (try store.pending(.openai, &cancel)).?);
+}
+
 test "a failed or invalid rotation never becomes an ordinary retryable pre-commit cancellation" {
     const path = try temp.directory();
     defer temp.cleanup(path);

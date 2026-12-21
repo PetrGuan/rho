@@ -22,7 +22,7 @@ const Peer = struct {
     runtime: sync.Runtime = undefined,
     fail_scan: bool = false,
     const Command = struct {
-        op: enum { read, update, delete, auth_list, auth_delete, auth_create, login, logout, rotate, refresh },
+        op: enum { read, update, delete, auth_list, auth_delete, auth_create, login, logout, rotate, recover, refresh },
         provider: Bytes,
         data: ?wire.Span = null,
         fail_scan: bool = false,
@@ -47,6 +47,7 @@ const Peer = struct {
         const action: sync.Change = switch (cmd.op) {
             .login => .{ .login = .{ .api_key = "synthetic-only" } },
             .logout => .logout,
+            .recover => .recover,
             .rotate => .{ .rotate = .{ .ctx = self, .expires_by = 1000, .request = rotate } },
             .refresh => return if (self.runtime.refresh(id, &cancel)) |view| wire.encode(a, .{ .view = view }) else |err| wire.encode(a, .{ .failure = @errorName(err) }),
             else => unreachable,
@@ -78,7 +79,7 @@ const Peer = struct {
         try wire.validate(a, line, @import("limits.zig").max.frame);
         const cmd = try std.json.parseFromSliceLeaky(Command, a, line, .{});
         const out = switch (cmd.op) {
-            .login, .logout, .rotate, .refresh => try self.transaction(a, cmd),
+            .login, .logout, .rotate, .recover, .refresh => try self.transaction(a, cmd),
             else => if (self.apply(a, cmd)) |value| try wire.encode(a, .{ .generation = self.store.reader.generation, .value = value }) else |err| try wire.encode(a, .{ .failure = @errorName(err) }),
         };
         try os.write(1, out);

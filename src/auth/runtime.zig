@@ -6,7 +6,7 @@ const Gate = @import("../runtime.zig").Gate;
 const auth = @import("store.zig");
 const Provider = auth.Provider;
 
-pub const Change = union(enum) { login: auth.Credential, logout, rotate: auth.Rotation };
+pub const Change = union(enum) { login: auth.Credential, logout, rotate: auth.Rotation, recover };
 /// A host interaction without a file lock. Borrow its result through loginWith().
 pub const Login = struct {
     ctx: *anyopaque,
@@ -22,6 +22,7 @@ pub const Receipt = union(enum) {
     not_committed: anyerror,
     unknown,
     review_required,
+    deferred,
     rotation_unsaved: anyerror,
     unsynchronized: struct { storage: auth.Outcome, cause: anyerror },
     synchronized: auth.Outcome,
@@ -53,6 +54,7 @@ pub const Storage = struct {
             },
             .logout => store.delete(id, cancel),
             .rotate => |rotation| store.rotate(id, rotation, cancel),
+            .recover => store.recover(id, cancel),
         };
     }
 };
@@ -234,6 +236,7 @@ pub const Runtime = struct {
         const outcome = store.write(store.ctx, job.id, action, job.cancel) catch |err| {
             const result: Receipt = switch (err) {
                 error.RotationNeedsReview => .review_required,
+                error.RotationDeferred => .deferred,
                 error.WriteOutcomeUnknown => .unknown,
                 error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
                 error.RotationOutcomeUnknown, error.RotationNotSaved => .{ .rotation_unsaved = err },
@@ -244,7 +247,7 @@ pub const Runtime = struct {
             defer owner.gate.unlock();
             if (err == error.AppliedButCleanupFailed) {
                 owner.review.remove(job.id);
-            } else if (result == .review_required or result == .unsynchronized or (action == .rotate and result != .not_committed)) {
+            } else if (result == .review_required or result == .deferred or result == .unsynchronized or (action == .rotate and result != .not_committed)) {
                 owner.review.insert(job.id);
             }
             return result;

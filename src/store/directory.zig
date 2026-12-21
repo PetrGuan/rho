@@ -422,22 +422,21 @@ pub const Directory = struct {
     pub fn lock(self: Directory) !void {
         return self.lockWith(&.{});
     }
-    pub fn lockWith(self: Directory, cancel: ?*const os.Cancel) !void {
+    pub fn lockWith(self: Directory, cancel: *const os.Cancel) !void {
         try lockFd(self.root.fd, cancel);
         try self.root.verify();
     }
-    pub fn lockFd(fd: c_int, cancel: ?*const os.Cancel) !void {
-        // After an exchange, a busy directory is not a reason to lose the only replacement token.
-        const token = cancel orelse {
-            while (c.flock(fd, c.LOCK.EX) != 0) {
-                if (c.errno(-1) != .INTR) return error.StateLockFailed;
-            }
-            return;
+    pub fn tryLock(fd: c_int) !bool {
+        if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) == 0) return true;
+        return switch (c.errno(-1)) {
+            .AGAIN, .INTR => false,
+            else => error.StateLockFailed,
         };
+    }
+    pub fn lockFd(fd: c_int, token: *const os.Cancel) !void {
         for (0..100) |i| {
             try token.check();
-            if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) == 0) return;
-            if (c.errno(-1) != .AGAIN) return error.StateLockFailed;
+            if (try tryLock(fd)) return;
             if (i == 0 and @hasDecl(@import("root"), "storeContended")) @import("root").storeContended();
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);

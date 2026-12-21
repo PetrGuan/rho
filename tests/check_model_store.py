@@ -203,17 +203,46 @@ def check_rotation(app,home,work):
             if p.poll() is None:p.kill()
         trace.seek(0);assert not trace.read() and json.loads(file.read_bytes())==dict(openai=new)
     # Hold the directory past its normal 1 s admission timeout after the exchange has started.
-    reset();a,b=socket.socketpair();lock=os.open(root,os.O_RDONLY)
+    for which in (file,root):
+        reset();a,b=socket.socketpair();lock=os.open(which,os.O_RDONLY)
+        with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
+            a.settimeout(4)
+            try:
+                assert a.recv(1)==b'!';fcntl.flock(lock,fcntl.LOCK_SH if which==file else fcntl.LOCK_EX);a.close()
+                assert not select.select([p.stdout],[],[],2)[0], 'post-exchange write abandoned at the admission timeout'
+                fcntl.flock(lock,fcntl.LOCK_UN);out,err=p.communicate(timeout=6)
+                assert not err and json.loads(out)['storage']=='committed' and json.loads(file.read_bytes())==dict(openai=new)
+            finally:
+                os.close(lock)
+                if p.poll() is None:p.kill()
+    # Even an unresponsive directory-lock holder must not strand shutdown with the only new value in memory.
+    before=reset();a,b=socket.socketpair();lock=os.open(root,os.O_RDONLY)
     with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
         a.settimeout(4)
         try:
-            assert a.recv(1)==b'!';fcntl.flock(lock,fcntl.LOCK_EX);a.close()
-            assert not select.select([p.stdout],[],[],2)[0], 'post-exchange write abandoned at the admission timeout'
-            fcntl.flock(lock,fcntl.LOCK_UN);out,err=p.communicate(timeout=6)
-            assert not err and json.loads(out)['storage']=='committed' and json.loads(file.read_bytes())==dict(openai=new)
+            assert a.recv(1)==b'!';fcntl.flock(lock,fcntl.LOCK_EX);p.terminate();a.close()
+            out,err=p.communicate(timeout=7)
+            assert p.returncode==143 and not err and json.loads(out)==dict(result='deferred')
+            assert stamp(file)==before and marker.stat().st_size>1
         finally:
             os.close(lock)
             if p.poll() is None:p.kill()
+    with tempfile.TemporaryFile() as trace:
+        recover=(pack(dict(op='recover',provider='openai'))+'\n').encode()
+        record=marker.read_bytes();marker.write_bytes(record[:-1]+b'?')
+        assert json.loads(sp.check_output(args,cwd=work,env=env,input=recover,timeout=5))==dict(result='review_required')
+        assert stamp(file)==before;marker.write_bytes(record)
+        other=dict(type='api_key',key='synthetic-other');file.write_text(pack(dict(openai=other)))
+        modified=stamp(file)
+        assert json.loads(sp.check_output(args,cwd=work,env=env,input=recover,timeout=5))==dict(result='review_required')
+        assert stamp(file)==modified and marker.read_bytes()==record
+        file.write_text(pack(dict(openai=old,google=other)))
+        p=sp.run(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),input=cmd+recover,
+                 pass_fds=(trace.fileno(),),capture_output=True,timeout=6,check=True)
+        trace.seek(0);assert not trace.read() and not p.stderr and b'synthetic' not in p.stdout
+        blocked,saved=map(json.loads,p.stdout.splitlines());assert blocked==dict(result='review_required')
+        assert saved['result']=='synchronized' and saved['storage']=='committed'
+        assert json.loads(file.read_bytes())==dict(openai=new,google=other) and marker.read_bytes()==b''
     # A non-cooperating replacement during the exchange must win over the late response.
     reset();a,b=socket.socketpair()
     with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
@@ -273,7 +302,7 @@ def check_rotation(app,home,work):
                 p.terminate();assert p.wait(5)==143 and not p.stdout.read() and not p.stderr.read()
             finally:
                 if p.poll() is None:p.kill()
-    print('Credential rotation: TERM at lock/exchange/sync/idle, independent providers, single exchange, pending marker and cleanup passed')
+    print('Credential rotation: TERM at lock/exchange/sync/idle, independent providers, single exchange, deferred recovery and cleanup passed')
 
 
 def main(app,pi=None):

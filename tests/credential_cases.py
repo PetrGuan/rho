@@ -368,6 +368,17 @@ class CredentialCases:
             self.assertEqual(stamp(target) if target.exists() else None,prior)
             self.assertFalse(list(self.wd.glob('.rho-*')));alias.unlink()
 
+    def test_credential_emergency_writeback_is_not_a_model_file(self):
+        self.env['HOME']=str(self.wd)
+        state=self.wd/'.rho/agent';state.mkdir(mode=0o700,parents=True)
+        marker=state/'.auth-openai.lock';marker.write_bytes(b'\0'+MARKER.encode());marker.chmod(0o600)
+        for path in (marker,self.wd/'other'):
+            if path!=marker:os.link(marker,path)
+            p,req,events=self.replay([batch(('read',dict(path=str(path)))),CASES['read'][1]],['--no-session','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+            self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+            self.assertEqual(self.search('grep',path=path,pattern='fixture')[0],'ProtectedCredential')
+
     def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
         state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
         os.link(src,self.wd/'other.txt')
