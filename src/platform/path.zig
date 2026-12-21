@@ -1,6 +1,7 @@
 //! Model paths, not user-supplied @attachments. Pi core/tools/path-utils.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const c = std.c;
+const sys = @import("system");
 const unicode = @import("unicode.zig");
 const os = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
@@ -250,13 +251,14 @@ pub const CredentialFiles = struct {
         }
 
         pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
-            return self.overlaps(a, try Future.resolve(a, file, false));
+            const ours = if (try identity(file, false)) |here| Future{ .base = here, .tail = "" } else try Future.resolve(a, file);
+            return self.overlaps(a, ours);
         }
 
         fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
             if (try self.current()) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
             // A dangling file or directory link can redirect a future write, even through a Data alias.
-            const dest = try Future.resolve(a, self.path, true);
+            const dest = try Future.resolve(a, self.path);
             return sameFile(dest.base, ours.base) and componentsOverlap(ours.tail, dest.tail);
         }
     };
@@ -272,19 +274,62 @@ pub const CredentialFiles = struct {
                 const z = try std.posix.toPosixPath(parent.leaf);
                 if (try lookup(parent.dir, &z)) |info| return .{ .base = info, .tail = "" };
             }
-            const missing = try std.fs.path.resolveAlloc(a, &.{ "/", parent.leaf });
-            return .{ .base = try stat(parent.dir), .tail = try unicode.normalize(a, missing[1..], .path_key) };
+            return missing(a, parent.dir, try std.fs.path.resolveAlloc(a, &.{parent.leaf}));
         }
 
-        fn resolve(a: Allocator, file: Bytes, comptime follow: bool) !Future {
-            var base = file;
+        fn missing(a: Allocator, dir: c_int, tail: Bytes) !Future {
+            const fold = sys.fpathconf(dir, sys._PC_CASE_SENSITIVE) != 1;
+            return .{ .base = try stat(dir), .tail = try unicode.normalize(a, tail, if (fold) .path_key else .nfd) };
+        }
+
+        // Only credential aliases follow links. Keep relative targets relative to the containing fd.
+        fn resolve(a: Allocator, file: Bytes) !Future {
+            var base = std.fs.path.dirname(file) orelse return error.CredentialLookupFailed;
+            var flags = os.search_dir;
+            flags.NOFOLLOW = false;
+            var dir = while (true) {
+                break std.posix.openat(c.AT.FDCWD, base, flags, 0) catch |err| {
+                    if (err != error.FileNotFound) return err;
+                    base = std.fs.path.dirname(base) orelse return error.CredentialLookupFailed;
+                    continue;
+                };
+            };
+            defer _ = c.close(dir);
+            var rest = file[base.len..];
+            var links: usize = 0;
             while (true) {
-                const entry = if (follow) try lookup(c.AT.FDCWD, &(try std.posix.toPosixPath(base))) else try identity(base, false);
-                if (entry) |info| {
-                    if (follow and c.S.ISLNK(info.mode)) return resolve(a, try canonical(a, file), false);
-                    return .{ .base = info, .tail = try unicode.normalize(a, std.mem.trimStart(u8, file[base.len..], "/"), .path_key) };
+                rest = std.mem.trimStart(u8, rest, "/");
+                if (rest.len == 0) return .{ .base = try stat(dir), .tail = "" };
+                const part = std.mem.sliceTo(rest, '/');
+                const z = try std.posix.toPosixPath(part);
+                const info = try lookup(dir, &z) orelse {
+                    const clean = try std.fs.path.resolveAlloc(a, &.{rest});
+                    if (std.mem.eql(u8, rest, clean)) return missing(a, dir, rest);
+                    rest = clean;
+                    continue;
+                };
+                if (c.S.ISLNK(info.mode)) {
+                    if (links == 32) return error.CredentialLookupFailed;
+                    links += 1;
+                    var buf: [std.posix.PATH_MAX]u8 = undefined;
+                    const n = c.readlinkat(dir, &z, &buf, buf.len);
+                    if (n <= 0 or n >= buf.len) return error.CredentialLookupFailed;
+                    const dest = buf[0..@intCast(n)];
+                    if (!std.unicode.utf8ValidateSlice(dest)) return error.CredentialLookupFailed;
+                    if (std.fs.path.isAbsolute(dest)) {
+                        const root = try std.posix.openat(c.AT.FDCWD, "/", os.search_dir, 0);
+                        _ = c.close(dir);
+                        dir = root;
+                    }
+                    rest = try std.mem.concat(a, u8, &.{ dest, rest[part.len..] });
+                    continue;
                 }
-                base = std.fs.path.dirname(base) orelse return error.CredentialLookupFailed;
+                if (part.len == rest.len) return .{ .base = info, .tail = "" };
+                const next = try std.posix.openatZ(dir, &z, os.search_dir, 0);
+                _ = c.close(dir);
+                dir = next;
+                if (!sameFile(info, try stat(dir))) return error.FileChanged;
+                rest = rest[part.len..];
             }
         }
     };

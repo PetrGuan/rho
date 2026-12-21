@@ -217,6 +217,42 @@ class CredentialCases:
             p,req,_=self.replay([ops,batch(('read',dict(path=path))),CASES['read'][1]],flags)
             self.assertEqual((p.returncode,len(req)),(0,3));self.assertEqual(req[-1]['messages'][-1]['content'],'later')
 
+    def test_credential_long_relative_link_protects_only_its_future_destination(self):
+        parent=self.wd/('p'*200)/('q'*82);state=parent/'state';state.mkdir(mode=0o700,parents=True)
+        self.wd=parent/'work';self.wd.mkdir(mode=0o700)
+        path='/'.join([*(letter*198 for letter in 'abcd'),'future'])
+        link='../work/'+path;self.assertLess(len(link),1024);self.assertGreater(len(str(state/link)),1024)
+        (state/'auth.json').symlink_to(link)
+        flags=['--agent-dir',str(state),'--no-session','--allow-effects','write','-p','inspect']
+        for name in ('README.md',path):
+            p,req,_=self.replay([batch(('write',dict(path=name,content='ok'))),CASES['read'][1]],flags)
+            self.assertEqual((p.returncode,len(req)),(0,2))
+            result=req[-1]['messages'][-1]['content']
+            if name==path:self.assertEqual(result,'ProtectedCredential')
+            else:self.assertEqual(result,'Successfully wrote to README.md')
+        self.assertFalse((self.wd/path.split('/')[0]).exists())
+        # Set up the same long target without passing its absolute spelling to the OS.
+        fd=os.open(self.wd,os.O_RDONLY)
+        try:
+            for part in path.split('/')[:-1]:
+                os.mkdir(part,mode=0o700,dir_fd=fd);child=os.open(part,os.O_RDONLY,dir_fd=fd);os.close(fd);fd=child
+            with os.fdopen(os.open('future',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=fd),'w') as f:f.write(MARKER)
+        finally:os.close(fd)
+        p,req,events=self.replay([batch(('read',dict(path=path))),CASES['read'][1]],flags)
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+        self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+
+    def test_credential_future_targets_use_the_destination_volumes_case_policy(self):
+        state=self.resource_home();alias=state/'auth.json';alias.symlink_to(self.wd/'Keys')
+        probe=self.wd/'UPPER';probe.touch();sensitive=not (self.wd/'upper').exists();probe.unlink()
+        for name in ('Keys','keys'):
+            p,req,_=self.replay([batch(('write',dict(path=name,content='ok'))),CASES['read'][1]],
+                                ['--no-session','--allow-effects','write','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2))
+            if sensitive and name=='keys':self.assertEqual((self.wd/name).read_text(),'ok')
+            else:self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+            self.assertFalse((self.wd/'Keys').exists())
+
     def test_credential_obsolete_environment_file_does_not_block_writes_with_explicit_state(self):
         state=self.resource_home();obsolete=state.parent.parent/'old';obsolete.write_text('obsolete')
         self.env['RHO_CODING_AGENT_DIR']=str(obsolete)
