@@ -324,21 +324,18 @@ pub const Store = struct {
             if (!lane.validHeader()) self.unidentified(id);
             return null;
         }
+        // A partial restore can mix two operations. Observe each half independently;
+        // only the matching receipt may replace an intent in history.
         const intent = lane.intent();
+        if (intent) |prior| {
+            self.reader.gate.lock();
+            defer self.reader.gate.unlock();
+            self.uncertain[@backingInt(id)].record(private, .{ .operation = prior.operation, .token = prior.token, .predecessor = prior.before, .state = .unknown });
+        }
         const saved = Deferred.read(lane, id) catch {
-            if (intent) |prior| {
-                self.reader.gate.lock();
-                defer self.reader.gate.unlock();
-                self.uncertain[@backingInt(id)].record(private, .{ .operation = prior.operation, .token = prior.token, .predecessor = prior.before, .state = .unknown });
-            } else self.unidentified(id);
+            if (intent == null) self.unidentified(id);
             return null;
         };
-        if (intent) |prior| {
-            if (!std.mem.eql(u8, &prior.operation, &saved.operation) or !std.mem.eql(u8, &prior.token, &saved.before_token) or !std.mem.eql(u8, &prior.before, &saved.before)) {
-                self.unidentified(id);
-                return null;
-            }
-        }
         const next = saved.credential().oauth;
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
@@ -350,6 +347,9 @@ pub const Store = struct {
                 return null;
             },
         } } });
+        if (intent) |prior| {
+            if (!std.mem.eql(u8, &prior.operation, &saved.operation) or !std.mem.eql(u8, &prior.token, &saved.before_token) or !std.mem.eql(u8, &prior.before, &saved.before)) return null;
+        }
         return saved;
     }
     fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential, saved: ?Deferred) bool {
