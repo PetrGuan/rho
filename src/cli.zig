@@ -26,6 +26,7 @@ pub const help =
     \\      --trust-project status|yes|no|clear   Inspect or remember trust; no model request
     \\      --set-settings JSON   Merge a user settings patch, then exit
     \\      --set-project-settings JSON   Merge settings only for a trusted project
+    \\      --list-models [FILTER]   Offline inventory (text or --mode json), not account access
     \\      --provider NAME    local or openai; provider is fixed for this process
     \\      --model ID         Plain IDs are local. Use openai/ID to send data to OpenAI
     \\      --base-url URL     Local only: loopback HTTP(S) API base, never gets a key
@@ -96,6 +97,7 @@ pub const Options = struct {
     print: bool = false,
     selected: ?Mode = null,
     model: ?Bytes = null,
+    list_models: ?Bytes = null,
     provider: ?@import("protocol/message.zig").ProviderId = null,
     openai_shorthand: bool = false,
     expected_model: ?Bytes = null,
@@ -244,6 +246,9 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (eql(arg, "--trust-project")) {
                 o.management = .{ .trust = std.meta.stringToEnum(TrustCommand, value) orelse return error.InvalidTrustCommand };
             } else o.management = if (eql(arg, "--set-settings")) .{ .user = value } else .{ .project = value };
+        } else if (eql(arg, "--list-models")) {
+            if (o.list_models != null) return error.InvalidManagementOptions;
+            o.list_models = if (i + 1 < argv.len and !starts(argv[i + 1], "-") and !starts(argv[i + 1], "@")) try take(argv, &i) else "";
         } else if (eql(arg, "--provider")) {
             o.provider = std.meta.stringToEnum(@import("protocol/message.zig").ProviderId, try take(argv, &i)) orelse return error.UnsupportedProvider;
         } else if (eql(arg, "--cache-warming")) {
@@ -384,6 +389,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     }
     if (o.warming != null and (o.provider != .local or o.model == null or o.base_url == null)) return error.InvalidCacheRoute;
     try o.selectTools(defaults);
+    if (o.list_models != null and (o.management != null or o.session != null or o.selected == .rpc or o.print or o.model != null or o.session_name != null or o.files.items.len != 0 or o.messages.items.len != 0 or o.explicit_thinking or o.system != null or o.append.items.len != 0 or o.allow_write or o.allow_shell or o.warming != null)) return error.InvalidManagementOptions;
     if (o.management != null and o.session != null) return error.InvalidManagementOptions;
     if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
     if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;

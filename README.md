@@ -30,6 +30,15 @@ zig build test
 
 stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。可传初始提示；`Ctrl+C` 取消当前运行后继续，`Ctrl+D` 在空输入时退出，`/help` 查看按键，`/tree` 查看最近的日志条目，`/tree ID` 在同一会话中切换分支。`/compact` [请求模型压缩当前上下文（也支持内存会话）](docs/m2-sessions.md#手动压缩)，可能产生一到两次费用。[自动压缩与超窗恢复](docs/m2-sessions.md#自动压缩与超窗恢复)需要显式启用。未指定模型时仍可打开终端，不自动联网。支持的宿主可接收[状态和会话恢复命令](docs/m2-terminal.md#终端宿主报告)，不继承写入或 Shell 预授权。`zig build -Dheadless=true -Doptimize=ReleaseSmall` 可移除交互入口，保留 print、JSON 和 RPC。详见[终端与验证](docs/m2-terminal.md)。
 
+### 离线查看模型
+
+```sh
+./zig-out/bin/rho --list-models
+./zig-out/bin/rho --list-models 'local' --mode json
+```
+
+列出[内置快照、同来源缓存和用户模型声明](docs/m4-catalog.md)。`adapter` 只表示该类型和 API 在 Rho 有适配器，不代表账号能用。列表不验证密钥、不联网，也不替你选择模型。
+
 ### 选择 OpenAI（可选，可能产生费用）
 
 只有明确选择 OpenAI 才使用环境变量 `OPENAI_API_KEY`，固定通过 HTTPS 发送至 `api.openai.com`。不要在命令行或项目设置中传入密钥。示例假设密钥已经由你自己的环境提供：
@@ -138,7 +147,7 @@ zig build replay -Doptimize=ReleaseSmall
 ## 项目文档
 
 - [Rho 身份和上游服务边界](docs/m4-brand.md) — 独立标识，不接入 Radius 或 Pi 的账号、更新与分享服务
-- [离线模型目录生成](docs/m4-catalog.md) — 独立 Zig 开发工具，校验分片并完整替换快照
+- [模型目录](docs/m4-catalog.md) — 离线查询、用户覆盖、缓存和可复现快照
 - [可选的进程内跟踪](docs/m4-telemetry.md) — 仅 Zig 宿主显式绑定，发行版不采集或外发
 - [M2 文件工具](docs/m2-files.md) — 授权、并发与故障边界、Pi 编辑差分
 - [M1 实现与验证](docs/m1.md) — 25 个工作单、差分样本、兼容边界和[实测数据](docs/measurements/m1-macos-arm64.json)

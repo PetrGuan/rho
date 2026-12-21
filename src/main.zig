@@ -118,6 +118,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool) !u8 {
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    if (options.list_models != null) return @import("models/inventory.zig").list(a, gpa, cwd, &options);
     if (options.export_name) |name| {
         try @import("store/export.zig").offline(a, gpa, cwd, options.agent_dir, options.session.?.open, name, options.presentation);
         return 0;
@@ -313,6 +314,7 @@ test {
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
     _ = @import("models/store_test.zig");
+    _ = @import("models/compose.zig");
     _ = @import("export_html.zig");
     _ = @import("compaction.zig");
     _ = @import("retry.zig");

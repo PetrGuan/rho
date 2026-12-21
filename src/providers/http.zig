@@ -10,7 +10,8 @@ const Request = @import("request.zig").Request;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const fixture = @hasDecl(@import("root"), "rho_tls_fixture");
-const official = "https://api.openai.com/v1/chat/completions";
+pub const openai_base = "https://api.openai.com/v1";
+const official = openai_base ++ "/chat/completions";
 const max_key = 4096;
 
 pub const Timeouts = struct {

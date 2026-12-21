@@ -1,4 +1,42 @@
-# 模型目录：离线生成与运行时缓存
+# 模型目录：离线查询、生成与缓存
+
+## 查看目录
+
+```sh
+rho --list-models
+rho --provider openai --list-models 'luna classifier' --mode json
+rho --agent-dir /path/to/private-agent-dir --provider local --list-models
+```
+
+`--list-models [FILTER]` 是一次性离线查询，不读 stdin、凭据、项目文件、对话和 `settings.json`，不发请求，不建目录。只展示已注册的 `local` 和 `openai`。不同于 Pi 的可用列表，它列出目录元数据，**不是账号授权结果**。按 provider、ID 字节序、类型排列。过滤词按 ASCII 空白分隔，每个词都须命中 provider、ID、名称、类型或 API 的子串之一；ASCII 不区分大小写。过滤串至多 128 B，不用匹配结果决定付费路由。
+
+文本是带列名的制表符表格，`--mode json` 返回一个对象，含 `providers`、`models` 和未注册的用户 provider 数 `unsupportedProviders`。`adapter` 只检查类型与已实现的协议；当前为 `chat` + `openai-completions`。内置条目声明的 Responses 和 Decisions 不会被悄悄重写成 Chat Completions。`--model` 仍按[原有显式路由](m2-http.md)，这份清单不授予网络访问、不应用价格或请求选项。兼容字段只是元数据，不对外暴露缓存 URL、请求头、etag、来源标识、任意扩展对象或错误原文。
+
+### 三层与有效期
+
+1. 内置 OpenAI 快照来自 `@earendil-works/pi-ai` 1.10.0 的 43 条已发布元数据。`local` 没有假定的模型名。目录键含 provider、类型和完整 ID（可含 `/`、`:`），同 ID 的聊天、图片和分类器独立。
+2. `models-store.json` 是公共目录的增量，不是账号专用列表。缓存带 `source` 时必须与固定 OpenAI 基地址或本次显式 `--base-url` 逐字相同；否则 `other_source`，不展示该层。未给 `source` 的条目按公共数据处理。OpenAI 只使用 `lastModified` **严格晚于**内置时间的增量，缺失或不够新时为 `superseded`。没有内置时间的本地目录可恢复旧缓存。上次检查不足 4 小时、时间不在未来且有 `lastModified` 时为 `fresh`；否则 `stale`，仍显示可恢复的条目，不刷新。`missing` 与 `cachedModels: 0` 不等价。时间为 Unix 毫秒。
+3. 用户目录内的 `models.json` 只接受元数据，文件须为私有普通文件（例如 `0600`）。`models` 中同键的新定义整项替换；未给出类型视为 `chat`。API 优先取条目、聊天的 provider 默认值、同键旧值，最后才给新聊天条目默认 `openai-completions`；不为新图片或分类器猜 API。`modelOverrides`、`imageModelOverrides`、`classifierModelOverrides` 最后分别按类型修改已有条目，不新建；`cost` 四项基础费率和聊天 `compat` 按字段合并，未提供的价格不等于免费。`origin` 区分 `builtin`、`cache`、`user`，`overridden` 标记覆盖。
+
+```json
+{"providers":{"local":{"api":"openai-completions","models":[{"id":"team/model:small","name":"本地模型","contextWindow":32768,"maxTokens":4096}],"modelOverrides":{"team/model:small":{"compat":{"supportsStore":false}}}}}}
+```
+
+每个 provider 合成后至多 1,024 条。只支持上例的声明方式及 `input`、图片 `output`、聊天 `reasoning`、`cost`、`compat` 和分类型覆盖。`compat` 允许的布尔值和 `maxTokensField` 见 [Compat](../src/models/compose.zig)。未知 API 可作为目录数据展示，但已知的其他类型 API 不能混用。包含 `baseUrl`、`apiKey`、`headers`、OAuth、命令或其他不支持字段的用户声明不生效，不执行命令。某个 provider 的缓存错误仅舍弃该缓存层，用户声明错误则不返回该 provider 的半成品。存在问题时退出 1 并给固定诊断；顶层配置损坏、目录不安全、读取中换版或 JSON 帧超限时不输出混合清单。
+
+### 内置数据从哪里来
+
+[Pi OpenAI 分片入口](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/providers/openai.models.ts#L1-L14) 引用的生成 JSON 未提交到固定源码树。开发脚本核对发布包的 schema、原始清单时间和固定分片 SHA-256，调用下述 Zig 工具在临时目录内分组、校验和逐字节核对，再投影到 [openai.generated.zon](../src/models/openai.generated.zon)。只保留列表字段，不复制传输端点、认证、分阶定价或运行代码。ZON 编译进程序，普通启动不解析外部模型表。这里使用发布清单时间，不是下述无时间戳公开输入的基准时间。
+
+```sh
+zig build install catalog -Doptimize=ReleaseSmall
+python3 -I -S -B scripts/model_snapshot.py /path/to/pi-ai-1.10.0 zig-out/tools/rho-catalog | cmp - src/models/openai.generated.zon
+python3 -B tests/compare_inventory.py /path/to/pinned-pi zig-out/bin/rho zig-out/tools/rho-catalog
+```
+
+差分对照固定 [Pi 缓存恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/remote-catalog-provider.ts#L111-L149)、[用户模型合成](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/provider-composer.ts#L731-L768)和[分类型覆盖](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/provider-composer.ts#L215-L291)，仅在测试时用 Node 加载固定 TypeScript。需要上述发布包位于该检出的 `node_modules/@earendil-works/pi-ai`。没有连接上游目录服务。
+
+## 离线生成
 
 [#133](https://github.com/PetrGuan/rho/issues/133) 是 [#13](https://github.com/PetrGuan/rho/issues/13) 的构建步骤。目录记录名称、类型和模型元数据，不证明当前账号有权访问、不选择请求协议、不提供凭据，也不把 `baseUrl` 交给传输层。**生成文件不是用户设置或会话日志。**
 

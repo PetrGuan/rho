@@ -11,7 +11,7 @@ const Gate = @import("../runtime.zig").Gate;
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
-const filename = "models-store.json";
+pub const filename = "models-store.json";
 
 // Preserve unrelated provider data, including numbers outside binary64 precision.
 const Entry = struct {
