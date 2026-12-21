@@ -176,6 +176,40 @@ class CredentialCases:
                 self.assertNotIn(MARKER.encode(),p.stdout+p.stderr)
             link.unlink();f.unlink()
 
+    def test_credential_dangling_link_protected_before_creating_any_parent(self):
+        state=self.resource_home();pi=state.parent.parent/'.pi/agent';pi.mkdir(mode=0o700,parents=True)
+        for root in (pi,state):
+            alias=root/'auth.json';target=self.wd/'dotfiles'/'keys.json'
+            alias.symlink_to('/System/Volumes/Data'+str(target))
+            write=('write',dict(path='dotfiles/./keys.json',content='x'))
+            for ops in ([write],[('write',dict(path='sibling',content='x')),write]):
+                p,req,_=self.replay([batch(*ops),CASES['read'][1]],['--no-session','--allow-effects','write','-p','inspect'])
+                self.assertEqual((p.returncode,len(req)),(0,2))
+                self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+                self.assertFalse(target.parent.exists());self.assertFalse((self.wd/'sibling').exists())
+            alias.unlink()
+
+    def test_credential_link_appearing_during_file_sync_prevents_model_publication(self):
+        self.resource_home();pi=Path(self.env['PI_CODING_AGENT_DIR']);pi.mkdir(mode=0o700)
+        target=self.wd/'keys.json';alias=pi/'auth.json'
+        for tool in ('write','edit'):
+            if tool=='edit':target.write_text('initial')
+            prior=stamp(target) if target.exists() else None
+            args=dict(path=target.name,**(dict(content='x') if tool=='write' else dict(oldText='initial',newText='x')))
+            self.script.write_text(pack(dict(responses=[batch((tool,args)),CASES['read'][1]])))
+            parent,child=socket.socketpair();env=dict(self.env,RHO_TEST_STORE_SYNC_FD=str(child.fileno()))
+            with parent,child,sp.Popen([self.replay_app,'--no-session','--mode','json','--allow-effects','write','-p','inspect'],
+                    cwd=self.wd,env=env,pass_fds=(child.fileno(),),stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                child.close();parent.settimeout(4)
+                try:
+                    self.assertEqual(parent.recv(1),b'!');self.assertTrue(list(self.wd.glob('.rho-*/data')))
+                    alias.symlink_to(target);parent.close();out,err=p.communicate(timeout=5)
+                    self.assertEqual((p.returncode,err),(0,b''));self.assertIn(b'ProtectedCredential',out)
+                finally:
+                    if p.poll() is None:p.kill()
+            self.assertEqual(stamp(target) if target.exists() else None,prior)
+            self.assertFalse(list(self.wd.glob('.rho-*')));alias.unlink()
+
     def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
         state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
         os.link(src,self.wd/'other.txt')

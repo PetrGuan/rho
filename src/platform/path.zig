@@ -70,6 +70,7 @@ pub const Path = struct {
     /// A forbidden existing target invalidates sibling effects. Missing names may be
     /// created by an earlier call. No path selected here is trusted at execution time.
     pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, credentials: CredentialFiles, cancel: *const os.Cancel) !void {
+        if (access == .write) try credentials.checkWrite(a, root, self.name);
         const names: []const Bytes = if (access == .write) &.{self.name} else try self.candidates(a);
         for (names) |name| {
             const parent = Parent.walk(root.fd, name, if (access == .write) .preflight else .existing, cancel) catch |err| {
@@ -169,30 +170,131 @@ pub fn checkModelWrite(name: Bytes) !void {
     }
 }
 
-/// Model-selected content only. Resolve identities at use, not when the tools were registered.
+/// Resolve the longest existing ancestor before creating anything. Missing suffixes
+/// may denote the same future directory even when their parents use different aliases.
+pub fn canonical(a: Allocator, dir: Bytes) !Bytes {
+    var name = dir;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    for (0..16) |_| {
+        var prefix = name;
+        while (prefix.len > 1) {
+            // A final slash forces even AT_SYMLINK_NOFOLLOW to dereference a directory link.
+            prefix = std.mem.trimEnd(u8, prefix, "/");
+            if (prefix.len == 0) return "/";
+            const z = try std.posix.toPosixPath(prefix);
+            if (c.realpath(&z, &buf)) |resolved| {
+                const joined = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), name[prefix.len..] });
+                return std.fs.path.resolveAlloc(a, &.{joined});
+            }
+            if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
+            const parent = std.fs.path.dirname(prefix) orelse return error.InvalidAgentDir;
+            if (try lookup(c.AT.FDCWD, &z)) |entry| {
+                if (!c.S.ISLNK(entry.mode)) return error.InvalidAgentDir;
+                const n = c.readlink(&z, &buf, buf.len);
+                if (n <= 0 or n >= buf.len) return error.InvalidAgentDir;
+                const dest = buf[0..@intCast(n)];
+                if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidAgentDir;
+                const redirected = if (std.fs.path.isAbsolute(dest)) dest else try std.fs.path.join(a, &.{ parent, dest });
+                const stem = std.mem.trimEnd(u8, redirected, "/");
+                name = try std.mem.concat(a, u8, &.{ stem, name[prefix.len..] });
+                if (name.len == 0) return "/";
+                break;
+            }
+            prefix = parent;
+        } else return std.fs.path.resolveAlloc(a, &.{name});
+    }
+    return error.InvalidAgentDir;
+}
+
+pub fn identity(name: Bytes, alternate: bool) !?c.Stat {
+    const z = try std.posix.toPosixPath(name);
+    var current: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) return current;
+    return switch (c.errno(-1)) {
+        .NOENT, .NOTDIR => null,
+        .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate) null else error.StatFailed,
+        else => error.StatFailed,
+    };
+}
+
+/// Resolve identities at use, not when the tools were registered.
 pub const CredentialFiles = struct {
-    pub const Name = struct { path: [:0]const u8, overridden: bool = false };
     names: []const Name = &.{},
+
+    fn asciiName(name: Bytes) bool {
+        for (name) |ch| if (!std.ascii.isAscii(ch)) return false;
+        return true;
+    }
+
+    pub const Name = struct {
+        path: [:0]const u8,
+        overridden: bool = false,
+
+        fn current(self: Name) !?c.Stat {
+            var file: c.Stat = undefined;
+            if (c.fstatat(c.AT.FDCWD, self.path.ptr, &file, 0) == 0) return file;
+            return switch (c.errno(-1)) {
+                .NOENT, .NOTDIR => null,
+                .LOOP => error.SymLinkLoop,
+                // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
+                .ACCES, .PERM, .NAMETOOLONG => if (self.overridden) null else error.CredentialLookupFailed,
+                else => error.CredentialLookupFailed,
+            };
+        }
+
+        pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
+            if (try self.current()) |target| return sameFile(target, try identity(file, false) orelse return false);
+            // Without a final link, creating a different basename cannot populate auth.json.
+            if (try lookup(c.AT.FDCWD, self.path.ptr) == null) {
+                if (asciiName(file) and std.ascii.findIgnoreCase(file, "auth.json") == null) return false;
+                if (try identity(file, false) != null) return false;
+            }
+            // A dangling file link can redirect a future write, even through a Data alias.
+            const dest = try Future.resolve(a, try canonical(a, self.path));
+            const ours = try Future.resolve(a, file);
+            if (!sameFile(dest.base, ours.base)) return false;
+            const rest = std.mem.cutPrefix(u8, ours.tail, dest.tail) orelse return false;
+            return rest.len == 0 or rest[0] == '/';
+        }
+    };
+    const Future = struct {
+        base: c.Stat,
+        tail: Bytes,
+        fn resolve(a: Allocator, file: Bytes) !Future {
+            var base = file;
+            while (true) {
+                if (try identity(base, false)) |info| return .{ .base = info, .tail = try unicode.normalize(a, file[base.len..], .path_key) };
+                base = std.fs.path.dirname(base) orelse return error.CredentialLookupFailed;
+            }
+        }
+    };
+
+    pub fn checkWrite(self: CredentialFiles, a: Allocator, root: Root, name: Bytes) !void {
+        if (self.names.len == 0) return;
+        const file = try std.fs.path.resolveAlloc(a, &.{ root.cwd, name });
+        for (self.names) |entry| {
+            const match = entry.protects(a, file) catch |err| switch (err) {
+                error.SymLinkLoop => continue,
+                else => return err,
+            };
+            if (match) return error.ProtectedCredential;
+        }
+    }
 
     pub fn exclude(self: CredentialFiles, info: c.Stat) !void {
         // A link *from* a credential path does not change the destination's name or link count.
         for (self.names) |name| {
-            var file: c.Stat = undefined;
-            if (c.fstatat(c.AT.FDCWD, name.path.ptr, &file, 0) != 0) switch (c.errno(-1)) {
-                .NOENT, .NOTDIR, .LOOP => continue,
-                // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
-                .ACCES, .PERM, .NAMETOOLONG => if (name.overridden) continue else return error.CredentialLookupFailed,
-                else => return error.CredentialLookupFailed,
+            const file = name.current() catch |err| switch (err) {
+                error.SymLinkLoop => continue,
+                else => return err,
             };
-            if (sameFile(info, file)) return error.ProtectedCredential;
+            if (sameFile(info, file orelse continue)) return error.ProtectedCredential;
         }
     }
 
     pub fn check(self: CredentialFiles, dir: c_int, leaf: Bytes, info: c.Stat) !void {
         try self.exclude(info);
-        const ascii = for (leaf) |ch| {
-            if (!std.ascii.isAscii(ch)) break false;
-        } else true;
+        const ascii = asciiName(leaf);
         const auth = if (ascii) std.ascii.eqlIgnoreCase(leaf, "auth.json") else if (try lookup(dir, "auth.json")) |f| sameFile(info, f) else false;
         const data = if (ascii) std.ascii.eqlIgnoreCase(leaf, "data") else if (try lookup(dir, "data")) |f| sameFile(info, f) else false;
         if (auth or data) {

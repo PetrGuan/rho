@@ -3,6 +3,8 @@ const std = @import("std");
 const c = std.c;
 const os = @import("../platform.zig");
 const path = @import("../platform/path.zig");
+const canonical = path.canonical;
+const identity = path.identity;
 const limits = @import("../limits.zig");
 const unicode = @import("../platform/unicode.zig");
 const Allocator = std.mem.Allocator;
@@ -152,66 +154,9 @@ fn protectRoot(a: Allocator, name: Bytes, base: Bytes) !?c.Stat {
     return null;
 }
 
-/// Pi may link just its credential file outside its state directory, even to a future file.
 fn protectCredential(a: Allocator, file: Bytes, pi: Bytes) !void {
-    const alias = try std.fs.path.join(a, &.{ pi, "auth.json" });
-    const z = try std.posix.toPosixPath(alias);
-    const entry = try path.lookup(c.AT.FDCWD, &z) orelse return;
-    if (try identity(alias, false)) |target| {
-        if (try identity(file, false)) |ours| if (path.sameFile(ours, target)) return error.PiStateIsReadOnly;
-        return;
-    }
-    if (!c.S.ISLNK(entry.mode)) return error.FileChanged;
-    // Dangling: compare the missing tail, then the first real ancestor (including Data aliases).
-    var dest = try canonical(a, alias);
-    var ours = file;
-    while (true) {
-        const target = try identity(dest, false);
-        const here = try identity(ours, false);
-        if (target != null or here != null) {
-            if (target != null and here != null and path.sameFile(target.?, here.?)) return error.PiStateIsReadOnly;
-            return;
-        }
-        if (!std.mem.eql(u8, try unicode.normalize(a, std.fs.path.basename(ours), .path_key), try unicode.normalize(a, std.fs.path.basename(dest), .path_key))) return;
-        dest = std.fs.path.dirname(dest) orelse return error.PiStateIsReadOnly;
-        ours = std.fs.path.dirname(ours) orelse return error.PiStateIsReadOnly;
-    }
-}
-
-/// Resolve the longest existing ancestor before creating anything. Missing suffixes
-/// may denote the same future directory even when their parents use different aliases.
-fn canonical(a: Allocator, dir: Bytes) !Bytes {
-    var name = dir;
-    var buf: [std.posix.PATH_MAX]u8 = undefined;
-    for (0..16) |_| {
-        var prefix = name;
-        while (prefix.len > 1) {
-            // A final slash forces even AT_SYMLINK_NOFOLLOW to dereference a directory link.
-            prefix = std.mem.trimEnd(u8, prefix, "/");
-            if (prefix.len == 0) return "/";
-            const z = try std.posix.toPosixPath(prefix);
-            if (c.realpath(&z, &buf)) |resolved| {
-                const joined = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), name[prefix.len..] });
-                return std.fs.path.resolveAlloc(a, &.{joined});
-            }
-            if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
-            const parent = std.fs.path.dirname(prefix) orelse return error.InvalidAgentDir;
-            if (try path.lookup(c.AT.FDCWD, &z)) |entry| {
-                if (!c.S.ISLNK(entry.mode)) return error.InvalidAgentDir;
-                const n = c.readlink(&z, &buf, buf.len);
-                if (n <= 0 or n >= buf.len) return error.InvalidAgentDir;
-                const dest = buf[0..@intCast(n)];
-                if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidAgentDir;
-                const redirected = if (std.fs.path.isAbsolute(dest)) dest else try std.fs.path.join(a, &.{ parent, dest });
-                const stem = std.mem.trimEnd(u8, redirected, "/");
-                name = try std.mem.concat(a, u8, &.{ stem, name[prefix.len..] });
-                if (name.len == 0) return "/";
-                break;
-            }
-            prefix = parent;
-        } else return std.fs.path.resolveAlloc(a, &.{name});
-    }
-    return error.InvalidAgentDir;
+    const name = path.CredentialFiles.Name{ .path = try a.printSentinel("{s}/auth.json", .{pi}, 0) };
+    if (try name.protects(a, file)) return error.PiStateIsReadOnly;
 }
 
 fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
@@ -243,17 +188,6 @@ fn privateDirectory(name: Bytes) !?Directory {
     return location.openFor(.compare, null) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => null,
         else => return err,
-    };
-}
-
-fn identity(name: Bytes, alternate: bool) !?c.Stat {
-    const z = try std.posix.toPosixPath(name);
-    var current: c.Stat = undefined;
-    if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) return current;
-    return switch (c.errno(-1)) {
-        .NOENT, .NOTDIR => null,
-        .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate) null else error.StatFailed,
-        else => error.StatFailed,
     };
 }
 

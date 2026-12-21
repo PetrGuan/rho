@@ -170,10 +170,19 @@ pub const Target = struct {
         try self.commitGuarded(data, cancel, null);
     }
 
+    // Erase only the synchronous callback so every policy shares the same publication code.
+    const Check = struct { ctx: *const anyopaque, verify: *const fn (*const anyopaque, Root) anyerror!void };
+
     /// Policy checks that can expire during fsync run before the final stage and inode checks.
     pub fn commitGuarded(self: Target, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
         try limits.check(0, data.len, limits.max.frame);
-        try self.commitChecked(data, cancel, guard);
+        const Adapter = struct {
+            fn verify(ctx: *const anyopaque, root: Root) !void {
+                const policy: *const @TypeOf(guard) = @ptrCast(@alignCast(ctx));
+                try policy.*.verifyTarget(root);
+            }
+        };
+        try self.commitChecked(data, cancel, if (@TypeOf(guard) == @TypeOf(null)) null else .{ .ctx = @ptrCast(&guard), .verify = Adapter.verify });
     }
 
     pub fn createCopy(self: Target, data: Bytes, cancel: *const os.Cancel) !void {
@@ -182,7 +191,7 @@ pub const Target = struct {
         try self.commitChecked(data, cancel, null);
     }
 
-    fn commitChecked(self: Target, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
+    fn commitChecked(self: Target, data: Bytes, cancel: *const os.Cancel, guard: ?Check) !void {
         try cancel.check();
         const leaf = try std.posix.toPosixPath(self.parent.leaf);
         try self.verify(&leaf, cancel);
@@ -199,7 +208,7 @@ pub const Target = struct {
         stage.cleanup(true) catch return error.AppliedButCleanupFailed;
     }
 
-    fn publish(self: Target, stage: *Stage, leaf: [*:0]const u8, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
+    fn publish(self: Target, stage: *Stage, leaf: [*:0]const u8, data: Bytes, cancel: *const os.Cancel, guard: ?Check) !void {
         try cancel.check();
         const fd = try std.posix.openatZ(stage.dir, "data", .{
             .ACCMODE = .RDWR,
@@ -225,7 +234,7 @@ pub const Target = struct {
         opened = false;
         if (c.close(fd) != 0) return error.CloseFailed;
         if (@hasDecl(@import("root"), "storeSynced")) @import("root").storeSynced();
-        if (@TypeOf(guard) != @TypeOf(null)) try guard.verifyTarget(self.root);
+        if (guard) |check| try check.verify(check.ctx, self.root);
         try stage.verify();
         if (!sameVersion(ready, try lookup(stage.dir, "data") orelse return error.FileChanged, false)) return error.FileChanged;
         try self.verify(leaf, cancel);

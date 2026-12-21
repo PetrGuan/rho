@@ -33,6 +33,15 @@ pub const Scope = struct {
     }
 };
 
+const Destination = struct {
+    credentials: tree.CredentialFiles,
+    arena: Allocator,
+    name: Bytes,
+    pub fn verifyTarget(self: Destination, root: tree.Root) !void {
+        try self.credentials.checkWrite(self.arena, root, self.name);
+    }
+};
+
 pub const Request = struct {
     scope: *Scope,
     credential_files: tree.CredentialFiles = .{},
@@ -97,6 +106,7 @@ pub const Request = struct {
         try self.scope.queue.wait(&self.entry, names, cancel);
         try root.verify();
         if (self.host) |host| try host.check();
+        if (self.action == .write) try self.credential_files.checkWrite(arena, root, self.path.name);
         const targets: []const Bytes = if (self.approved_name) |name| &.{name} else candidates;
         const target = for (targets) |name| {
             try cancel.check();
@@ -131,7 +141,7 @@ pub const Request = struct {
             },
         };
         if (self.host) |host| try host.check();
-        try target.commit(data, cancel);
+        try target.commitGuarded(data, cancel, Destination{ .credentials = self.credential_files, .arena = a, .name = target.name });
         return result;
     }
 };
