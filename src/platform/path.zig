@@ -83,6 +83,7 @@ pub const Path = struct {
             if (access != .read) _ = try os.requireWriteDirectory(parent.dir);
             const info = try lookup(parent.dir, &z) orelse continue;
             if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+            if (access == .edit) try credentials.checkWrite(a, root, name, cancel);
             try credentials.check(parent.dir, parent.leaf, info);
             if (access != .read) try checkReplaceable(info);
             const mode: c_uint = if (access == .read) c.R_OK else c.R_OK | c.W_OK;
@@ -255,6 +256,7 @@ pub const CredentialFiles = struct {
             return switch (c.errno(-1)) {
                 .NOENT => null,
                 .NOTDIR, .LOOP => error.NoCredentialTarget,
+                .ACCES, .PERM => if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
                 else => error.CredentialLookupFailed,
             };
         }

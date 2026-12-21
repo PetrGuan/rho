@@ -131,6 +131,7 @@ pub const Request = struct {
                 break :blk content;
             },
             .edit => |edits| blk: {
+                try self.credential_files.checkWrite(a, root, target.name, cancel);
                 const plan = try editor.plan(a, shown, try target.read(a, cancel), edits, cancel);
                 const details = try wire.encode(arena, plan.details);
                 if (details.len > limits.max.diff) return error.DiffTooLarge;

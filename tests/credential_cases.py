@@ -278,6 +278,34 @@ class CredentialCases:
             self.assertEqual(req[-1]['messages'][-1]['content'],want)
         self.assertFalse((self.wd/'other/keys').exists())
 
+    def test_credential_edit_preflight_checks_the_selected_future_target_before_sibling_effects(self):
+        state=self.resource_home();(self.wd/'other/sub').mkdir(parents=True,mode=0o700)
+        (self.wd/'alias').symlink_to('other/sub');target=self.wd/'other/keys'
+        target.write_text('initial');before=stamp(target)
+        (state/'auth.json').symlink_to(self.wd/'pending/../alias/../keys')
+        ops=batch(('write',dict(path='note',content='x')),('edit',dict(path='other/keys',oldText='initial',newText='changed')))
+        p,req,_=self.replay([ops,CASES['read'][1]],['--no-session','--allow-effects','write','-p','inspect'])
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+        self.assertEqual(stamp(target),before);self.assertFalse((self.wd/'note').exists())
+
+    def test_credential_unsearchable_link_target_only_ignored_for_obsolete_environment_root(self):
+        rg=shutil.which('rg')
+        if not rg:self.skipTest('optional ripgrep not installed')
+        state=self.resource_home();old=state.parent.parent/'old';old.mkdir(mode=0o700)
+        archive=old/'archive';archive.mkdir(mode=0o700);(old/'auth.json').symlink_to('archive/keys')
+        (archive/'keys').write_text(MARKER);(self.wd/'README.md').write_text('visible')
+        self.env.update(PATH=str(Path(rg).resolve().parent),RHO_CODING_AGENT_DIR=str(old))
+        ops=batch(('read',dict(path='README.md')),('grep',dict(path='README.md',pattern='visible')))
+        archive.chmod(0)
+        try:
+            for current in (state,old):
+                flags=['--agent-dir',str(current),'--no-session','-t','read,grep','-p','inspect']
+                p,req,_=self.replay([ops,CASES['read'][1]],flags)
+                self.assertEqual((p.returncode,len(req)),(0,2))
+                want=['visible','README.md:1: visible'] if current==state else ['CredentialLookupFailed']*2
+                self.assertEqual([m['content'] for m in req[-1]['messages'] if m['role']=='tool'],want)
+        finally:archive.chmod(0o700)
+
     def test_credential_future_targets_use_the_destination_volumes_case_policy(self):
         state=self.resource_home();alias=state/'auth.json';alias.symlink_to(self.wd/'Keys')
         probe=self.wd/'UPPER';probe.touch();sensitive=not (self.wd/'upper').exists();probe.unlink()
