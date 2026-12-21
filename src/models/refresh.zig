@@ -191,7 +191,7 @@ pub const Runtime = struct {
         const slot = &self.slots[@backingInt(remote.provider)];
         const ticket = try slot.begin(cancel);
         defer slot.release();
-        var pool = std.heap.ArenaAllocator.init(self.cache.gpa);
+        var pool = std.heap.ArenaAllocator.init(self.cache.reader.gpa);
         defer pool.deinit();
         var next = State{ .generation = ticket.generation };
         const outcome = self.run(pool.allocator(), ticket, &next, remote, force);
@@ -214,7 +214,7 @@ pub const Runtime = struct {
         const prior = try self.cache.prior(a, provider, ticket.cancel);
         defer prior.close();
         // Don't retain both decoded catalogs and the HTTP body across the locked merge.
-        var scratch = std.heap.ArenaAllocator.init(self.cache.gpa);
+        var scratch = std.heap.ArenaAllocator.init(self.cache.reader.gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
         var tag: ?Bytes = null;

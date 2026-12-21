@@ -13,19 +13,9 @@ const two =
 ;
 const name = "models-store.json";
 
-// A real user Location must be outside the checkout, including its .zig-cache/tmp.
-pub fn directory() ![:0]u8 {
-    var salt: [16]u8 = undefined;
-    std.c.arc4random_buf(&salt, salt.len);
-    const path = try t.allocator.printSentinel("/private/tmp/rho-models-{s}", .{std.fmt.bytesToHex(salt, .lower)}, 0);
-    errdefer t.allocator.free(path);
-    if (std.c.mkdir(path.ptr, 0o700) != 0) return error.CreateDirectoryFailed;
-    return path;
-}
-pub fn cleanup(path: [:0]u8) void {
-    defer t.allocator.free(path);
-    std.Io.Dir.cwd().deleteTree(t.io, path) catch @panic("test store cleanup");
-}
+const temp = @import("../store/fixture.zig");
+const directory = temp.directory;
+const cleanup = temp.cleanup;
 fn first(v: std.json.Value) *std.json.Value {
     return &v.object.get("models").?.array.items[0];
 }
@@ -43,7 +33,7 @@ test "model store returns detached copies and rereads the whole file when mergin
     const a = pool.allocator();
     try store.update("one", null, &.{});
     try t.expect(try store.read(a, "one", &.{}) == null);
-    try t.expectEqual(0, store.generation);
+    try t.expectEqual(0, store.reader.generation);
     try store.update("one", one, &.{});
     const x = (try store.read(a, "one", &.{})).?;
     try t.expectEqualStrings("chat", (try wire.str(first(x).*, "type")).?);
@@ -54,25 +44,25 @@ test "model store returns detached copies and rereads the whole file when mergin
     try t.expectEqualStrings("first", (try wire.str(first(old).*, "name")).?);
     try t.expectEqual(1, (try wire.number(first(old).object.get("cost").?, "output")).?);
     try t.expect(try store.read(a, "missing", &.{}) == null);
-    try t.expectEqual(1, store.generation);
+    try t.expectEqual(1, store.reader.generation);
     try other.update("two", two, &.{});
     try store.update("third", "{\"models\":[]}", &.{});
     const y = (try store.read(a, "two", &.{})).?;
     try t.expectEqual(200, (try wire.number(y, "checkedAt")).?);
     try t.expectEqual(0, y.object.get("models").?.array.items.len);
-    try t.expectEqual(2, store.generation);
+    try t.expectEqual(2, store.reader.generation);
     const dir = (try location.open(false)).?;
     defer dir.close();
     const bytes = (try dir.read(a, name)).?;
     try t.expect(std.mem.find(u8, bytes, one) != null);
     try other.update("one", null, &.{});
     try t.expect(try store.read(a, "one", &.{}) == null);
-    try t.expectEqual(3, store.generation);
+    try t.expectEqual(3, store.reader.generation);
     try t.expectEqualStrings("\"v1\"", (try wire.str(old, "etag")).?);
     try t.expect(try store.read(a, "third", &.{}) != null);
     try t.expectEqual(0, std.c.unlinkat(dir.root.fd, name, 0));
     try t.expect(try store.read(a, "third", &.{}) == null);
-    try t.expect(store.current == null);
+    try t.expect(store.reader.current == null);
 }
 
 const Reader = struct {
@@ -90,15 +80,7 @@ const Reader = struct {
         if (entry) |v| self.value = wire.number(v, "checkedAt") catch unreachable;
     }
 };
-fn awaitReaders(store: *Store, count: usize) !void {
-    const start = os.nowMs(.MONOTONIC);
-    store.gate.lock();
-    defer store.gate.unlock();
-    while (store.current == null or store.current.?.readers != count or store.current.?.done) {
-        if (os.nowMs(.MONOTONIC) - start > 750) return error.ReaderTimeout;
-        try store.gate.waitCancellable(&.{});
-    }
-}
+const awaitReaders = temp.awaitReaders;
 
 test "a shared reload survives one withdrawal and only the last cancellation stops the worker" {
     const path = try directory();
@@ -131,27 +113,27 @@ test "a shared reload survives one withdrawal and only the last cancellation sto
         joined = true;
         try t.expectEqual(error.Aborted, x.failure.?);
         try awaitReaders(&store, 1);
-        try t.expect(!store.current.?.cancel.stopped());
+        try t.expect(!store.reader.current.?.cancel.stopped());
         if (both) y.cancel.stop() else {
             lock.close();
             locked = false;
         }
         second_thread.join();
         finished = true;
-        try t.expectEqual(i + 1, store.generation);
+        try t.expectEqual(i + 1, store.reader.generation);
         if (both) {
             try t.expectEqual(error.Aborted, y.failure.?);
-            try t.expect(store.current == null);
+            try t.expect(store.reader.current == null);
             lock.close();
             locked = false;
         } else {
-            const job = &store.current.?;
+            const job = &store.reader.current.?;
             try t.expect(job.done and job.readers == 0 and job.thread == null and !job.cancel.stopped());
             try t.expect(y.failure == null);
             try t.expectEqual(200, y.value.?);
         }
         try t.expect(try store.read(pool.allocator(), "one", &.{}) != null);
-        try t.expectEqual(i + 1 + @as(usize, @intFromBool(both)), store.generation);
+        try t.expectEqual(i + 1 + @as(usize, @intFromBool(both)), store.reader.generation);
     }
 }
 
@@ -207,11 +189,11 @@ test "a revision displaced while waiting for the directory lock cannot be publis
         locked = false;
     }
     try t.expectEqual(error.FileChanged, reader.failure.?);
-    try t.expect(store.current == null);
+    try t.expect(store.reader.current == null);
     reader = .{ .key = "one" };
     reader.run(&store);
     try t.expectEqual(300, reader.value.?);
-    try t.expectEqual(2, store.generation);
+    try t.expectEqual(2, store.reader.generation);
 }
 
 test "a broken revision is never served as an old success or overwritten by a partial update" {

@@ -105,9 +105,9 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
     if (@hasDecl(@import("root"), "inventoryBoundary")) @import("root").inventoryBoundary();
     const cancel = os.Cancel{};
     const cache: store.Snapshot = if (inputs.cache) |info| blk: {
-        var reader = try store.Store.init(gpa, user.?);
-        defer reader.deinit();
-        break :blk try reader.snapshot(a, inputs.root.?.root, info, &cancel);
+        var cache_file = try store.Store.init(gpa, user.?);
+        defer cache_file.deinit();
+        break :blk try cache_file.reader.snapshot(a, inputs.root.?.root, info, &cancel);
     } else .{};
     const now: u64 = @intCast(@max(os.nowMs(.REALTIME), 0));
     var unsupported: usize = 0;

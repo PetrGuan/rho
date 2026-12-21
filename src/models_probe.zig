@@ -19,13 +19,13 @@ const Peer = struct {
     const Command = struct { op: enum { read, update, delete }, provider: Bytes, data: ?wire.Span = null };
 
     pub fn onFrame(self: *Peer, _: Bytes, line: Bytes) !void {
-        var pool = std.heap.ArenaAllocator.init(self.store.gpa);
+        var pool = std.heap.ArenaAllocator.init(self.store.reader.gpa);
         defer pool.deinit();
         const a = pool.allocator();
         try wire.validate(a, line, @import("limits.zig").max.frame);
         const cmd = try std.json.parseFromSliceLeaky(Command, a, line, .{});
         const answer = self.apply(a, cmd);
-        const out = if (answer) |value| try wire.encode(a, .{ .generation = self.store.generation, .value = value }) else |err| try wire.encode(a, .{ .failure = @errorName(err) });
+        const out = if (answer) |value| try wire.encode(a, .{ .generation = self.store.reader.generation, .value = value }) else |err| try wire.encode(a, .{ .failure = @errorName(err) });
         try os.write(1, out);
         try os.write(1, "\n");
     }

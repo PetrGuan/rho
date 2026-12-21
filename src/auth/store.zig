@@ -1,0 +1,219 @@
+//! Private Rho credentials. No command evaluation, environment expansion or network access.
+//! Pi core/auth-storage.ts and ai/src/auth/credential-store.ts (MIT, Earendil Inc.).
+const std = @import("std");
+const os = @import("../platform.zig");
+const dirs = @import("../store/directory.zig");
+const wire = @import("../protocol/wire.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Value = std.json.Value;
+const filename = "auth.json";
+
+// All parse and serialization arenas use this child. Resizing or moving a region
+// behind the allocator would bypass wiping the old bytes on release.
+const backing = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
+const private: Allocator = .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .free = free, .resize = Allocator.noResize, .remap = Allocator.noRemap } };
+fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    return backing.rawAlloc(n, alignment, ra);
+}
+fn free(_: *anyopaque, region: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    std.crypto.secureZero(u8, region);
+    backing.rawFree(region, alignment, ra);
+}
+
+// Metadata is a closed vocabulary. A file key or a source string is never echoed as a label.
+pub const Provider = enum { openai, anthropic, google, @"github-copilot", openrouter };
+pub const Kind = enum { api_key, oauth };
+const count = std.enums.values(Provider).len;
+pub const Credential = union(Kind) {
+    api_key: Bytes,
+    oauth: struct { access: Bytes, refresh: Bytes, expires: u64 },
+    pub fn jsonStringify(_: Credential, _: *std.json.Stringify) !void {
+        @compileError("Only credential metadata can be serialized outside auth storage");
+    }
+};
+pub const Info = struct { providerId: Provider, type: Kind };
+pub const List = struct {
+    rows: [count]Info = undefined,
+    len: usize = 0,
+    pub fn jsonStringify(self: *const List, w: *std.json.Stringify) !void {
+        try w.write(self.rows[0..self.len]);
+    }
+};
+
+pub const Key = struct {
+    bytes: []u8,
+    pub fn deinit(self: Key) void {
+        private.free(self.bytes);
+    }
+    pub fn jsonStringify(_: Key, _: *std.json.Stringify) !void {
+        @compileError("API keys are not output values");
+    }
+};
+
+fn bounded(bytes: Bytes, max: usize) !void {
+    if (bytes.len == 0 or bytes.len > max or !std.unicode.utf8ValidateSlice(bytes) or std.mem.findAny(u8, bytes, "\x00\r\n") != null) return error.InvalidCredentialStore;
+}
+fn validate(value: Credential) !void {
+    switch (value) {
+        .api_key => |key| try bounded(key, 4096),
+        .oauth => |oauth| {
+            try bounded(oauth.access, 16384);
+            try bounded(oauth.refresh, 16384);
+            if (oauth.expires > std.math.maxInt(i64)) return error.InvalidCredentialStore;
+        },
+    }
+}
+fn required(v: Value, field: Bytes) !Bytes {
+    return try wire.str(v, field) orelse error.InvalidCredentialStore;
+}
+fn parseCredential(v: Value) !Credential {
+    const kind = std.meta.stringToEnum(Kind, try required(v, "type")) orelse return error.InvalidCredentialStore;
+    const result: Credential = switch (kind) {
+        .api_key => if (v.object.count() == 2) .{ .api_key = try required(v, "key") } else return error.InvalidCredentialStore,
+        .oauth => if (v.object.count() == 4) .{ .oauth = .{ .access = try required(v, "access"), .refresh = try required(v, "refresh"), .expires = try wire.number(v, "expires") orelse return error.InvalidCredentialStore } } else return error.InvalidCredentialStore,
+    };
+    try validate(result);
+    return result;
+}
+
+const Snapshot = struct {
+    pub const max_bytes = 256 * 1024;
+    list: List = .{},
+    values: [count]?Credential = @splat(null),
+    pub fn parse(a: Allocator, raw: Bytes) !Snapshot {
+        return parseFile(a, raw) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCredentialStore;
+    }
+    fn parseFile(a: Allocator, raw: Bytes) !Snapshot {
+        const doc = try wire.parseLimited(a, std.mem.cutPrefix(u8, raw, "\xef\xbb\xbf") orelse raw, max_bytes);
+        if (doc != .object or doc.object.count() > count) return error.InvalidCredentialStore;
+        var result: Snapshot = .{};
+        for (doc.object.keys(), doc.object.values()) |name, v| {
+            const id = std.meta.stringToEnum(Provider, name) orelse return error.InvalidCredentialStore;
+            result.set(id, try parseCredential(v));
+        }
+        return result;
+    }
+    fn set(self: *Snapshot, id: Provider, v: Credential) void {
+        self.values[@backingInt(id)] = v;
+        for (self.list.rows[0..self.list.len]) |*info| if (info.providerId == id) {
+            info.type = std.meta.activeTag(v);
+            return;
+        };
+        self.list.rows[self.list.len] = .{ .providerId = id, .type = std.meta.activeTag(v) };
+        self.list.len += 1;
+    }
+};
+
+const Disk = struct {
+    data: *const Snapshot,
+    pub fn jsonStringify(self: Disk, w: *std.json.Stringify) !void {
+        try w.beginObject();
+        for (self.data.list.rows[0..self.data.list.len]) |info| {
+            const value = self.data.values[@backingInt(info.providerId)] orelse continue;
+            try w.objectField(@tagName(info.providerId));
+            switch (value) {
+                .api_key => |key| try w.write(.{ .type = Kind.api_key, .key = key }),
+                .oauth => |oauth| try w.write(.{ .type = Kind.oauth, .access = oauth.access, .refresh = oauth.refresh, .expires = oauth.expires }),
+            }
+        }
+        try w.endObject();
+    }
+};
+
+const Reader = @import("../store/reader.zig").Reader(Snapshot, filename, true);
+pub const Outcome = enum { unchanged, committed };
+pub const Modify = struct {
+    ctx: *anyopaque,
+    // Synchronous, under the directory lock. Borrow current only for this call;
+    // return null to leave it untouched, or supply bytes valid through modify().
+    apply: *const fn (*anyopaque, ?Credential) anyerror!?Credential,
+};
+
+pub const Store = struct {
+    reader: Reader,
+    pub fn init(location: dirs.Location) !Store {
+        return .{ .reader = try Reader.init(private, location) };
+    }
+    pub fn deinit(self: *Store) void {
+        self.reader.deinit();
+    }
+    pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
+        if (try self.reader.borrow(cancel, true)) |lease| lease.close();
+    }
+    pub fn list(self: *Store, cancel: *const os.Cancel) !List {
+        const lease = try self.reader.borrow(cancel, false) orelse return .{};
+        defer lease.close();
+        try lease.check(cancel);
+        return lease.data.list;
+    }
+    /// For showing last-known metadata after reload fails. Not evidence of current access.
+    pub fn lastList(self: *Store) ?List {
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        const previous = self.reader.lastLocked() orelse return null;
+        return previous.list;
+    }
+    pub fn readKey(self: *Store, id: Provider, cancel: *const os.Cancel) !?Key {
+        const lease = try self.reader.borrow(cancel, false) orelse return null;
+        defer lease.close();
+        const value = lease.data.values[@backingInt(id)] orelse return null;
+        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
+        const bytes = try private.dupe(u8, value.api_key);
+        errdefer private.free(bytes);
+        try lease.check(cancel);
+        return .{ .bytes = bytes };
+    }
+    pub fn modify(self: *Store, id: Provider, change: Modify, cancel: *const os.Cancel) !Outcome {
+        return self.write(id, change, cancel);
+    }
+    pub fn delete(self: *Store, id: Provider, cancel: *const os.Cancel) !Outcome {
+        return self.write(id, null, cancel);
+    }
+    fn write(self: *Store, id: Provider, change: ?Modify, cancel: *const os.Cancel) !Outcome {
+        try cancel.check();
+        const dir = try self.reader.open(change != null) orelse {
+            self.reader.invalidate();
+            return .unchanged;
+        };
+        defer dir.close();
+        try dir.lockWith(cancel);
+        try self.reader.verifyTarget(dir.root);
+        const target = try @import("../platform/replace.zig").Target.open(dir.root, filename, true, cancel);
+        defer target.close();
+        var pool = std.heap.ArenaAllocator.init(private);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var current: Snapshot = if (target.original) |file| blk: {
+            try dir.validate(file.info);
+            try os.requireNoAcl(file.fd);
+            if (file.info.size > Snapshot.max_bytes) return error.LimitExceeded;
+            break :blk try Snapshot.parse(a, try target.read(a, cancel));
+        } else .{};
+        try cancel.check();
+        const previous = current.values[@backingInt(id)];
+        if (change) |edit| {
+            const next = try edit.apply(edit.ctx, previous);
+            try cancel.check();
+            const value = next orelse return .unchanged;
+            try validate(value);
+            current.set(id, value);
+        } else {
+            if (previous == null) {
+                self.reader.invalidate();
+                return .unchanged;
+            }
+            current.values[@backingInt(id)] = null;
+        }
+        const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &current }), "\n" });
+        if (bytes.len > Snapshot.max_bytes) return error.LimitExceeded;
+        _ = try Snapshot.parse(a, bytes);
+        try self.reader.verifyTarget(dir.root);
+        target.commitGuarded(bytes, cancel, &self.reader) catch |err| {
+            if (err == error.WriteOutcomeUnknown or err == error.AppliedButCleanupFailed) self.reader.invalidate();
+            return err;
+        };
+        self.reader.invalidate();
+        return .committed;
+    }
+};
