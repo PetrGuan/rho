@@ -32,23 +32,26 @@ pub const History = struct {
 
     // An unknown exchange and a known transition are independent facts. Neither cancels the other.
     pub fn record(self: *History, a: std.mem.Allocator, entry: Stamp) void {
+        // Check the complete set before upgrading a damaged observation in place.
+        if (entry.state == .issued) for (self.stamps.items) |*old| {
+            if (old.state != .issued) continue;
+            const input = same(&entry.predecessor, &old.predecessor);
+            const output = same(&entry.state.issued.successor, &old.state.issued.successor);
+            if (input != output or (input and (!same(&old.token, &entry.token) or old.state.issued.changed_token != entry.state.issued.changed_token))) {
+                self.sealed = true;
+                return;
+            }
+        };
         for (self.stamps.items) |*old| {
             if (entry.state == .unknown and old.state == .unknown and same(&entry.token, &old.token)) return;
-            if (!same(&entry.predecessor, &old.predecessor)) {
-                if (old.state == .issued and entry.state == .issued and same(&old.state.issued.successor, &entry.state.issued.successor)) self.sealed = true;
-                continue;
-            }
+            if (!same(&entry.predecessor, &old.predecessor)) continue;
             if (entry.state == .damaged) return;
             if (entry.state == .unknown and old.state == .issued and !old.state.issued.confirmed) return;
             if (old.state == .damaged) {
                 old.* = entry;
                 return;
             }
-            if (old.state == .issued and entry.state == .issued) {
-                if (!same(&old.state.issued.successor, &entry.state.issued.successor) or !same(&old.token, &entry.token) or
-                    old.state.issued.changed_token != entry.state.issued.changed_token) self.sealed = true;
-                return;
-            }
+            if (old.state == .issued and entry.state == .issued) return;
         }
         // Never evict a suspect token to make room for another one.
         self.reserve(a) catch {

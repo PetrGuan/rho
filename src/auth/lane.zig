@@ -13,6 +13,22 @@ const Hash = std.crypto.hash.sha2.Sha256;
 const header = magic.len + Hash.digest_length;
 const limit = 256 * 1024;
 
+const Intent = extern struct {
+    before: [32]u8,
+    token: [32]u8,
+    checksum: [32]u8,
+
+    fn digest(self: *const Intent) [32]u8 {
+        var out: [32]u8 = undefined;
+        var hash = Hash.init(.{});
+        hash.update("rho-rotation-intent-v1");
+        hash.update(&self.before);
+        hash.update(&self.token);
+        hash.final(&out);
+        return out;
+    }
+};
+
 pub const Lane = struct {
     dir: dirs.Directory,
     name: [:0]const u8,
@@ -80,37 +96,54 @@ pub const Lane = struct {
         var byte: [1]u8 = undefined;
         return self.length == 1 and c.pread(self.fd, &byte, 1, 0) == 1 and byte[0] == quarantine[0];
     }
+    pub fn intent(self: *const Lane) ?Intent {
+        var value: Intent = undefined;
+        if (self.length != @sizeOf(Intent) or c.pread(self.fd, std.mem.asBytes(&value), self.length, 0) != self.length) return null;
+        return if (std.mem.eql(u8, &value.checksum, &value.digest())) value else null;
+    }
+    pub fn needsInput(self: *const Lane) bool {
+        return self.pending() and !self.placeholder() and self.intent() == null;
+    }
     // A malformed record still quarantines the account. Identity checks must precede decoding.
     pub fn validHeader(self: *const Lane) bool {
-        if (!self.pending()) return true;
+        if (!self.pending() or self.intent() != null) return true;
         if (self.length > limit or (self.length != 1 and self.length <= header)) return false;
         var bytes: [magic.len]u8 = undefined;
         const n = @min(self.length, bytes.len);
         return c.pread(self.fd, &bytes, n, 0) == n and (std.mem.eql(u8, bytes[0..n], magic[0..n]) or (n == 1 and bytes[0] == quarantine[0]));
     }
     fn confirm(self: *const Lane) !void {
-        if (@hasDecl(@import("root"), "rejectDeferredSync") and self.length > 1 and @import("root").rejectDeferredSync()) return error.RotationMarkerFailed;
+        if (@hasDecl(@import("root"), "rejectDeferredSync") and self.length > @sizeOf(Intent) and @import("root").rejectDeferredSync()) return error.RotationMarkerFailed;
         while (c.fsync(self.fd) != 0) {
             if (c.errno(-1) != .INTR) return error.RotationMarkerFailed;
         }
         try self.verify();
         if (!self.validHeader()) return error.InvalidCredentialLock;
     }
-    pub fn mark(self: *Lane, active: bool) !void {
+    pub fn arm(self: *Lane, before: [32]u8, token: [32]u8) !void {
         try self.verify();
-        if (active and self.pending()) return error.RotationNeedsReview;
-        if (c.ftruncate(self.fd, @intFromBool(active)) != 0) return error.RotationMarkerFailed;
-        self.length = @intFromBool(active);
+        if (self.pending()) return error.RotationNeedsReview;
+        var value = Intent{ .before = before, .token = token, .checksum = undefined };
+        value.checksum = value.digest();
+        const n = c.pwrite(self.fd, std.mem.asBytes(&value), @sizeOf(Intent), 0);
+        if (n > 0) self.length = @intCast(n);
+        if (self.length != @sizeOf(Intent)) return error.RotationMarkerFailed;
+        try self.confirm();
+    }
+    pub fn clear(self: *Lane) !void {
+        try self.verify();
+        if (c.ftruncate(self.fd, 0) != 0) return error.RotationMarkerFailed;
+        self.length = 0;
         try self.confirm();
     }
     // Only on prolonged lock contention. No directory lock or second exchange is needed.
     pub fn preserve(self: *Lane, body: Bytes) !void {
-        if (self.length != 1 or body.len > limit - header) return error.InvalidCredentialLock;
+        if (self.intent() == null or body.len <= @sizeOf(Intent) or body.len > limit - header) return error.InvalidCredentialLock;
         var digest: [Hash.digest_length]u8 = undefined;
         Hash.hash(body, &digest, .{});
         const bytes = try std.mem.concat(self.arena, u8, &.{ magic, &digest, body });
         try self.verify();
-        // This descriptor is freshly opened, and all earlier reads use pread.
+        // The positional intent write left this descriptor at offset zero.
         try os.writeWith(self.fd, bytes, null);
         self.length = bytes.len;
         try self.confirm();
