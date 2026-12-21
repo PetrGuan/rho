@@ -168,6 +168,15 @@ class InventoryCases:
     def test_inventory_stalled_stdout_does_not_swallow_termination(self):
         state=self.resource_home()
         save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id=str(i),name='x'*3000) for i in range(512)]))))
+        args=[self.app,'--list-models','--mode','json','--provider','local']
+        expected=sp.check_output(args,cwd=self.wd,env=self.env,stdin=sp.DEVNULL,timeout=6)
+        with sp.Popen(args,cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            try:
+                self.assertTrue(select.select([p.stdout],[],[],4)[0]);time.sleep(.20)
+                data,err=p.communicate(timeout=6)
+                self.assertEqual((p.returncode,err),(0,b''));self.assertEqual(data,expected)
+            finally:
+                if p.poll() is None:p.kill()
         for mode,blocking in [('text',True),('json',True),('json',False)]:
             read,write=os.pipe()
             try:
@@ -175,12 +184,36 @@ class InventoryCases:
                 with sp.Popen([self.app,'--list-models','--mode',mode],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=write,stderr=write) as p:
                     try:
                         self.assertTrue(select.select([read],[],[],4)[0]);self.assertTrue(os.read(read,1))
-                        time.sleep(.04);p.send_signal(signal.SIGTERM)
+                        time.sleep(.04)
+                        self.assertEqual(os.get_blocking(write),blocking)
+                        p.send_signal(signal.SIGTERM)
                         self.assertEqual(p.wait(timeout=2),143)
                         self.assertEqual(os.get_blocking(write),blocking)
                     finally:
                         if p.poll() is None:p.kill()
             finally:os.close(read);os.close(write)
+
+    def test_inventory_shared_pipe_does_not_change_a_peer_or_block_on_its_exit(self):
+        state=self.resource_home()
+        save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id=str(i),name='x'*3000) for i in range(512)]))))
+        read,write=os.pipe()
+        def spawn():
+            return sp.Popen([self.app,'--list-models','--mode','json'],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=write,stderr=sp.PIPE)
+        try:
+            with spawn() as a,spawn() as b:
+                try:
+                    self.assertTrue(select.select([read],[],[],4)[0])
+                    time.sleep(.08)
+                    self.assertTrue(os.get_blocking(write))
+                    a.send_signal(signal.SIGTERM);self.assertEqual(a.wait(2),143)
+                    self.assertTrue(os.get_blocking(write));self.assertTrue(os.read(read,65536))
+                    self.assertEqual(b.wait(7),1)
+                    self.assertIn(b'output incomplete',b.stderr.read())
+                    self.assertTrue(os.get_blocking(write))
+                finally:
+                    for p in (a,b):
+                        if p.poll() is None:p.kill()
+        finally:os.close(read);os.close(write)
 
     def test_inventory_limits_do_not_partially_publish_a_provider_or_a_json_frame(self):
         state=self.resource_home();path=state/'models.json'

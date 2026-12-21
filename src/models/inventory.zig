@@ -63,7 +63,7 @@ fn matches(row: models.Model, filter: Bytes) bool {
     return true;
 }
 
-fn printText(a: Allocator, out: os.Output, rows: []const models.Model) !void {
+fn printText(a: Allocator, out: os.ListingOutput, rows: []const models.Model) !void {
     try out.send("provider\ttype\tid\tapi\tadapter\tcontext\tmax-out\torigin\tname\n", 5000);
     for (rows) |m| {
         const context = if (m.contextWindow) |n| try a.print("{d}", .{n}) else "-";
@@ -73,7 +73,7 @@ fn printText(a: Allocator, out: os.Output, rows: []const models.Model) !void {
 }
 
 fn warn(s: Bytes) void {
-    const err = os.Output.open(2) catch return;
+    const err = os.ListingOutput.open(2) catch return;
     defer err.close();
     err.send(s, 200) catch {};
 }
@@ -143,7 +143,7 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
     defer latest.close();
     try inputs.verify(latest);
     try cancel.check();
-    const out = try os.Output.open(1);
+    const out = try os.ListingOutput.open(1);
     defer out.close();
     if (options.selected == .json) {
         const result = .{ .providers = statuses.items, .models = rows.items, .unsupportedProviders = unsupported };

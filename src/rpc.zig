@@ -744,8 +744,14 @@ const Controller = struct {
 
 pub fn serve(out: *modes.Output, options: Options) !void {
     // Stalled stdout must not hold a tool or model open forever. Restore inherited flags on exit.
-    const output = try os.Output.open(1);
-    defer output.close();
+    const sys = @import("system");
+    const flags = std.c.fcntl(1, sys.F_GETFL);
+    if (flags < 0) return error.WriteFailed;
+    const change = std.c.isatty(1) == 0 and flags & sys.O_NONBLOCK == 0;
+    if (change and std.c.fcntl(1, sys.F_SETFL, @as(c_int, flags | sys.O_NONBLOCK)) < 0) return error.WriteFailed;
+    defer if (change) {
+        _ = std.c.fcntl(1, sys.F_SETFL, flags);
+    };
     const s = out.session;
     var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
