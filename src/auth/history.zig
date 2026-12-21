@@ -23,7 +23,6 @@ pub const History = struct {
     stamps: std.ArrayList(Stamp) = .empty,
     sealed: bool = false,
     needs_marker: bool = false,
-    unidentified: bool = false,
 
     pub fn reserve(self: *History, a: std.mem.Allocator) !void {
         if (self.sealed or self.stamps.items.len == limit) return error.CredentialHistoryFull;

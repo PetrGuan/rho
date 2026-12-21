@@ -245,7 +245,7 @@ def short_auth_write():
 
 def check_exchange_evidence(args,env,work,file,marker,old,new,record):
     # In one live owner, observe a provider response even when auth.json cannot record it.
-    for case in (96,16,40,80,112,'external_restore','unidentified','failed_logout','write_failed','normal','missing_lock'):
+    for case in ('other_api','other_logout','legacy',96,16,40,80,112,'external_restore','unidentified','failed_logout','write_failed','normal','missing_lock'):
         with tempfile.TemporaryFile() as trace,sp.Popen(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),
                       pass_fds=(trace.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,
                       preexec_fn=short_auth_write if case in ('write_failed','failed_logout','external_restore') else None) as p:
@@ -254,7 +254,24 @@ def check_exchange_evidence(args,env,work,file,marker,old,new,record):
                     p.stdin.write((pack(dict(op=name,provider='openai',renew=True))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0];return json.loads(p.stdout.readline())
                 file.write_text(pack(dict(openai=old)));marker.write_bytes(record);marker.chmod(0o600)
-                if isinstance(case,int):
+                if case=='legacy':
+                    assert call('recover')['storage']=='committed'
+                    file.write_text(pack(dict(openai=old)));marker.write_bytes(b'\0')
+                    assert call('refresh')==dict(failure='RotationNeedsReview')
+                    assert call('logout')['storage']=='committed'
+                    file.write_text(pack(dict(openai=new)));assert marker.read_bytes()==b''
+                    assert call('refresh')==dict(failure='RotationNeedsReview'),case
+                    assert call('rotate')==dict(result='review_required');trace.seek(0);assert not trace.read()
+                elif case in ('other_api','other_logout'):
+                    marker.write_bytes(b'?'+record[1:]);assert call('refresh')==dict(failure='RotationNeedsReview')
+                    replace='login' if case=='other_api' else 'logout'
+                    command=(pack(dict(op=replace,provider='openai'))+'\n').encode()
+                    assert json.loads(sp.check_output(args,cwd=work,env=env,input=command,timeout=6))['storage']=='committed'
+                    actual=call('refresh');assert actual.get('view',{}).get('configured')==(replace=='login'),(case,actual)
+                    file.write_text(pack(dict(openai=new)))
+                    assert call('refresh')==dict(failure='RotationNeedsReview')
+                    assert call('rotate')==dict(result='review_required');trace.seek(0);assert not trace.read()
+                elif isinstance(case,int):
                     # The readable receipt belongs to the previous refresh token, not the current one.
                     assert call('refresh')==dict(failure='RotationNeedsReview')
                     file.write_text(pack(dict(openai=new)));marker.write_bytes(b'')

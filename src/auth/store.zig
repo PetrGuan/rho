@@ -263,21 +263,13 @@ pub const Store = struct {
     fn requireMarker(self: *Store, id: Provider, needed: bool) void {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
-        const history = &self.uncertain[@backingInt(id)];
-        history.needs_marker = needed;
-        if (!needed) history.unidentified = false;
-    }
-    fn lacksPredecessor(self: *Store, id: Provider) bool {
-        self.reader.gate.lock();
-        defer self.reader.gate.unlock();
-        return self.uncertain[@backingInt(id)].unidentified;
+        self.uncertain[@backingInt(id)].needs_marker = needed;
     }
     fn unidentified(self: *Store, id: Provider) void {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
         const history = &self.uncertain[@backingInt(id)];
         history.needs_marker = true;
-        history.unidentified = true;
         // A torn intent can name a different account than either the receipt or the current
         // file. Never infer which OAuth token is safe from unchecked bytes, even after logout.
         history.sealed = true;
@@ -324,7 +316,7 @@ pub const Store = struct {
         if (!lane.pending()) return null;
         self.requireMarker(id, true);
         if (lane.length == 1) {
-            if (!lane.validHeader()) self.unidentified(id);
+            if (!lane.placeholder()) self.unidentified(id);
             return null;
         }
         // A partial restore can mix two operations. Observe each half independently;
@@ -353,19 +345,10 @@ pub const Store = struct {
         return saved;
     }
     fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential) bool {
-        if (!lane.pending()) {
-            if (self.lacksPredecessor(id)) return true;
-            const denied = self.track(id, value, .confirmed);
-            self.requireMarker(id, denied);
-            return denied;
-        }
-        if (!lane.needsInput()) return true;
-        if (value == null or value.? != .oauth) {
-            self.unidentified(id);
-            return true;
-        }
-        // An unidentified exchange can't be explained by an older receipt with the same input.
-        return self.suspect(id, value, true);
+        if (lane.pending()) return true;
+        const denied = self.track(id, value, .confirmed);
+        self.requireMarker(id, denied);
+        return denied;
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
         if (try self.reader.borrow(cancel, true)) |lease| lease.close();
@@ -415,7 +398,6 @@ pub const Store = struct {
         defer if (lane) |lock| lock.close();
         try self.reader.verifyTarget(dir.root);
         if (lane) |*lock| _ = self.observe(lock, id);
-        errdefer if (lane != null and lane.?.needsInput()) self.unidentified(id);
         const lease = try self.reader.borrow(cancel, false);
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
@@ -450,20 +432,16 @@ pub const Store = struct {
         const unrecognized = record == null and lane.needsInput() and (lane.length != 1 or !lane.validHeader());
         const guard = Guard{ .lane = &lane, .reader = &self.reader, .preserve_marker = unrecognized };
         if (change == .rotate and !lane.pending()) return self.exchange(guard, id, change.rotate, cancel);
-        var identify = lane.needsInput();
-        errdefer if (identify) self.unidentified(id);
         var draft = try guard.readLocked(cancel);
         defer draft.target.close();
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
         const uncertain = self.blocked(&lane, id, previous);
-        identify = false;
         if (change == .rotate) return error.RotationNeedsReview;
         if (unrecognized and (change != .delete or previous == null)) return error.RotationNeedsReview;
         if (change == .recover) {
             if (!lane.pending()) return if (uncertain) error.RotationNeedsReview else .unchanged;
-            // A receipt that predates an unidentifiable exchange cannot explain it.
-            if (self.lacksPredecessor(id) or !lane.validHeader()) return error.RotationNeedsReview;
+            if (!lane.validHeader()) return error.RotationNeedsReview;
             const saved = record orelse return error.RotationNeedsReview;
             const old = previous orelse return error.RotationNeedsReview;
             const value = saved.credential();
