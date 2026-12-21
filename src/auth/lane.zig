@@ -108,11 +108,12 @@ pub const Lane = struct {
         self.length = bytes.len;
         try self.confirm();
     }
-    pub fn saved(self: *const Lane, strict: bool) !Bytes {
+    /// Reading evidence doesn't authorize installation. Recovery must also check validHeader().
+    pub fn saved(self: *const Lane) !Bytes {
         if (self.length <= header or self.length > limit) return error.RotationNeedsReview;
         try self.verify();
         const bytes = try self.arena.alloc(u8, self.length);
-        if (c.pread(self.fd, bytes.ptr, bytes.len, 0) != bytes.len or (strict and !std.mem.startsWith(u8, bytes, magic))) return error.RotationNeedsReview;
+        if (c.pread(self.fd, bytes.ptr, bytes.len, 0) != bytes.len) return error.RotationNeedsReview;
         var digest: [Hash.digest_length]u8 = undefined;
         Hash.hash(bytes[header..], &digest, .{});
         if (!std.mem.eql(u8, bytes[magic.len..header], &digest)) return error.RotationNeedsReview;

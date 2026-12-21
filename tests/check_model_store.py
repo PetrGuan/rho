@@ -150,14 +150,27 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
         file.write_text(pack(dict(openai=value)));file.chmod(0o600)
         marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for case in ('magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
+    for case in ('loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
         with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
                     p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
-                if case in ('magic','body'):
+                if case=='loose':
+                    install(dict(type='api_key',key='unrelated'),b'?'+record[1:])
+                    assert op('logout')['storage']=='committed' and marker.read_bytes()==b''
+                    install(previous,b'');assert op('refresh')==pending,(case,'rollback')
+                elif case=='truncated':
+                    install(previous,record);file.write_bytes(b'{')
+                    invalid=stamp(file);assert op('recover')==dict(result='not_committed') and stamp(file)==invalid
+                    install(previous,b'');assert op('refresh')==pending,(case,'rollback')
+                elif case=='partial':
+                    install(previous,record[:8]);before=stamp(marker)
+                    assert op('logout')==dict(result='unsynchronized',storage='committed')
+                    assert json.loads(file.read_bytes())=={} and stamp(marker)==before
+                    assert op('refresh')==pending
+                elif case in ('magic','body'):
                     broken=b'?'+record[1:] if case=='magic' else record[:-1]+b'?'
                     install(previous,broken);assert op('recover')==denied,(case,'corrupt')
                     marker.write_bytes(b'');assert op('refresh')==pending,(case,'rollback')
