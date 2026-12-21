@@ -42,6 +42,7 @@ const Peer = struct {
     fn inspect(ctx: *anyopaque, id: auth.Provider, cancel: *const os.Cancel) !sync.Availability {
         const self: *Peer = @ptrCast(@alignCast(ctx));
         if (self.fail_scan) return error.FakeSyncFailure;
+        @import("replay_main.zig").barrier("RHO_TEST_AUTH_INSPECT_FD");
         const list = try self.credentials.list(cancel);
         for (list.rows[0..list.len]) |info| if (info.providerId == id) return .{ .stored = info.type, .configured = true, .available_models = 1 };
         return .{};

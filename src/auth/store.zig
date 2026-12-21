@@ -255,6 +255,11 @@ pub const Store = struct {
         self.reader.deinit();
         for (&self.uncertain) |*history| history.stamps.deinit(private);
     }
+    pub fn oauthSealed(self: *Store, id: Provider) bool {
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        return self.uncertain[@backingInt(id)].sealed;
+    }
     fn needsMarker(self: *Store, id: Provider) bool {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();

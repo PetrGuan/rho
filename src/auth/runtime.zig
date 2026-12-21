@@ -32,14 +32,10 @@ pub const Storage = struct {
     ctx: *anyopaque,
     // Once committed, return the storage outcome even if cancelled before returning.
     write: *const fn (*anyopaque, Provider, Change, bool, *const os.Cancel) anyerror!auth.Outcome,
-    pending: ?*const fn (*anyopaque, Provider, *const os.Cancel) anyerror!?bool = null,
+    native: ?*auth.Store = null,
 
     pub fn file(store: *auth.Store) Storage {
-        return .{ .ctx = store, .write = persist, .pending = checkMarker };
-    }
-    fn checkMarker(ctx: *anyopaque, id: Provider, cancel: *const os.Cancel) !?bool {
-        const store: *auth.Store = @ptrCast(@alignCast(ctx));
-        return store.pending(id, cancel);
+        return .{ .ctx = store, .write = persist, .native = store };
     }
     fn assign(ctx: *anyopaque, _: ?auth.Credential) !?auth.Credential {
         const credential: *const auth.Credential = @ptrCast(@alignCast(ctx));
@@ -177,13 +173,16 @@ pub const Runtime = struct {
     }
     fn inspect(self: Runtime, job: *Job) !Availability {
         try job.cancel.check();
+        const native = self.owner.storage.native;
         if (!job.writer) {
-            const store = self.owner.storage;
-            const pending = if (store.pending) |check| try check(store.ctx, job.id, job.cancel) else null;
+            const pending = if (native) |store| try store.pending(job.id, job.cancel) else null;
             if (pending orelse job.review) return error.RotationNeedsReview;
         }
         try job.cancel.check();
-        return self.local.inspect(self.local.ctx, job.id, job.cancel);
+        const candidate = try self.local.inspect(self.local.ctx, job.id, job.cancel);
+        // The inspector may see a replacement account after the provider lock was released.
+        if (native) |store| if (candidate.stored == .oauth and store.oauthSealed(job.id)) return error.RotationNeedsReview;
+        return candidate;
     }
     fn sync(self: Runtime, job: *Job) !Availability {
         const outcome = self.inspect(job);

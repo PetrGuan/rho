@@ -318,6 +318,22 @@ def check_exchange_evidence(args,env,work,file,marker,old,new,record):
                 p.stdin.close();assert p.wait(4)==0 and not p.stderr.read()
             finally:
                 if p.poll() is None:p.kill()
+    # A verified API key can be replaced by an OAuth account before the local inspector reads it.
+    file.write_text(pack(dict(openai=old)));marker.write_bytes(b'\0');marker.chmod(0o600)
+    a,b=socket.socketpair();scan=(pack(dict(op='refresh',provider='openai'))+'\n').encode()
+    with a,b,sp.Popen(args,cwd=work,env=dict(env,RHO_TEST_AUTH_INSPECT_FD=str(b.fileno())),pass_fds=(b.fileno(),),
+                      stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+        b.close();a.settimeout(5)
+        try:
+            p.stdin.write(scan);p.stdin.flush();assert select.select([p.stdout],[],[],5)[0]
+            assert json.loads(p.stdout.readline())==dict(failure='RotationNeedsReview')
+            login=(pack(dict(op='login',provider='openai'))+'\n').encode()
+            assert json.loads(sp.check_output(args,cwd=work,env=env,input=login,timeout=5))['storage']=='committed'
+            p.stdin.write(scan);p.stdin.flush();assert a.recv(1)==b'!'
+            file.write_text(pack(dict(openai=new)));a.close();out,err=p.communicate(timeout=5)
+            assert p.returncode==0 and not err and json.loads(out)==dict(failure='RotationNeedsReview'),out
+        finally:
+            if p.poll() is None:p.kill()
     marker.write_bytes(b'');marker.chmod(0o600)
 
 
