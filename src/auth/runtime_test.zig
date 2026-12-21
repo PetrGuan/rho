@@ -173,6 +173,30 @@ test "the order starts before login interaction, and retirement prevents its lat
     }
 }
 
+test "a cancelled login prompt preserves the existing confirmed view" {
+    var fake = Fake{};
+    defer fake.gate.deinit();
+    var owner = fake.owner();
+    defer owner.deinit();
+    const r = try owner.replace(fake.local());
+    try t.expectEqual(.committed, r.change(.openai, login, &fake.foreground).synchronized);
+    const before = (try r.view(.openai)).?;
+    var pause = Pause{};
+    defer pause.gate.deinit();
+    var task = Task{ .runtime = r, .change = null, .prompt = &pause };
+    try task.start();
+    defer task.join();
+    defer pause.release();
+    try pause.wait();
+    try t.expectEqual(before, (try r.view(.openai)) orelse return error.ViewLost);
+    task.cancel.stop();
+    pause.release();
+    task.join();
+    try t.expectEqual(error.Aborted, task.receipt.not_committed);
+    try t.expectEqual(before, (try r.view(.openai)).?);
+    try t.expectEqual(1, fake.writes[0]);
+}
+
 test "same provider FIFO includes synchronization; a cancelled waiter leaves no gap or effect" {
     var fake = Fake{};
     defer fake.gate.deinit();

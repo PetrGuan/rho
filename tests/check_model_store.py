@@ -173,10 +173,12 @@ def check_rotation(app,home,work):
                             assert json.loads(file.read_bytes())==dict(openai=new)
                     finally:
                         if p.poll() is None:p.kill()
-            assert list(root.iterdir())==[file]
+            marker=root/'.auth-openai.lock'
+            assert set(root.iterdir())=={file,marker} and marker.read_bytes()==b'' and marker.stat().st_mode&0o777==0o600
         finally:os.close(lock)
-    # Keep the first exchange paused under the file lock until a second process actually waits.
-    reset();a,b=socket.socketpair();c,d=socket.socketpair()
+    # A paused exchange must not block a different provider's logout or revert its change.
+    file.write_text(pack(dict(openai=old,google=dict(type='api_key',key='test-only'))))
+    a,b=socket.socketpair();c,d=socket.socketpair()
     def start(control,phase,trace):
         cfg=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno()));cfg['RHO_TEST_'+phase+'_FD']=str(control.fileno())
         p=sp.Popen(args,cwd=work,env=cfg,pass_fds=(control.fileno(),trace.fileno()),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE)
@@ -185,6 +187,10 @@ def check_rotation(app,home,work):
         a.settimeout(4);c.settimeout(4)
         try:
             assert a.recv(1)==b'!'
+            other=sp.run(args,cwd=work,env=env,input=(pack(dict(op='logout',provider='google'))+'\n').encode(),
+                         capture_output=True,check=True,timeout=3)
+            assert not other.stderr and json.loads(other.stdout)['result']=='synchronized',other.stdout
+            assert json.loads(file.read_bytes())==dict(openai=old)
             with start(d,'STORE_WAIT',trace) as q:
                 try:
                     assert c.recv(1)==b'!';a.close();c.close()
@@ -196,9 +202,42 @@ def check_rotation(app,home,work):
         finally:
             if p.poll() is None:p.kill()
         trace.seek(0);assert not trace.read() and json.loads(file.read_bytes())==dict(openai=new)
+    # A non-cooperating replacement during the exchange must win over the late response.
+    reset();a,b=socket.socketpair()
+    with a,b,tempfile.TemporaryFile() as trace,start(b,'ROTATE',trace) as p:
+        a.settimeout(4)
+        try:
+            assert a.recv(1)==b'!'
+            fresh=root/'next';fresh.write_text(pack(dict(openai=dict(type='api_key',key='test-only'))));fresh.chmod(0o600);fresh.replace(file)
+            prior=stamp(file);a.close();out,err=p.communicate(timeout=6)
+            assert not err and json.loads(out)==dict(result='rotation_unsaved') and stamp(file)==prior
+        finally:
+            if p.poll() is None:p.kill()
+    recovery=(pack(dict(op='logout',provider='openai'))+'\n').encode()
+    assert json.loads(sp.check_output(args,cwd=work,env=env,input=recovery,timeout=5))['storage']=='committed'
     before=reset();p=sp.run(args,cwd=work,env=env,input=cmd,capture_output=True,timeout=6,preexec_fn=short_write,check=True)
     assert not p.stderr and json.loads(p.stdout)==dict(result='rotation_unsaved') and stamp(file)==before
-    print('Credential rotation: TERM at lock/exchange/sync, cross-process double-check and short write passed')
+    with tempfile.TemporaryFile() as trace:
+        p=sp.run(args,cwd=work,env=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno())),input=cmd,
+                 pass_fds=(trace.fileno(),),capture_output=True,timeout=5,check=True)
+        trace.seek(0);assert not trace.read() and stamp(file)==before and json.loads(p.stdout)==dict(result='review_required')
+    assert json.loads(sp.check_output(args,cwd=work,env=env,input=recovery,timeout=5))['storage']=='committed'
+    before=reset()
+    deny=['/usr/bin/sandbox-exec','-D','DEST='+str(file),'-p',
+          '(version 1)(allow default)(deny file-write-unlink (literal (param "DEST")) (regex #"/[.]rho-[a-f0-9]+/data$"))']
+    out=sp.check_output([*deny,*args],cwd=work,env=env,input=cmd,timeout=6)
+    assert json.loads(out)==dict(result='rotation_unsaved',cleanup_required=True) and stamp(file)==before
+    stage,=root.glob('.rho-*/data');assert json.loads(stage.read_bytes())==dict(openai=new)
+    # A terminal signal is not an EOF that authorizes delivery of an incomplete frame.
+    for tail in (b'', b'{"op":'):
+        with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            try:
+                p.stdin.write((pack(command('a'))+'\n').encode()+tail);p.stdin.flush()
+                assert select.select([p.stdout],[],[],4)[0] and json.loads(p.stdout.readline())==dict(generation=0)
+                p.terminate();assert p.wait(5)==143 and not p.stdout.read() and not p.stderr.read()
+            finally:
+                if p.poll() is None:p.kill()
+    print('Credential rotation: TERM at lock/exchange/sync/idle, independent providers, single exchange, pending marker and cleanup passed')
 
 
 def main(app,pi=None):

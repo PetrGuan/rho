@@ -153,6 +153,31 @@ pub const Rotation = struct {
     request: *const fn (*anyopaque, OAuth) anyerror!OAuth,
 };
 const Change = union(enum) { modify: Modify, delete, rotate: Rotation };
+const Lane = @import("lane.zig").Lane;
+const Draft = struct { target: Target, data: Snapshot };
+const Guard = struct {
+    lane: *Lane,
+    reader: *Reader,
+    pub fn verifyTarget(self: Guard, root: @import("../platform/path.zig").Root) !void {
+        try self.reader.verifyTarget(root);
+        try self.lane.verify();
+    }
+    fn readLocked(self: Guard, cancel: ?*const os.Cancel) !Draft {
+        const dir = self.lane.dir;
+        try dir.lockWith(cancel);
+        try self.verifyTarget(dir.root);
+        const target = try Target.open(dir.root, filename, true, cancel);
+        errdefer target.close();
+        const a = self.lane.arena;
+        const data: Snapshot = if (target.original) |file| blk: {
+            try dir.validate(file.info);
+            try os.requireNoAcl(file.fd);
+            if (file.info.size > Snapshot.max_bytes) return error.LimitExceeded;
+            break :blk try Snapshot.parse(a, try target.read(a, cancel));
+        } else .{};
+        return .{ .target = target, .data = data };
+    }
+};
 
 pub const Store = struct {
     reader: Reader,
@@ -200,57 +225,83 @@ pub const Store = struct {
         try cancel.check();
         const dir = try self.reader.open(change == .modify) orelse return .unchanged;
         defer dir.close();
-        try dir.lockWith(cancel);
-        try self.reader.verifyTarget(dir.root);
-        const target = try Target.open(dir.root, filename, true, cancel);
-        defer target.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        const a = pool.allocator();
-        var current: Snapshot = if (target.original) |file| blk: {
-            try dir.validate(file.info);
-            try os.requireNoAcl(file.fd);
-            if (file.info.size > Snapshot.max_bytes) return error.LimitExceeded;
-            break :blk try Snapshot.parse(a, try target.read(a, cancel));
-        } else .{};
+        var lane = try Lane.acquire(pool.allocator(), dir, self.reader.location, @tagName(id), cancel);
+        defer lane.close();
+        const guard = Guard{ .lane = &lane, .reader = &self.reader };
+        if (change == .rotate) return self.exchange(guard, id, change.rotate, cancel);
+        var draft = try guard.readLocked(cancel);
+        defer draft.target.close();
         try cancel.check();
-        const previous = current.values[@backingInt(id)];
-        const next: ?Credential = switch (change) {
-            .delete => if (previous != null) null else return .unchanged,
-            .modify => |edit| blk: {
-                const value = try edit.apply(edit.ctx, previous);
-                try cancel.check();
-                break :blk value orelse return .unchanged;
-            },
-            .rotate => |op| blk: {
-                // Re-read under the lock: a different process may have logged out or rotated already.
-                const old = previous orelse return .unchanged;
-                if (old != .oauth or old.oauth.expires > op.expires_by) return .unchanged;
-                try cancel.check();
-                break :blk .{ .oauth = op.request(op.ctx, old.oauth) catch return error.RotationOutcomeUnknown };
-            },
+        const previous = draft.data.values[@backingInt(id)];
+        if (change == .modify) {
+            const next = try change.modify.apply(change.modify.ctx, previous);
+            try cancel.check();
+            const value = next orelse return .unchanged;
+            try validate(value);
+            if (previous) |old| {
+                if (lane.pending and old == .oauth and value == .oauth and std.mem.eql(u8, old.oauth.refresh, value.oauth.refresh)) return error.RotationNeedsReview;
+                if (old.same(value)) return .unchanged;
+            }
+            draft.data.set(id, value);
+        } else {
+            if (previous == null) {
+                if (lane.pending) try lane.mark(false);
+                return .unchanged;
+            }
+            draft.data.values[@backingInt(id)] = null;
+        }
+        return self.publish(guard, &draft, cancel);
+    }
+    fn exchange(self: *Store, guard: Guard, id: Provider, op: Rotation, cancel: *const os.Cancel) !Outcome {
+        const lane = guard.lane;
+        if (lane.pending) return error.RotationNeedsReview;
+        const previous = blk: {
+            const draft = try guard.readLocked(cancel);
+            defer draft.target.close();
+            const old = draft.data.values[@backingInt(id)] orelse return .unchanged;
+            if (old != .oauth or old.oauth.expires > op.expires_by) return .unchanged;
+            break :blk old;
         };
-        // The provider may have consumed a single-use token. Don't discard its replacement on abort.
-        return self.publish(a, target, &current, id, next, if (change == .rotate) null else cancel) catch |err| switch (err) {
-            error.WriteOutcomeUnknown, error.AppliedButCleanupFailed => return err,
-            else => return if (change == .rotate) error.RotationNotSaved else err,
+        // Release both the file and directory locks. Only this provider is busy during the exchange.
+        if (std.c.flock(lane.dir.root.fd, std.c.LOCK.UN) != 0) return error.StateLockFailed;
+        try cancel.check();
+        lane.mark(true) catch |err| return if (lane.pending) error.RotationNeedsReview else err;
+        guard.verifyTarget(lane.dir.root) catch return error.RotationNeedsReview;
+        cancel.check() catch |err| {
+            lane.mark(false) catch return error.RotationNeedsReview;
+            return err;
+        };
+        const value = op.request(op.ctx, previous.oauth) catch return error.RotationOutcomeUnknown;
+        return self.finishRotation(guard, id, previous, .{ .oauth = value }) catch |err| switch (err) {
+            error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed => return err,
+            else => return error.RotationNotSaved,
         };
     }
-    fn publish(self: *Store, a: Allocator, target: Target, current: *Snapshot, id: Provider, next: ?Credential, cancel: ?*const os.Cancel) !Outcome {
-        if (next) |value| {
-            try validate(value);
-            if (current.values[@backingInt(id)]) |old| if (old.same(value)) return .unchanged;
-            current.set(id, value);
-        } else current.values[@backingInt(id)] = null;
-        const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = current }), "\n" });
+    fn finishRotation(self: *Store, guard: Guard, id: Provider, previous: Credential, next: Credential) !Outcome {
+        // Nothing after the single-use exchange borrows the caller's cancellation source.
+        var draft = try guard.readLocked(null);
+        defer draft.target.close();
+        if (!previous.same(draft.data.values[@backingInt(id)] orelse return error.FileChanged)) return error.FileChanged;
+        try validate(next);
+        if (previous.same(next)) return error.RotationNotSaved;
+        draft.data.set(id, next);
+        return self.publish(guard, &draft, null);
+    }
+    fn publish(self: *Store, guard: Guard, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
+        const a = guard.lane.arena;
+        const target = draft.target;
+        const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &draft.data }), "\n" });
         if (bytes.len > Snapshot.max_bytes) return error.LimitExceeded;
         _ = try Snapshot.parse(a, bytes);
-        try self.reader.verifyTarget(target.root);
-        target.commitGuarded(bytes, cancel, &self.reader) catch |err| {
+        try guard.verifyTarget(target.root);
+        target.commitGuarded(bytes, cancel, guard) catch |err| {
             if (err == error.WriteOutcomeUnknown or err == error.AppliedButCleanupFailed) self.reader.invalidate();
             return err;
         };
         self.reader.invalidate();
+        if (guard.lane.pending) guard.lane.mark(false) catch return error.AppliedButCleanupFailed;
         return .committed;
     }
 };

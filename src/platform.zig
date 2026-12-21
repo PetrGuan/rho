@@ -166,12 +166,16 @@ pub fn requireWriteDirectory(fd: c_int) !c.Stat {
 }
 
 pub fn read(fd: c_int, buf: []u8) !usize {
-    while (signalStatus() == 0) {
+    return readWith(fd, buf, &.{});
+}
+
+pub fn readWith(fd: c_int, buf: []u8, cancel: ?*const Cancel) !usize {
+    while (true) {
+        if (cancel) |token| try token.check();
         const n = c.read(fd, buf.ptr, buf.len);
         if (n >= 0) return @intCast(n);
         if (c.errno(n) != .INTR) return error.ReadFailed;
     }
-    return error.Aborted;
 }
 
 pub fn write(fd: c_int, data: []const u8) !void {

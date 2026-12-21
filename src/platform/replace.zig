@@ -109,7 +109,7 @@ pub const Target = struct {
     parent: tree.Parent,
     original: ?Source,
 
-    pub fn open(root: Root, name: Bytes, create: bool, cancel: *const os.Cancel) !Target {
+    pub fn open(root: Root, name: Bytes, create: bool, cancel: ?*const os.Cancel) !Target {
         const parent = try tree.Parent.open(root.fd, name, create, cancel);
         errdefer parent.close();
         const z = try std.posix.toPosixPath(parent.leaf);
@@ -137,14 +137,13 @@ pub const Target = struct {
         self.parent.close();
     }
 
-    pub fn read(self: Target, a: std.mem.Allocator, cancel: *const os.Cancel) !Bytes {
+    pub fn read(self: Target, a: std.mem.Allocator, cancel: ?*const os.Cancel) !Bytes {
         const src = self.original orelse return error.FileNotFound;
         if (src.info.size < 0 or src.info.size > limits.max.frame) return error.LimitExceeded;
         const data = try a.alloc(u8, @intCast(src.info.size));
         var pos: usize = 0;
         while (pos < data.len) {
-            try cancel.check();
-            const n = try os.read(src.fd, data[pos..@min(data.len, pos + 65536)]);
+            const n = try os.readWith(src.fd, data[pos..@min(data.len, pos + 65536)], cancel);
             if (n == 0) return error.FileChanged;
             pos += n;
         }

@@ -21,6 +21,7 @@ pub const Receipt = union(enum) {
     not_started: anyerror,
     not_committed: anyerror,
     unknown,
+    review_required,
     rotation_unsaved: anyerror,
     unsynchronized: struct { storage: auth.Outcome, cause: anyerror },
     synchronized: auth.Outcome,
@@ -65,6 +66,7 @@ pub const Owner = struct {
     gate: Gate = .{},
     epoch: u64 = 0,
     closed: bool = false,
+    review: std.EnumSet(Provider) = .empty,
     slots: [std.enums.values(Provider).len]Slot = @splat(.{}),
     // Bounded FIFO of borrowed calls. Removal on cancellation cannot leave a ticket gap.
     jobs: [32]*Job = undefined,
@@ -145,6 +147,7 @@ pub const Runtime = struct {
         defer owner.gate.unlock();
         try self.live();
         try job.cancel.check();
+        if (!job.writer and owner.review.contains(job.id)) return error.RotationNeedsReview;
         if (owner.len == owner.jobs.len) return error.CredentialBusy;
         var scans: usize = 0;
         for (owner.jobs[0..owner.len]) |other| {
@@ -161,7 +164,8 @@ pub const Runtime = struct {
         // A mutation supersedes every earlier scan, even if its own local sync fails.
         const slot = &owner.slots[@backingInt(job.id)];
         if (slot.current) |old| old.cancel.stop();
-        slot.* = .{ .current = job };
+        slot.current = job;
+        if (!job.writer) slot.view = null;
     }
     fn sync(self: Runtime, job: *Job) !Availability {
         const outcome = if (job.cancel.stopped()) error.Aborted else self.local.inspect(self.local.ctx, job.id, job.cancel);
@@ -198,14 +202,37 @@ pub const Runtime = struct {
         return self.apply(&job, action);
     }
     fn apply(self: Runtime, job: *Job, action: Change) Receipt {
-        job.cancel.check() catch |err| return .{ .not_committed = err };
-        const store = self.owner.storage;
-        const outcome = store.write(store.ctx, job.id, action, job.cancel) catch |err| return switch (err) {
-            error.WriteOutcomeUnknown => .unknown,
-            error.AppliedButCleanupFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
-            error.RotationOutcomeUnknown, error.RotationNotSaved => .{ .rotation_unsaved = err },
-            else => .{ .not_committed = err },
+        const owner = self.owner;
+        {
+            owner.gate.lock();
+            defer owner.gate.unlock();
+            job.cancel.check() catch |err| return .{ .not_committed = err };
+            if (action == .rotate and owner.review.contains(job.id)) return .review_required;
+            // An abandoned prompt didn't change the account. Invalidate only at the storage boundary.
+            owner.slots[@backingInt(job.id)].view = null;
+        }
+        const store = owner.storage;
+        const outcome = store.write(store.ctx, job.id, action, job.cancel) catch |err| {
+            const result: Receipt = switch (err) {
+                error.RotationNeedsReview => .review_required,
+                error.WriteOutcomeUnknown => .unknown,
+                error.AppliedButCleanupFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
+                error.RotationOutcomeUnknown, error.RotationNotSaved => .{ .rotation_unsaved = err },
+                error.StagingCleanupFailed => if (action == .rotate) .{ .rotation_unsaved = err } else .{ .not_committed = err },
+                else => .{ .not_committed = err },
+            };
+            if (result == .review_required or (action == .rotate and result != .not_committed)) {
+                owner.gate.lock();
+                owner.review.insert(job.id);
+                owner.gate.unlock();
+            }
+            return result;
         };
+        if (action != .rotate) {
+            owner.gate.lock();
+            owner.review.remove(job.id);
+            owner.gate.unlock();
+        }
         _ = self.sync(job) catch |err| return .{ .unsynchronized = .{ .storage = outcome, .cause = err } };
         return .{ .synchronized = outcome };
     }

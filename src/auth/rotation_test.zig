@@ -109,6 +109,44 @@ test "retirement cannot cancel a rotation after exchange starts; the replacement
     owner.close();
 }
 
+test "an already queued rotation cannot resubmit a credential whose exchange outcome is unknown" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var store = try auth.Store.init(.{ .name = path });
+    defer store.deinit();
+    var owner = sync.Owner{ .storage = .file(&store) };
+    defer owner.deinit();
+    const r = try owner.replace(.{ .ctx = &store, .inspect = inspect });
+    var cancel = os.Cancel{};
+    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
+    var issuer = Issuer{};
+    defer issuer.gate.deinit();
+    var first = Worker{ .old = r, .issuer = &issuer };
+    var queued = Worker{ .old = r, .issuer = &issuer };
+    {
+        const one = try std.Thread.spawn(.{}, Worker.run, .{&first});
+        defer one.join();
+        defer issuer.release();
+        try issuer.wait();
+        const two = try std.Thread.spawn(.{}, Worker.run, .{&queued});
+        defer two.join();
+        owner.gate.lock();
+        const start = os.nowMs(.MONOTONIC);
+        while (owner.len != 2 and os.nowMs(.MONOTONIC) - start < 1000) owner.gate.waitCancellable(&.{}) catch break;
+        const waiting = owner.len == 2;
+        owner.gate.unlock();
+        issuer.gate.lock();
+        issuer.mode = .fail;
+        issuer.gate.wake();
+        issuer.gate.unlock();
+        try t.expect(waiting);
+    }
+    try t.expectEqual(error.RotationOutcomeUnknown, first.result.rotation_unsaved);
+    try t.expectEqual(1, issuer.calls);
+    try t.expect(queued.result == .review_required);
+    try t.expectError(error.RotationNeedsReview, r.refresh(.openai, &cancel));
+}
+
 test "a failed or invalid rotation never becomes an ordinary retryable pre-commit cancellation" {
     const path = try temp.directory();
     defer temp.cleanup(path);
@@ -124,6 +162,9 @@ test "a failed or invalid rotation never becomes an ordinary retryable pre-commi
     try t.expectEqual(error.RotationOutcomeUnknown, r.change(.openai, issuer.action(), &cancel).rotation_unsaved);
     try t.expectEqual(1, issuer.calls);
     try t.expect(try r.view(.openai) == null);
+    try t.expect(r.change(.openai, expired, &cancel) == .review_required);
+    try t.expectEqual(.committed, r.change(.openai, .logout, &cancel).synchronized);
+    try t.expectEqual(.committed, r.change(.openai, expired, &cancel).synchronized);
     issuer.mode = .invalid;
     try t.expectEqual(error.RotationNotSaved, r.change(.openai, issuer.action(), &cancel).rotation_unsaved);
     try t.expectEqual(2, issuer.calls);

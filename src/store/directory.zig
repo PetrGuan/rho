@@ -422,16 +422,20 @@ pub const Directory = struct {
     pub fn lock(self: Directory) !void {
         return self.lockWith(&.{});
     }
-    pub fn lockWith(self: Directory, cancel: *const os.Cancel) !void {
+    pub fn lockWith(self: Directory, cancel: ?*const os.Cancel) !void {
+        try lockFd(self.root.fd, cancel);
+        try self.root.verify();
+    }
+    pub fn lockFd(fd: c_int, cancel: ?*const os.Cancel) !void {
         for (0..100) |i| {
-            try cancel.check();
-            if (c.flock(self.root.fd, c.LOCK.EX | c.LOCK.NB) == 0) return self.root.verify();
+            if (cancel) |token| try token.check();
+            if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) == 0) return;
             if (c.errno(-1) != .AGAIN) return error.StateLockFailed;
             if (i == 0 and @hasDecl(@import("root"), "storeContended")) @import("root").storeContended();
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);
         }
-        try cancel.check();
+        if (cancel) |token| try token.check();
         return error.StateBusy;
     }
 

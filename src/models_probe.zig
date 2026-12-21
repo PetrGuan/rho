@@ -57,7 +57,8 @@ const Peer = struct {
             .unsynchronized => |v| v.storage,
             else => null,
         };
-        return wire.encode(a, .{ .result = @tagName(result), .storage = outcome, .view = try self.runtime.view(id) });
+        const cleanup: ?bool = if (result == .rotation_unsaved and result.rotation_unsaved == error.StagingCleanupFailed) true else null;
+        return wire.encode(a, .{ .result = @tagName(result), .storage = outcome, .view = try self.runtime.view(id), .cleanup_required = cleanup });
     }
 
     fn create(_: *anyopaque, previous: ?auth.Credential) !?auth.Credential {
@@ -66,6 +67,7 @@ const Peer = struct {
     }
 
     pub fn onFrame(self: *Peer, _: Bytes, line: Bytes) !void {
+        if (os.signalStatus() != 0) return;
         var pool = std.heap.ArenaAllocator.init(self.store.reader.gpa);
         defer pool.deinit();
         const a = pool.allocator();
@@ -112,10 +114,15 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     defer frames.deinit();
     var input: [16384]u8 = undefined;
     while (os.signalStatus() == 0) {
-        const n = try os.read(0, &input);
-        if (n == 0) break;
+        const n = os.read(0, &input) catch |err| {
+            if (err == error.Aborted) return os.signalStatus();
+            return err;
+        };
+        if (n == 0) {
+            if (os.signalStatus() == 0) try frames.end(&peer);
+            break;
+        }
         try frames.feed(input[0..n], &peer);
     }
-    try frames.end(&peer);
     return os.signalStatus();
 }
