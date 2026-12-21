@@ -32,9 +32,9 @@ def source():
             'unused':[model('unused')]}
 
 
-def short_write():
+def short_write(limit=64):
     signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE,(64,64))
+    resource.setrlimit(resource.RLIMIT_FSIZE,(limit,limit))
 
 
 def invoke(app,work,mode,path,names=PROVIDERS,*,expect=None,prefix=(),env=None,**opts):

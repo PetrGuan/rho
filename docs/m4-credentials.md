@@ -32,6 +32,33 @@ python3 -B tests/compare_credentials.py /path/to/pinned-pi zig-out/bin/rho
 
 差分只比较临时合成文件中的元数据，不调用 `read` 解析命令。锁争用、取消、损坏和恢复、重复读取隔离以及无变化/删除语义另用 Zig 与进程测试验证。
 
+## 凭据提交与可用性同步 · [#78](https://github.com/PetrGuan/rho/issues/78)
+
+[Zig 宿主接口](../src/auth/runtime.zig)区分持久化和当前运行时的本地模型可用性。这不是交互式登录命令，也没有接入真实 OAuth。每个解析后的用户根只创建一个 `Owner{ .storage = .file(&store) }`。`owner.replace(local)` 取得一份 `Runtime`；会话如果仍用同一份服务就复用它。换绑时再 `replace`，不等待旧轮换，但旧句柄不能启动新操作或发布新结果。所有变更都经同一 Owner，不用原始 Store 绕过同步。
+
+- `loginWith` 在宿主询问之前排队，`change` 接受已经准备好的 `.login`、`.logout` 或 `.rotate`。同一提供方从交互到本地同步按受理顺序串行，不同提供方可以并发，不在调度锁内运行宿主代码。文件的实际修改仍共用目录锁。取消登录询问不抹去原先的可用性视图。每个调用者用一个独占、可写的取消标记；撤换、退出或新的扫描也可停止这个标记。在途调用连同等待者最多 32 个，同一提供方最多两次未返回的独立扫描，超限返回 `CredentialBusy`，不取消已有操作。
+- `Local.inspect` 只重新组合该提供方的本地状态，不联网、不更改凭据、不自行发布。报告是否有存储记录、是否已配置和可用模型数，不能拿这些元数据代替请求时的授权。`view` 为 `null` 表示尚未确认，不等于零个模型。新操作使旧扫描失效，过期的成功和失败都不能改变后来的视图。`refresh` 只重新检查，不重复写入。文件后端在检查前后核对 `auth.json` 和该提供方锁文件的修订、实际凭据类型与封锁状态。检查期间的外部写入（包括同文件其他提供方的更新）可能使本次候选返回 `CredentialChanged`，需要重新检查；不跨宿主回调持锁，也不自动推送其他进程的更改。
+- `Receipt` 不带凭据。`not_started` 未进入执行，`not_committed` 没有本地提交，`unknown` 不能确认文件交换结果，`rotation_unsaved` 不能确认已保存替换令牌。`unsynchronized` 必须看 `storage`：`committed` 已落盘，`unchanged` 未修改；取消、清理或本地加载失败的原因单列。`synchronized` 同样区分提交与无变化。同步失败不回滚，不自动重复登录、注销或轮换。
+- `rotate` 在锁内重读，仅当前仍是 OAuth 且 `expires <= expires_by` 时才调用一次受信任的 `Rotation.request`。所有修改先锁定提供方再锁目录；交换期间只持有提供方锁。写回时重新取得目录锁、核对该提供方的原值、合并其他提供方的最新修改。交换前等锁约 1 秒超时，且可以取消。交换后仅重试加锁，文件锁忙时先释放目录锁，最多尝试 300 次、间隔 10 ms。持续争用时转入私有的延迟写回，不重发交换。开始交换后提供方可能已消耗旧令牌，不传递模型请求的取消；返回的新值仍要校验、安全暂存并确认交换。首次退出信号不放弃这段写回。回调必须自带有限时限，不能重入存储、调度或退出流程。调用者负责保护回调返回的内存，直到操作返回。**文件系统故障、提供方未给出确定结果或进程被强制终止仍可能丢失轮换结果。**
+- 每个参与修改的提供方在用户目录保留一个私有 [`.auth-<provider>.lock`](../src/auth/lane.zig)。**它可能含有明文新凭据**，模型工具和自动加载的指令、技能、模板按 `auth.json` 同等保护，包括从锁文件指向项目的链接。不要删除、复制或改写（有进程可能正等这个 inode）。空文件是正常状态。交换之前先写入并同步 112 B 记录，包含随机操作 ID、前驱和刷新令牌指纹、校验值。延迟回执追加在这条记录后，不覆盖它；仅同一操作 ID 和前驱的回执能解释该意图。意图短写或派发前复查失败时尚未请求提供方，核实锁文件身份后清理并同步；不能确认清理时继续要求核对。缺锁时原子重建的隔离标记另用 `0x01`，不表示当前令牌已送给提供方。若意图无法校验，即使其后拼接了可识别的回执，也不能用回执或当前账号猜测哪个令牌被消耗。此时或只见到没有操作标识的旧 NUL 时，**该 Store 在剩余生命周期内禁用该提供方的 OAuth**，即使随后注销也不自动解除。仍可显式注销、使用可核实的 API key 或操作其他提供方。确认账号状态、处理残留并重新创建存储后才可再次登录 OAuth。
+- `deferred` 表示已把新值保存到该私有文件，但还没有合并入 `auth.json`。仅显式 `.recover` 在锁内核对记录完整性、提供方和原凭据指纹，合并时保留其他提供方的新值，不调用交换回调。若目标仍是旧值才替换，已经是新值只清标记，第三种值拒绝。摘要检查意外损坏，不验证发布者。延迟记录不用于授权；`refresh` 也不会自动执行写回。
+- 未确认的结果在当前 Owner 和文件锁两处阻止再次轮换，后续操作可返回 `review_required`。请先核实账号，再通过宿主显式注销或换用新的凭据；不要重复提交旧刷新令牌。另一进程完成恢复后，显式 `refresh` 会在提供方锁内重新核对标记与当前凭据；再次 `.recover` 见到已核实的空标记只做本地同步。缺失的锁文件不是已恢复的证据。显式登录或注销先独占发布缺失的待核对标记，确认修改后才清除。存储实例在内存中按需保留交换和未决事件的指纹，不因注销或换号逐出。每个提供方最多 1,024 项，轮换前预留容量，不足时不发起新交换。已验证的提供方回复也要登记，不因本地写入失败而忘记；登记不代表已持久化。若提供方沿用原刷新令牌且推迟了写回，在确认恢复之前还核对新访问令牌与到期时间；仅还原旧空锁不能证明新值已保存。确认新值后只拒绝已知旧值，不阻止另一进程正常续期。首次观察到损坏记录也记住前驱，不以旧空锁放行；损坏本身不是另一次交换，不抹掉已知的后继。完整记录同时绑定前驱、旧刷新令牌与新值，在解析 `auth.json` 前独立登记；即使当前文件损坏、已删除或换号也保留前驱。[核对历史](../src/auth/history.zig)按实际前后关系判断，不依赖观察顺序；同一输入出现冲突后继或不同输入声称同一后继时停止该提供方的 OAuth 操作。记录头损坏时拒绝恢复；若其余正文、提供方与校验均可确认，仍可通过明确的换凭据或注销清除标记。完全无法识别的文件不直接截断：显式注销仍可提交删除，回执报告已提交但标记需要人工核查。发生溢出则该实例拒绝此提供方的 OAuth 值；不以旧空锁或旧延迟记录重新激活未决令牌。该记忆不跨进程重启；不是跨设备或跨进程的防回滚机制。请勿在运行中替换用户状态文件、只恢复部分状态或用历史备份重新激活旧账号。`StagingCleanupFailed` 表示发布前暂存清理失败，`.rho-*/data` 可能含新凭据，应按秘密处理；`AppliedButCleanupFailed` 表示已发布但清理旧文件未完成，仍清除轮换标记。`AppliedButMarkerFailed` 或 `AppliedButCleanupAndMarkerFailed` 表示已提交但标记清除不能确认，后者还需要核查暂存区。
+- `owner.close()` 拒绝新调用，停止并等待所有已受理调用，包括先前已换下的运行时。宿主负责调度线程；保持 Owner、存储、借用路径和相关回调上下文地址稳定，停止派发并 join 调用者后才 `deinit`。不能用退出超时推断已提交或未提交。
+
+固定 Pi 的[局部可用性发布](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-runtime.ts#L395-L446)、[串行与提交后同步](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-runtime.ts#L588-L674)、[锁内轮换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/resolve.ts#L106-L152)、[退出](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session-runtime.ts#L451-L468)、[同步测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-runtime-credential-sync.test.ts#L63-L134)和[撤换测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/suite/regressions/11692-dispose-waits-for-oauth-refresh.test.ts#L173-L264)。差分使用固定源码的 `ModelRuntime` 构造器和两个合成提供方，不登记内置提供方；只比较提交与本地检查结果。Rho 对同步失败的视图取未确认值，Pi 的错误对象可能带凭据，不能直接打印。
+
+```sh
+zig build unit store-probe -Doptimize=ReleaseSmall
+python3 -B tests/check_model_store.py zig-out/test/rho-store-test
+python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
+```
+
+## 凭据同步实测 · `45d3447`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[独立 ReleaseSmall 测试宿主](measurements/m4-credential-sync-loop-macos-arm64.json)已启动后依次执行写入合成 API 记录、仅重新检查、注销。每步含管道、JSON 编解码、实际文件操作与本地单模型视图检查；5 轮预热、50 轮实测，各步 P50/P95 分别为 1.8522/2.1970、0.5669/0.5980、1.8576/1.9140 ms。第 5、55 轮后 physical footprint 分别为 1,441,792 和 1,540,096 B。未计登录交互、真实 OAuth 或服务端时间；探针不随包分发。
+
+[标准版](measurements/m4-credential-sync-macos-arm64.json) ReleaseSmall 1,016,736 B（相对 `17c9613` 增加 720 B）、ReleaseFast 1,625,536 B；[headless](measurements/m4-credential-sync-headless-macos-arm64.json) ReleaseSmall 959,760 B（增加 560 B）。[同机交错各 150 次](measurements/m4-credential-sync-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.3396/3.5849 → 3.3175/3.6045 ms，PTY 首帧 4.3764/4.6661 → 4.3879/4.7760 ms。
+
 ## 实测 · `6a97aa9`
 
 Apple M5、macOS arm64 27.3，Zig 0.17.1。[标准版](measurements/m4-credentials-macos-arm64.json) ReleaseSmall 1,016,016 B（相对 `94dde31` 增加 672 B）、ReleaseFast 1,625,536 B；[headless](measurements/m4-credentials-headless-macos-arm64.json) ReleaseSmall 959,200 B（增加 864 B）。不同写入策略共用一份原子发布实现，只在同步检查点调用各自的策略。

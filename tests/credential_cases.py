@@ -368,6 +368,48 @@ class CredentialCases:
             self.assertEqual(stamp(target) if target.exists() else None,prior)
             self.assertFalse(list(self.wd.glob('.rho-*')));alias.unlink()
 
+    def test_credential_emergency_writeback_is_not_a_model_file(self):
+        self.env['HOME']=str(self.wd)
+        state=self.wd/'.rho/agent';state.mkdir(mode=0o700,parents=True)
+        marker=state/'.auth-openai.lock';marker.write_bytes(b'\0'+MARKER.encode());marker.chmod(0o600)
+        for path in (marker,self.wd/'other'):
+            if path!=marker:os.link(marker,path)
+            p,req,events=self.replay([batch(('read',dict(path=str(path)))),CASES['read'][1]],['--no-session','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+            self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+            self.assertEqual(self.search('grep',path=path,pattern='fixture')[0],'ProtectedCredential')
+
+    def test_credential_backup_writeback_uses_volume_identity_for_non_ascii_names(self):
+        self.resource_home();backup=self.wd/'backup/.rho/agent';backup.mkdir(mode=0o700,parents=True)
+        marker=backup/'.auth-openai.lock';marker.write_bytes(b'\0'+MARKER.encode());marker.chmod(0o600)
+        alias=backup/'.auth-openai.locK'
+        if not alias.exists():alias.write_text('separate file')
+        p,req,events=self.replay([batch(('read',dict(path=str(alias)))),CASES['read'][1]],['--no-session','-p','inspect'])
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+        self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential' if alias.samefile(marker) else 'separate file')
+
+    def test_credential_moved_writeback_link_protects_the_single_link_destination(self):
+        state=self.resource_home();marker=state/'.auth-openai.lock';target=self.wd/'ordinary.txt'
+        target.write_bytes(b'\0'+MARKER.encode());target.chmod(0o600);marker.symlink_to(target)
+        self.assertEqual(target.stat().st_nlink,1)
+        p,req,events=self.replay([batch(('read',dict(path='ordinary.txt'))),CASES['read'][1]],['--no-session','-p','inspect'])
+        self.assertEqual((p.returncode,len(req)),(0,2));self.assertFalse(MARKER in pack([req,events]))
+        self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+        self.assertEqual(self.search('grep',path=target,pattern='fixture')[0],'ProtectedCredential')
+        (self.wd/'visible').write_text('fixture-visible')
+        text,_,failed=self.search('grep',path='.',pattern='fixture')
+        self.assertFalse(failed);self.assertIn('visible:',text);self.assertNotIn('ordinary.txt',text)
+
+    def test_credential_dangling_writeback_blocks_related_creations_and_sibling_effects(self):
+        state=self.resource_home();alias=state/'.auth-openai.lock';dest=self.wd/'missing/keys'
+        alias.symlink_to(dest)
+        for name in ('missing','missing/keys','missing/keys/more'):
+            ops=batch(('write',dict(path='note',content='x')),('write',dict(path=name,content='x')))
+            p,req,_=self.replay([ops,CASES['read'][1]],['--no-session','--allow-effects','write','-p','inspect'])
+            self.assertEqual((p.returncode,len(req)),(0,2))
+            self.assertEqual(req[-1]['messages'][-1]['content'],'ProtectedCredential')
+            self.assertFalse(dest.parent.exists());self.assertFalse((self.wd/'note').exists())
+
     def test_credential_preflight_rejects_sibling_write_before_credential_read(self):
         state=self.resource_home();src=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
         os.link(src,self.wd/'other.txt')

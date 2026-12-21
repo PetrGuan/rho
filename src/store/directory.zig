@@ -60,7 +60,7 @@ pub const Location = struct {
         if (self.project) return error.InvalidAgentDir;
         const file = try std.fs.path.join(a, &.{ self.name, leaf });
         // Check credentials relative to the directory even if the joined name exceeds PATH_MAX.
-        const auth = std.mem.eql(u8, leaf, "auth.json");
+        const auth = std.mem.eql(u8, leaf, "auth.json") or (std.mem.startsWith(u8, leaf, ".auth-") and std.mem.endsWith(u8, leaf, ".lock"));
         const scope = if (auth) self.name else file;
         var live = self;
         live.pi = try protectPi(a, cwd, scope);
@@ -335,7 +335,7 @@ fn stateNames() [4]?Bytes {
 }
 
 /// Even a disabled or overridden user root can still contain credentials.
-pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location) !path.CredentialFiles {
+pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location, sidecars: []const [:0]const u8) !path.CredentialFiles {
     var files: std.ArrayList(path.CredentialFiles.Name) = .empty;
     if (user) |active| try files.append(a, .{ .directory = active.name });
     for (stateNames(), 0..) |raw, i| {
@@ -346,7 +346,9 @@ pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location) !path.Credenti
         if (user) |active| if (std.mem.eql(u8, active.name, dir)) continue;
         try files.append(a, .{ .directory = dir, .overridden = i == 1 });
     }
-    return .{ .names = files.items };
+    const policy = try a.create(path.CredentialFiles.Policy);
+    policy.* = .{ .roots = files.items, .sidecars = sidecars };
+    return .{ .policy = policy };
 }
 
 /// A fixed build output may have state directories as siblings. It must not be inside
@@ -423,15 +425,25 @@ pub const Directory = struct {
         return self.lockWith(&.{});
     }
     pub fn lockWith(self: Directory, cancel: *const os.Cancel) !void {
+        try lockFd(self.root.fd, cancel);
+        try self.root.verify();
+    }
+    pub fn tryLock(fd: c_int) !bool {
+        if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) == 0) return true;
+        return switch (c.errno(-1)) {
+            .AGAIN, .INTR => false,
+            else => error.StateLockFailed,
+        };
+    }
+    pub fn lockFd(fd: c_int, token: *const os.Cancel) !void {
         for (0..100) |i| {
-            try cancel.check();
-            if (c.flock(self.root.fd, c.LOCK.EX | c.LOCK.NB) == 0) return self.root.verify();
-            if (c.errno(-1) != .AGAIN) return error.StateLockFailed;
+            try token.check();
+            if (try tryLock(fd)) return;
             if (i == 0 and @hasDecl(@import("root"), "storeContended")) @import("root").storeContended();
             var none: [0]c.pollfd = .{};
             _ = c.poll(&none, 0, 10);
         }
-        try cancel.check();
+        try token.check();
         return error.StateBusy;
     }
 

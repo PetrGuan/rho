@@ -13,22 +13,12 @@ from fork_cases import ask
 from rpc_cases import Client
 from usage_cases import byok,meter,relay
 
-REFERENCE=r'''
-import {existsSync} from 'node:fs';
+from pi_ai import PIN_AI
+
+REFERENCE=PIN_AI+r'''
 import {json} from 'node:stream/consumers';
-import {registerHooks} from 'node:module';
 import {combineUsage,getUsageCostBreakdown} from './packages/coding-agent/src/core/usage-totals.ts';
 import {applyOpenRouterReportedCost} from './packages/ai/src/utils/openrouter-cost.ts';
-// Resolve the pinned source instead of a stale installed compatibility API. The
-// unconstructed AgentSession imports catalogs, but this accounting path never looks up a model.
-const base=new URL('./packages/ai/src/',import.meta.url).href;
-registerHooks({resolve(id,ctx,next){
- if(id==='@earendil-works/pi-ai/compat'||id==='@earendil-works/pi-ai')
-   return {url:base+(id.endsWith('compat')?'compat':'index')+'.ts',shortCircuit:true};
- if(ctx.parentURL?.startsWith(base+'providers/') && id.startsWith('./data/') && id.endsWith('.json') && !existsSync(new URL(id,ctx.parentURL)))
-   return {url:new URL('./node_modules/@earendil-works/pi-ai/dist/providers/'+id,import.meta.url).href,shortCircuit:true};
- return next(id,ctx);
-}});
 const {sessions,bills}=await json(process.stdin);
 const {AgentSession}=await import('./packages/coding-agent/src/core/agent-session.ts');
 const stats=sessions.map(entries=>{

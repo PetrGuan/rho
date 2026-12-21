@@ -109,7 +109,7 @@ pub const Target = struct {
     parent: tree.Parent,
     original: ?Source,
 
-    pub fn open(root: Root, name: Bytes, create: bool, cancel: *const os.Cancel) !Target {
+    pub fn open(root: Root, name: Bytes, create: bool, cancel: ?*const os.Cancel) !Target {
         const parent = try tree.Parent.open(root.fd, name, create, cancel);
         errdefer parent.close();
         const z = try std.posix.toPosixPath(parent.leaf);
@@ -137,14 +137,13 @@ pub const Target = struct {
         self.parent.close();
     }
 
-    pub fn read(self: Target, a: std.mem.Allocator, cancel: *const os.Cancel) !Bytes {
+    pub fn read(self: Target, a: std.mem.Allocator, cancel: ?*const os.Cancel) !Bytes {
         const src = self.original orelse return error.FileNotFound;
         if (src.info.size < 0 or src.info.size > limits.max.frame) return error.LimitExceeded;
         const data = try a.alloc(u8, @intCast(src.info.size));
         var pos: usize = 0;
         while (pos < data.len) {
-            try cancel.check();
-            const n = try os.read(src.fd, data[pos..@min(data.len, pos + 65536)]);
+            const n = try os.readWith(src.fd, data[pos..@min(data.len, pos + 65536)], cancel);
             if (n == 0) return error.FileChanged;
             pos += n;
         }
@@ -158,7 +157,7 @@ pub const Target = struct {
         if (!sameFile(try stat(self.parent.dir), try stat(now.dir))) return error.ParentChanged;
     }
 
-    fn verify(self: Target, leaf: [*:0]const u8, cancel: *const os.Cancel) !void {
+    fn verify(self: Target, leaf: [*:0]const u8, cancel: ?*const os.Cancel) !void {
         try self.verifyParent(cancel);
         const info = try lookup(self.parent.dir, leaf);
         if (self.original) |src| {
@@ -174,7 +173,8 @@ pub const Target = struct {
     const Check = struct { ctx: *const anyopaque, verify: *const fn (*const anyopaque, Root) anyerror!void };
 
     /// Policy checks that can expire during fsync run before the final stage and inode checks.
-    pub fn commitGuarded(self: Target, data: Bytes, cancel: *const os.Cancel, guard: anytype) !void {
+    /// A null cancellation source is reserved for saving an already rotated credential.
+    pub fn commitGuarded(self: Target, data: Bytes, cancel: ?*const os.Cancel, guard: anytype) !void {
         try limits.check(0, data.len, limits.max.frame);
         const Adapter = struct {
             fn verify(ctx: *const anyopaque, root: Root) !void {
@@ -191,8 +191,8 @@ pub const Target = struct {
         try self.commitChecked(data, cancel, null);
     }
 
-    fn commitChecked(self: Target, data: Bytes, cancel: *const os.Cancel, guard: ?Check) !void {
-        try cancel.check();
+    fn commitChecked(self: Target, data: Bytes, cancel: ?*const os.Cancel, guard: ?Check) !void {
+        if (cancel) |token| try token.check();
         const leaf = try std.posix.toPosixPath(self.parent.leaf);
         try self.verify(&leaf, cancel);
         var random: [16]u8 = undefined;
@@ -208,8 +208,8 @@ pub const Target = struct {
         stage.cleanup(true) catch return error.AppliedButCleanupFailed;
     }
 
-    fn publish(self: Target, stage: *Stage, leaf: [*:0]const u8, data: Bytes, cancel: *const os.Cancel, guard: ?Check) !void {
-        try cancel.check();
+    fn publish(self: Target, stage: *Stage, leaf: [*:0]const u8, data: Bytes, cancel: ?*const os.Cancel, guard: ?Check) !void {
+        if (cancel) |token| try token.check();
         const fd = try std.posix.openatZ(stage.dir, "data", .{
             .ACCMODE = .RDWR,
             .CREAT = true,
@@ -223,12 +223,14 @@ pub const Target = struct {
         };
         const created = try stat(fd);
         stage.file = created;
-        try os.write(fd, data);
+        try os.writeWith(fd, data, cancel);
         if (self.original) |src| {
             if (src.info.gid != created.gid and c.fchown(fd, src.info.uid, src.info.gid) != 0) return error.MetadataCopyFailed;
             if (c.fcopyfile(src.fd, fd, null, .{ .ACL = true, .XATTR = true }) != 0 or c.fchmod(fd, src.info.mode & 0o777) != 0) return error.MetadataCopyFailed;
         }
-        if (c.fsync(fd) != 0) return error.SyncFailed;
+        while (c.fsync(fd) != 0) {
+            if (cancel != null or c.errno(-1) != .INTR) return error.SyncFailed;
+        }
         const ready = try stat(fd);
         if (ready.size != data.len or ready.nlink != 1) return error.FileChanged;
         opened = false;
@@ -238,7 +240,7 @@ pub const Target = struct {
         try stage.verify();
         if (!sameVersion(ready, try lookup(stage.dir, "data") orelse return error.FileChanged, false)) return error.FileChanged;
         try self.verify(leaf, cancel);
-        try cancel.check();
+        if (cancel) |token| try token.check();
         // SWAP keeps the displaced inode recoverable if a non-cooperating writer wins the last race.
         if (c.renameatx_np(stage.dir, "data", self.parent.dir, leaf, .{ .EXCL = self.original == null, .SWAP = self.original != null, .NOFOLLOW_ANY = true }) != 0) {
             return switch (c.errno(-1)) {
