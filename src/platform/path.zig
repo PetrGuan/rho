@@ -179,9 +179,9 @@ pub const CredentialFiles = struct {
         for (self.names) |name| {
             var file: c.Stat = undefined;
             if (c.fstatat(c.AT.FDCWD, name.path.ptr, &file, 0) != 0) switch (c.errno(-1)) {
-                .NOENT, .NOTDIR => continue,
+                .NOENT, .NOTDIR, .LOOP => continue,
                 // An obsolete RHO_CODING_AGENT_DIR must not veto an explicit --agent-dir.
-                .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (name.overridden) continue else return error.CredentialLookupFailed,
+                .ACCES, .PERM, .NAMETOOLONG => if (name.overridden) continue else return error.CredentialLookupFailed,
                 else => return error.CredentialLookupFailed,
             };
             if (sameFile(info, file)) return error.ProtectedCredential;

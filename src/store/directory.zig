@@ -60,7 +60,14 @@ pub const Location = struct {
         var live = self;
         live.pi = try protectPi(a, cwd, file);
         // An override need not be permanent. Don't publish into the default state either.
-        const standard = try protectRoot(a, file, try resolve(a, cwd, "~/.pi/agent"));
+        const base = try resolve(a, cwd, "~/.pi/agent");
+        const standard = try protectRoot(a, file, base);
+        if (std.mem.eql(u8, leaf, "auth.json")) {
+            try protectCredential(a, file, base);
+            if (c.getenv("PI_CODING_AGENT_DIR")) |raw| if (raw[0] != 0) {
+                try protectCredential(a, file, try resolve(a, cwd, std.mem.span(raw)));
+            };
+        }
         return live.openFor(if (create) .create else .load, if (standard) |*id| id else null);
     }
 
@@ -143,6 +150,32 @@ fn protectRoot(a: Allocator, name: Bytes, base: Bytes) !?c.Stat {
     if (c.fstatat(c.AT.FDCWD, &z, &info, 0) == 0) return info;
     if (c.errno(-1) != .NOENT) return error.PiStateIsReadOnly;
     return null;
+}
+
+/// Pi may link just its credential file outside its state directory, even to a future file.
+fn protectCredential(a: Allocator, file: Bytes, pi: Bytes) !void {
+    const alias = try std.fs.path.join(a, &.{ pi, "auth.json" });
+    const z = try std.posix.toPosixPath(alias);
+    const entry = try path.lookup(c.AT.FDCWD, &z) orelse return;
+    if (try identity(alias, false)) |target| {
+        if (try identity(file, false)) |ours| if (path.sameFile(ours, target)) return error.PiStateIsReadOnly;
+        return;
+    }
+    if (!c.S.ISLNK(entry.mode)) return error.FileChanged;
+    // Dangling: compare the missing tail, then the first real ancestor (including Data aliases).
+    var dest = try canonical(a, alias);
+    var ours = file;
+    while (true) {
+        const target = try identity(dest, false);
+        const here = try identity(ours, false);
+        if (target != null or here != null) {
+            if (target != null and here != null and path.sameFile(target.?, here.?)) return error.PiStateIsReadOnly;
+            return;
+        }
+        if (!std.mem.eql(u8, try unicode.normalize(a, std.fs.path.basename(ours), .path_key), try unicode.normalize(a, std.fs.path.basename(dest), .path_key))) return;
+        dest = std.fs.path.dirname(dest) orelse return error.PiStateIsReadOnly;
+        ours = std.fs.path.dirname(ours) orelse return error.PiStateIsReadOnly;
+    }
 }
 
 /// Resolve the longest existing ancestor before creating anything. Missing suffixes

@@ -104,6 +104,46 @@ def revalidate(app,home,work,state):
             assert stamp(path)==prior and list(state.iterdir())==[path]
 
 
+def check_auth_alias(app,home,work):
+    state=home/'private';state.mkdir(mode=0o700);path=state/'auth.json'
+    args=[app,state];env=isolated(home)
+    def op(name):return (pack(dict(op='auth_'+name,provider='openai'))+'\n').encode()
+    blocked=dict(failure='PiStateIsReadOnly')
+    for pi in (home/'.pi/agent',Path(env['PI_CODING_AGENT_DIR'])):
+        pi.mkdir(mode=0o700,parents=True,exist_ok=True);alias=pi/'auth.json'
+        future=home/'missing'/'state'
+        alias.symlink_to('/System/Volumes/Data'+str(future/'auth.json'))
+        out=sp.check_output([app,future],env=env,cwd=work,input=op('create'),timeout=5)
+        assert json.loads(out)==blocked and not future.parent.exists();alias.unlink()
+        path.write_text(pack(dict(openai=dict(type='api_key',key='synthetic-only'))));path.chmod(0o600);prior=stamp(path)
+        with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            try:
+                p.stdin.write(op('list'));p.stdin.flush();assert select.select([p.stdout],[],[],4)[0]
+                assert json.loads(p.stdout.readline())==dict(generation=0)
+                alias.symlink_to(path)
+                out,err=p.communicate(op('list')+op('delete'),timeout=5)
+                assert p.returncode==0 and not err and [json.loads(v) for v in out.splitlines()]==[blocked]*2
+            finally:
+                if p.poll() is None:p.kill()
+        assert stamp(path)==prior;alias.unlink()
+        for mode in ('delete','create'):
+            if mode=='create':path.unlink()
+            parent,child=socket.socketpair();sync=dict(env,RHO_TEST_STORE_SYNC_FD=str(child.fileno()))
+            with parent,child,sp.Popen(args,cwd=work,env=sync,pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                child.close();parent.settimeout(4)
+                try:
+                    p.stdin.write(op(mode));p.stdin.flush();assert parent.recv(1)==b'!'
+                    assert list(state.glob('.rho-*/data'));alias.symlink_to('/System/Volumes/Data'+str(path));parent.close()
+                    out,err=p.communicate(timeout=5);assert p.returncode==0 and not err and json.loads(out)==blocked,(mode,out)
+                finally:
+                    if p.poll() is None:p.kill()
+            if mode=='delete':assert stamp(path)==prior
+            else:assert not path.exists()
+            assert not list(state.glob('.rho-*'));alias.unlink()
+    (home/'.pi/agent').rmdir();(home/'.pi').rmdir()
+    print('Credential store: default and explicit Pi file aliases blocked at cache hit, delete, create and post-sync')
+
+
 def main(app,pi=None):
     app=Path(app).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -114,6 +154,7 @@ def main(app,pi=None):
             assert not p.stderr,p.stderr[:240]
             return [json.loads(line) for line in p.stdout.splitlines()]
         if pi:return compare(pi,run,home)
+        check_auth_alias(app,home,work)
         assert run([command('a'),dict(op='delete',provider='a')])==[dict(generation=0)]*2
         assert not state.exists()
         no_home(app,work,state)

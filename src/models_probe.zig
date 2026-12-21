@@ -3,6 +3,7 @@ const std = @import("std");
 const os = @import("platform.zig");
 const wire = @import("protocol/wire.zig");
 const Store = @import("models/store.zig").Store;
+const auth = @import("auth/store.zig");
 const Location = @import("store/directory.zig").Location;
 const Bytes = []const u8;
 
@@ -16,7 +17,13 @@ pub fn storeContended() void {
 
 const Peer = struct {
     store: Store,
-    const Command = struct { op: enum { read, update, delete }, provider: Bytes, data: ?wire.Span = null };
+    credentials: auth.Store,
+    const Command = struct { op: enum { read, update, delete, auth_list, auth_delete, auth_create }, provider: Bytes, data: ?wire.Span = null };
+
+    fn create(_: *anyopaque, previous: ?auth.Credential) !?auth.Credential {
+        if (previous != null) return error.ExpectedMissingCredential;
+        return .{ .api_key = "test-only" };
+    }
 
     pub fn onFrame(self: *Peer, _: Bytes, line: Bytes) !void {
         var pool = std.heap.ArenaAllocator.init(self.store.reader.gpa);
@@ -34,6 +41,9 @@ const Peer = struct {
             .read => return self.store.read(a, cmd.provider, &.{}),
             .update => try self.store.update(cmd.provider, (cmd.data orelse return error.MissingEntry).bytes, &.{}),
             .delete => try self.store.update(cmd.provider, null, &.{}),
+            .auth_list => _ = try self.credentials.list(&.{}),
+            .auth_delete => _ = try self.credentials.delete(.openai, &.{}),
+            .auth_create => _ = try self.credentials.modify(.openai, .{ .ctx = self, .apply = create }, &.{}),
         }
         return null;
     }
@@ -48,8 +58,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (argv.len != 2 or !std.fs.path.isAbsolute(argv[1])) return error.ExpectedTestDirectory;
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     const dir = (try Location.agent(pool.allocator(), try os.cwd(&buf), argv[1])) orelse return error.ExpectedTestDirectory;
-    var peer = Peer{ .store = try Store.init(gpa, dir) };
+    var peer = Peer{ .store = try Store.init(gpa, dir), .credentials = try auth.Store.init(dir) };
     defer peer.store.deinit();
+    defer peer.credentials.deinit();
     var frames = wire.Framer{ .allocator = gpa, .kind = .jsonl };
     defer frames.deinit();
     var input: [16384]u8 = undefined;

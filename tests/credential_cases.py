@@ -77,6 +77,23 @@ class CredentialCases:
         del self.env['PI_CODING_AGENT_DIR'];default=state.parent.parent/'.pi/agent';default.parent.mkdir(mode=0o700);default.symlink_to(state)
         self.auth_list(err='PiStateIsReadOnly');self.assertEqual(stamp(path),before)
 
+    def test_credential_default_and_explicit_pi_file_targets_are_not_rho_credentials(self):
+        state=self.resource_home();path=save(state/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))
+        before=stamp(path)
+        for pi in (state.parent.parent/'.pi/agent',Path(self.env['PI_CODING_AGENT_DIR'])):
+            pi.mkdir(mode=0o700,parents=True,exist_ok=True);alias=pi/'auth.json'
+            alias.symlink_to('/System/Volumes/Data'+str(path))
+            self.auth_list('--agent-dir',str(state),err='PiStateIsReadOnly')
+            self.assertEqual(stamp(path),before);alias.unlink()
+
+    def test_credential_unresolvable_link_does_not_hide_unrelated_project_files(self):
+        state=self.resource_home();pi=state.parent.parent/'.pi/agent';pi.mkdir(mode=0o700,parents=True)
+        alias=pi/'auth.json';alias.symlink_to('auth.json')
+        (self.wd/'README.md').write_text('visible')
+        p,req,_=self.replay([batch(('read',dict(path='README.md'))),CASES['read'][1]],['--no-session','-p','inspect'])
+        self.assertEqual(p.returncode,0);self.assertEqual(req[-1]['messages'][-1]['content'],'visible')
+        self.assertEqual(self.search('grep',path='README.md',pattern='visible'),('README.md:1: visible',{},False))
+
     def test_credential_default_store_inside_cwd_is_excluded_from_model_content(self):
         self.env['HOME']=str(self.wd)
         state=self.wd/'.rho/agent';state.mkdir(parents=True,mode=0o700)
