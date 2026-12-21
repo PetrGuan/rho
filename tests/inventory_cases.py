@@ -3,6 +3,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import socket
 import subprocess as sp
 import time
@@ -124,14 +126,61 @@ class InventoryCases:
         self.assertFalse((self.wd/'fixture-private-hook').exists())
         save(config,dict(providers=dict(unknown=dict(api='test'))))
         self.assertEqual(self.inventory(problem='unregistered')['unsupportedProviders'],1)
+        self.assertEqual(self.inventory('--provider','openai')['unsupportedProviders'],1)
         config.unlink()
         save(cache,dict(openai=dict(models=[dict(id='broken')]),local=dict(models=[model('local')])))
         got=self.inventory(problem='InvalidModelCache');self.assertEqual(len(got['models']),44)
         self.assertEqual(got['providers'][1]['cache'],'invalid')
         self.assertEqual(len(self.inventory('--provider','local')['models']),1)
         cache.chmod(0o644)
-        self.assertEqual(self.inventory('--provider','local',problem='InvalidModelCache')['models'],[])
+        self.assertIn('UnsafeStateFile',self.manage('--provider','local','--list-models',fail=True))
         config.symlink_to(cache);self.assertIn('InvalidStateFile',self.manage('--list-models',fail=True))
+
+    def test_inventory_cache_lock_and_file_failures_return_no_partial_list(self):
+        state=self.resource_home();cache=save(state/'models-store.json',dict(local=dict(models=[])))
+        fd=os.open(state,os.O_RDONLY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            result=sp.run([self.app,'--provider','local','--list-models'],cwd=self.wd,env=self.env,capture_output=True,timeout=4)
+            self.assertEqual((result.returncode,result.stdout,result.stderr),(1,b'',b'rho: StateBusy\n'))
+        finally:os.close(fd)
+        with cache.open('wb') as f:f.truncate(8*1024*1024+1)
+        self.assertIn('LimitExceeded',self.manage('--list-models',fail=True))
+        cache.write_text('{"local":{},"local":{}}')
+        self.assertIn('DuplicateField',self.manage('--list-models',fail=True))
+
+    def test_inventory_temporary_directory_move_cannot_drop_the_pinned_cache(self):
+        state=self.resource_home();moved=state.parent/'saved'
+        save(state/'models-store.json',dict(local=dict(models=[model('local')])))
+        parent,child=socket.socketpair();env=dict(self.env,RHO_TEST_INVENTORY_FD=str(child.fileno()))
+        with parent,child,sp.Popen([self.replay_app,'--provider','local','--list-models','--mode','json'],cwd=self.wd,env=env,
+                                   pass_fds=(child.fileno(),),stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            child.close();parent.settimeout(4)
+            try:
+                self.assertEqual(parent.recv(1),b'!');state.rename(moved);parent.sendall(b'x')
+                parent.recv(1);moved.rename(state);parent.close()
+                stdout,stderr=p.communicate(timeout=5)
+                self.assertEqual((p.returncode,stdout,stderr),(1,b'',b'rho: FileChanged\n'))
+            finally:
+                if p.poll() is None:p.kill()
+                if moved.exists():moved.rename(state)
+
+    def test_inventory_stalled_stdout_does_not_swallow_termination(self):
+        state=self.resource_home()
+        save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id=str(i),name='x'*3000) for i in range(512)]))))
+        for mode,blocking in [('text',True),('json',True),('json',False)]:
+            read,write=os.pipe()
+            try:
+                os.set_blocking(write,blocking)
+                with sp.Popen([self.app,'--list-models','--mode',mode],cwd=self.wd,env=self.env,stdin=sp.DEVNULL,stdout=write,stderr=write) as p:
+                    try:
+                        self.assertTrue(select.select([read],[],[],4)[0]);self.assertTrue(os.read(read,1))
+                        time.sleep(.04);p.send_signal(signal.SIGTERM)
+                        self.assertEqual(p.wait(timeout=2),143)
+                        self.assertEqual(os.get_blocking(write),blocking)
+                    finally:
+                        if p.poll() is None:p.kill()
+            finally:os.close(read);os.close(write)
 
     def test_inventory_limits_do_not_partially_publish_a_provider_or_a_json_frame(self):
         state=self.resource_home();path=state/'models.json'

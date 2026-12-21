@@ -13,10 +13,16 @@ OPENAI='9619636a6169548a555e402058fedfcdfa8b39e618c20fa4fda4ddc0d639f167'
 STAMP='2026-12-11T22:05:30.887Z'
 
 
+def read(path,limit):
+    with path.open('rb') as f:content=f.read(limit+1)
+    if len(content)>limit:raise ValueError('Snapshot input exceeds size limit')
+    return content
+
+
 def snapshot(package,tool):
     data=Path(package)/'dist/providers/data'
-    manifest=json.loads((data/'.manifest.json').read_bytes())
-    shard=(data/'openai.json').read_bytes()
+    manifest=json.loads(read(data/'.manifest.json',65536))
+    shard=read(data/'openai.json',30795)
     if (manifest['schemaVersion']!=6 or manifest['generatedAt']!=STAMP or
         manifest['files']['openai.json']!=OPENAI or hashlib.sha256(shard).hexdigest()!=OPENAI):
         raise ValueError('Expected the pinned pi-ai 1.10.0 OpenAI shard')

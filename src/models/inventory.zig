@@ -5,7 +5,7 @@ const dirs = @import("../store/directory.zig");
 const wire = @import("../protocol/wire.zig");
 const cli = @import("../cli.zig");
 const http = @import("../providers/http.zig");
-const Store = @import("store.zig").Store;
+const store = @import("store.zig");
 const models = @import("compose.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -25,7 +25,7 @@ const Inputs = struct {
         const location = user orelse return .{};
         const dir = try location.openUserFile(a, cwd, file, false) orelse return .{};
         errdefer dir.close();
-        return .{ .root = dir, .models = try tree.lookup(dir.root.fd, file), .cache = try tree.lookup(dir.root.fd, @import("store.zig").filename) };
+        return .{ .root = dir, .models = try tree.lookup(dir.root.fd, file), .cache = try tree.lookup(dir.root.fd, store.filename) };
     }
     fn close(self: Inputs) void {
         if (self.root) |dir| dir.close();
@@ -63,16 +63,33 @@ fn matches(row: models.Model, filter: Bytes) bool {
     return true;
 }
 
-fn printText(a: Allocator, rows: []const models.Model) !void {
-    try os.write(1, "provider\ttype\tid\tapi\tadapter\tcontext\tmax-out\torigin\tname\n");
+fn printText(a: Allocator, out: os.Output, rows: []const models.Model) !void {
+    try out.send("provider\ttype\tid\tapi\tadapter\tcontext\tmax-out\torigin\tname\n", 5000);
     for (rows) |m| {
         const context = if (m.contextWindow) |n| try a.print("{d}", .{n}) else "-";
         const maximum = if (m.maxTokens) |n| try a.print("{d}", .{n}) else "-";
-        try os.write(1, try a.print("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}{s}\t{s}\n", .{ @tagName(m.provider), @tagName(m.type), m.id, m.api, if (m.adapter) "yes" else "no", context, maximum, @tagName(m.origin), if (m.overridden) "+override" else "", m.name }));
+        try out.send(try a.print("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}{s}\t{s}\n", .{ @tagName(m.provider), @tagName(m.type), m.id, m.api, if (m.adapter) "yes" else "no", context, maximum, @tagName(m.origin), if (m.overridden) "+override" else "", m.name }), 5000);
     }
 }
 
+fn warn(s: Bytes) void {
+    const err = os.Output.open(2) catch return;
+    defer err.close();
+    err.send(s, 200) catch {};
+}
+
 pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u8 {
+    return run(a, gpa, cwd, options) catch |err| switch (err) {
+        error.Aborted => 1,
+        error.OutputStalled, error.WriteFailed => blk: {
+            // stderr may be the very same full pipe as stdout.
+            warn("rho: model list output incomplete\n");
+            break :blk 1;
+        },
+        else => return err,
+    };
+}
+fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u8 {
     const filter = options.list_models.?;
     if (filter.len > 128) return error.InvalidModelFilter;
     if (options.base_url) |url| _ = try http.loopback(a, url);
@@ -80,16 +97,20 @@ pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
     const inputs = try Inputs.open(a, cwd, user);
     defer inputs.close();
     const config = try inputs.definitions(a);
-    var store = if (inputs.cache != null) try Store.init(gpa, user.?) else null;
-    defer if (store) |*s| s.deinit();
+    if (@hasDecl(@import("root"), "inventoryBoundary")) @import("root").inventoryBoundary();
     const cancel = os.Cancel{};
+    const cache: store.Snapshot = if (inputs.cache) |info| blk: {
+        var reader = try store.Store.init(gpa, user.?);
+        defer reader.deinit();
+        break :blk try reader.snapshot(a, inputs.root.?.root, info, &cancel);
+    } else .{};
     const now: u64 = @intCast(@max(os.nowMs(.REALTIME), 0));
     var unsupported: usize = 0;
-    if (options.provider == null) for (config.object.keys()) |name| {
+    for (config.object.keys()) |name| {
         if (std.meta.stringToEnum(models.Provider, name) == null) unsupported += 1;
-    };
-    if (unsupported != 0) try os.write(2, "rho: models.json contains unregistered providers\n");
-    var partial = unsupported != 0;
+    }
+    var partial = unsupported != 0 and options.provider == null;
+    if (partial) warn("rho: models.json contains unregistered providers\n");
     var statuses: std.ArrayList(models.Status) = .empty;
     var rows: std.ArrayList(models.Model) = .empty;
     for (std.enums.values(models.Provider)) |provider| {
@@ -97,13 +118,13 @@ pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
         try cancel.check();
         const name = @tagName(provider);
         var invalid = false;
-        const entry = if (store) |*s| s.read(a, name, &cancel) catch |err| switch (err) {
-            error.Aborted, error.OutOfMemory => return err,
+        const entry = cache.read(a, name) catch |err| switch (err) {
+            error.OutOfMemory => return err,
             else => blk: {
                 invalid = true;
                 break :blk null;
             },
-        } else null;
+        };
         const source = if (provider == .openai) http.openai_base else options.base_url;
         var view = try models.compose(a, provider, entry, config.object.get(name), source, now);
         if (invalid) {
@@ -112,20 +133,23 @@ pub fn list(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Option
         }
         if (view.status.problem) |problem| {
             partial = true;
-            try os.write(2, try a.print("rho: {s}: {s}\n", .{ name, @tagName(problem) }));
+            warn(try a.print("rho: {s}: {s}\n", .{ name, @tagName(problem) }));
         }
         try statuses.append(a, view.status);
         for (view.models) |row| if (matches(row, filter)) try rows.append(a, row);
     }
+    if (@hasDecl(@import("root"), "inventoryBoundary")) @import("root").inventoryBoundary();
     const latest = try Inputs.open(a, cwd, user);
     defer latest.close();
     try inputs.verify(latest);
     try cancel.check();
+    const out = try os.Output.open(1);
+    defer out.close();
     if (options.selected == .json) {
         const result = .{ .providers = statuses.items, .models = rows.items, .unsupportedProviders = unsupported };
         try wire.checkFrame(gpa, result);
-        try os.write(1, try wire.encode(a, result));
-        try os.write(1, "\n");
-    } else try printText(a, rows.items);
+        try out.send(try wire.encode(a, result), 5000);
+        try out.send("\n", 5000);
+    } else try printText(a, out, rows.items);
     return if (partial) 1 else 0;
 }

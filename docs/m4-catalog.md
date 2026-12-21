@@ -22,7 +22,7 @@ rho --agent-dir /path/to/private-agent-dir --provider local --list-models
 {"providers":{"local":{"api":"openai-completions","models":[{"id":"team/model:small","name":"本地模型","contextWindow":32768,"maxTokens":4096}],"modelOverrides":{"team/model:small":{"compat":{"supportsStore":false}}}}}}
 ```
 
-每个 provider 合成后至多 1,024 条。只支持上例的声明方式及 `input`、图片 `output`、聊天 `reasoning`、`cost`、`compat` 和分类型覆盖。`compat` 允许的布尔值和 `maxTokensField` 见 [Compat](../src/models/compose.zig)。未知 API 可作为目录数据展示，但已知的其他类型 API 不能混用。包含 `baseUrl`、`apiKey`、`headers`、OAuth、命令或其他不支持字段的用户声明不生效，不执行命令。某个 provider 的缓存错误仅舍弃该缓存层，用户声明错误则不返回该 provider 的半成品。存在问题时退出 1 并给固定诊断；顶层配置损坏、目录不安全、读取中换版或 JSON 帧超限时不输出混合清单。
+每个 provider 合成后至多 1,024 条。只支持上例的声明方式及 `input`、图片 `output`、聊天 `reasoning`、`cost`、`compat` 和分类型覆盖。`compat` 允许的布尔值和 `maxTokensField` 见 [Compat](../src/models/compose.zig)。未知 API 可作为目录数据展示，但已知的其他类型 API 不能混用。包含 `baseUrl`、`apiKey`、`headers`、OAuth、命令或其他不支持字段的用户声明不生效，不执行命令。某个 provider 的缓存错误仅舍弃该缓存层，用户声明错误则不返回该 provider 的半成品。选中范围内存在问题时退出 1 并给固定诊断；`unsupportedProviders` 总是统计整个配置。只要是整库加载失败（例如锁冲突、超限、重复 provider）、顶层配置损坏、目录不安全、读取中换版或 JSON 帧超限，就不输出混合清单。一次清单只读同一份缓存修订。管道无进展约 5 秒报错，取消或断管时可能已输出部分字节，应同时检查退出状态。
 
 ### 内置数据从哪里来
 

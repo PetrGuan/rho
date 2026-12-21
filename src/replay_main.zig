@@ -7,6 +7,9 @@ pub fn warmCheck() void {
 pub fn exportPrepared() void {
     barrier("RHO_TEST_EXPORT_FD");
 }
+pub fn inventoryBoundary() void {
+    barrier("RHO_TEST_INVENTORY_FD");
+}
 pub fn storeContended() void {
     barrier("RHO_TEST_STORE_WAIT_FD");
 }

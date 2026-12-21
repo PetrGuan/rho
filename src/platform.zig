@@ -157,6 +157,55 @@ pub fn read(fd: c_int, buf: []u8) !usize {
     return error.Aborted;
 }
 
+/// Pipes can fill after a short write. Do not change a shell's shared terminal flags.
+pub const Output = struct {
+    fd: c_int,
+    tty: bool,
+    restore: ?c_int,
+
+    pub fn open(fd: c_int) !Output {
+        const flags = c.fcntl(fd, sys.F_GETFL);
+        if (flags < 0) return error.WriteFailed;
+        const tty = c.isatty(fd) != 0;
+        const change = !tty and flags & sys.O_NONBLOCK == 0;
+        if (change and c.fcntl(fd, sys.F_SETFL, @as(c_int, flags | sys.O_NONBLOCK)) < 0) return error.WriteFailed;
+        return .{ .fd = fd, .tty = tty, .restore = if (change) flags else null };
+    }
+    pub fn close(self: Output) void {
+        if (self.restore) |flags| _ = c.fcntl(self.fd, sys.F_SETFL, flags);
+    }
+    pub fn send(self: Output, data: []const u8, budget: i64) !void {
+        var rest = data;
+        var blocked: ?i64 = null;
+        while (rest.len > 0) {
+            if (signalStatus() != 0) return error.Aborted;
+            if (self.tty or blocked != null) {
+                if (blocked == null) blocked = nowMs(.MONOTONIC);
+                if (nowMs(.MONOTONIC) -| blocked.? >= budget) return error.OutputStalled;
+                var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.OUT, .revents = 0 }};
+                const ready = c.poll(&fds, 1, 50);
+                if (ready < 0 and c.errno(ready) != .INTR) return error.WriteFailed;
+                if (ready <= 0) continue;
+                if (signalStatus() != 0) return error.Aborted;
+            }
+            const n = c.write(self.fd, rest.ptr, if (self.tty) @min(256, rest.len) else rest.len);
+            if (n > 0) {
+                rest = rest[@intCast(n)..];
+                blocked = null;
+                continue;
+            }
+            if (n == 0) return error.WriteFailed;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => if (blocked == null) {
+                    blocked = nowMs(.MONOTONIC);
+                },
+                else => return error.WriteFailed,
+            }
+        }
+    }
+};
+
 pub fn write(fd: c_int, data: []const u8) !void {
     var remaining = data;
     while (remaining.len != 0) {

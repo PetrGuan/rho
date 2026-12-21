@@ -66,8 +66,16 @@ def main(pi,app,tool):
     assert sp.check_output(['git','rev-parse','HEAD'],cwd=pi,text=True).strip()==PI_SHA
     sp.run(['git','diff','--exit-code','HEAD','--','packages/coding-agent/src/core','packages/ai/src'],cwd=pi,check=True)
     package=pi/'node_modules/@earendil-works/pi-ai'
-    generated=sp.check_output([sys.executable,'-I','-S','-B',ROOT/'scripts/model_snapshot.py',package,tool],timeout=30)
+    generator=[sys.executable,'-I','-S','-B',ROOT/'scripts/model_snapshot.py']
+    generated=sp.check_output([*generator,package,tool],timeout=30)
     assert generated==(ROOT/'src/models/openai.generated.zon').read_bytes()
+    with tempfile.TemporaryDirectory() as tmp:
+        data=Path(tmp)/'dist/providers/data';data.mkdir(parents=True)
+        for filename,limit in [('.manifest.json',65536),('openai.json',30795)]:
+            with (data/filename).open('wb') as f:f.truncate(limit+1)
+            result=sp.run([*generator,tmp,tool],capture_output=True,timeout=5)
+            assert result.returncode==1 and not result.stdout and b'exceeds size limit' in result.stderr
+            shutil.copyfile(package/'dist/providers/data'/filename,data/filename)
     with tempfile.TemporaryDirectory() as tmp:
         home=Path(tmp).resolve();work=home/'project';work.mkdir(mode=0o700);state=home/'agent';state.mkdir(mode=0o700);env=isolated(home)
         ref=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',REFERENCE],cwd=pi,env=env,input=pack(batches).encode(),timeout=35))
