@@ -79,6 +79,14 @@ Pi 的[离线生成器](https://github.com/earendil-works/pi/blob/fae62104252ec8
 
 ## 实测
 
+### 离线清单 · `fcf18c2`
+
+macOS arm64，Zig 0.17.1。[标准版](measurements/m4-inventory-macos-arm64.json) ReleaseSmall 979,024 B（比 `b0c15de` 多 4.03%），ReleaseFast 1,559,728 B；[headless](measurements/m4-inventory-headless-macos-arm64.json) 921,984 B（多 4.32%）。内置数据按 API 组共享类型、输入模态和兼容表，查询与更新复用分片索引；只有写入才保留原键序。单个空闲 RPC 的 physical footprint 为 1,884,160 B。
+
+[清单专项](measurements/m4-inventory-loop-macos-arm64.json)从进程创建到退出并读完 JSON，另在计时之外解析核对数量和适配器标记。预热 5 次后测 50 次，另各跑 5 次 `/usr/bin/time -lp`。内置 43 条 P50/P95 5.0219/5.5560 ms，峰值 physical footprint 中位数 1,917,336 B；加上私有缓存 1,024 条（文件 280,598 B）时 15.1055/20.2107 ms，6,947,248 B。使用热文件缓存，不是首次联网或冷启动时延。
+
+[同机交错各 150 次](measurements/m4-inventory-ab-macos-arm64.json)，首次 `get_state` P50/P95 4.5426/5.4307 → 4.5899/5.8096 ms，PTY 首帧 5.8728/6.9602 → 5.9498/6.8631 ms。`--version` P50 5.0373 → 5.0430 ms，这一批两版均未达到 5 ms 挑战目标；标准版单独一批为 3.6705 ms。不能把两次运行间的差异解释成代码提速。
+
 ### 运行时缓存 · `53f7fa1`
 
 [缓存测量](measurements/m4-model-store-loop-macos-arm64.json)使用已经启动的独立测试进程。文件 257,399 B，32 个 provider、每个 32 个模型。每轮先原子换入相同内容的新 inode，读取一个 provider，再从同一修订读取另一个。预热 5 轮后测 50 轮，计时包含管道和 JSON 编解码，不含换文件。新修订 P50/P95 为 1.5017/1.5617 ms，命中为 0.2490/0.2685 ms。每轮检查读取代次与条目内容。第 5、55 轮结束时测试进程的 physical footprint 分别为 1,802,240 和 1,818,624 B。这不是冷盘读或模型请求耗时。
