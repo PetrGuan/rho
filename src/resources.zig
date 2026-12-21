@@ -119,6 +119,7 @@ const Scan = struct {
     scratch: Allocator,
     cwd: Bytes,
     reserved: *const Reserved,
+    credential_files: tree.CredentialFiles,
     commands: std.ArrayList(Command) = .empty,
     warnings: std.ArrayList(u8) = .empty,
     muted: bool = false,
@@ -156,6 +157,7 @@ const Scan = struct {
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer temp.deinit();
         const tmp = temp.allocator();
+        try self.credential_files.exclude(info);
         const raw = instructions.readMarkdown(tmp, dir.fd, name, info, 1024 * 1024) catch |err| switch (err) {
             error.Aborted, error.OutOfMemory => return err,
             else => {
@@ -392,7 +394,7 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const tmp = pool.allocator();
-    var scan = Scan{ .a = a, .scratch = tmp, .cwd = cwd, .reserved = reserved };
+    var scan = Scan{ .a = a, .scratch = tmp, .cwd = cwd, .reserved = reserved, .credential_files = startup.credential_files };
     errdefer out.warnings = scan.warnings.items;
     for (options.prompt_paths.items) |path| try scan.explicit(.prompt, path);
     for (options.skill_paths.items) |path| try scan.explicit(.skill, path);

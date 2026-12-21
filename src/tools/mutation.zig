@@ -33,8 +33,19 @@ pub const Scope = struct {
     }
 };
 
+const Destination = struct {
+    credentials: tree.CredentialFiles,
+    arena: Allocator,
+    name: Bytes,
+    cancel: *const os.Cancel,
+    pub fn verifyTarget(self: Destination, root: tree.Root) !void {
+        try self.credentials.checkWrite(self.arena, root, self.name, self.cancel);
+    }
+};
+
 pub const Request = struct {
     scope: *Scope,
+    credential_files: tree.CredentialFiles = .{},
     entry: queue.Entry = .{},
     path: tree.Path,
     approved_name: ?Bytes = null,
@@ -96,6 +107,7 @@ pub const Request = struct {
         try self.scope.queue.wait(&self.entry, names, cancel);
         try root.verify();
         if (self.host) |host| try host.check();
+        if (self.action == .write) try self.credential_files.checkWrite(arena, root, self.path.name, cancel);
         const targets: []const Bytes = if (self.approved_name) |name| &.{name} else candidates;
         const target = for (targets) |name| {
             try cancel.check();
@@ -105,6 +117,7 @@ pub const Request = struct {
             };
         } else return error.FileNotFound;
         defer target.close();
+        if (target.original) |src| try self.credential_files.check(target.parent.dir, target.parent.leaf, src.info);
         try cancel.check();
         // Original and normalized buffers live only through this worker's commit, not the batch.
         var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -118,6 +131,7 @@ pub const Request = struct {
                 break :blk content;
             },
             .edit => |edits| blk: {
+                try self.credential_files.checkWrite(a, root, target.name, cancel);
                 const plan = try editor.plan(a, shown, try target.read(a, cancel), edits, cancel);
                 const details = try wire.encode(arena, plan.details);
                 if (details.len > limits.max.diff) return error.DiffTooLarge;
@@ -129,7 +143,7 @@ pub const Request = struct {
             },
         };
         if (self.host) |host| try host.check();
-        try target.commit(data, cancel);
+        try target.commitGuarded(data, cancel, Destination{ .credentials = self.credential_files, .arena = a, .name = target.name, .cancel = cancel });
         return result;
     }
 };

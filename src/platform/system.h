@@ -1,5 +1,6 @@
 #include <curl/curl.h>
 #include <sys/acl.h>
+#include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <fcntl.h>

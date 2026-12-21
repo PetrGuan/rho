@@ -231,6 +231,7 @@ fn manageTrust(a: Allocator, user: ?Location, cwd: Bytes, command: cli.TrustComm
 
 pub const Startup = struct {
     user: ?Location,
+    credential_files: tree.CredentialFiles = .{},
     project_root: ?Bytes = null,
     resources: rules.Settings = .{},
     handled: bool = false,
@@ -265,7 +266,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
         },
         .project => {},
     };
-    var result: Startup = .{ .user = user };
+    var result: Startup = .{ .user = user, .credential_files = try @import("store/directory.zig").credentialFiles(owned, cwd, user) };
     errdefer result.close();
     var view: View = .{};
     result.global = document.Pin.open(user, options.trust == null) catch |err| return source(err, error.InvalidUserSettings);

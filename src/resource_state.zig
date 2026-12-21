@@ -38,7 +38,7 @@ const Snapshot = struct {
         const bound = if (reserved.project) startup.project_root else null;
         var system: std.ArrayList(u8) = .empty;
         try system.appendSlice(a, state.preamble);
-        if (!options.no_context_files) @import("instructions.zig").append(a, state.gpa, &system, cwd, startup.global.root(), bound) catch |err| switch (err) {
+        if (!options.no_context_files) @import("instructions.zig").append(a, state.gpa, &system, cwd, startup.global.root(), bound, startup.credential_files) catch |err| switch (err) {
             error.Aborted, error.OutOfMemory => return err,
             else => return error.InvalidContextFile,
         };

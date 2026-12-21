@@ -12,6 +12,7 @@ const schema = @import("schema.zig");
 const reader = @import("read.zig");
 pub const search = @import("search.zig");
 const Path = @import("../platform/path.zig").Path;
+pub const CredentialFiles = @import("../platform/path.zig").CredentialFiles;
 const mutation = @import("mutation.zig");
 const approval = @import("approval.zig");
 const Command = @import("shell.zig").Command;
@@ -77,7 +78,7 @@ pub fn searchTool(program: *search.Program) Tool {
 
 fn runSearch(ctx: Context, args: Value) !rt.Result {
     const program: *const search.Program = @ptrCast(@alignCast(ctx.ctx.?));
-    return program.run(ctx.arena, ctx.mailbox.gpa, args, ctx.cwd, ctx.cancel);
+    return program.run(ctx.arena, ctx.mailbox.gpa, args, ctx.cwd, ctx.credential_files, ctx.cancel);
 }
 
 pub const read: Tool = .{
@@ -147,7 +148,7 @@ fn readFile(ctx: Context, args: Value) !rt.Result {
         .offset = (try wire.number(args, "offset")) orelse 1,
         .limit = try wire.number(args, "limit"),
     };
-    const result = if (registered(ctx.ctx, path)) |text| try reader.snapshot(ctx.arena, text, range, ctx.cancel) else try reader.read(ctx.arena, ctx.cwd, path, range, ctx.cancel);
+    const result = if (registered(ctx.ctx, path)) |text| try reader.snapshot(ctx.arena, text, range, ctx.cancel) else try reader.read(ctx.arena, ctx.cwd, path, range, ctx.credential_files, ctx.cancel);
     return .{ .text = result.text, .structured = .{ .text = result.text } };
 }
 
@@ -158,6 +159,7 @@ pub const Context = struct {
     cancel: *const os.Cancel,
     mailbox: *rt.Mailbox,
     key: rt.Ticket,
+    credential_files: CredentialFiles = .{},
     trace: Span = .{},
     change: ?*mutation.Request = null,
     command: ?Command = null,
@@ -271,6 +273,7 @@ pub fn terminated(results: []const rt.Result) bool {
 pub const Runner = struct {
     gpa: Allocator,
     binding: Binding,
+    credential_files: CredentialFiles = .{},
     tools: *const []const Tool,
     write_error: ?EffectError = null,
     retain_structured: bool = true,
@@ -335,11 +338,11 @@ pub const Runner = struct {
             const name = try wire.str(job.args, "path") orelse return error.MissingPath;
             if (registered(tool.ctx, name) != null) return;
             const path = try Path.parse(a, self.binding.cwd, name);
-            if (siblings) if (self.binding.writes) |scope| try path.preflight(a, scope.root, .read, self.cancel);
+            if (siblings) if (self.binding.writes) |scope| try path.preflight(a, scope.root, .read, self.credential_files, self.cancel);
         }
         if (tool.execute == runSearch) {
             const program: *const search.Program = @ptrCast(@alignCast(tool.ctx.?));
-            try program.preflight(a, job.args, self.binding.cwd, self.cancel);
+            try program.preflight(a, job.args, self.binding.cwd, self.credential_files, self.cancel);
         }
         if (tool.execute != runShell and tool.execute != changeFile) return;
         const scope = self.binding.writes orelse return error.WriteNotAuthorized;
@@ -358,7 +361,8 @@ pub const Runner = struct {
         const kind = std.meta.stringToEnum(mutation.Kind, job.call.name) orelse return error.ToolIdentityChanged;
         const request = try a.create(mutation.Request);
         request.* = try mutation.Request.init(a, scope, self.binding.cwd, kind, job.args);
-        if (siblings or host != null) try request.path.preflight(a, scope.root, if (kind == .edit) .edit else .write, self.cancel);
+        request.credential_files = self.credential_files;
+        if (siblings or host != null) try request.path.preflight(a, scope.root, if (kind == .edit) .edit else .write, self.credential_files, self.cancel);
         job.change = request;
     }
 
@@ -465,7 +469,7 @@ pub const Runner = struct {
                 box.finish(key, .failure("PermissionDenied"), true);
                 continue;
             }
-            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command, .trace = job.trace };
+            const context: Context = .{ .arena = job.pool.allocator(), .ctx = job.tool.?.ctx, .cwd = self.binding.cwd, .credential_files = self.credential_files, .cancel = self.cancel, .key = key, .mailbox = &box, .change = job.change, .command = job.command, .trace = job.trace };
             if (job.change) |request| request.reserve() catch |err| {
                 box.finish(key, .fromError(err), true);
                 continue;

@@ -1,6 +1,7 @@
 //! Model paths, not user-supplied @attachments. Pi core/tools/path-utils.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const c = std.c;
+const sys = @import("system");
 const unicode = @import("unicode.zig");
 const os = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
@@ -69,7 +70,8 @@ pub const Path = struct {
 
     /// A forbidden existing target invalidates sibling effects. Missing names may be
     /// created by an earlier call. No path selected here is trusted at execution time.
-    pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, cancel: *const os.Cancel) !void {
+    pub fn preflight(self: Path, a: Allocator, root: Root, access: enum { read, edit, write }, credentials: CredentialFiles, cancel: *const os.Cancel) !void {
+        if (access == .write) try credentials.checkWrite(a, root, self.name, cancel);
         const names: []const Bytes = if (access == .write) &.{self.name} else try self.candidates(a);
         for (names) |name| {
             const parent = Parent.walk(root.fd, name, if (access == .write) .preflight else .existing, cancel) catch |err| {
@@ -81,6 +83,8 @@ pub const Path = struct {
             if (access != .read) _ = try os.requireWriteDirectory(parent.dir);
             const info = try lookup(parent.dir, &z) orelse continue;
             if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
+            if (access == .edit) try credentials.checkWrite(a, root, name, cancel);
+            try credentials.check(parent.dir, parent.leaf, info);
             if (access != .read) try checkReplaceable(info);
             const mode: c_uint = if (access == .read) c.R_OK else c.R_OK | c.W_OK;
             if (c.faccessat(parent.dir, &z, mode, c.AT.SYMLINK_NOFOLLOW) != 0) return error.AccessDenied;
@@ -168,6 +172,248 @@ pub fn checkModelWrite(name: Bytes) !void {
     }
 }
 
+/// Resolve the longest existing ancestor before creating anything. Missing suffixes
+/// may denote the same future directory even when their parents use different aliases.
+pub fn canonical(a: Allocator, dir: Bytes) !Bytes {
+    var name = dir;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    for (0..16) |_| {
+        var prefix = name;
+        while (prefix.len > 1) {
+            // A final slash forces even AT_SYMLINK_NOFOLLOW to dereference a directory link.
+            prefix = std.mem.trimEnd(u8, prefix, "/");
+            if (prefix.len == 0) return "/";
+            const z = try std.posix.toPosixPath(prefix);
+            if (c.realpath(&z, &buf)) |resolved| {
+                const joined = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), name[prefix.len..] });
+                return std.fs.path.resolveAlloc(a, &.{joined});
+            }
+            if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
+            const parent = std.fs.path.dirname(prefix) orelse return error.InvalidAgentDir;
+            if (try lookup(c.AT.FDCWD, &z)) |entry| {
+                if (!c.S.ISLNK(entry.mode)) return error.InvalidAgentDir;
+                const n = c.readlink(&z, &buf, buf.len);
+                if (n <= 0 or n >= buf.len) return error.InvalidAgentDir;
+                const dest = buf[0..@intCast(n)];
+                if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidAgentDir;
+                const redirected = if (std.fs.path.isAbsolute(dest)) dest else try std.fs.path.join(a, &.{ parent, dest });
+                const stem = std.mem.trimEnd(u8, redirected, "/");
+                name = try std.mem.concat(a, u8, &.{ stem, name[prefix.len..] });
+                if (name.len == 0) return "/";
+                break;
+            }
+            prefix = parent;
+        } else return std.fs.path.resolveAlloc(a, &.{name});
+    }
+    return error.InvalidAgentDir;
+}
+
+pub fn identity(name: Bytes, alternate: bool) !?c.Stat {
+    const z = try std.posix.toPosixPath(name);
+    var current: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) return current;
+    return switch (c.errno(-1)) {
+        .NOENT, .NOTDIR => null,
+        .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate) null else error.StatFailed,
+        else => error.StatFailed,
+    };
+}
+
+/// Creating a/b may create the directory a. Sibling names still run independently.
+pub fn componentsOverlap(a: Bytes, b: Bytes) bool {
+    const short, const long = if (a.len < b.len) .{ a, b } else .{ b, a };
+    const tail = std.mem.cutPrefix(u8, long, short) orelse return false;
+    return tail.len == 0 or tail[0] == '/';
+}
+
+/// Resolve identities at use, not when the tools were registered.
+pub const CredentialFiles = struct {
+    names: []const Name = &.{},
+
+    fn asciiName(name: Bytes) bool {
+        for (name) |ch| if (!std.ascii.isAscii(ch)) return false;
+        return true;
+    }
+
+    pub const Name = struct {
+        directory: Bytes,
+        overridden: bool = false,
+
+        // The same policy applies whether a denial occurs at the root, the file or a later link.
+        fn failure(self: Name, err: anyerror) anyerror {
+            return switch (err) {
+                error.NotDir, error.SymLinkLoop => error.NoCredentialTarget,
+                error.AccessDenied, error.PermissionDenied => if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
+                else => err,
+            };
+        }
+
+        fn current(self: Name) !?c.Stat {
+            // A valid directory name may leave no room for /auth.json in a PATH_MAX buffer.
+            var flags = os.search_dir;
+            flags.NOFOLLOW = false;
+            const dir = std.posix.openat(c.AT.FDCWD, self.directory, flags, 0) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                error.NameTooLong => return if (self.overridden) error.NoCredentialTarget else error.CredentialLookupFailed,
+                else => return self.failure(err),
+            };
+            defer _ = c.close(dir);
+            var file: c.Stat = undefined;
+            if (c.fstatat(dir, "auth.json", &file, 0) == 0) return file;
+            return switch (c.errno(-1)) {
+                .NOENT => null,
+                .NOTDIR, .LOOP => error.NoCredentialTarget,
+                .ACCES, .PERM => self.failure(error.AccessDenied),
+                else => error.CredentialLookupFailed,
+            };
+        }
+
+        pub fn protects(self: Name, a: Allocator, file: Bytes) !bool {
+            return self.overlaps(a, try Future.resolve(a, file));
+        }
+
+        fn overlaps(self: Name, a: Allocator, ours: Future) !bool {
+            if (try self.current()) |target| return ours.tail.len == 0 and sameFile(target, ours.base);
+            // A dangling file or directory link can redirect a future write, even through a Data alias.
+            const file = try std.fs.path.join(a, &.{ self.directory, "auth.json" });
+            const dest = Future.resolve(a, file) catch |err| return self.failure(err);
+            return sameFile(dest.base, ours.base) and componentsOverlap(ours.tail, dest.tail);
+        }
+    };
+    const Future = struct {
+        base: c.Stat,
+        tail: Bytes,
+
+        fn inTree(a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !Future {
+            // cwd + name can exceed PATH_MAX even when both are individually valid.
+            const parent = try Parent.walk(root.fd, name, .nearest, cancel);
+            defer parent.close();
+            if (std.mem.findScalar(u8, parent.leaf, '/') == null) {
+                const z = try std.posix.toPosixPath(parent.leaf);
+                if (try lookup(parent.dir, &z)) |info| return .{ .base = info, .tail = "" };
+            }
+            return missing(a, parent.dir, try std.fs.path.resolveAlloc(a, &.{parent.leaf}));
+        }
+
+        fn missing(a: Allocator, dir: c_int, tail: Bytes) !Future {
+            const fold = sys.fpathconf(dir, sys._PC_CASE_SENSITIVE) != 1;
+            return .{ .base = try stat(dir), .tail = try unicode.normalize(a, tail, if (fold) .path_key else .nfd) };
+        }
+
+        // Only credential aliases follow links. Keep relative targets relative to the containing fd.
+        fn resolve(a: Allocator, file: Bytes) !Future {
+            var base = std.fs.path.dirname(file) orelse return error.CredentialLookupFailed;
+            var flags = os.search_dir;
+            flags.NOFOLLOW = false;
+            var dir = while (true) {
+                break std.posix.openat(c.AT.FDCWD, base, flags, 0) catch |err| {
+                    if (err != error.FileNotFound) return err;
+                    base = std.fs.path.dirname(base) orelse return error.CredentialLookupFailed;
+                    continue;
+                };
+            };
+            defer _ = c.close(dir);
+            var rest = file[base.len..];
+            var links: usize = 0;
+            walk: while (true) {
+                rest = std.mem.trimStart(u8, rest, "/");
+                if (rest.len == 0) return .{ .base = try stat(dir), .tail = "" };
+                const part = std.mem.sliceTo(rest, '/');
+                const z = try std.posix.toPosixPath(part);
+                const info = try lookup(dir, &z) orelse {
+                    // Once '..' cancels the missing suffix, the next component can be a real link.
+                    var depth: usize = 1;
+                    var parts = std.mem.tokenizeScalar(u8, rest[part.len..], '/');
+                    while (parts.next()) |component| {
+                        if (std.mem.eql(u8, component, ".")) continue;
+                        if (!std.mem.eql(u8, component, "..")) {
+                            depth += 1;
+                            continue;
+                        }
+                        depth -= 1;
+                        if (depth == 0) {
+                            rest = parts.rest();
+                            continue :walk;
+                        }
+                    }
+                    return missing(a, dir, try std.fs.path.resolveAlloc(a, &.{rest}));
+                };
+                if (c.S.ISLNK(info.mode)) {
+                    if (links == 32) return error.SymLinkLoop;
+                    links += 1;
+                    var buf: [std.posix.PATH_MAX]u8 = undefined;
+                    const n = c.readlinkat(dir, &z, &buf, buf.len);
+                    if (n < 0) return switch (c.errno(-1)) {
+                        .ACCES, .PERM => error.AccessDenied,
+                        else => error.CredentialLookupFailed,
+                    };
+                    if (n == 0 or n >= buf.len) return error.CredentialLookupFailed;
+                    const dest = buf[0..@intCast(n)];
+                    if (!std.unicode.utf8ValidateSlice(dest)) return error.CredentialLookupFailed;
+                    if (std.fs.path.isAbsolute(dest)) {
+                        const root = try std.posix.openat(c.AT.FDCWD, "/", os.search_dir, 0);
+                        _ = c.close(dir);
+                        dir = root;
+                    }
+                    rest = try std.mem.concat(a, u8, &.{ dest, rest[part.len..] });
+                    continue;
+                }
+                if (part.len == rest.len) return .{ .base = info, .tail = "" };
+                const next = try std.posix.openatZ(dir, &z, os.search_dir, 0);
+                _ = c.close(dir);
+                dir = next;
+                if (!sameFile(info, try stat(dir))) return error.FileChanged;
+                rest = rest[part.len..];
+            }
+        }
+    };
+
+    pub fn checkWrite(self: CredentialFiles, a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !void {
+        if (self.names.len == 0) return;
+        const file = try Future.inTree(a, root, name, cancel);
+        for (self.names) |entry| {
+            const match = entry.overlaps(a, file) catch |err| switch (err) {
+                error.NoCredentialTarget => continue,
+                else => return err,
+            };
+            if (match) return error.ProtectedCredential;
+        }
+    }
+
+    pub fn exclude(self: CredentialFiles, info: c.Stat) !void {
+        // A link *from* a credential path does not change the destination's name or link count.
+        for (self.names) |name| {
+            const file = name.current() catch |err| switch (err) {
+                error.NoCredentialTarget => continue,
+                else => return err,
+            };
+            if (sameFile(info, file orelse continue)) return error.ProtectedCredential;
+        }
+    }
+
+    pub fn check(self: CredentialFiles, dir: c_int, leaf: Bytes, info: c.Stat) !void {
+        try self.exclude(info);
+        const ascii = asciiName(leaf);
+        const auth = if (ascii) std.ascii.eqlIgnoreCase(leaf, "auth.json") else if (try lookup(dir, "auth.json")) |f| sameFile(info, f) else false;
+        const data = if (ascii) std.ascii.eqlIgnoreCase(leaf, "data") else if (try lookup(dir, "data")) |f| sameFile(info, f) else false;
+        if (auth or data) {
+            var buf: os.DirectoryName = undefined;
+            const parent = try buf.get(dir);
+            // The displaced copy can survive an interrupted cleanup after RENAME_SWAP.
+            if (data and parent.len == ".rho-".len + 32 and std.ascii.startsWithIgnoreCase(parent, ".rho-")) return error.ProtectedCredential;
+            if (auth and std.ascii.eqlIgnoreCase(parent, "agent")) {
+                const up = try std.posix.openat(dir, "..", os.search_dir, 0);
+                defer _ = c.close(up);
+                const base = try buf.get(up);
+                if (std.ascii.eqlIgnoreCase(base, ".rho") or std.ascii.eqlIgnoreCase(base, ".pi")) return error.ProtectedCredential;
+            }
+        }
+        // Don't let an exchange between open and the identity checks expose the old descriptor.
+        const name = try std.posix.toPosixPath(leaf);
+        if (!sameFile(info, try lookup(dir, &name) orelse return error.FileChanged)) return error.FileChanged;
+    }
+};
+
 pub fn checkReplaceable(info: c.Stat) !void {
     if (!c.S.ISREG(info.mode)) return error.NotRegularFile;
     if (info.nlink != 1) return error.MultipleHardLinks;
@@ -213,7 +459,7 @@ pub const Parent = struct {
         return walk(root, name, if (create) .create else .existing, cancel);
     }
 
-    fn walk(root: c_int, name: Bytes, mode: enum { existing, preflight, create }, cancel: ?*const os.Cancel) !Parent {
+    fn walk(root: c_int, name: Bytes, mode: enum { existing, preflight, create, nearest }, cancel: ?*const os.Cancel) !Parent {
         try validate(name);
         var dir = root;
         errdefer if (dir != root) {
@@ -226,6 +472,8 @@ pub const Parent = struct {
             if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
             const child = std.posix.openat(dir, part, os.search_dir, 0) catch |err| blk: {
                 if (mode == .existing or err != error.FileNotFound) return err;
+                // For identity comparisons keep the entire missing suffix, including this component.
+                if (mode == .nearest) return .{ .dir = dir, .owned = dir != root, .leaf = name[it.index.? - 1 - part.len ..] };
                 _ = try os.requireWriteDirectory(dir);
                 if (mode == .preflight) return err;
                 const z = try std.posix.toPosixPath(part);

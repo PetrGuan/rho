@@ -3,6 +3,8 @@ const std = @import("std");
 const c = std.c;
 const os = @import("../platform.zig");
 const path = @import("../platform/path.zig");
+const canonical = path.canonical;
+const identity = path.identity;
 const limits = @import("../limits.zig");
 const unicode = @import("../platform/unicode.zig");
 const Allocator = std.mem.Allocator;
@@ -57,10 +59,20 @@ pub const Location = struct {
     pub fn openUserFile(self: Location, a: Allocator, cwd: Bytes, leaf: Bytes, create: bool) !?Directory {
         if (self.project) return error.InvalidAgentDir;
         const file = try std.fs.path.join(a, &.{ self.name, leaf });
+        // Check credentials relative to the directory even if the joined name exceeds PATH_MAX.
+        const auth = std.mem.eql(u8, leaf, "auth.json");
+        const scope = if (auth) self.name else file;
         var live = self;
-        live.pi = try protectPi(a, cwd, file);
+        live.pi = try protectPi(a, cwd, scope);
         // An override need not be permanent. Don't publish into the default state either.
-        const standard = try protectRoot(a, file, try resolve(a, cwd, "~/.pi/agent"));
+        const base = try resolve(a, cwd, "~/.pi/agent");
+        const standard = try protectRoot(a, scope, base);
+        if (auth) {
+            try protectCredential(a, file, base);
+            if (c.getenv("PI_CODING_AGENT_DIR")) |raw| if (raw[0] != 0) {
+                try protectCredential(a, file, try resolve(a, cwd, std.mem.span(raw)));
+            };
+        }
         return live.openFor(if (create) .create else .load, if (standard) |*id| id else null);
     }
 
@@ -145,40 +157,9 @@ fn protectRoot(a: Allocator, name: Bytes, base: Bytes) !?c.Stat {
     return null;
 }
 
-/// Resolve the longest existing ancestor before creating anything. Missing suffixes
-/// may denote the same future directory even when their parents use different aliases.
-fn canonical(a: Allocator, dir: Bytes) !Bytes {
-    var name = dir;
-    var buf: [std.posix.PATH_MAX]u8 = undefined;
-    for (0..16) |_| {
-        var prefix = name;
-        while (prefix.len > 1) {
-            // A final slash forces even AT_SYMLINK_NOFOLLOW to dereference a directory link.
-            prefix = std.mem.trimEnd(u8, prefix, "/");
-            if (prefix.len == 0) return "/";
-            const z = try std.posix.toPosixPath(prefix);
-            if (c.realpath(&z, &buf)) |resolved| {
-                const joined = try std.mem.concat(a, u8, &.{ std.mem.span(resolved), name[prefix.len..] });
-                return std.fs.path.resolveAlloc(a, &.{joined});
-            }
-            if (c.errno(-1) != .NOENT) return error.InvalidAgentDir;
-            const parent = std.fs.path.dirname(prefix) orelse return error.InvalidAgentDir;
-            if (try path.lookup(c.AT.FDCWD, &z)) |entry| {
-                if (!c.S.ISLNK(entry.mode)) return error.InvalidAgentDir;
-                const n = c.readlink(&z, &buf, buf.len);
-                if (n <= 0 or n >= buf.len) return error.InvalidAgentDir;
-                const dest = buf[0..@intCast(n)];
-                if (!std.unicode.utf8ValidateSlice(dest)) return error.InvalidAgentDir;
-                const redirected = if (std.fs.path.isAbsolute(dest)) dest else try std.fs.path.join(a, &.{ parent, dest });
-                const stem = std.mem.trimEnd(u8, redirected, "/");
-                name = try std.mem.concat(a, u8, &.{ stem, name[prefix.len..] });
-                if (name.len == 0) return "/";
-                break;
-            }
-            prefix = parent;
-        } else return std.fs.path.resolveAlloc(a, &.{name});
-    }
-    return error.InvalidAgentDir;
+fn protectCredential(a: Allocator, file: Bytes, pi: Bytes) !void {
+    const name = path.CredentialFiles.Name{ .directory = pi };
+    if (try name.protects(a, file)) return error.PiStateIsReadOnly;
 }
 
 fn overlaps(a: Allocator, cwd: Bytes, dir: Bytes) !bool {
@@ -210,17 +191,6 @@ fn privateDirectory(name: Bytes) !?Directory {
     return location.openFor(.compare, null) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName, error.SymLinkLoop, error.NotDir, error.FileNotFound, error.AgentDirInProject, error.UnsafeStateDirectory, error.SharedWriteDirectory, error.UnsupportedWriteVolume, error.DirectoryAclUnsupported => null,
         else => return err,
-    };
-}
-
-fn identity(name: Bytes, alternate: bool) !?c.Stat {
-    const z = try std.posix.toPosixPath(name);
-    var current: c.Stat = undefined;
-    if (c.fstatat(c.AT.FDCWD, &z, &current, 0) == 0) return current;
-    return switch (c.errno(-1)) {
-        .NOENT, .NOTDIR => null,
-        .ACCES, .PERM, .NAMETOOLONG, .LOOP => if (alternate) null else error.StatFailed,
-        else => error.StatFailed,
     };
 }
 
@@ -355,17 +325,36 @@ pub fn resourceRoots(a: Allocator, cwd: Bytes, user: ?Location, approved: bool) 
     return reserved;
 }
 
-/// A fixed build output may have state directories as siblings. It must not be inside
-/// one, or prevent a missing one from being created through another volume spelling.
-pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
-    const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
-    try path.checkModelWrite(file);
-    const names = [_]?Bytes{
+fn stateNames() [4]?Bytes {
+    return .{
         "~/.rho/agent",
         if (c.getenv("RHO_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
         "~/.pi/agent",
         if (c.getenv("PI_CODING_AGENT_DIR")) |p| std.mem.span(p) else null,
     };
+}
+
+/// Even a disabled or overridden user root can still contain credentials.
+pub fn credentialFiles(a: Allocator, cwd: Bytes, user: ?Location) !path.CredentialFiles {
+    var files: std.ArrayList(path.CredentialFiles.Name) = .empty;
+    if (user) |active| try files.append(a, .{ .directory = active.name });
+    for (stateNames(), 0..) |raw, i| {
+        const dir = resolve(a, cwd, raw orelse continue) catch |err| switch (err) {
+            error.InvalidAgentDir, error.NoHome => continue,
+            else => return err,
+        };
+        if (user) |active| if (std.mem.eql(u8, active.name, dir)) continue;
+        try files.append(a, .{ .directory = dir, .overridden = i == 1 });
+    }
+    return .{ .names = files.items };
+}
+
+/// A fixed build output may have state directories as siblings. It must not be inside
+/// one, or prevent a missing one from being created through another volume spelling.
+pub fn checkBuildOutput(a: Allocator, root: path.Root, leaf: Bytes) !void {
+    const file = try std.fs.path.join(a, &.{ root.cwd, leaf });
+    try path.checkModelWrite(file);
+    const names = stateNames();
     var protected: [names.len]?c.Stat = @splat(null);
     const here = try path.stat(root.fd);
     for (names, 0..) |raw, i| {

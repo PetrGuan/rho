@@ -4,7 +4,7 @@ const os = @import("../platform.zig");
 const Gate = @import("../runtime.zig").Gate;
 const wire = @import("../protocol/wire.zig");
 const Store = @import("store.zig").Store;
-const temp = @import("store_test.zig");
+const temp = @import("../store/fixture.zig");
 const refresh = @import("refresh.zig");
 const Runtime = refresh.Runtime;
 const Bytes = []const u8;
@@ -221,7 +221,7 @@ test "a new check waits for an accepted save, but can withdraw independently" {
     const thread = try p.start();
     {
         defer p.finish(thread);
-        const dir = (try cache.location.open(false)).?;
+        const dir = (try cache.reader.location.open(false)).?;
         defer dir.close();
         try dir.lock();
         p.release();

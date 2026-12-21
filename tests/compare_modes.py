@@ -84,6 +84,7 @@ def exchange(app,mode,name,work,env):
             replies=[e['message'] for e in events if e['type']=='message_end' and e['message']['role']=='assistant']
             reasons=['toolUse','stop'] if tool else [{'length':'length','cancel':'aborted','eof':'error'}[name]]
             assert [m['stopReason'] for m in replies]==reasons
+            assert all(type(m.get('durationMs')) is int and m['durationMs']>=0 for m in replies),name
             assert replies[-1].get('requestOutcomeUnknown',False) is (name in ('eof','cancel'))
         return canonical(dict(status=code,stdout=stdout,stderr=stderr.decode(),requests=peer.requests),work)
 

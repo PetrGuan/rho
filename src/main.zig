@@ -124,6 +124,14 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
+    if (options.list_credentials) {
+        const user = try @import("store/directory.zig").Location.agent(a, cwd, options.agent_dir) orelse return error.NoUserState;
+        var auth = try @import("auth/store.zig").Store.init(user);
+        defer auth.deinit();
+        const metadata = try auth.list(&.{});
+        try @import("platform/listing.zig").send(1, &.{ try @import("protocol/wire.zig").encode(a, metadata), "\n" }, 5000);
+        return 0;
+    }
     if (options.list_models != null) return @import("models/inventory.zig").list(a, gpa, cwd, &options);
     if (options.refresh_models) {
         if (replay) return error.CatalogRefreshUnavailable;
@@ -285,6 +293,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .model = .{ .id = model, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check, .credential = if (replay) null else Transport.credential },
         .registry = registry[0..count],
+        .credential_files = startup.credential_files,
         .writes = if (scope) |*s| s else null,
         .steering = .{ .mode = if (options.steering == .all) .all else .one },
         .follow_up = .{ .mode = if (options.follow_up == .all) .all else .one },
@@ -325,6 +334,7 @@ test {
     _ = store;
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
+    _ = @import("auth/store_test.zig");
     _ = @import("models/store_test.zig");
     _ = @import("models/compose.zig");
     _ = @import("models/refresh_test.zig");
