@@ -5,11 +5,26 @@
 ```sh
 rho auth list
 rho auth list --agent-dir /path/to/private-rho-directory
+rho auth check --provider openai
+rho auth check --json --provider openai --no-refresh --agent-dir /path/to/private-rho-directory
 ```
 
 `auth` 必须是第一个参数。`list` 只读 Rho 用户根下的 `auth.json`，不存在时输出 `[]`，不建文件。输出是 JSON 数组，每项只有 `providerId` 和 `type`，例如 `[{"providerId":"openai","type":"api_key"}]`。不把环境配置、模型目录、登录状态或已过期时间推断为权限。不给 `print-api-key`、`print-bearer-token` 或 `--credentials` 提供出口。`-p`、`--` 后面的文字和 RPC 提示仍是普通输入，不要把秘密交给模型。
 
-目前仅识别 `openai`、`anthropic`、`google`、`github-copilot`、`openrouter` 五个存储标识。这个闭集防止意外把任意 JSON 键当成可输出的名称，不代表已经实现对应的供应商。`api_key` 项只有 `type`、`key`；`oauth` 项只有 `type`、`access`、`refresh` 和非负整数 `expires`。拒绝未知字段、重复键和非对象。`!` 命令或 `$` 引用可枚举类型，不能作为字面密钥使用，不会启动命令或展开环境。**当前版本的模型传输仍仅使用环境变量**，本次未把持久化记录接入请求。
+目前仅识别 `openai`、`anthropic`、`google`、`github-copilot`、`openrouter` 五个存储标识。这个闭集防止意外把任意 JSON 键当成可输出的名称，不代表已经实现对应的供应商。`api_key` 项只有 `type`、`key`；`oauth` 项只有 `type`、`access`、`refresh` 和非负整数 `expires`。拒绝未知字段、重复键和非对象。`!` 命令或 `$` 引用可枚举类型，不能作为字面密钥使用，不会启动命令或展开环境。目前实际模型请求只支持 OpenAI 字面 API key；本地服务不附加凭据。
+
+## OpenAI 离线检查与请求
+
+`auth check` 只接受明确的 `--provider openai`、可选 `--agent-dir`、`--json` 和 `--no-refresh`。总是离线，不加载设置、模型目录、项目资源、会话或登录模块，不触发刷新。既不从模型 ID 猜账号，也不检查账号权限或账单。文本输出一行 `ready`（退出 0）、`not_ready`（1）或 `invalid`（2）；JSON 额外给出固定 `provider`，可用时包括 `authType`、`source`，不可用时含原因 `reason`。非法调用是命令错误，不是一次检查。
+
+[来源选择](../src/auth/openai.zig)与[固定 HTTPS 传输](m2-http.md)共用。Zig 宿主可提供仅限当前进程的 `runtime` 覆盖；CLI 不接收密钥参数。之后的顺序：
+
+1. 已存的 `openai` 项（`stored`）。不支持的 OAuth、命令和变量引用返回 `credential_not_available`，不是未配置。不执行或展开。格式损坏、权限不合格、待核对轮换、用户状态不可确认等返回 `invalid_state`。这些情况一律不尝试其他来源。
+2. 仅确认没有该项时才检查 `OPENAI_API_KEY`（`environment`）；缺失或空值返回 `credentials_not_configured`。字面值最长 4 KiB，只接受 ASCII 字母、数字和 `-._~+/=`。不要在 `models.json` 或项目设置中存密钥。即使使用环境变量，也要能确认用户目录边界；可在项目外指定一个私有 `--agent-dir`。
+
+单个传输实例首次成功解析时固定来源与键指纹。普通调用、工具续轮、重试和摘要都重新解析；来源或键变化会阻止继续发送历史，请核实账号并重启。检查不能撤销已在途的请求，不跨进程绑定账号。存储读取返回独立副本，在传输返回或准备失败时清零；不保证擦除调用方环境或系统库内部的副本。
+
+对照固定 Pi 的[认证解析](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/resolve.ts#L28-L94)、[环境键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/helpers.ts#L4-L32)及[离线检查](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-check.ts#L22-L56)。Rho 不提供输出密钥的选项。`tests/compare_openai_auth.py` 只比较字面值、环境和缺失项；不可解析、取消、权限、切换账号和 TLS 头部由隔离进程测试覆盖。
 
 文件最大 256 KiB，支持 UTF-8 BOM，单个 API 键不超过 4 KiB，单个 OAuth 字段不超过 16 KiB。用户根需私有（通常 `0700`），凭据是权限受限的**明文**文件（通常 `0600`），不在项目配置、会话或模型缓存内。拒绝链接、共享权限、ACL、非本地或忽略所有权的卷，并重新确认显式和默认的 Pi 排除路径。不会迁移或读取 Pi 用户凭据。还会检查 Pi 独立的 `auth.json` 链接；即使它指向尚不存在的 Rho 凭据文件，也不在该位置创建新凭据。解析和序列化使用单独的分配器，在归还底层内存前清零。不承诺防止同 UID 进程读取、文件系统快照、系统缓存和交换空间中的副本。请勿在工作目录中放置秘密文件或主动授权模型读取它们。
 

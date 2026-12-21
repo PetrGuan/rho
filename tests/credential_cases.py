@@ -25,6 +25,50 @@ class CredentialCases:
         for row in rows:self.assertEqual(set(row),{'providerId','type'})
         return rows
 
+    def test_credential_check_distinguishes_stored_environment_missing_and_invalid_offline(self):
+        state=self.user_home();path=state/'auth.json'
+        def check(status,code,**extra):
+            for flags in ([],['--json','--no-refresh','--agent-dir',str(state)]):
+                p=sp.run([self.app,'auth','check',*flags,'--provider','openai'],env=self.env,cwd=self.wd,
+                         input=MARKER.encode(),capture_output=True,timeout=4)
+                self.assertNotIn(MARKER.encode(),p.stdout+p.stderr)
+                self.assertEqual((p.returncode,p.stderr),(code,b''))
+                if flags:self.assertEqual(json.loads(p.stdout),dict(status=status,provider='openai',**extra))
+                else:self.assertEqual(p.stdout,(status+'\n').encode())
+        with Server([]) as peer:
+            self.env.update(OPENAI_BASE_URL=peer.url,HTTP_PROXY=peer.url,HTTPS_PROXY=peer.url)
+            check('not_ready',1,reason='credentials_not_configured');self.assertFalse(state.exists())
+            self.env['OPENAI_API_KEY']=MARKER;check('ready',0,authType='api_key',source='environment')
+            state.mkdir(mode=0o700,parents=True);(state/'settings.json').write_text('{bad')
+            save(state/'models.json',dict(providers=dict(openai=dict(apiKey='!touch executed'))))
+            project=self.wd/'.rho';project.mkdir();save(project/'auth.json',dict(openai=dict(type='api_key',key=MARKER+'-project')))
+            save(path,dict(google=dict(type='api_key',key=MARKER)));check('ready',0,authType='api_key',source='environment')
+            save(path,dict(openai=dict(type='api_key',key=MARKER+'-stored')));before=stamp(path)
+            self.env['OPENAI_API_KEY']='bad key';check('ready',0,authType='api_key',source='stored')
+            self.assertEqual(stamp(path),before);self.env['OPENAI_API_KEY']=MARKER
+            for item in (dict(type='api_key',key='!touch executed'),dict(type='api_key',key='$OPENAI_API_KEY'),
+                         dict(type='oauth',access=MARKER,refresh=MARKER,expires=0)):
+                save(path,dict(openai=item));check('not_ready',1,reason='credential_not_available',source='stored')
+            save(path,dict(openai=dict(type='api_key',key=MARKER+' with spaces')));check('invalid',2,reason='invalid_state')
+            path.write_text('{'+MARKER);check('invalid',2,reason='invalid_state');path.chmod(0o644)
+            check('invalid',2,reason='invalid_state');path.unlink()
+            marker=state/'.auth-openai.lock';marker.write_bytes(b'\0');marker.chmod(0o600);before=stamp(marker)
+            check('invalid',2,reason='invalid_state');self.assertEqual(stamp(marker),before)
+            self.assertFalse(peer.requests or self.logs() or (self.wd/'executed').exists())
+
+    def test_credential_check_refuses_extra_inputs_and_invalid_scopes(self):
+        args=['auth','check','--provider','openai']
+        for flags in [[],['--provider'],['--provider','local'],['--provider',MARKER],['--json'],
+                      *[['--provider','openai',*tail] for tail in [['--provider','openai'],['--credentials'],['--api-key',MARKER],
+                        ['--json','--json'],['--no-refresh','--no-refresh'],['--base-url','http://127.0.0.1:9/v1'],
+                        ['--mode','rpc'],['@file'],['-p',MARKER],['--agent-dir','--json']]]]:
+            p=sp.run([self.app,'auth','check',*flags],env=self.env,cwd=self.wd,input=b'',capture_output=True,timeout=3)
+            self.assertEqual((p.returncode,p.stdout,p.stderr),(1,b'',b'rho: InvalidAuthCommand\n'))
+        for extra in (['--agent-dir',str(self.wd)],['--agent-dir',self.env['PI_CODING_AGENT_DIR']]):
+            p=sp.run([self.app,*args,*extra],env=dict(self.env,OPENAI_API_KEY=MARKER),cwd=self.wd,input=b'',capture_output=True,timeout=3)
+            self.assertEqual((p.returncode,p.stdout,p.stderr),(2,b'invalid\n',b''))
+        self.assertFalse(list(self.wd.iterdir()))
+
     def test_credential_metadata_ignores_ambient_values_commands_and_project_config(self):
         state=self.user_home();project=self.wd/'.rho';project.mkdir(mode=0o700)
         save(project/'auth.json',dict(openai=dict(type='api_key',key=MARKER)))

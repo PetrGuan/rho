@@ -61,11 +61,11 @@ const Harness = struct {
         }
         return entries;
     }
-    fn credential(p: *anyopaque, _: Allocator, _: chat.Model) !?Bytes {
+    fn credential(p: *anyopaque, _: chat.Model, _: *const os.Cancel) !?@import("providers/request.zig").Grant {
         const self = get(p);
         self.auth += 1;
         try t.expectEqual(self.transforms, self.auth);
-        return if (self.auth == 1) "fixture-token-a" else "fixture-token-b";
+        return .{ .runtime = if (self.auth == 1) "fixture-token-a" else "fixture-token-b" };
     }
     fn send(p: *anyopaque, r: Request, d: *chat.Decoder) anyerror!?msg.Message {
         const self = get(p);
@@ -477,7 +477,7 @@ test "setup failure throws unchanged and credential failure yields only one assi
             Harness.get(p).auth += 1;
             return error.Unavailable;
         }
-        fn credential(p: *anyopaque, _: Allocator, _: chat.Model) !?Bytes {
+        fn credential(p: *anyopaque, _: chat.Model, _: *const os.Cancel) !?@import("providers/request.zig").Grant {
             Harness.get(p).auth += 1;
             return error.Unavailable;
         }

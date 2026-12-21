@@ -11,17 +11,8 @@ const filename = "auth.json";
 const Target = @import("../platform/replace.zig").Target;
 const tree = @import("../platform/path.zig");
 
-// All parse and serialization arenas use this child. Resizing or moving a region
-// behind the allocator would bypass wiping the old bytes on release.
-const backing = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
-const private: Allocator = .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .free = free, .resize = Allocator.noResize, .remap = Allocator.noRemap } };
-fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-    return backing.rawAlloc(n, alignment, ra);
-}
-fn free(_: *anyopaque, region: []u8, alignment: std.mem.Alignment, ra: usize) void {
-    std.crypto.secureZero(u8, region);
-    backing.rawFree(region, alignment, ra);
-}
+const private = @import("key.zig").private;
+pub const Key = @import("key.zig").Key;
 
 // Metadata is a closed vocabulary. A file key or a source string is never echoed as a label.
 pub const Provider = enum { openai, anthropic, google, @"github-copilot", openrouter };
@@ -63,22 +54,12 @@ pub const List = struct {
     }
 };
 
-pub const Key = struct {
-    bytes: []u8,
-    pub fn deinit(self: Key) void {
-        private.free(self.bytes);
-    }
-    pub fn jsonStringify(_: Key, _: *std.json.Stringify) !void {
-        @compileError("API keys are not output values");
-    }
-};
-
 fn bounded(bytes: Bytes, max: usize) !void {
     if (bytes.len == 0 or bytes.len > max or !std.unicode.utf8ValidateSlice(bytes) or std.mem.findAny(u8, bytes, "\x00\r\n") != null) return error.InvalidCredentialStore;
 }
 fn validate(value: Credential) !void {
     switch (value) {
-        .api_key => |key| try bounded(key, 4096),
+        .api_key => |key| try bounded(key, @import("key.zig").max_key),
         .oauth => |oauth| {
             try bounded(oauth.access, 16384);
             try bounded(oauth.refresh, 16384);
@@ -417,9 +398,9 @@ pub const Store = struct {
 
     /// A missing lock is not evidence that a previously pending rotation was resolved.
     pub fn pending(self: *Store, id: Provider, cancel: *const os.Cancel) !?bool {
-        return (try self.check(id, cancel)).pending;
+        return (try self.check(id, .availability, cancel)).pending;
     }
-    pub fn check(self: *Store, id: Provider, cancel: *const os.Cancel) !Check {
+    pub fn check(self: *Store, id: Provider, comptime mode: enum { availability, api_key }, cancel: *const os.Cancel) !Check {
         try cancel.check();
         const dir = try self.reader.open(false) orelse return .{ .pending = if (self.needsMarker(id)) true else null };
         defer dir.close();
@@ -431,13 +412,16 @@ pub const Store = struct {
         };
         defer if (lane) |lock| lock.close();
         try self.reader.verifyTarget(dir.root);
-        if (lane) |*lock| _ = self.observe(lock, id);
+        if (mode == .api_key) {
+            // Literal-only transports don't load recovery payloads or clear quarantine.
+            if (self.needsMarker(id) or (lane != null and lane.?.pending())) return error.RotationNeedsReview;
+        } else if (lane) |*lock| _ = self.observe(lock, id);
         const lease = try self.reader.borrow(cancel, false);
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
         const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
         return .{
-            .pending = if (lane) |*lock| self.blocked(lock, id, current) else if (self.needsMarker(id) or self.suspect(id, current, false)) true else null,
+            .pending = if (mode == .api_key) false else if (lane) |*lock| self.blocked(lock, id, current) else if (self.needsMarker(id) or self.suspect(id, current, false)) true else null,
             .kind = if (current) |v| std.meta.activeTag(v) else null,
             .credentials = if (lease) |v| v.version() else null,
             .marker = if (lane) |lock| try tree.stat(lock.fd) else null,
