@@ -8,6 +8,7 @@ const Target = @import("../platform/replace.zig").Target;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const magic = "\x00rho-rotation-v1\n";
+const quarantine = "\x01";
 const Hash = std.crypto.hash.sha2.Sha256;
 const header = magic.len + Hash.digest_length;
 const limit = 256 * 1024;
@@ -42,7 +43,7 @@ pub const Lane = struct {
                     try self.policy.checkWrite(self.allocator, root, self.leaf, self.token);
                 }
             };
-            target.commitGuarded("\x00", cancel, Install{ .owner = reader, .policy = credentials, .allocator = a, .leaf = name, .token = cancel }) catch |err| return switch (err) {
+            target.commitGuarded(quarantine, cancel, Install{ .owner = reader, .policy = credentials, .allocator = a, .leaf = name, .token = cancel }) catch |err| return switch (err) {
                 error.AppliedButCleanupFailed, error.WriteOutcomeUnknown => error.RotationNeedsReview,
                 else => err,
             };
@@ -74,15 +75,21 @@ pub const Lane = struct {
         try self.credentials.exclude(info);
         if (info.size != self.length) return error.InvalidCredentialLock;
     }
+    // A replacement operation can recreate a lost marker without having used the current token.
+    pub fn placeholder(self: *const Lane) bool {
+        var byte: [1]u8 = undefined;
+        return self.length == 1 and c.pread(self.fd, &byte, 1, 0) == 1 and byte[0] == quarantine[0];
+    }
     // A malformed record still quarantines the account. Identity checks must precede decoding.
     pub fn validHeader(self: *const Lane) bool {
         if (!self.pending()) return true;
         if (self.length > limit or (self.length != 1 and self.length <= header)) return false;
         var bytes: [magic.len]u8 = undefined;
         const n = @min(self.length, bytes.len);
-        return c.pread(self.fd, &bytes, n, 0) == n and std.mem.eql(u8, bytes[0..n], magic[0..n]);
+        return c.pread(self.fd, &bytes, n, 0) == n and (std.mem.eql(u8, bytes[0..n], magic[0..n]) or (n == 1 and bytes[0] == quarantine[0]));
     }
     fn confirm(self: *const Lane) !void {
+        if (@hasDecl(@import("root"), "rejectDeferredSync") and self.length > 1 and @import("root").rejectDeferredSync()) return error.RotationMarkerFailed;
         while (c.fsync(self.fd) != 0) {
             if (c.errno(-1) != .INTR) return error.RotationMarkerFailed;
         }

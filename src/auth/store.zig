@@ -261,7 +261,16 @@ pub const Store = struct {
     fn requireMarker(self: *Store, id: Provider, needed: bool) void {
         self.reader.gate.lock();
         defer self.reader.gate.unlock();
-        self.uncertain[@backingInt(id)].needs_marker = needed;
+        const history = &self.uncertain[@backingInt(id)];
+        history.needs_marker = needed;
+        if (!needed) history.unidentified = false;
+    }
+    fn unidentified(self: *Store, id: Provider) void {
+        self.reader.gate.lock();
+        defer self.reader.gate.unlock();
+        const history = &self.uncertain[@backingInt(id)];
+        history.needs_marker = true;
+        history.unidentified = true;
     }
     const Observation = union(enum) { check, confirmed, uncertain, damaged, deferred: OAuth };
     fn suspect(self: *Store, id: Provider, value: ?Credential, marked: bool) bool {
@@ -318,11 +327,19 @@ pub const Store = struct {
     }
     fn blocked(self: *Store, lane: *const Lane, id: Provider, value: ?Credential, saved: ?Deferred) bool {
         if (!lane.pending()) {
+            self.reader.gate.lock();
+            const unknown = self.uncertain[@backingInt(id)].unidentified;
+            self.reader.gate.unlock();
+            if (unknown) return true;
             const denied = self.track(id, value, .confirmed);
             self.requireMarker(id, denied);
             return denied;
         }
         if (saved != null) return true;
+        if (lane.placeholder() or value == null or value.? != .oauth) {
+            self.unidentified(id);
+            return true;
+        }
         return self.track(id, value, if (lane.length == 1 and lane.validHeader()) .uncertain else .damaged);
     }
     pub fn reload(self: *Store, cancel: *const os.Cancel) !void {
@@ -373,6 +390,7 @@ pub const Store = struct {
         defer if (lane) |lock| lock.close();
         try self.reader.verifyTarget(dir.root);
         const saved = if (lane) |*lock| self.observe(lock, id) else null;
+        errdefer if (lane != null and lane.?.pending() and saved == null) self.unidentified(id);
         const lease = try self.reader.borrow(cancel, false);
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
@@ -406,15 +424,16 @@ pub const Store = struct {
         const record = self.observe(&lane, id);
         const unrecognized = lane.pending() and record == null and (lane.length != 1 or !lane.validHeader());
         const guard = Guard{ .lane = &lane, .reader = &self.reader, .preserve_marker = unrecognized };
-        if (change == .rotate) {
-            if (record != null) return error.RotationNeedsReview;
-            return self.exchange(guard, id, change.rotate, cancel);
-        }
+        if (change == .rotate and !lane.pending()) return self.exchange(guard, id, change.rotate, cancel);
+        var identify = lane.pending() and record == null;
+        errdefer if (identify) self.unidentified(id);
         var draft = try guard.readLocked(cancel);
         defer draft.target.close();
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
         const uncertain = self.blocked(&lane, id, previous, record);
+        identify = false;
+        if (change == .rotate) return error.RotationNeedsReview;
         if (unrecognized and (change != .delete or previous == null)) return error.RotationNeedsReview;
         if (change == .recover) {
             if (!lane.pending()) return if (uncertain) error.RotationNeedsReview else .unchanged;
@@ -497,12 +516,8 @@ pub const Store = struct {
         if (self.suspect(id, next, false)) return error.RotationNotSaved;
         return self.finishRotation(guard, id, previous, next) catch |err| switch (err) {
             error.RotationDeferred, error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed => return err,
-            else => {
-                // The response is known, but there is no confirmed handoff for a reusable token.
-                _ = self.suspect(id, previous, true);
-                if (err == error.WriteOutcomeUnknown or err == error.StagingCleanupFailed) return err;
-                return error.RotationNotSaved;
-            },
+            error.WriteOutcomeUnknown, error.StagingCleanupFailed => return err,
+            else => return error.RotationNotSaved,
         };
     }
     fn finishRotation(self: *Store, guard: Guard, id: Provider, previous: Credential, next: Credential) !Outcome {

@@ -21,6 +21,7 @@ pub const History = struct {
     stamps: std.ArrayList(Stamp) = .empty,
     sealed: bool = false,
     needs_marker: bool = false,
+    unidentified: bool = false,
 
     pub fn reserve(self: *History, a: std.mem.Allocator) !void {
         if (self.sealed or self.stamps.items.len == limit) return error.CredentialHistoryFull;
@@ -33,8 +34,12 @@ pub const History = struct {
     pub fn record(self: *History, a: std.mem.Allocator, entry: Stamp) void {
         for (self.stamps.items) |*old| {
             if (entry.state == .unknown and old.state == .unknown and same(&entry.token, &old.token)) return;
-            if (!same(&entry.predecessor, &old.predecessor)) continue;
+            if (!same(&entry.predecessor, &old.predecessor)) {
+                if (old.state == .issued and entry.state == .issued and same(&old.state.issued.successor, &entry.state.issued.successor)) self.sealed = true;
+                continue;
+            }
             if (entry.state == .damaged) return;
+            if (entry.state == .unknown and old.state == .issued and !old.state.issued.confirmed) return;
             if (old.state == .damaged) {
                 old.* = entry;
                 return;
