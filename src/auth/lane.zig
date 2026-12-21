@@ -34,6 +34,7 @@ const Intent = extern struct {
 
 pub const Lane = struct {
     dir: dirs.Directory,
+    location: *const dirs.Location,
     name: [:0]const u8,
     fd: c_int,
     length: usize,
@@ -68,13 +69,14 @@ pub const Lane = struct {
                 else => err,
             };
         }
+        if (mode == .create and entry == null) try scope(&reader.location, dir, name);
         try cancel.check();
         const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR, .CREAT = mode == .create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
         const size = (try tree.stat(fd)).size;
         if (size < 0) return error.InvalidCredentialLock;
-        const result = Lane{ .dir = dir, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
+        const result = Lane{ .dir = dir, .location = &reader.location, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
         try result.verify();
         return result;
     }
@@ -83,6 +85,19 @@ pub const Lane = struct {
     }
     pub fn pending(self: *const Lane) bool {
         return self.length != 0;
+    }
+    // A link can move the Pi root over this whole directory without changing either inode.
+    fn scope(location: *const dirs.Location, dir: dirs.Directory, name: Bytes) !void {
+        var pool = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer pool.deinit();
+        var buf: [std.posix.PATH_MAX]u8 = undefined;
+        const live = try location.openUserFile(pool.allocator(), try os.cwd(&buf), name, false) orelse return error.FileChanged;
+        defer live.close();
+        if (!tree.sameFile(try tree.stat(dir.root.fd), try tree.stat(live.root.fd))) return error.FileChanged;
+    }
+    fn writable(self: *const Lane) !void {
+        try scope(self.location, self.dir, self.name);
+        try self.verify();
     }
     pub fn verify(self: *const Lane) !void {
         const root = self.dir.root;
@@ -133,10 +148,12 @@ pub const Lane = struct {
         if (!self.validHeader()) return error.InvalidCredentialLock;
     }
     pub fn arm(self: *Lane, before: [32]u8, token: [32]u8) !void {
-        try self.verify();
+        try self.writable();
         if (self.pending()) return error.RotationNeedsReview;
         var value = Intent{ .operation = undefined, .before = before, .token = token, .checksum = undefined };
         c.arc4random_buf(&value.operation, value.operation.len);
+        // Even a one-byte prefix of a new intent must differ from both legacy markers.
+        value.operation[0] |= 0x80;
         value.checksum = value.digest();
         const n = c.pwrite(self.fd, std.mem.asBytes(&value), @sizeOf(Intent), 0);
         if (n > 0) self.length = @intCast(n);
@@ -146,7 +163,7 @@ pub const Lane = struct {
         if (@hasDecl(@import("root"), "intentSynced")) @import("root").intentSynced();
     }
     pub fn clear(self: *Lane) !void {
-        try self.verify();
+        try self.writable();
         if (c.ftruncate(self.fd, 0) != 0) return error.RotationMarkerFailed;
         self.length = 0;
         self.active = null;
@@ -158,7 +175,7 @@ pub const Lane = struct {
         var digest: [Hash.digest_length]u8 = undefined;
         Hash.hash(body, &digest, .{});
         const bytes = try std.mem.concat(self.arena, u8, &.{ magic, &digest, body });
-        try self.verify();
+        try self.writable();
         // A short receipt must not overwrite the already synchronized exchange identity.
         if (c.lseek(self.fd, 0, c.SEEK.END) != @sizeOf(Intent)) return error.InvalidCredentialLock;
         try os.writeWith(self.fd, bytes, null);

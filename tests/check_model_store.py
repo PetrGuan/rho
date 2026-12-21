@@ -150,14 +150,14 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
         file.write_text(pack(dict(openai=value)));file.chmod(0o600)
         marker.write_bytes(data);marker.chmod(0o600)
     denied=dict(result='review_required');pending=dict(failure='RotationNeedsReview')
-    for case in ('damaged_intent','independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
+    for case in ('one_byte','damaged_intent','independent_intent','unassociated','loose','truncated','partial','magic','body','installed','retired','pending','other','absent','unlocked','replace','remove'):
         with sp.Popen(args,cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             try:
                 def op(name):
                     p.stdin.write((pack(dict(op=name,provider='openai'))+'\n').encode());p.stdin.flush()
                     assert select.select([p.stdout],[],[],4)[0]
                     return json.loads(p.stdout.readline())
-                if case in ('damaged_intent','independent_intent'):
+                if case in ('one_byte','damaged_intent','independent_intent'):
                     install(previous,record);assert op('refresh')==pending
                     marker.write_bytes(b'')
                     command=(pack(dict(op='rotate',provider='openai'))+'\n').encode()
@@ -165,6 +165,8 @@ def check_saved_history(args,env,work,file,marker,previous,successor,record):
                     assert json.loads(lost)==dict(result='rotation_unsaved')
                     if case=='damaged_intent':
                         damaged=bytearray(marker.read_bytes());damaged[-1]^=1;marker.write_bytes(damaged)
+                    if case=='one_byte':
+                        prefix=marker.read_bytes()[:1];assert prefix not in (b'\0',b'\x01');marker.write_bytes(prefix)
                     assert op('refresh')==pending
                     install(successor,record);assert op('recover')==denied
                     assert marker.read_bytes()==record
@@ -303,6 +305,24 @@ def check_rotation(app,home,work):
             finally:
                 alias.unlink(missing_ok=True)
                 if p.poll() is None:p.kill()
+    for override in (True,False):
+        pi=home/'pi-target' if override else home/'.pi/agent';pi.parent.mkdir(mode=0o700,exist_ok=True)
+        a,b=socket.socketpair()
+        with a,b,tempfile.TemporaryFile() as trace:
+            cfg=dict(env,RHO_TEST_ROTATE_FD=str(trace.fileno()),RHO_TEST_INTENT_FD=str(b.fileno()))
+            if override:cfg['PI_CODING_AGENT_DIR']=str(pi)
+            with sp.Popen(args,cwd=work,env=cfg,pass_fds=(b.fileno(),trace.fileno()),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                b.close();a.settimeout(4)
+                try:
+                    p.stdin.write(cmd);p.stdin.flush();assert a.recv(1)==b'!';armed=stamp(marker)
+                    pi.symlink_to('/System/Volumes/Data'+str(root));a.close();out,err=p.communicate(timeout=6);trace.seek(0)
+                    assert not err and not trace.read() and stamp(file)==before
+                    assert json.loads(out)==dict(result='review_required') and stamp(marker)==armed,out
+                finally:
+                    pi.unlink(missing_ok=True)
+                    if p.poll() is None:p.kill()
+        marker.write_bytes(b'')
+    (home/'.pi').rmdir()
     assert json.loads(sp.check_output(args,cwd=work,env=env,input=cmd,timeout=6))['storage']=='committed'
     for phase in ('STORE_WAIT','ROTATE','STORE_SYNC'):
         before=reset();lock=os.open(root,os.O_RDONLY)

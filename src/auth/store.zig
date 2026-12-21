@@ -319,8 +319,12 @@ pub const Store = struct {
     // Observe the receipt before parsing auth.json. A damaged prefix forbids installation,
     // but doesn't erase evidence from an intact, checksummed body.
     fn observe(self: *Store, lane: *const Lane, id: Provider) ?Deferred {
-        if (lane.pending()) self.requireMarker(id, true);
-        if (lane.length <= 1) return null;
+        if (!lane.pending()) return null;
+        self.requireMarker(id, true);
+        if (lane.length == 1) {
+            if (!lane.validHeader()) self.unidentified(id);
+            return null;
+        }
         const intent = lane.intent();
         const saved = Deferred.read(lane, id) catch {
             if (intent) |prior| {
