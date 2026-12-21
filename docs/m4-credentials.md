@@ -53,6 +53,12 @@ python3 -B tests/check_model_store.py zig-out/test/rho-store-test
 python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
 ```
 
+## 凭据同步实测 · `45d3447`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[独立 ReleaseSmall 测试宿主](measurements/m4-credential-sync-loop-macos-arm64.json)已启动后依次执行写入合成 API 记录、仅重新检查、注销。每步含管道、JSON 编解码、实际文件操作与本地单模型视图检查；5 轮预热、50 轮实测，各步 P50/P95 分别为 1.8522/2.1970、0.5669/0.5980、1.8576/1.9140 ms。第 5、55 轮后 physical footprint 分别为 1,441,792 和 1,540,096 B。未计登录交互、真实 OAuth 或服务端时间；探针不随包分发。
+
+[标准版](measurements/m4-credential-sync-macos-arm64.json) ReleaseSmall 1,016,736 B（相对 `17c9613` 增加 720 B）、ReleaseFast 1,625,536 B；[headless](measurements/m4-credential-sync-headless-macos-arm64.json) ReleaseSmall 959,760 B（增加 560 B）。[同机交错各 150 次](measurements/m4-credential-sync-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.3396/3.5849 → 3.3175/3.6045 ms，PTY 首帧 4.3764/4.6661 → 4.3879/4.7760 ms。
+
 ## 实测 · `6a97aa9`
 
 Apple M5、macOS arm64 27.3，Zig 0.17.1。[标准版](measurements/m4-credentials-macos-arm64.json) ReleaseSmall 1,016,016 B（相对 `94dde31` 增加 672 B）、ReleaseFast 1,625,536 B；[headless](measurements/m4-credentials-headless-macos-arm64.json) ReleaseSmall 959,200 B（增加 864 B）。不同写入策略共用一份原子发布实现，只在同步检查点调用各自的策略。
