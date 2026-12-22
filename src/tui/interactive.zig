@@ -81,6 +81,18 @@ const Ui = struct {
         try t.display(self.out.session.cwd, false);
         try t.write("  ·  /help\r\n");
     }
+    fn preview(self: *Ui, from: usize, to: usize, columns: usize, multiline: bool) !void {
+        const text = self.editor.text.items;
+        var start = from;
+        for (self.editor.pastes.slots.items) |slot| {
+            if (slot.at < from) continue;
+            if (slot.at >= to) break;
+            try self.term.draft(text[start..slot.at], multiline);
+            try self.term.write(slot.block.badge(columns));
+            start = slot.at + 1;
+        }
+        try self.term.draft(text[start..to], multiline);
+    }
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
@@ -89,7 +101,7 @@ const Ui = struct {
         if (!t.ansi) {
             if (text.len > 0) try t.write("\r\n");
             try t.write("> ");
-            return t.draft(visible(text, 4096), false);
+            return self.preview(0, visible(text, 4096).len, 4096, false);
         }
         try t.write("\r\x1b[2K");
         const cols = t.columns();
@@ -98,10 +110,10 @@ const Ui = struct {
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
         if (view.before) try t.write("?");
-        try t.draft(text[view.start..cursor], false);
+        try self.preview(view.start, cursor, cols - 3, false);
         if (view.end > cursor or view.after) {
             try t.write("\x1b7");
-            try t.draft(text[cursor..view.end], false);
+            try self.preview(cursor, view.end, cols - 3, false);
             if (view.after) try t.write("?");
             try t.write("\x1b8");
         }
@@ -109,7 +121,7 @@ const Ui = struct {
     fn newline(self: *Ui) !void {
         try self.term.write("\r\n");
     }
-    fn launch(self: *Ui, text: Bytes, images: []const msg.Block) !void {
+    fn launch(self: *Ui, text: Bytes, images: []const msg.Block, draft: bool) !void {
         const a = self.out.session.gpa;
         const blocks = try a.alloc(msg.Block, images.len + 1);
         defer a.free(blocks);
@@ -119,8 +131,10 @@ const Ui = struct {
         const message = try self.out.prepareInput(input_pool.allocator(), text, blocks, true);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
-        try self.term.draft(visible(text, 4096), true);
-        if (text.len > 4096) try self.term.write(" …");
+        const shown = if (draft) self.editor.text.items else text;
+        const part = visible(shown, 4096);
+        if (draft) try self.preview(0, part.len, 4096, true) else try self.term.draft(part, true);
+        if (shown.len > part.len) try self.term.write(" …");
         try self.newline();
         self.completed = false;
         self.warned = false;
@@ -219,9 +233,17 @@ const Ui = struct {
         try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
-        const text = self.editor.text.items;
+        const expanded = try self.editor.expanded();
+        defer if (expanded) |bytes| self.editor.gpa.free(bytes);
+        const text = expanded orelse self.editor.text.items;
         const command = try cli.trimPipe(text);
         self.redraw = true;
+        if (expanded != null and std.mem.startsWith(u8, command, "/")) {
+            // Never execute a command hidden inside a badge, even with a buffered second Enter.
+            try self.editor.reveal(text);
+            self.restoring = true;
+            return self.term.write("\r\n[Paste expanded · check slash input before submitting · nothing sent]\r\n");
+        }
         if (command.len == 0) {
             self.editor.reset();
             return self.newline();
@@ -323,7 +345,7 @@ const Ui = struct {
             try self.out.bind();
             try self.newline();
             try self.term.write("New session\r\n");
-        } else self.launch(text, &.{}) catch |err| {
+        } else self.launch(text, &.{}, true) catch |err| {
             if (err == error.MissingPrompt) return self.term.write("\r\n[Empty expansion · draft kept]\r\n");
             if (err != error.LimitExceeded) return err;
             return self.term.write("\r\n[Expansion too large · draft kept]\r\n");
@@ -571,7 +593,7 @@ const Ui = struct {
         if (self.rest.len > 0 and !self.stopping and !self.pause) {
             const next = self.rest[0];
             self.rest = self.rest[1..];
-            return self.launch(next, &.{});
+            return self.launch(next, &.{}, false);
         }
         if (self.held and self.editor.text.items.len > 0) try self.term.write("[Draft kept · Enter to send]\r\n");
         self.redraw = true;
@@ -585,11 +607,11 @@ const Ui = struct {
         try self.reporter.refresh();
         try self.banner();
         if (initial.len > 0 or images.len > 0) {
-            try self.launch(initial, images);
+            try self.launch(initial, images, false);
         } else if (self.rest.len > 0) {
             const text = self.rest[0];
             self.rest = self.rest[1..];
-            try self.launch(text, &.{});
+            try self.launch(text, &.{}, false);
         }
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {

@@ -812,7 +812,7 @@ class TerminalCases:
     def test_pty_editor_marks_oversized_clusters_without_altering_submission(self):
         text='a'+'\u0301'*8192
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-            t.until(READY);t.send(b'\x1b[200~'+text.encode()+b'\x1b[201~');t.until(READY+b'?')
+            t.until(READY);t.send(text.encode());t.until(READY+b'?')
             t.send(b'\x01');t.until(READY+b'\x1b7?\x1b8')
             t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         request,=[e['body'] for e in t.trace if e['type']=='request']

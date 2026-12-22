@@ -48,6 +48,7 @@ from recovery_cases import RecoveryCases
 from rpc_cases import RpcCases
 from transport_cases import TransportCases
 from terminal_cases import TerminalCases,HeadlessCases
+from paste_cases import PasteCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -116,7 +117,10 @@ def expected_requests(data):
     return reqs
 
 
-class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, ExportCases, TraceCases, InventoryCases, SelectionCases, VirtualCases, CatalogRefreshCases, CredentialCases, KeyCommands, KeyHeadless if HEADLESS else KeyPrompts, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, HeadlessCases if HEADLESS else TerminalCases, unittest.TestCase):
+UI_CASES = (HeadlessCases,) if HEADLESS else (TerminalCases, PasteCases)
+
+
+class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, ExportCases, TraceCases, InventoryCases, SelectionCases, VirtualCases, CatalogRefreshCases, CredentialCases, KeyCommands, KeyHeadless if HEADLESS else KeyPrompts, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, *UI_CASES, unittest.TestCase):
     app = APP
     replay_app = REPLAY
     tls_probe = TLS_PROBE

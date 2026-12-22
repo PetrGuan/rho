@@ -7,11 +7,19 @@ zig build -Doptimize=ReleaseSmall
 ./zig-out/bin/rho --model ID --base-url http://127.0.0.1:8080/v1
 ```
 
-- Enter 发送，Alt+Enter、支持的 Shift+Enter 或 Ctrl+J 插入换行。括号粘贴内的换行不提交，CR 和 CRLF 规范为 LF。↑/↓ 按[视觉行](#编辑器的视觉行)移动，Ctrl+P/N 直接切换本次进程输入历史。Ctrl+_ 撤销，Ctrl+A/E 到整份草稿开头/末尾，Ctrl+U/K 清除光标前/后的输入。历史和撤销各最多 64 份、8 MiB。仅保存在内存中。
+- Enter 发送，Alt+Enter、支持的 Shift+Enter 或 Ctrl+J 插入换行。括号粘贴内的换行不提交，CR 和 CRLF 规范为 LF。↑/↓ 按[视觉行](#编辑器的视觉行)移动，Ctrl+P/N 直接切换本次进程输入历史。Ctrl+_ 撤销（也识别支持增强按键协议的 Ctrl+-），Ctrl+A/E 到整份草稿开头/末尾，Ctrl+U/K 清除光标前/后的输入。历史和撤销各最多 64 份、8 MiB。仅保存在内存中。
 - Ctrl+C 或 Escape 取消当前操作，空闲时清空草稿；Ctrl+D 在空行或运行中退出，其他时候删除后方字符。`/new` 换到新会话，`/quit` 退出。工作期间输的草稿保留，**等回答结束后再按 Enter 才发送**，不因误触开启下一轮。暂停会先中止活动工作，不回滚已发生的修改。
 - `/tree` 列出当前日志最近 48 个条目的 ID、类型和父节点，`*` 表示当前叶。`/tree ID` 在同一日志内选分支；命令和 ID 间只消耗一个空格，ID 的其余空白不修剪。`/tree-summary ID` 另请求[离开分支的摘要](m2-sessions.md#离开分支的摘要)，可能计费。选中 user 或自定义消息时，原文返回输入框，下一次提问从它的父节点继续。图片不进入草稿，保留原来的 CRLF。Ctrl+C 可中止导航；等待期间直到草稿显示并排空积压输入前，普通按键和提交键不生效。普通 `/tree ID` 不会发送或删除历史。`/tree-summary ID` 会把离开的可见内容发送给模型，并把成功生成的摘要写入日志。请先检查草稿，尤其是命令和后来被隐藏的文本。移动到旧节点后，宿主的自动恢复命令会暂时撤下，下一次可恢复的日志提交后再登记。完整树和标签见 [RPC](rpc.md#在当前日志内切换分支)。
 - 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。没有备用屏、覆盖层、行内图片或完整自动补全；真机 IME 和其他系统尚未验证。
 - 单一前台所有者处理按键、控制串与事件。关闭、异常返回、libc `exit`、Ctrl+Z 或 SIGTSTP 共用幂等还原；SIGCONT 重新检查前台再进入。断开时不无限等待写入。没有进程能保证在 SIGKILL、硬件故障或不可捕获的崩溃后还原终端。`TERM=dumb` 不发送 ANSI 协商，`NO_COLOR` 关闭颜色。助手、工具与文件文本中的控制符不作为终端指令执行。
+
+## 折叠长粘贴
+
+只有括号粘贴会产生标记。规范换行后超过 10 行或 1,000 个 UTF-16 代码单元时，编辑器显示 `[paste #1 +11 lines]` 或 `[paste #1 1001 chars]`，整行容不下时缩为 `[+]` 或 `+`。左右移动、退格和 Delete 都把它当一个单位；上下移动不会落在标记中间。撤销和输入历史会恢复相应正文。单份草稿最多 256 个折叠块，8 MiB 限额按实际展开的 UTF-8 字节计，折叠不增加额度。
+
+发送时只展开当前草稿拥有的块，不根据外观替换用户输入的同名字符串，也不递归展开粘贴里的标记。模型请求和会话日志拿到的是正文，**折叠不是脱敏**。如果展开后去除首尾空白以 `/` 开头，第一次 Enter 只展开到编辑器并移至稿首，丢弃积压的提交键；检查草稿后再按 Enter。普通粘贴不把换行当成提交，也不能用于确认工具授权。
+
+参考 Pi 的[粘贴阈值](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1211-L1267)、[提交与删除](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1315-L1382)和[撤销恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/test/editor.test.ts#L4339-L4371)。Rho 保留原有的制表符和正文，不将 CSI-u 文本解释为控制键，不自动为路径补空格。删除后不重编号，撤销副本共享不可变正文而独立保存位置。恢复日志中的文字不会凭外观重新折叠。
 
 ## 编辑器的视觉行
 
@@ -21,7 +29,7 @@ zig build -Doptimize=ReleaseSmall
 
 [行布局](../src/tui/rows.zig)按需延伸到光标和目标行，编辑后保留不受本次换行影响的前缀。远距离跳转时只从换行或[系统 Unicode 属性](../src/platform/unicode.zig)确认的分隔点重新分段。不能确认时退回硬行开头，不猜测长组合或旗帜序列的边界；首次定位超长单行的软行号仍需测量前缀。
 
-`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置，128 组 ASCII 换行、编辑和移动一致。宽字形、历史、SIGWINCH 和极长字素另做本机用例，不以 ASCII 差分代替。
+`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置，128 组 ASCII 换行、编辑和移动，以及 64 组长粘贴插入、移动、删除和撤销后的提交正文一致。宽字形、历史、SIGWINCH 和极长字素另做本机用例，不以 ASCII 差分代替。
 
 ### 视觉行实测 · `c130166`
 

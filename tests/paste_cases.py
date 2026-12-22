@@ -1,0 +1,59 @@
+"""Bracketed paste blocks are editor-only: PTY preview, queue boundaries and request text."""
+from contract import CASES
+from terminal_cases import READY,terminal
+from session_cases import file_rows
+
+
+def paste(text):return b'\x1b[200~'+text.encode()+b'\x1b[201~'
+
+
+def sent(t):return [e['body']['messages'][-1]['content'][0]['text'] for e in t.trace if e['type']=='request']
+
+
+class PasteCases:
+    def test_pty_paste_block_is_not_a_string_substitution(self):
+        literal='[paste #1 1001 chars]';a='x'*1001;b='\r\n'.join(['line']*11)
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY);t.send(literal.encode()+paste(a));t.until((literal*2).encode())
+            t.send(b'\x1b[D'+paste(b));t.until(b'[paste #2 +11 lines]')
+            t.send(b'\x1b[3~\x1f\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x10');t.until(b'[paste #2 +11 lines]');t.send(b'\x7f!\r')
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertNotIn(b'x'*64,t.data)
+        prefix=literal+b.replace('\r\n','\n')
+        self.assertEqual(sent(t),[prefix+a,prefix+'!'])
+
+    def test_pty_paste_block_saves_only_normalized_text_and_never_recreates_a_slot_from_a_tree(self):
+        body='\r\n'.join([f'part {n}' for n in range(11)])
+        with terminal(self,'--session-id','folded',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste(body));t.until(b'[paste #1 +11 lines]');t.send(b'\r')
+            t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        log,=self.logs();user,=[r for r in file_rows(log) if r.get('message',{}).get('role')=='user']
+        text=body.replace('\r\n','\n');self.assertEqual(user['message']['content'],[dict(type='text',text=text)])
+        self.assertNotIn(b'part 10',t.data);self.assertNotIn(b'[paste #',log.read_bytes())
+        with terminal(self,'--session','folded',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/tree '+user['id'].encode()+b'\r');t.until(b'Draft restored');t.until(b'part 10')
+            t.send(b'\x7f!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),[text[:-1]+'!'])
+
+    def test_pty_paste_block_vertical_snap_and_narrow_view(self):
+        body='😀'*501
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'abcdefg\x0a'+paste(body));t.until(b'[paste #1 1002 chars]')
+            t.size(7);t.until(READY);t.until(b'[+]');t.size(80);t.until(READY)
+            t.send(b'\x0a1234\x1b[A\x1b[A!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['abcd!efg\n'+body+'\n1234'])
+
+    def test_pty_paste_block_cannot_hide_a_command_or_own_its_confirmation(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste('/new'+' '*1001)+b'\r\rqueued\r')
+            t.until(b'[Paste expanded');t.until(READY);t.until(b'/new');self.assertNotIn(b'New session',t.data)
+            t.send(b'\x03');t.until(READY);t.send(b'safe\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertNotIn(b'New session',t.data);self.assertEqual(sent(t),['safe'])
+
+    def test_pty_paste_block_expanded_limit_preserves_the_rejected_draft(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste('x'*(8*1024*1024)));t.until(b'[paste #1 8388608 chars]',12)
+            t.send(b'!\r');t.until(b'edit rejected, draft kept');t.until(b'[paste #1 8388608 chars]')
+            t.send(b'\x7fok\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['ok'])
