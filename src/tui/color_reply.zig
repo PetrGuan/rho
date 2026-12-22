@@ -21,7 +21,8 @@ pub fn csi(params: Bytes, final: u8) ?enum { attributes, kitty, dark, light } {
     return .attributes;
 }
 
-fn classify(p: *const Reports, text: Bytes) Decision {
+/// Both the grace period and an already-dismissed Escape need the same complete reply.
+pub fn classify(p: ?*const Reports, text: Bytes) Decision {
     if (text[0] == '[') {
         if (text.len == 1) return .wait;
         if (text[1] != '?') return .literal;
@@ -29,11 +30,11 @@ fn classify(p: *const Reports, text: Bytes) Decision {
         if (text.len == 2 or std.ascii.isDigit(last) or last == ';') return .wait;
         const report = csi(text[1 .. text.len - 1], last) orelse return .literal;
         return switch (report) {
-            .dark, .light => if (p.automatic) .report else .literal,
-            .attributes, .kitty => if (p.pending != null) .report else .literal,
+            .dark, .light => if (p != null and p.?.automatic) .report else .literal,
+            .attributes, .kitty => if (p == null or p.?.pending != null) .report else .literal,
         };
     }
-    if (text[0] != ']' or p.pending == null) return .literal;
+    if (text[0] != ']') return .literal;
     // Do not suppress cancellation at the first ESC of ST: it could start an encoded Enter.
     const last = text[text.len - 1];
     if (text.len >= 2 and text[text.len - 2] == 27) return if (last == '\\') .report else .literal;
@@ -41,19 +42,13 @@ fn classify(p: *const Reports, text: Bytes) Decision {
         if (text.len == "]7501;?".len or last == 27) return .wait;
         return if (last == 7) .report else .literal;
     }
-    const decision = osc(p, text);
-    return if (decision == .report and last == 27) .wait else decision;
-}
-
-/// Look for an actual reply, not just a common prefix like `]4;` after a cancelled edit.
-pub fn osc(p: ?*const Reports, text: Bytes) Decision {
-    if (std.mem.startsWith(u8, "]7501;?", text)) return if (text.len == "]7501;?".len) .report else .wait;
+    if (std.mem.startsWith(u8, "]7501;?", text)) return .wait;
     if (p == null or p.?.pending == null) return .literal;
     for ([_]Bytes{ "]10;", "]11;", "]4;" }) |prefix| {
         if (std.mem.startsWith(u8, prefix, text)) return .wait;
         const body = std.mem.cutPrefix(u8, text, prefix) orelse continue;
-        const last = body[body.len - 1];
-        if (last == 7 or last == 27) return .report;
+        if (last == 7) return .report;
+        if (last == 27) return .wait;
         if (prefix[1] == '4' and std.mem.findScalar(u8, body, ';') == null) return if (body.len <= 3 and std.ascii.isDigit(last)) .wait else .literal;
         if (std.ascii.isHex(last) or std.mem.findScalar(u8, " \t#;:/rRgG", last) != null) return .wait;
     }
@@ -108,6 +103,46 @@ test "OSC colors and scheme reports are not keys at any split, and stay literal 
         try std.testing.expectEqual(sink.wanted.len, sink.index);
         try std.testing.expectEqual([3]u8{ 255, 136, 68 }, reports.current.bg.?);
         try std.testing.expect(reports.current.scheme == .light and reports.refresh);
+    }
+}
+
+test "an ESC before the handoff still owns its suffix after an unterminated OSC" {
+    for ([_]Bytes{ "[13u", "[27;1;13~", "\r", "\\" }) |suffix| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{.{ .text = "x" }} };
+        try p.feed("\x1b]7501;?\x1b", 0, &q);
+        p.discardPartial();
+        try p.expire(40, &q);
+        for (suffix) |byte| try p.feed(&.{byte}, 50, &q);
+        try p.feed("x", 70, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
+}
+
+test "only editing controls cross an incomplete OSC, not payload, CR or LF" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var q: Probe = .{ .wanted = &.{ .history_previous, .history_next, .clear, .undo, .home, .eof, .backspace, .kill, .interrupt, .{ .text = "x" } } };
+    try p.feed("\x1b]7501;?", 0, &q);
+    p.discardPartial();
+    try p.feed("\x10\x0e\x15\x1f\x01\x04\x7f\x0b\x03junk\r\n\x07x", 42, &q);
+    try std.testing.expectEqual(q.wanted.len, q.index);
+}
+
+test "a fresh ESC after a stale OSC admits ST only inside the key deadline" {
+    for ([_]i64{ 34, 35, 36 }) |delay| {
+        for ([_]bool{ false, true }) |poll| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = if (delay < 35) &.{.{ .text = "x" }} else &.{ .escape, .{ .text = "\\" }, .{ .text = "x" } } };
+            try p.feed("\x1b]7501;?", 0, &q);
+            p.discardPartial();
+            try p.feed("\x1b", 100, &q);
+            if (poll) try p.expire(100 + delay, &q);
+            try p.feed("\\x", 100 + delay, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
     }
 }
 

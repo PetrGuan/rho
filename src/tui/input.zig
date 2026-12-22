@@ -134,7 +134,11 @@ pub const Parser = struct {
         self.deferred_cancel = false;
         self.paste.clearRetainingCapacity();
     }
+    fn possibleTerminator(self: *const Parser) bool {
+        return self.state == .possible_key and self.sequence[self.len - 1] == 27;
+    }
     fn restorePrefix(self: *Parser) void {
+        if (self.possibleTerminator()) self.begin(.esc);
         if (self.state != .esc or self.len == 0) return;
         self.osc = self.sequence[0] == ']';
         self.state = if (self.osc) .control else .csi;
@@ -189,6 +193,7 @@ pub const Parser = struct {
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
         if (now - self.last < 35) return;
+        if (!self.stale and self.possibleTerminator()) try self.replayLate(sink);
         // Only an ESC received after handoff can still be in control_esc here.
         if (self.stale and self.state == .control_esc) {
             self.stale = false;
@@ -297,7 +302,10 @@ pub const Parser = struct {
             self.trackStale();
         }
         // A stale OSC can have handed the same read back with a new ESC pending.
-        if (!self.stale and self.palette != null and self.state == .esc and now - self.last >= 35) start += try self.afterGap(now, input[start..], sink);
+        if (!self.stale and now - self.last >= 35) {
+            if (self.possibleTerminator()) try self.replayLate(sink);
+            if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
+        }
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
     fn optionKey(self: *Parser, byte: u8, key: ?Key) void {
@@ -528,19 +536,21 @@ pub const Parser = struct {
     // non-keys (e.g. OK, [go] or [123]) as text, then parse the mismatching byte.
     fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
         const start = self.sequence[0];
-        if (start == ']') {
+        if (start == ']' or (start == '[' and (if (self.len == 1) byte else self.sequence[1]) == '?')) {
             if (self.len < self.sequence.len) {
                 self.sequence[self.len] = byte;
-                switch (replies.osc(self.palette, self.sequence[0 .. self.len + 1])) {
+                switch (replies.classify(self.palette, self.sequence[0 .. self.len + 1])) {
                     .literal => {},
                     .wait => {
                         self.len += 1;
                         return true;
                     },
                     .report => {
-                        self.state = .esc;
-                        self.restorePrefix();
-                        if (byte == 7) try self.endControl(sink) else if (byte == 27) self.state = .control_esc else self.osc = false;
+                        self.state = .normal;
+                        if (start == '[') {
+                            if (!self.in_view and self.palette != null) self.check_submission = true;
+                            try self.dispatch(self.sequence[1..self.len], byte, Ignore{ .parser = self });
+                        } else if (self.palette) |p| p.osc(self.sequence[1 .. self.len - @intFromBool(byte == '\\')]);
                         return true;
                     },
                 }
@@ -555,7 +565,7 @@ pub const Parser = struct {
             // Navigation, Shift+Tab, function keys, focus reports and keypad Enter
             // are terminal input even when there is no editor binding for them.
             if (std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
-            if (navigation(byte) != null or (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and (byte == 'c' or byte == 'n'))))) {
+            if (navigation(byte) != null or (params.len != 0 and (byte == 'u' or byte == '~'))) {
                 if (byte == '~' and std.mem.eql(u8, params, "200")) {
                     self.beginPaste(.ignore);
                 } else {
@@ -568,6 +578,15 @@ pub const Parser = struct {
                 return true;
             }
         }
+        try self.replayLate(sink);
+        // A literal [, ] or O can itself be the beginning of another held Option repeat.
+        if (self.len == 1 and byte == 0x1b) self.optionKey(start, null);
+        return false;
+    }
+    fn replayLate(self: *Parser, sink: anytype) !void {
+        const start = self.sequence[0];
+        const escape = self.possibleTerminator();
+        if (escape) self.len -= 1;
         self.state = .normal;
         if (self.deferred_cancel) {
             self.deferred_cancel = false;
@@ -576,9 +595,7 @@ pub const Parser = struct {
             } else try sink.key(.escape);
         } else try sink.key(.{ .ambiguous_edit = start });
         try sink.key(.{ .text = self.sequence[0..self.len] });
-        // A literal [, ] or O can itself be the beginning of another held Option repeat.
-        if (self.len == 1 and byte == 0x1b) self.optionKey(start, null);
-        return false;
+        if (escape) self.begin(.esc);
     }
     fn endControl(self: *Parser, sink: anytype) !void {
         self.state = .normal;
@@ -871,46 +888,6 @@ test "draft handoff drops only the incomplete key across every byte boundary" {
             try p.expire(200, &q);
             try p.feed(sequence[cut..], 201, &q);
             try p.feed("x\r", 202, &q);
-            try std.testing.expectEqual(q.wanted.len, q.index);
-        }
-    }
-}
-
-test "an ESC before the handoff still owns its suffix after an unterminated OSC" {
-    for ([_]Bytes{ "[13u", "[27;1;13~", "\r", "\\" }) |suffix| {
-        var p: Parser = .{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var q: Probe = .{ .wanted = &.{.{ .text = "x" }} };
-        try p.feed("\x1b]7501;?\x1b", 0, &q);
-        p.discardPartial();
-        try p.expire(40, &q);
-        for (suffix) |byte| try p.feed(&.{byte}, 50, &q);
-        try p.feed("x", 70, &q);
-        try std.testing.expectEqual(q.wanted.len, q.index);
-    }
-}
-
-test "only editing controls cross an incomplete OSC, not payload, CR or LF" {
-    var p: Parser = .{ .gpa = std.testing.allocator };
-    defer p.deinit();
-    var q: Probe = .{ .wanted = &.{ .history_previous, .history_next, .clear, .undo, .home, .eof, .backspace, .kill, .interrupt, .{ .text = "x" } } };
-    try p.feed("\x1b]7501;?", 0, &q);
-    p.discardPartial();
-    try p.feed("\x10\x0e\x15\x1f\x01\x04\x7f\x0b\x03junk\r\n\x07x", 42, &q);
-    try std.testing.expectEqual(q.wanted.len, q.index);
-}
-
-test "a fresh ESC after a stale OSC admits ST only inside the key deadline" {
-    for ([_]i64{ 34, 35, 36 }) |delay| {
-        for ([_]bool{ false, true }) |poll| {
-            var p: Parser = .{ .gpa = std.testing.allocator };
-            defer p.deinit();
-            var q: Probe = .{ .wanted = if (delay < 35) &.{.{ .text = "x" }} else &.{ .escape, .{ .text = "\\" }, .{ .text = "x" } } };
-            try p.feed("\x1b]7501;?", 0, &q);
-            p.discardPartial();
-            try p.feed("\x1b", 100, &q);
-            if (poll) try p.expire(100 + delay, &q);
-            try p.feed("\\x", 100 + delay, &q);
             try std.testing.expectEqual(q.wanted.len, q.index);
         }
     }

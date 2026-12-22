@@ -114,13 +114,23 @@ class ThemeCases:
             t.send(b'\x1b');time.sleep(.04);t.send(b'x\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
         self.assertEqual(sent(t),['x'])
 
+    def test_pty_theme_ambiguous_menu_text_survives_encoded_enter_without_compacting(self):
+        from compaction_cases import split,summary
+        self.env.pop('NO_COLOR');log=self.prepare_summary(split());before=log.read_bytes()
+        for suffix in (b']11;abc',b']4;2;12',b']7501;?',b'[?custom]'):
+            with replay_completion(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                t.until(PROMPT);t.send(b'/compact\t');t.until(b'[1/1] /compact');t.send(b'\x1b')
+                t.until(PROMPT+b'/compact');self.assertEqual(t.drained.recv(1),b'.')
+                t.send(suffix+b'\x1b[13u');t.until(b'Ctrl+Y to confirm',2);t.until(b'/compact'+suffix);t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_theme_ended_query_does_not_eat_literal_reply_like_text_after_escape(self):
         self.env.pop('NO_COLOR')
-        for fence in (DA,b''):
+        for fence,fresh in ((DA,b'[?custom]'),(DA,b'[?1cats]'),(DA,b'[?7users]'),(DA,b']4;note'),(b'',b']4;note')):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(PROMPT);t.send(fence+b'old');t.until(PROMPT+b'old');t.send(b'\x1b');t.until(PROMPT)
-                t.send(b']4;note');t.until(PROMPT+b']4;note',1);t.send(b'\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
-            self.assertEqual(sent(t),[']4;note'])
+                t.send(fresh+b'\r');t.until('done:月'.encode(),2);t.until(PROMPT);t.send(b'\x04')
+            self.assertEqual(sent(t),[fresh.decode()])
 
     def test_pty_theme_same_appearance_during_pending_query_also_refreshes(self):
         self.env.pop('NO_COLOR')
