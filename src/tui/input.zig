@@ -95,11 +95,14 @@ pub const Parser = struct {
             .attributes, .kitty, .status, .ambiguous_edit, .review_restored => return false,
             else => {},
         }
-        const same_key = last.code == null or self.key_code == null or last.code == self.key_code;
+        const same_key = if (k == .text)
+            k.text.len == 1 and k.text[0] == last.code
+        else
+            last.code == null or self.key_code == null or last.code == self.key_code;
         if (same_key and self.encoding != .event and (last.encoding == null or self.encoding == last.encoding) and std.meta.activeTag(k) == last.key) {
             if (k == .escape) self.dismissedEscape();
             // A suppressed cancel could also mean the user expects an empty editor.
-            if (!self.in_view and (k == .escape or k == .interrupt or k == .eof)) self.check_submission = true;
+            if (!self.in_view and (k == .escape or k == .interrupt or k == .eof or k == .text)) self.check_submission = true;
             return !self.in_view;
         }
         self.returned_by = null;
@@ -248,6 +251,12 @@ pub const Parser = struct {
             .suffix = byte,
         };
     }
+    // A shifted symbol (e.g. ! vs 1) does not identify the base key without a layout.
+    fn unknownBase(self: *const Parser) bool {
+        const last = self.returned_by orelse return false;
+        const b = last.suffix orelse return false;
+        return b >= 32 and b != 127 and !std.ascii.isAlphabetic(b);
+    }
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
@@ -266,7 +275,10 @@ pub const Parser = struct {
                         continue;
                     }
                 }
-                try sink.key(.escape);
+                if (self.unknownBase() and byte >= 32 and byte != 127) {
+                    self.check_submission = true;
+                    self.ambiguous_return = true;
+                } else try sink.key(.escape);
             }
             const after_escape = self.ambiguous_return;
             if (after_escape) {
@@ -473,7 +485,7 @@ pub const Parser = struct {
         self.state = .normal;
         if (self.deferred_cancel) {
             self.deferred_cancel = false;
-            try sink.key(.escape);
+            if (self.unknownBase()) self.check_submission = true else try sink.key(.escape);
         } else try sink.key(.{ .ambiguous_edit = start });
         try sink.key(.{ .text = self.sequence[0..self.len] });
         return false;

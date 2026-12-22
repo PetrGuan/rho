@@ -407,6 +407,20 @@ class TranscriptCases:
             t.until(b'\x1b[?25h');t.send(b'\x1f');t.until(READY+b'private');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_transcript_shifted_symbol_repeat_cannot_cancel_the_previous_draft(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'\x1b');returned(t,b'draft')
+            t.send(b'!');t.until(READY+b'draft!');t.send(b'\x1b');t.read(.12);t.send(b'1\r')
+            t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft!1');t.until(b'\x1b[?25h')
+            t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_transcript_held_q_only_suppresses_identical_return_bytes(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'q');returned(t,b'draft')
+            t.send(b'qqxq');t.until(READY+b'draftxq');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_transcript_both_initial_and_repeated_option_chords_split_after_escape(self):
         for suffix in (b'\x7f',b'\x08',b'\r',b'\n'):
             with terminal(self,'--no-session',script={}) as t:

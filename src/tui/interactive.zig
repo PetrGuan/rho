@@ -584,6 +584,7 @@ const Ui = struct {
                 if (k != .enter) self.parser.discardKey(k);
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (self.parser.encoding != .event) {
+                        if (k == .text) self.parser.returned_by = .{ .key = .text, .encoding = self.parser.encoding, .code = 'q' };
                         if ((self.view.previous == .opened and k == .transcript) or
                             (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
                     }
