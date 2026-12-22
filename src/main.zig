@@ -350,6 +350,7 @@ test {
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
     _ = openai;
+    _ = @import("auth/login.zig");
     _ = @import("auth/store_test.zig");
     _ = @import("auth/runtime_test.zig");
     _ = @import("auth/rotation_test.zig");

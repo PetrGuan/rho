@@ -67,10 +67,25 @@ pub fn canAsk() bool {
 }
 
 pub fn connected(fd: c_int) bool {
+    return promptReady(fd, false);
+}
+
+pub fn promptReady(fd: c_int, require_idle: bool) bool {
     if (!os.terminal_owned.load(.seq_cst) or os.signalStatus() != 0 or interrupted.load(.acquire) or pause_requested.load(.acquire)) return false;
     var poll = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     if (c.poll(&poll, 1, 0) < 0 or poll[0].revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) return false;
-    return sys.tcgetpgrp(fd) == sys.getpgrp();
+    return (!require_idle or poll[0].revents & c.POLL.IN == 0) and sys.tcgetpgrp(fd) == sys.getpgrp();
+}
+
+test "a failed final termios restore cannot leave the terminal owner stuck" {
+    const t = std.testing;
+    var lost = Terminal{ .fd = -1, .ansi = false, .color = false, .raw = true };
+    for (signals, &lost.handlers) |sig, *prior| std.posix.sigaction(sig, null, prior);
+    active = &lost;
+    os.terminal_owned.store(true, .seq_cst);
+    defer os.terminal_owned.store(false, .seq_cst);
+    try t.expectError(error.TerminalModeFailed, lost.closeHidden());
+    try t.expect(active == null and !os.terminal_owned.load(.seq_cst));
 }
 
 pub const Terminal = struct {
@@ -101,12 +116,33 @@ pub const Terminal = struct {
     }
     pub fn close(self: *Terminal) void {
         self.stop() catch {};
-        if (active == self) active = null;
+        if (active == self) {
+            // After a permanent restore failure the closing descriptor can no longer own input.
+            self.raw = false;
+            active = null;
+            os.terminal_owned.store(false, .seq_cst);
+        }
         for (signals, &self.handlers) |sig, *prior| std.posix.sigaction(sig, prior, null);
         _ = c.close(self.fd);
     }
     pub fn start(self: *Terminal) !void {
         return self.acquire(false);
+    }
+    /// No terminal queries, queued typeahead, history or echo during a login prompt.
+    pub fn startHidden(self: *Terminal) !void {
+        if (sys.tcgetpgrp(self.fd) != sys.getpgrp() or self.raw) return error.BackgroundTerminal;
+        self.ansi = false;
+        try self.acquire(true);
+    }
+    pub fn closeHidden(self: *Terminal) !void {
+        if (self.raw) self.output("\r\n", 50) catch {};
+        const restored = self.stop();
+        self.close();
+        // Uninstall the prompt's handlers before consuming any final signals.
+        const stop_requested = interrupted.swap(false, .acq_rel);
+        const suspend_requested = pause_requested.swap(false, .acq_rel);
+        try restored;
+        if (stop_requested or suspend_requested) return error.Aborted;
     }
     fn acquire(self: *Terminal, resuming: bool) !void {
         if (self.raw) return;

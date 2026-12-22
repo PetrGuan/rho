@@ -55,7 +55,7 @@ python3 -B tests/compare_credentials.py /path/to/pinned-pi zig-out/bin/rho
 
 ## 凭据提交与可用性同步 · [#78](https://github.com/PetrGuan/rho/issues/78)
 
-[Zig 宿主接口](../src/auth/runtime.zig)区分持久化和当前运行时的本地模型可用性。这不是交互式登录命令，也没有接入真实 OAuth。每个解析后的用户根只创建一个 `Owner{ .storage = .file(&store) }`。`owner.replace(local)` 取得一份 `Runtime`；会话如果仍用同一份服务就复用它。换绑时再 `replace`，不等待旧轮换，但旧句柄不能启动新操作或发布新结果。所有变更都经同一 Owner，不用原始 Store 绕过同步。
+[Zig 宿主接口](../src/auth/runtime.zig)区分持久化和当前运行时的本地模型可用性。[登录等待与收尾](m4-login.md)可接入该宿主接口；并非真实提供方的 OAuth 注册或登录命令。每个解析后的用户根只创建一个 `Owner{ .storage = .file(&store) }`。`owner.replace(local)` 取得一份 `Runtime`；会话如果仍用同一份服务就复用它。换绑时再 `replace`，不等待旧轮换，但旧句柄不能启动新操作或发布新结果。所有变更都经同一 Owner，不用原始 Store 绕过同步。
 
 - `loginWith` 在宿主询问之前排队，`change` 接受已经准备好的 `.login`、`.logout` 或 `.rotate`。同一提供方从交互到本地同步按受理顺序串行，不同提供方可以并发，不在调度锁内运行宿主代码。文件的实际修改仍共用目录锁。取消登录询问不抹去原先的可用性视图。每个调用者用一个独占、可写的取消标记；撤换、退出或新的扫描也可停止这个标记。在途调用连同等待者最多 32 个，同一提供方最多两次未返回的独立扫描，超限返回 `CredentialBusy`，不取消已有操作。
 - `Local.inspect` 只重新组合该提供方的本地状态，不联网、不更改凭据、不自行发布。报告是否有存储记录、是否已配置和可用模型数，不能拿这些元数据代替请求时的授权。`view` 为 `null` 表示尚未确认，不等于零个模型。新操作使旧扫描失效，过期的成功和失败都不能改变后来的视图。`refresh` 只重新检查，不重复写入。文件后端在检查前后核对 `auth.json` 和该提供方锁文件的修订、实际凭据类型与封锁状态。检查期间的外部写入（包括同文件其他提供方的更新）可能使本次候选返回 `CredentialChanged`，需要重新检查；不跨宿主回调持锁，也不自动推送其他进程的更改。
