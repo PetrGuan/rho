@@ -31,7 +31,7 @@ const Peer = struct {
     fail_scan: bool = false,
     renew: bool = false,
     const Command = struct {
-        op: enum { read, update, delete, auth_list, auth_delete, auth_create, login, logout, rotate, recover, refresh },
+        op: enum { read, update, delete, auth_list, auth_delete, auth_create, login, logout, rotate, recover, refresh, resolve },
         provider: Bytes,
         data: ?wire.Span = null,
         fail_scan: bool = false,
@@ -85,6 +85,25 @@ const Peer = struct {
         return .{ .api_key = "test-only" };
     }
 
+    fn resolve(a: std.mem.Allocator, cmd: Command) !Bytes {
+        const selection = @import("models/resolve.zig");
+        const models = @import("models/compose.zig");
+        const Input = struct {
+            text: Bytes,
+            rows: []const struct { provider: models.Provider, id: Bytes },
+            configured: []const models.Provider = &.{},
+            thinking: ?@import("protocol/message.zig").Thinking = null,
+            inline_key: bool = false,
+        };
+        const data = try std.json.parseFromSliceLeaky(Input, a, (cmd.data orelse return error.MissingEntry).bytes, .{});
+        var query = selection.Query{ .text = data.text, .thinking = data.thinking, .inline_key = data.inline_key };
+        if (cmd.provider.len > 0) query.provider = std.meta.stringToEnum(models.Provider, cmd.provider) orelse return error.UnsupportedProvider;
+        for (data.configured) |provider| query.configured.insert(provider);
+        const rows = try a.alloc(models.Model, data.rows.len);
+        for (rows, data.rows) |*row, m| row.* = .{ .provider = m.provider, .id = m.id, .name = m.id, .type = .chat, .api = "openai-completions", .adapter = true };
+        return wire.encode(a, try selection.resolve(a, rows, query));
+    }
+
     pub fn onFrame(self: *Peer, _: Bytes, line: Bytes) !void {
         if (os.signalStatus() != 0) return;
         var pool = std.heap.ArenaAllocator.init(self.store.reader.gpa);
@@ -93,6 +112,7 @@ const Peer = struct {
         try wire.validate(a, line, @import("limits.zig").max.frame);
         const cmd = try std.json.parseFromSliceLeaky(Command, a, line, .{});
         const out = switch (cmd.op) {
+            .resolve => resolve(a, cmd) catch |err| try wire.encode(a, .{ .failure = @errorName(err) }),
             .login, .logout, .rotate, .recover, .refresh => try self.transaction(a, cmd),
             else => if (self.apply(a, cmd)) |value| try wire.encode(a, .{ .generation = self.store.reader.generation, .value = value }) else |err| try wire.encode(a, .{ .failure = @errorName(err) }),
         };

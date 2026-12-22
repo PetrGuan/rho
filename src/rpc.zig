@@ -34,7 +34,15 @@ pub const Hooks = struct {
     diagnostics: ?*const fn (*anyopaque) []const Diagnostic = null,
     shutdown_on_bind: bool = false,
 };
-pub const Defaults = struct { model: Bytes, thinking: Bytes, explicit_model: bool, explicit_thinking: bool };
+pub const Defaults = struct {
+    model: Bytes,
+    thinking: Bytes,
+    explicit_model: bool,
+    explicit_thinking: bool,
+    // Scope order chooses a fresh session, never a restored branch without a model entry.
+    unscoped_model: Bytes,
+    unscoped_thinking: Bytes,
+};
 pub const Options = struct {
     defaults: Defaults,
     hooks: Hooks,
@@ -510,7 +518,10 @@ const Controller = struct {
         if (path != null or (selection != null and candidate.next != null)) {
             const j = &candidate.next.?;
             const saved = j.saved;
-            if (!defaults.explicit_model) candidate.model = try saved.resumeModel(self.s.model.provider, defaults.model);
+            if (!defaults.explicit_model) {
+                candidate.model = try saved.resumeModel(self.s.model.provider, defaults.unscoped_model);
+                candidate.thinking = defaults.unscoped_thinking;
+            }
             if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
                 candidate.thinking = @tagName(level);
             };

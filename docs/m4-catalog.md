@@ -12,7 +12,29 @@ rho --agent-dir /path/to/private-agent-dir --provider local --list-models
 
 文本是带列名的制表符表格，`--mode json` 返回一个对象，含 `providers`、`models` 和未注册的用户 provider 数 `unsupportedProviders`。`adapter` 只检查类型与已实现的协议；当前为 `chat` + `openai-completions`。内置条目声明的 Responses 和 Decisions 不会被悄悄重写成 Chat Completions。`--model` 仍按[原有显式路由](m2-http.md)，这份清单不授予网络访问、不应用价格或请求选项。兼容字段只是元数据，不对外暴露缓存 URL、请求头、etag、来源标识、任意扩展对象或错误原文。
 
-### 三层与有效期
+## 按引用选择模型
+
+```sh
+rho --provider local --models team/model:small --model team/model:small:high --mode rpc
+rho --provider local --models team/model:small --model team/custom:high --thinking low --mode rpc
+```
+
+第一条以[下方示例](#三层与有效期)的目录为准，选择 `team/model:small` 和 `high`。第二条使用自定义 `team/custom:high`，思考等级 `low`；不会把 `:high` 从未知 ID 中擅自删除。`get_state` 可以离线查看启动选择；实际提问仍需要对应端点和凭据。
+
+- 普通 `--model ID` 沿用[原有字面路由](m2-http.md)，不读外部目录。只有直接 `--model` 末尾是有效等级，或使用 `--models`，才启用[目录解析](../src/models/select.zig)。设置和恢复记录里的模型名始终按字面使用。`--list-models` 的搜索过滤不会成为路由。
+- 先检查完整聊天 ID，再从最后一个冒号向左逐个尝试合法等级 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。保留斜杠和无效后缀；外层有效等级优先。列出的 ID 命中时，显式 `--thinking` 覆盖等级。已选提供方下未命中的直接 `--model` 允许回退成自定义 ID 并提示，只有没给显式等级时才移除末尾一个合法等级。目录解析不把已知非聊天项或未支持的协议隐式改成 Chat Completions。
+- `--models` 目前接受 1–32 个以逗号分隔的精确目录引用，可带提供方及思考等级，总长至多 8 KiB。与 Pi 统一折叠大小写不同，未限定提供方时先在全部候选中认精确拼写，再比较 ASCII 大小写；同一提供方有多个不同大小写的候选且没有精确拼写时拒绝。仅为**本地新会话**选择首项（包括 `--continue` 但没有旧日志时），显式 `--model` 优先。继续、恢复、`switch_session` 和磁盘分支复制保留已有选择，日志未给出时回到原配置，不套用首项的型号或等级。目录在启动时取一次快照，`rho_reload` 不改变选择。当前不提供模式通配和循环切换，跟踪于 [#15](https://github.com/PetrGuan/rho/issues/15)。
+- 不因范围、模型名近似、缓存或已存账号自动开启付费路由。`--models` 不授权跨提供方选择；有歧义时按稳定顺序列出候选。纯 [Zig 解析器](../src/models/resolve.zig)可由宿主传入已配置提供方集合，只有多个命中时才用它消歧。宿主给出本次运行的密钥时必须标记 `inline_key`，此时完全忽略已配置集合。CLI 不接受明文密钥参数，不读取账号来猜测提供方。
+
+参照固定 Pi 的[候选与前缀](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L120-L259)、[自定义回退与显式等级](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L442-L525)、[继续会话](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L544-L583)和[回归用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L478-L690)。`zig build store-probe` 后运行 `python3 -B tests/compare_resolve.py /path/to/pinned-pi zig-out/test/rho-store-test`，只用合成目录和布尔标志。
+
+### 引用解析实测 · `f32e4e6`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 交错测试](measurements/m4-model-resolution-loop-macos-arm64.json)使用同一个 52,174 B、1,024 项的私有合成目录。从启动到 RPC `get_state`、EOF 和退出，各预热 5 次、实测 50 次。字面 `--model` 配显式 `--thinking`、等级后缀、32 个精确范围引用三种方式选中同一模型，P50/P95 分别为 3.9672/4.6952、4.9576/5.2112、5.2274/5.6460 ms；另各测 5 次，峰值 physical footprint 中位数为 1,966,488 / 3,293,616 / 3,293,616 B。没有模型请求。
+
+[标准版](measurements/m4-model-resolution-macos-arm64.json) ReleaseSmall 1,069,008 B（相对 `484f203` 增加 16,976 B），ReleaseFast 1,691,184 B；[headless](measurements/m4-model-resolution-headless-macos-arm64.json) ReleaseSmall 995,104 B（增加 640 B）。[同机交错各 150 次](measurements/m4-model-resolution-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 3.4382/3.8540 → 3.4681/3.8248 ms，PTY 首帧 4.6085/5.1003 → 4.6380/5.0686 ms。
+
+## 三层与有效期
 
 1. 内置 OpenAI 快照来自 `@earendil-works/pi-ai` 1.10.0 的 43 条已发布元数据。`local` 没有假定的模型名。目录键含 provider、类型和完整 ID（可含 `/`、`:`），同 ID 的聊天、图片和分类器独立。
 2. `models-store.json` 是公共目录的增量，不是账号专用列表。缓存带 `source` 时必须与固定 OpenAI 基地址或本次显式 `--base-url` 逐字相同；否则 `other_source`，不展示该层。未给 `source` 的条目按公共数据处理。OpenAI 只使用 `lastModified` **严格晚于**内置时间的增量，缺失或不够新时为 `superseded`。没有内置时间的本地目录可恢复旧缓存。上次检查不足 4 小时、时间不在未来且有 `lastModified` 时为 `fresh`；否则 `stale`，仍显示可恢复的条目，不刷新。`missing` 与 `cachedModels: 0` 不等价。时间为 Unix 毫秒。
