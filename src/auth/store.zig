@@ -57,6 +57,9 @@ pub const List = struct {
 fn bounded(bytes: Bytes, max: usize) !void {
     if (bytes.len == 0 or bytes.len > max or !std.unicode.utf8ValidateSlice(bytes) or std.mem.findAny(u8, bytes, "\x00\r\n") != null) return error.InvalidCredentialStore;
 }
+fn requireLiteral(value: Bytes) !void {
+    if (value[0] == '!' or value[0] == '$') return error.UnsupportedCredentialSource;
+}
 fn validate(value: Credential) !void {
     switch (value) {
         .api_key => |key| try bounded(key, @import("key.zig").max_key),
@@ -358,6 +361,43 @@ pub const Store = struct {
             return err;
         };
     }
+    /// A literal-key command cannot resolve a pending exchange or replace a different login.
+    pub fn changeKey(self: *Store, id: Provider, before: ?Bytes, after: ?Bytes, cancel: *const os.Cancel) !Outcome {
+        try cancel.check();
+        if (self.needsMarker(id)) return error.RotationNeedsReview;
+        if (after) |value| {
+            try validate(.{ .api_key = value });
+            try requireLiteral(value);
+            if (id == .openai) try @import("key.zig").validateOpenAI(value);
+        } else if (before == null) {
+            const found = try self.readKey(id, cancel) orelse return .unchanged;
+            found.deinit();
+            return error.CredentialChanged;
+        }
+        const dir = try self.reader.open(before == null) orelse return error.CredentialChanged;
+        defer dir.close();
+        var pool = std.heap.ArenaAllocator.init(private);
+        defer pool.deinit();
+        var lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], .change_key, cancel) catch |err| {
+            if (err == error.RotationNeedsReview) return self.needReview(id);
+            return err;
+        };
+        defer lane.close();
+        const guard = Guard{ .lane = &lane, .reader = &self.reader };
+        var draft = try guard.readLocked(cancel);
+        defer draft.target.close();
+        try cancel.check();
+        const previous = draft.data.values[@backingInt(id)];
+        if (previous) |old| {
+            if (old != .api_key) return error.CredentialChanged;
+            try requireLiteral(old.api_key);
+            if (before == null or !std.mem.eql(u8, old.api_key, before.?)) return error.CredentialChanged;
+            if (after) |value| if (std.mem.eql(u8, old.api_key, value)) return .unchanged;
+        } else if (before != null) return error.CredentialChanged;
+        if (after) |value| draft.data.set(id, .{ .api_key = value }) else draft.data.values[@backingInt(id)] = null;
+        if (try self.save(guard, &draft, cancel)) return error.AppliedButCleanupFailed;
+        return .committed;
+    }
     pub fn modify(self: *Store, id: Provider, change: Modify, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .modify = change }, cancel);
     }
@@ -447,7 +487,8 @@ pub const Store = struct {
         if (mode == .availability) return state;
         try state.verifyFiles(self, id, mode);
         const value = current orelse return null;
-        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
+        if (value != .api_key) return error.UnsupportedCredentialSource;
+        try requireLiteral(value.api_key);
         const bytes = try private.dupe(u8, value.api_key);
         errdefer private.free(bytes);
         try lease.?.check(cancel);
@@ -594,7 +635,8 @@ pub const Store = struct {
         draft.data.set(id, next);
         return self.publish(guard, id, &draft, null);
     }
-    fn publish(self: *Store, guard: Guard, id: Provider, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
+    // Return a cleanup failure separately: a confirmed file exchange still needs marker handling.
+    fn save(self: *Store, guard: Guard, draft: *Draft, cancel: ?*const os.Cancel) !bool {
         const a = guard.lane.arena;
         const target = draft.target;
         const bytes = try std.mem.concat(a, u8, &.{ try wire.encode(a, Disk{ .data = &draft.data }), "\n" });
@@ -611,6 +653,10 @@ pub const Store = struct {
             else => return err,
         };
         self.reader.invalidate();
+        return cleanup_failed;
+    }
+    fn publish(self: *Store, guard: Guard, id: Provider, draft: *Draft, cancel: ?*const os.Cancel) !Outcome {
+        const cleanup_failed = try self.save(guard, draft, cancel);
         // Failure to remove the old staged file does not undo a confirmed publication.
         const marker_failure = if (cleanup_failed) error.AppliedButCleanupAndMarkerFailed else error.AppliedButMarkerFailed;
         if (guard.preserve_marker) return marker_failure;

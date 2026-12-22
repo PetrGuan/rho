@@ -13,6 +13,19 @@ rho auth check --json --provider openai --no-refresh --agent-dir /path/to/privat
 
 目前仅识别 `openai`、`anthropic`、`google`、`github-copilot`、`openrouter` 五个存储标识。这个闭集防止意外把任意 JSON 键当成可输出的名称，不代表已经实现对应的供应商。`api_key` 项只有 `type`、`key`；`oauth` 项只有 `type`、`access`、`refresh` 和非负整数 `expires`。拒绝未知字段、重复键和非对象。`!` 命令或 `$` 引用可枚举类型，不能作为字面密钥使用，不会启动命令或展开环境。目前实际模型请求只支持 OpenAI 字面 API key；本地服务不附加凭据。
 
+## 保存与注销 OpenAI API key · [#201](https://github.com/PetrGuan/rho/issues/201)
+
+```sh
+rho auth login openai --api-key [--agent-dir DIR]
+rho auth logout openai [--agent-dir DIR]
+```
+
+`--api-key` 是必需的无值开关，避免把订阅账号登录误当成 API key 设置。用户在标准版的同一前台控制终端输入一行密钥并按 Enter，输入不回显，不进编辑历史。Ctrl+C、Ctrl+D、挂断或五分钟超时中止；不接受管道、文件和附加参数。headless 不提供输入提示。登录会替换当前字面密钥，**文件是权限受限的明文，不是钥匙串**。注销只删除本地已存的 OpenAI 字面密钥，缺失也成功。不会在服务端撤销密钥，不删除环境变量、模型配置或其他提供方。API key 没有 OAuth 刷新步骤，两条命令都不联网、不读取项目配置或刷新模型目录。
+
+[命令](../src/auth/command.zig)在提示前取得旧值，提示时不持文件锁。恢复终端后按提供方加锁，在目录锁内重读并比较目标原值，再合并其他提供方的最新记录。同一账号未变时不换文件。拒绝把 OAuth、命令、变量引用或未核对的轮换当作字面密钥处理。写后复查当前值；已提交但复查、清理或输出失败与发布结果不明分开报告。退出非零或丢失回执不保证未写入，请先核对本地状态，不要盲目重复登录或注销。注销后运行 `auth check`，有环境凭据时仍可能返回 `ready`。
+
+对照固定 Pi 的[登录](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-login.ts#L36-L103)、[隐藏输入](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-terminal.ts#L32-L78)、[注销](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-logout.ts#L21-L72)和[提交后同步](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-runtime.ts#L891-L912)。`tests/compare_key_commands.py` 用脚本终端调用上游命令，用真实临时 PTY 调用 Rho，只比较状态、提示次数和合成记录选择，不输出凭据。其他账号路径见 [#14 的提供方拆分](https://github.com/PetrGuan/rho/issues/14#issuecomment-7933664113)。
+
 ## OpenAI 离线检查与请求
 
 `auth check` 只接受明确的 `--provider openai`、可选 `--agent-dir`、`--json` 和 `--no-refresh`。总是离线，不加载设置、模型目录、项目资源、会话或登录模块，不触发刷新。既不从模型 ID 猜账号，也不检查账号权限或账单。文本输出一行 `ready`（退出 0）、`not_ready`（1）或 `invalid`（2）；JSON 额外给出固定 `provider`，可用时包括 `authType`、`source`，不可用时含原因 `reason`。非法调用是命令错误，不是一次检查。
@@ -28,6 +41,7 @@ rho auth check --json --provider openai --no-refresh --agent-dir /path/to/privat
 
 ```sh
 python3 -B tests/compare_openai_auth.py /path/to/pinned-pi zig-out/bin/rho
+python3 -B tests/compare_key_commands.py /path/to/pinned-pi zig-out/bin/rho
 ```
 
 ## 存储与隔离
@@ -73,6 +87,12 @@ zig build unit store-probe -Doptimize=ReleaseSmall
 python3 -B tests/check_model_store.py zig-out/test/rho-store-test
 python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
 ```
+
+## OpenAI 密钥命令实测 · `08a20f0`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[标准版 ReleaseSmall](measurements/m4-key-commands-loop-macos-arm64.json) 在真实临时控制终端就绪后，从送入合成密钥到收到成功提示，P50/P95 为 1.7437/1.9147 ms。另起进程注销，从启动到退出并读完输出为 6.7559/7.3858 ms。两项各预热 5 次、测量 50 次，包含本地提交和复查，不含用户输入等待或网络。
+
+[标准版](measurements/m4-key-commands-macos-arm64.json) ReleaseSmall 1,052,032 B（相对 `d66755f` 增加 17,616 B），ReleaseFast 1,658,352 B；[headless](measurements/m4-key-commands-headless-macos-arm64.json) ReleaseSmall 994,464 B（增加 16,768 B）。[交错各 150 次](measurements/m4-key-commands-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.4073/3.7492 → 3.4362/3.7348 ms，PTY 首帧 4.5428/5.0321 → 4.5505/5.0269 ms。
 
 ## OpenAI 离线检查实测 · `a040951`
 

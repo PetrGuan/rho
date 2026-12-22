@@ -10,6 +10,9 @@ pub fn exportPrepared() void {
 pub fn inventoryBoundary() void {
     barrier("RHO_TEST_INVENTORY_FD");
 }
+pub fn keyApplied() void {
+    barrier("RHO_TEST_KEY_APPLIED_FD");
+}
 pub fn storeSynced() void {
     barrier("RHO_TEST_STORE_SYNC_FD");
 }
