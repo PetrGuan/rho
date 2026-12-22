@@ -586,6 +586,17 @@ test "the final partial search window still honors a hard break before flags" {
     try std.testing.expectEqual(1001, unicode.clusterStart(&text, 2047));
 }
 
+test "whole-detail indexing keeps hard breaks separate from following combining marks" {
+    var e = Editor{ .gpa = std.testing.allocator };
+    defer e.deinit();
+    inline for (.{ "\n", "\r\n" }) |lf| {
+        try e.loadDraft("a" ++ lf ++ "\u{301}月");
+        try e.indexAll();
+        try std.testing.expectEqual(1 + lf.len, try e.step(1, false));
+        try std.testing.expectEqual(1 + lf.len, try e.step(1 + lf.len + "\u{301}".len, true));
+    }
+}
+
 test "jump anchors are boundaries in the full composed-character index" {
     const t = std.testing;
     const fragment = "слово a\u{301}क्‍ष\u{600}ب👩‍💻🇯🇵🇬🇧1️⃣\u{1100}\u{1161}\u{11a8}한」";

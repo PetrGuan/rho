@@ -37,10 +37,10 @@ const Frame = struct {
 
     fn row(self: Frame, y: usize) Paint {
         if (self.help and y < instructions.len) return .{ .help = y };
-        if (y == 0) return .{ .heading = if (self.detail) self.top else self.selected };
-        if (y + 1 == self.size.rows) return .legend;
-        if (self.count == 0 and y == 1) return .empty;
-        const index = self.top + y - 1;
+        if (y == 0 and self.size.rows > 1) return .{ .heading = if (self.detail) self.top else self.selected };
+        if (self.size.rows > 2 and y + 1 == self.size.rows) return .legend;
+        const index = self.top + (y -| 1);
+        if (self.count == 0 and index == 0) return .empty;
         if (index >= self.count) return .blank;
         if (self.detail) return .{ .detail = index };
         return .{ .entry = .{ .index = index, .selected = self.selected == index } };

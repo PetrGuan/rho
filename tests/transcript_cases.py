@@ -86,7 +86,7 @@ class TranscriptCases:
 
     def test_pty_transcript_bare_escape_keeps_the_first_fresh_character(self):
         for close,first in ((b'\x1b','x'),(b'\x1b\x1b','x'),(b'\x1b\x1b','OK'),(F6+b'\x1b','X'),
-                            (F6+b'\x1b','[go]'),(b'\x1b\x1b','[123]'),(b'\x1b\x1b','你')):
+                            (F6+b'\x1b','[go]'),(b'\x1b\x1b','[123]'),(b'\x1b\x1b','你'),(b'\x1b',']0,1[')):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'/quit\x01'+F6);t.until(END);t.send(close)
                 returned(t,b'\x1b7/quit\x1b8')
@@ -103,7 +103,7 @@ class TranscriptCases:
             self.assertEqual(sent(t),['private!'])
 
     def test_pty_transcript_late_controls_cannot_turn_a_local_action_into_model_input(self):
-        for tail in (b'[A',b'[1D',b'OF',b'[?7u',b'[?1;2c',b']7501;?\x1b\\',b'[200~oops\r\x1b[201~'):
+        for tail in (b'[A',b'[1D',b'OF',b'[Z',b'OP',b'[1;2Q',b'[?7u',b'[?1;2c',b']7501;?\x1b\\',b'[200~oops\r\x1b[201~'):
             with self.subTest(tail=tail):
                 with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                     t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(b'\x1b')
@@ -154,6 +154,28 @@ class TranscriptCases:
             t.until(READY);t.size(10,6);t.until(READY);g=Grid(t);g.frame(F6)
             self.assertEqual(g.frame(b'\r')[1],family+'中文')
             t.send(F6);returned(t);t.send(b'\x04')
+
+    def test_pty_transcript_detail_keeps_one_body_row_and_clips_before_a_partial_cluster(self):
+        text='月\n\u0301next\n'+'a'*(65535-len('月\n\u0301next\n'.encode()))+'e\u0301private-tail'
+        self.context_log([message('u',None,'user',text)])
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.size(54,2);t.until(READY);g=Grid(t);g.frame(F6)
+            start=g.frame(b'\r');self.assertIn('[clipped]',start[0]);self.assertEqual(start[1],'月')
+            self.assertEqual(g.frame(DOWN)[1],'\u0301next');self.assertRegex(g.frame(b'\x1b[F')[1],r'^a+$')
+            t.size(1,1);g.frame();self.assertEqual(g.frame(b'\x1b[H'),['?'])
+            t.size(3,1);self.assertEqual(g.frame(),['月']);t.size(54,3);g.frame()
+            t.send(F6);returned(t);t.send(b'\x04')
+        self.assertNotIn(b'private-tail',t.data);self.assertFalse(sent(t))
+
+    def test_pty_transcript_highlights_only_the_selected_row_and_resets_both_screens(self):
+        self.env.pop('NO_COLOR',None);self.context_log(conversation(2))
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.send(F6);t.until(ALT);start=t.mark;t.until(END);frame=t.data[start:t.mark]
+            self.assertIn(b'\x1b[1;36mHistory 4/4 (read only)\x1b[0m',frame)
+            self.assertEqual(frame.count(b'\x1b[7m'),1);self.assertIn(b'\x1b[7m>A answer-001\x1b[0m',frame)
+            t.send(UP);t.until(END);t.send(F6);returned(t);t.send(b'\x04')
+        alt,main=t.data.split(MAIN);self.assertIn(b'\x1b[7m>U question-001\x1b[0m',alt)
+        self.assertTrue(alt.endswith(b'\x1b[0m\x1b[?7h\x1b[<u\x1b[?2004l'));self.assertTrue(main.endswith(b'\x1b[0m'))
 
     def test_pty_transcript_suspension_and_signal_restore_both_keyboard_stacks(self):
         self.context_log(conversation(18))

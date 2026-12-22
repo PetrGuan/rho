@@ -110,6 +110,8 @@ pub fn markClusters(input: []const u8, offset: usize, marks: *std.bit_set.Dynami
         const end = units + range.len;
         while (units < end) {
             const cp = it.nextCodepoint() orelse return error.InvalidCursor;
+            // CoreFoundation may attach the next line's combining mark to the LF.
+            if (cp == '\n') marks.set(start + it.i);
             units += if (cp > 0xffff) @as(isize, 2) else 1;
         }
         if (units != end) return error.InvalidCursor;

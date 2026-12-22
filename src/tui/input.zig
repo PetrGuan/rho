@@ -36,6 +36,7 @@ pub const Key = union(enum) {
 };
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
+const status_prefix = "7501;?";
 const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, pasting };
 const PasteMode = enum { insert, reject, ignore };
 
@@ -298,28 +299,38 @@ pub const Parser = struct {
     // non-keys (e.g. OK, [go] or [123]) as text, then parse the mismatching byte.
     fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
         const start = self.sequence[0];
-        if (start == ']' and std.ascii.isDigit(byte)) {
-            self.osc = false;
-            self.begin(.control);
-            return true;
-        }
-        if (start != ']' and self.len < self.sequence.len and (std.ascii.isDigit(byte) or byte == ';' or byte == ':' or byte == '?')) {
-            self.add(byte);
-            return true;
+        if (start == ']') {
+            // Only this reply is solicited. A literal "]0,1[" must not wait forever for ST.
+            if (byte == status_prefix[self.len - 1]) {
+                self.add(byte);
+                if (self.len == 1 + status_prefix.len) {
+                    self.osc = false;
+                    self.begin(.control);
+                }
+                return true;
+            }
+        } else {
+            if (self.len < self.sequence.len and (std.ascii.isDigit(byte) or byte == ';' or byte == ':' or byte == '?')) {
+                self.add(byte);
+                return true;
+            }
+            self.state = .normal;
+            const params = self.sequence[1..self.len];
+            // Navigation, Shift+Tab, function keys, focus reports and keypad Enter
+            // are terminal input even when there is no editor binding for them.
+            if (navigation(byte) != null or std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
+            if (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c'))) {
+                if (byte == '~' and std.mem.eql(u8, params, "200")) self.beginPaste(.ignore);
+                return true;
+            }
         }
         self.state = .normal;
-        const params = self.sequence[1..self.len];
-        if (start != ']' and navigation(byte) != null) return true;
-        if (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c'))) {
-            if (byte == '~' and std.mem.eql(u8, params, "200")) self.beginPaste(.ignore);
-            return true;
-        }
         try sink.key(.{ .text = self.sequence[0..self.len] });
         return false;
     }
     fn endControl(self: *Parser, sink: anytype) !void {
         self.state = .normal;
-        if (self.osc and std.mem.startsWith(u8, self.sequence[0..self.len], "7501;?")) try sink.key(.status);
+        if (self.osc and std.mem.startsWith(u8, self.sequence[0..self.len], status_prefix)) try sink.key(.status);
     }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
         if (final == 'c' and std.mem.startsWith(u8, params, "?")) return sink.key(.attributes);
@@ -470,7 +481,7 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
 }
 
 test "a dismissed escape quarantines split keys and late replies without consuming new text" {
-    for ([_]Bytes{ "\r", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
+    for ([_]Bytes{ "\r", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[Z", "OP", "[1;2Q", "[I", "[O", "OM", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
         var p: Parser = .{ .gpa = std.testing.allocator };
         defer p.deinit();
         var sink: Probe = .{ .wanted = &.{ .escape, .{ .text = "x" } } };
