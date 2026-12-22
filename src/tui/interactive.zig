@@ -820,7 +820,10 @@ const Ui = struct {
                 if (!self.view.active) self.parser.interrupt();
                 try self.cancel();
             }
-            if (tty.pause_requested.swap(false, .acq_rel)) try self.key(.pause);
+            if (tty.pause_requested.swap(false, .acq_rel)) {
+                self.parser.returned_by = null; // SIGTSTP cannot be a repeat of a terminal byte.
+                try self.key(.pause);
+            }
             if (self.pause and !self.run.active()) {
                 // Suspension hands the input device back to the shell, ending this byte stream.
                 self.parser.reset();

@@ -37,7 +37,10 @@ class CompletionCases:
             t.send(b'/he\t');t.until(b'[1/1] /help');t.send(b'\x10');displayed(t,b'first');t.send(b'\x0e');t.until(READY+b'/he')
             t.send(b'\t');t.until(b'[1/1] /help');t.send(b'\x1b');displayed(t,b'/he')
             t.send(b'\x15/pu\t');t.until(b'[1/1] /public');t.send(b'\r');displayed(t,b'/public ')
-            t.send(b'arg\r');t.until('done:月'.encode());t.until(READY)
+            # Ctrl+U immediately following the expired Escape may be a split key, even
+            # when it cleared the draft before completing another command.
+            t.send(b'arg\r');t.until(b'Ctrl+Y to confirm: send expanded template');t.until(b'\x1b[?25h')
+            self.assertEqual(t.data.count(b'[working'),1);t.send(b'\x19');t.until('done:月'.encode());t.until(READY)
             t.send(b'/pro\t');t.until(b'[1/1] /skill:probe');t.send(b'\t');displayed(t,b'/skill:probe ')
             t.send(b'go\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         texts=sent(t);self.assertEqual(texts[:2],['first','chosen arg']);self.assertEqual(len(texts),3)

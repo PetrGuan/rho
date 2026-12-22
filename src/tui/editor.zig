@@ -21,7 +21,8 @@ const Review = struct {
 
     // Keep both omission indicators through edits without rescanning the middle of a large paste.
     fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
-        if (text.len == 0) return null;
+        // An actual deletion to empty must still guard a subsequent undo or history recall.
+        if (text.len == 0) return if (self.reason == .focus and to > from) .{ .start = 0, .end = 0, .reason = .focus } else null;
         const whitespace = @import("../cli.zig").whitespace;
         var first = if (self.end == 0) from else @min(from, self.start);
         var last = from + added + (self.end -| to);
