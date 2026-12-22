@@ -13,7 +13,7 @@ Rho 用[同一 `Entry`](../src/auth/login.zig) 表达预登记的 `registered` �
 [Redirect.run](../src/auth/redirect.zig) 只在显式调用时启动。`browser` 仅监听 IPv4 回环，端口 0 由系统分配；指定端口忙则报错，不另选。`manual` 只读终端，先独占绑定已登记的非零回环端口，等待期间不监听、不接受连接，以免其他服务收到浏览器回跳。`either` 同时等两者。`notify` 只借用本轮 URI 和随机的 128 位 `state`，由适配器构造可信授权地址。Rho 不自动打开浏览器，不代提供方实现注册、PKCE 或令牌交换。
 
 - 一个 `poll` 循环管理前台终端和最多四个回环连接。每个请求最多 8 KiB，固定 `GET /callback`、HTTP/1.1、对应 `Host`、无正文。错路径、状态缺失或不符、重复代码等不取得本轮授权；带正确状态的拒绝结束本轮。浏览器回复固定、不可缓存，不回显参数、提供方错误正文或凭据。
-- 手工输入要求主线程、同一前台控制终端，不依赖 `TERM` 或 ANSI。通知阶段 `Window.remaining` 和 `Window.wait` 见到提前输入只会中止，不接受为回跳地址。只接收对应完整回跳地址，包括本轮状态，不接受裸码。输入不回显、不记历史。Ctrl+C、Ctrl+D、Escape 或终端丢失会中止；已提交但无效的输入会结束本轮。手工输入与浏览器在同一次等待中均就绪时先处理手工输入。不会从 RPC 管道读取登录信息。
+- 手工输入要求主线程、同一前台控制终端，不依赖 `TERM` 或 ANSI。通知阶段 `Window.remaining` 和 `Window.wait` 见到提前输入只会中止，不接受为回跳地址。只接收对应完整回跳地址，包括本轮状态，不接受裸码。输入不回显、不记历史。Ctrl+C、Ctrl+D、Escape 或终端丢失会中止；已提交但无效的输入会结束本轮。每轮等待返回就绪后，在分派浏览器回调前先非阻塞读取终端。此时已排队的完整手工行或取消优先，半行不阻塞浏览器。即使 `poll` 只报告网络就绪也要读取：进程被挂起时，内核可能先记录网络事件，随后才有手工输入排队。不会从 RPC 管道读取登录信息。
 - 收到首个有效结果后，先恢复终端、关监听和所有备用连接，再调用一次 `complete`。浏览器胜出时只保留用于答复的那个连接；稍后的连接被关闭，而非像 Pi 那样持续监听并回 409。页面只代表收到授权，不能证明本地存储成功。中止或超时不再发布晚到的结果，也不重发操作；这不能撤销已发送给服务端的交换。
 
 对照 Pi [回调服务器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/oauth/callback-server.ts#L52-L152)、[输入竞争](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/oauth/callback-server.ts#L243-L271)、[登录选择](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-login.ts#L36-L103)及[终端收尾](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-terminal.ts#L32-L78)。

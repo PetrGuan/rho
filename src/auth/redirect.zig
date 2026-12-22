@@ -92,7 +92,9 @@ pub const Redirect = struct {
             if (n == 0) continue;
             _ = try window.remaining();
             if (term) |t| {
-                if (fds[0].revents != 0) if (try line.read(t.fd, .redirect)) |text| {
+                // poll can report just the socket before a suspended owner resumes.
+                // Recheck the nonblocking TTY at dispatch, not just that readiness snapshot.
+                if (try line.read(t.fd, .redirect)) |text| {
                     const rest = std.mem.cutPrefix(u8, text, uri) orelse return error.InvalidRedirect;
                     const query = std.mem.cutPrefix(u8, rest, "?") orelse return error.InvalidRedirect;
                     switch (claim.parse(query, state)) {
@@ -100,7 +102,7 @@ pub const Redirect = struct {
                         .denied => return error.AuthorizationDenied,
                         else => return error.InvalidRedirect,
                     }
-                };
+                }
             }
             for (&clients, fds[2..]) |*peer, fd| {
                 if (peer.fd < 0 or fd.revents == 0) continue;
