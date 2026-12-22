@@ -57,6 +57,7 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.UnsupportedCredentialSource => "stored credential unavailable; not falling back to the environment",
             error.RotationNeedsReview => "credential state needs review; not falling back to the environment",
             error.InvalidOpenAIKey => "invalid OpenAI bearer key format",
+            error.LoginRequiresTerminal => "API key login requires the standard build on one foreground controlling terminal",
             error.AmbiguousProvider => "cannot rule out a local endpoint; use --provider local --model openai/ID or --provider openai --model ID",
             error.ProviderEndpointConflict => "--base-url is only for local models; OpenAI uses its fixed HTTPS endpoint",
             error.ResumeLeafChanged => "session advanced since this terminal report; explicitly choose the session, model and endpoint again",
@@ -134,10 +135,11 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
-    if (options.auth == .list) {
+    if (options.auth) |operation| {
         const user = try @import("store/directory.zig").Location.agent(a, cwd, options.agent_dir) orelse return error.NoUserState;
         var auth = try @import("auth/store.zig").Store.init(user);
         defer auth.deinit();
+        if (operation == .login or operation == .logout) return @import("auth/command.zig").run(&auth, operation == .login, headless);
         const metadata = try auth.list(&.{});
         try @import("platform/listing.zig").send(1, &.{ try @import("protocol/wire.zig").encode(a, metadata), "\n" }, 5000);
         return 0;

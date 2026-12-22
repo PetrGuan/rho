@@ -32,10 +32,21 @@ pub const Storage = struct {
     ctx: *anyopaque,
     // Once committed, return the storage outcome even if cancelled before returning.
     write: *const fn (*anyopaque, Provider, Change, bool, *const os.Cancel) anyerror!auth.Outcome,
-    native: ?*auth.Store = null,
+    // Only the full file backend interprets rotation receipts around an external inspector.
+    inspect: ?*const fn (*anyopaque, Local, Provider, bool, *const os.Cancel) anyerror!Availability = null,
 
     pub fn file(store: *auth.Store) Storage {
-        return .{ .ctx = store, .write = persist, .native = store };
+        return .{ .ctx = store, .write = persist, .inspect = inspectFile };
+    }
+    fn inspectFile(ctx: *anyopaque, local: Local, id: Provider, review: bool, cancel: *const os.Cancel) !Availability {
+        const store: *auth.Store = @ptrCast(@alignCast(ctx));
+        const check = try store.check(id, cancel);
+        if (check.pending orelse review) return error.RotationNeedsReview;
+        try cancel.check();
+        const candidate = try local.inspect(local.ctx, id, cancel);
+        // The inspector may see a replacement account after the provider lock was released.
+        try check.verify(store, id, candidate.stored, cancel);
+        return candidate;
     }
     fn assign(ctx: *anyopaque, _: ?auth.Credential) !?auth.Credential {
         const credential: *const auth.Credential = @ptrCast(@alignCast(ctx));
@@ -173,14 +184,11 @@ pub const Runtime = struct {
     }
     fn inspect(self: Runtime, job: *Job) !Availability {
         try job.cancel.check();
-        const native = self.owner.storage.native;
-        const check = if (native) |store| try store.check(job.id, job.cancel) else auth.Store.Check{ .pending = null };
-        if (check.pending orelse (!job.writer and job.review)) return error.RotationNeedsReview;
-        try job.cancel.check();
-        const candidate = try self.local.inspect(self.local.ctx, job.id, job.cancel);
-        // The inspector may see a replacement account after the provider lock was released.
-        if (native) |store| try check.verify(store, job.id, candidate.stored, job.cancel);
-        return candidate;
+        const storage = self.owner.storage;
+        const review = !job.writer and job.review;
+        if (storage.inspect) |run| return run(storage.ctx, self.local, job.id, review, job.cancel);
+        if (review) return error.RotationNeedsReview;
+        return self.local.inspect(self.local.ctx, job.id, job.cancel);
     }
     fn sync(self: Runtime, job: *Job) !Availability {
         const outcome = self.inspect(job);

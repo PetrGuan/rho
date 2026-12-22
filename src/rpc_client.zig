@@ -516,7 +516,7 @@ const Wait = struct {
 
 test "RPC mode cannot be overridden but an option may literally contain --mode" {
     const t = std.testing;
-    for ([_][]const Bytes{ &.{ "--mode", "json" }, &.{ "--base-url", "http://127.0.0.1:1/v1", "--mode", "text" }, &.{ "--set-settings", "{}" }, &.{"--list-models"}, &.{ "auth", "list" }, &.{ "auth", "check", "--provider", "openai" }, &.{ "--refresh-models", "--base-url", "http://127.0.0.1:1/v1" }, &.{ "--context-edit", "u", "--session", "s" }, &.{ "--export", "copy.html", "--session", "s" } }) |args| {
+    for ([_][]const Bytes{ &.{ "--mode", "json" }, &.{ "--base-url", "http://127.0.0.1:1/v1", "--mode", "text" }, &.{ "--set-settings", "{}" }, &.{"--list-models"}, &.{ "auth", "list" }, &.{ "auth", "check", "--provider", "openai" }, &.{ "auth", "login", "openai", "--api-key" }, &.{ "auth", "logout", "openai" }, &.{ "--refresh-models", "--base-url", "http://127.0.0.1:1/v1" }, &.{ "--context-edit", "u", "--session", "s" }, &.{ "--export", "copy.html", "--session", "s" } }) |args| {
         try t.expectError(error.InvalidRpcArguments, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = args }));
     }
     try t.expectError(error.SpawnFailed, Client.spawn(t.allocator, .{ .executable = "/no-such-peer", .cwd = "/", .args = &.{ "--system-prompt", "--mode" } }));

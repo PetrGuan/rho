@@ -12,6 +12,8 @@ pub const help =
     \\       rho --mode json --model ID --base-url URL prompt
     \\       rho --mode rpc       JSONL commands, responses and live session events
     \\       rho auth list [--agent-dir DIR]   Stored provider IDs and types only (JSON)
+    \\       rho auth login openai --api-key [--agent-dir DIR]   Hidden prompt in standard build; never pass a value
+    \\       rho auth logout openai [--agent-dir DIR]   Remove local literal key only; environment unchanged
     \\       rho auth check --provider openai [--json] [--no-refresh] [--agent-dir DIR]
     \\                         Offline readiness: 0 ready, 1 not_ready, 2 invalid. No secrets.
     \\       rho --refresh-models --base-url URL [--agent-dir DIR]
@@ -104,7 +106,7 @@ pub const Options = struct {
     model: ?Bytes = null,
     list_models: ?Bytes = null,
     refresh_models: bool = false,
-    auth: ?enum { list, check } = null,
+    auth: ?enum { list, check, login, logout } = null,
     provider: ?@import("protocol/message.zig").ProviderId = null,
     openai_shorthand: bool = false,
     expected_model: ?Bytes = null,
@@ -222,15 +224,22 @@ pub fn toolList(list: Bytes, exclude: bool, base: Tools) !Tools {
 fn authCommand(argv: []const Bytes) !Options {
     if (argv.len < 2) return error.InvalidAuthCommand;
     var o: Options = .{};
-    o.auth = if (eql(argv[1], "list")) .list else if (eql(argv[1], "check")) .check else return error.InvalidAuthCommand;
+    o.auth = if (eql(argv[1], "list")) .list else if (eql(argv[1], "check")) .check else if (eql(argv[1], "login")) .login else if (eql(argv[1], "logout")) .logout else return error.InvalidAuthCommand;
     var offline = false;
+    var api_key = false;
     var i: usize = 2;
+    if (o.auth == .login or o.auth == .logout) {
+        if (argv.len < 3 or !eql(argv[2], "openai")) return error.InvalidAuthCommand;
+        i = 3;
+    }
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
         if (eql(arg, "--agent-dir") and o.agent_dir == null) {
             const path = take(argv, &i) catch return error.InvalidAuthCommand;
             if (path.len == 0 or starts(path, "-")) return error.InvalidAuthCommand;
             o.agent_dir = path;
+        } else if (o.auth == .login and eql(arg, "--api-key") and !api_key) {
+            api_key = true;
         } else if (o.auth != .check) return error.InvalidAuthCommand else if (eql(arg, "--provider") and o.provider == null) {
             if (!eql(take(argv, &i) catch return error.InvalidAuthCommand, "openai")) return error.InvalidAuthCommand;
             o.provider = .openai;
@@ -240,7 +249,7 @@ fn authCommand(argv: []const Bytes) !Options {
             offline = true;
         } else return error.InvalidAuthCommand;
     }
-    if (o.auth == .check and o.provider == null) return error.InvalidAuthCommand;
+    if ((o.auth == .check and o.provider == null) or (o.auth == .login and !api_key)) return error.InvalidAuthCommand;
     return o;
 }
 

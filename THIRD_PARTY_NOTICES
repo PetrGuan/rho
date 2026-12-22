@@ -24,7 +24,8 @@ grouping and manifest validation, shared model store reads and per-provider upda
 public model overlays, typed configuration overrides, conditional catalog
 refresh and provider publication ordering, shared credential reload and metadata
 listing, provider credential synchronization, rotation and shutdown semantics,
-OpenAI credential selection and offline readiness checks, lazy login dispatch,
+OpenAI credential selection, offline readiness checks, hidden API key input,
+local credential removal, lazy login dispatch,
 loopback and manual sign-in lifecycles, device authorization timing,
 tool and validation
 pipelines, Chat Completions

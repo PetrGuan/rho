@@ -39,7 +39,14 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 
 列出[内置快照、同来源缓存和用户模型声明](docs/m4-catalog.md)。`adapter` 只表示该类型和 API 在 Rho 有适配器，不代表账号能用。列表不验证密钥、不联网，也不替你选择模型。若有返回完整带类型元数据的本机镜像，可另行[显式刷新](docs/m4-catalog.md#显式刷新本地公共目录)；普通只含 ID 的 `/models` 结果不能作为能力声明。
 
-### 查看凭据（离线）
+### 保存、检查和移除 OpenAI API key（离线）
+
+```sh
+./zig-out/bin/rho auth login openai --api-key
+./zig-out/bin/rho auth check --provider openai --json
+```
+
+`--api-key` 是开关，**不要把密钥写在命令行里**。标准版只在前台控制终端隐藏输入，保存在 Rho 用户目录的私有明文 `auth.json`，不验证服务端权限。`rho auth logout openai` 只移除本地字面密钥，不撤销远端密钥，也不会删除环境变量；下一次请求仍可能使用 `OPENAI_API_KEY`。headless 能检查和移除，不能交互录入。
 
 `rho auth list` 只列 Rho 已存提供方和类型。`rho auth check --provider openai --json` 检查本地配置，退出码 0 表示可解析，1 表示没有可用凭据，2 表示状态无效。两者均不联网、不显示密钥，也不能证明账号、额度或模型可用。见[凭据来源与存储边界](docs/m4-credentials.md)。
 

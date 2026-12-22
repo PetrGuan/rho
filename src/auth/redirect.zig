@@ -73,8 +73,9 @@ pub const Redirect = struct {
         try self.notify(self.ctx, uri, state, notice);
         _ = try notice.remaining();
         if (term) |t| try t.write("Paste the full redirect URL (hidden), or Ctrl+C to cancel: ");
-        var line: Line = .{};
-        defer std.crypto.secureZero(u8, &line.data);
+        var input: [capacity]u8 = undefined;
+        defer std.crypto.secureZero(u8, &input);
+        var line = @import("input.zig").Line{ .data = &input };
         var clients: [max_clients]Peer = @splat(.{});
         defer for (&clients) |*peer| peer.close();
         while (true) {
@@ -91,7 +92,7 @@ pub const Redirect = struct {
             if (n == 0) continue;
             _ = try window.remaining();
             if (term) |t| {
-                if (fds[0].revents != 0) if (try line.read(t.fd)) |text| {
+                if (fds[0].revents != 0) if (try line.read(t.fd, .redirect)) |text| {
                     const rest = std.mem.cutPrefix(u8, text, uri) orelse return error.InvalidRedirect;
                     const query = std.mem.cutPrefix(u8, rest, "?") orelse return error.InvalidRedirect;
                     switch (claim.parse(query, state)) {
@@ -166,38 +167,6 @@ fn reserve(port: *u16, listen: bool) !c_int {
 fn watch(fd: c_int) c.pollfd {
     return .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
 }
-
-const Line = struct {
-    data: [capacity]u8 = undefined,
-    len: usize = 0,
-    fn read(self: *Line, fd: c_int) !?Bytes {
-        var chunk: [512]u8 = undefined;
-        defer std.crypto.secureZero(u8, &chunk);
-        // Drain one bounded line before accepting a simultaneously ready browser result.
-        var budget: usize = capacity + 1;
-        while (budget != 0) {
-            const n = c.read(fd, &chunk, @min(chunk.len, budget));
-            if (n < 0) switch (c.errno(n)) {
-                .INTR, .AGAIN => return null,
-                else => return error.TerminalLost,
-            };
-            if (n == 0) return error.Aborted;
-            budget -= @intCast(n);
-            for (chunk[0..@intCast(n)]) |ch| switch (ch) {
-                '\r', '\n' => return self.data[0..self.len],
-                3, 4, 26, 27 => return error.Aborted,
-                8, 127 => self.len -|= 1,
-                0x21...0x7e => {
-                    if (self.len == self.data.len) return error.InvalidRedirect;
-                    self.data[self.len] = ch;
-                    self.len += 1;
-                },
-                else => return error.InvalidRedirect,
-            };
-        }
-        return null;
-    }
-};
 
 const Peer = struct {
     fd: c_int = -1,

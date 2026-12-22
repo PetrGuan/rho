@@ -42,18 +42,20 @@ pub const Lane = struct {
     credentials: tree.CredentialFiles,
     arena: Allocator,
 
-    pub fn acquire(a: Allocator, dir: dirs.Directory, reader: anytype, name: [:0]const u8, mode: enum { create, inspect, api_key, recover, restore }, cancel: *const os.Cancel) !Lane {
+    pub fn acquire(a: Allocator, dir: dirs.Directory, reader: anytype, name: [:0]const u8, mode: enum { create, inspect, api_key, change_key, recover, restore }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), reader.location, &.{});
-        if (mode != .api_key) try credentials.checkWrite(a, dir.root, name, cancel);
+        const literal = mode == .api_key or mode == .change_key;
+        const create = mode == .create or mode == .change_key;
+        if (!literal) try credentials.checkWrite(a, dir.root, name, cancel);
         try cancel.check();
         const entry = try tree.lookup(dir.root.fd, name.ptr);
-        if (mode == .api_key) {
+        if (literal) {
             if (@hasDecl(@import("root"), "markerObserved")) @import("root").markerObserved();
             // Do not lose a pending marker to a later alias lookup failure or file replacement.
             if (entry) |old| if (c.S.ISREG(old.mode) and old.size != 0) return error.RotationNeedsReview;
             try credentials.checkLeaf(a, dir.root.fd, name, entry);
-            if (entry == null) return error.FileNotFound;
+            if (entry == null and !create) return error.FileNotFound;
         }
         if (entry) |old| try dir.validate(old);
         if (mode == .restore and entry == null) {
@@ -77,17 +79,17 @@ pub const Lane = struct {
                 else => err,
             };
         }
-        if (mode == .create and entry == null) try scope(&reader.location, dir, name);
+        if (create and entry == null) try scope(&reader.location, dir, name);
         try cancel.check();
         const read_only = mode == .inspect or mode == .api_key;
-        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (read_only) .RDONLY else .RDWR, .CREAT = mode == .create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
+        const fd = try std.posix.openatZ(dir.root.fd, name.ptr, .{ .ACCMODE = if (read_only) .RDONLY else .RDWR, .CREAT = create, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         errdefer _ = c.close(fd);
         try dirs.Directory.lockFd(fd, cancel);
         const size = (try tree.stat(fd)).size;
-        if (mode == .api_key and size != 0) return error.RotationNeedsReview;
+        if (literal and size != 0) return error.RotationNeedsReview;
         if (size < 0) return error.InvalidCredentialLock;
         const result = Lane{ .dir = dir, .location = &reader.location, .name = name, .fd = fd, .length = @intCast(size), .credentials = credentials, .arena = a };
-        try result.verifyLock(mode == .api_key);
+        try result.verifyLock(literal);
         return result;
     }
     pub fn close(self: Lane) void {
