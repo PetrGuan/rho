@@ -67,13 +67,13 @@ pub const Parser = struct {
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
 
-    review_on_submit: bool = false,
+    discarded_enter: bool = false,
 
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
         if (self.encoding == .event) return;
         switch (k) {
-            .enter => self.review_on_submit = true,
+            .enter => self.discarded_enter = true,
             .escape, .interrupt, .eof, .pause, .confirm => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
             else => {},
         }
@@ -241,7 +241,6 @@ pub const Parser = struct {
                         continue;
                     },
                     .undo, .history_previous, .history_next => {
-                        self.review_on_submit = true; // Even an empty snapshot can be followed by another recall.
                         try sink.key(key);
                         try sink.key(.review_restored);
                         continue;

@@ -155,6 +155,14 @@ class TranscriptCases:
                 t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
+    def test_pty_transcript_inner_back_does_not_mark_the_editors_next_plain_prompt_for_review(self):
+        for tail in (b'\x10',b'\x1f',b'\r',b'[13u'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
+                g=Grid(t);listing=g.frame(F6);g.frame(b'\r');self.assertEqual(g.frame(b'\x1b'),listing)
+                t.send(tail+F6);returned(t);t.send(b'fresh\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(sent(t),['hello','fresh']);self.assertNotIn(b'Ctrl+Y to confirm',t.data)
+
     def test_pty_transcript_escape_tails_inside_detail_stay_in_the_view(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()

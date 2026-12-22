@@ -46,6 +46,7 @@ const Ui = struct {
     editor: Editor,
     picker: completion.Picker = .{},
     view: View,
+    review_on_submit: bool = false,
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -289,7 +290,7 @@ const Ui = struct {
     }
     fn submit(self: *Ui) !void {
         // Navigation after a held toggle may have recalled a different draft.
-        if (self.parser.review_on_submit) try self.editor.edit(.review_restored);
+        if (self.review_on_submit) try self.editor.edit(.review_restored);
         const expanded = try self.editor.expanded();
         defer if (expanded) |bytes| self.editor.gpa.free(bytes);
         const text = expanded orelse self.editor.text.items;
@@ -350,7 +351,7 @@ const Ui = struct {
                 try self.newline();
             }
             self.editor.reviewed = .shown;
-            self.parser.review_on_submit = self.editor.review.?.reason == .focus;
+            self.review_on_submit = self.editor.review.?.reason == .focus;
             return;
         }
         if (self.editor.reviewed == .shown) self.editor.reviewed = .pending;
@@ -457,6 +458,7 @@ const Ui = struct {
     fn leaveView(self: *Ui) !void {
         try self.term.leaveView();
         self.view.close();
+        self.parser.discarded_enter = false; // The old view's inner layers did not hand off this draft.
         self.editor.typing = false;
         self.editor.reviewed = .pending;
         self.redraw = true;
@@ -474,7 +476,8 @@ const Ui = struct {
         if (self.run.active()) {
             self.out.session.abort();
         } else {
-            self.parser.review_on_submit = false;
+            self.review_on_submit = false;
+            self.parser.discarded_enter = false;
             self.parser.returned_by = null;
             self.editor.reset();
             self.redraw = true;
@@ -545,8 +548,10 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        // Lock before this key can replace a changed draft with an older unguarded snapshot.
-        if (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus) self.parser.review_on_submit = true;
+        // A recall can replace a guarded draft with an older, even empty snapshot.
+        if (!self.view.active and (self.parser.discarded_enter or k == .review_restored or
+            (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
+        self.parser.discarded_enter = false;
         if (self.hold_enter and k == .enter) return;
         if (k == .confirm and (self.restoring != .none or self.hold_enter or self.view.active or self.picker.active != null)) return self.parser.discardKey(k);
         if (self.restoring == .view and (k == .escape or k == .eof or k == .interrupt or k == .enter)) {
@@ -570,7 +575,7 @@ const Ui = struct {
                     if (self.parser.encoding != .event) {
                         self.parser.discardKey(k);
                         if ((self.view.previous == .opened and k == .transcript) or
-                            (self.view.previous == .back and (k == .text or k == .escape))) self.parser.review_on_submit = true;
+                            (self.view.previous == .back and (k == .text or k == .escape))) self.review_on_submit = true;
                     }
                     try self.leaveView();
                     if (k == .text) self.editor.guardCommand('q');
@@ -595,7 +600,7 @@ const Ui = struct {
         const confirming = self.editor.reviewed == .shown and self.editor.review.?.reason == .focus;
         if (k == .confirm) {
             if (confirming and !self.run.active() and !self.rejected and !self.parser.stale) {
-                self.parser.review_on_submit = false;
+                self.review_on_submit = false;
                 try self.submit();
             }
             return;
