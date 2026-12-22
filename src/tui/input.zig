@@ -36,7 +36,7 @@ pub const Key = union(enum) {
 };
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
-const State = enum { normal, esc, csi, ss3, control, control_esc, pasting };
+const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, pasting };
 
 pub const Parser = struct {
     gpa: std.mem.Allocator,
@@ -73,7 +73,7 @@ pub const Parser = struct {
             self.dropped = true;
             return;
         }
-        const prefix = if (self.state == .esc) @as(usize, 1) else if (self.state == .csi and std.mem.startsWith(u8, "200", self.sequence[0..self.len])) 2 + self.len else self.prefix;
+        const prefix = if (self.state == .esc) @as(usize, 1) else if ((self.state == .csi or self.state == .possible_key) and std.mem.startsWith(u8, "200", self.sequence[0..self.len])) 2 + self.len else self.prefix;
         self.reset();
         self.prefix = prefix;
         self.cut = prefix;
@@ -177,10 +177,28 @@ pub const Parser = struct {
         for (input) |byte| {
             if (self.ambiguous_return) {
                 self.ambiguous_return = false;
-                if (byte == '\r') {
-                    self.prefix = 0;
+                self.prefix = 0;
+                if (byte == '\r' or byte == '\n') continue;
+                if (byte == '[') {
+                    self.begin(.possible_key);
                     continue;
                 }
+            }
+            if (self.state == .possible_key) {
+                // After an expired ESC, quarantine a late numeric CSI key or paste, not
+                // arbitrary fresh text such as [go] or [123]. No suffix executes a key.
+                if (self.len < self.sequence.len and (std.ascii.isDigit(byte) or byte == ';' or byte == ':')) {
+                    self.add(byte);
+                    continue;
+                }
+                self.state = .normal;
+                const params = self.sequence[0..self.len];
+                if (params.len != 0 and (byte == 'u' or byte == '~')) {
+                    if (byte == '~' and std.mem.eql(u8, params, "200")) self.beginPaste(true);
+                    continue;
+                }
+                try sink.key(.{ .text = "[" });
+                if (params.len != 0) try sink.key(.{ .text = params });
             }
             if (self.prefix != 0) {
                 if (byte == paste_start[self.prefix]) {
@@ -426,6 +444,21 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
         } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
         try p.expire(500, &q);
         try std.testing.expectEqual(keys.len, q.index);
+    }
+}
+
+test "a dismissed escape quarantines split numeric key suffixes without consuming new text" {
+    for ([_]Bytes{ "\r", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~" }, 0..) |suffix, i| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var sink: Probe = .{ .wanted = if (i == 4) &.{ .escape, .bad_paste, .{ .text = "x" } } else &.{ .escape, .{ .text = "x" } } };
+        try p.feed("\x1b", 0, &sink);
+        try p.expire(50, &sink);
+        p.dismissedEscape();
+        p.discardPartial();
+        for (suffix) |byte| try p.feed(&.{byte}, 51, &sink);
+        try p.feed("x", 60, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
     }
 }
 

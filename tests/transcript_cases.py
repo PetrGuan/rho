@@ -85,17 +85,22 @@ class TranscriptCases:
         self.assertEqual(log.read_bytes(),original);self.assertFalse(sent(t))
 
     def test_pty_transcript_bare_escape_keeps_the_first_fresh_character(self):
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-            t.until(READY);t.send(b'/quit\x01'+F6);t.until(END);t.send(b'\x1b')
-            returned(t,b'\x1b7/quit\x1b8')
-            t.send(b'x\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
-        self.assertEqual(sent(t),['x/quit'])
+        for close,first in ((b'\x1b','x'),(b'\x1b\x1b','x'),(b'\x1b\x1b','OK'),(F6+b'\x1b','X'),
+                            (F6+b'\x1b','[go]'),(b'\x1b\x1b','[123]'),(b'\x1b\x1b','你')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/quit\x01'+F6);t.until(END);t.send(close)
+                returned(t,b'\x1b7/quit\x1b8')
+                t.send(first.encode()+b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(sent(t),[first+'/quit'])
 
     def test_pty_transcript_delayed_raw_return_after_escape_never_submits_the_draft(self):
-        with terminal(self,'--no-session',script={}) as t:
-            t.until(READY);t.send(b'private'+F6);t.until(END);t.send(b'\x1b');returned(t,b'private')
-            t.send(b'\r\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.send(b'\x03\x04')
-        self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+        for close,tail in ((b'\x1b',b'\r'),(b'\x1b\x1b',b'\r'),(F6+b'\x1b',b'[13u'),
+                           (b'\x1b\x1b',b'[200~do not submit\r\x1b[201~')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'private'+F6);t.until(END);t.send(close);returned(t,b'private')
+                t.send(tail+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.send(b'!\r')
+                t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(sent(t),['private!'])
 
     def test_pty_transcript_close_does_not_apply_buffered_cancellation_to_the_draft(self):
         for action in (b'\x03\x03',F6+b'\x03',F6+b'\x1b[27u',F6+b'\x04'):
@@ -114,6 +119,17 @@ class TranscriptCases:
         with terminal(self,'--session','cut',script={}) as t:
             t.until(READY);reopened=Grid(t).frame(F6);t.send(F6);returned(t);t.send(b'\x04')
         self.assertEqual(now,reopened);self.assertIn('2/2',now[0]);self.assertFalse((self.wd/'never').exists())
+
+    def test_pty_transcript_detached_result_does_not_inherit_an_earlier_truncation(self):
+        call=dict(type='toolCall',id='op',name='read',arguments=dict(path='not-replayed'))
+        rows=[message('a',None,'assistant','short',stopReason='length'),message('u','a','user','next'),
+              message('b','u','assistant',[call],stopReason='toolUse'),
+              message('r','b','toolResult','still here',toolName='read',toolCallId='op'),edit('hide','r','b',None)]
+        log=self.context_log(rows);original=log.read_bytes()
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);grid=Grid(t).frame(F6);t.send(F6);returned(t);t.send(b'\x04')
+        self.assertEqual(grid[1:4],[' A short',' U next','>T read: still here'])
+        self.assertEqual(log.read_bytes(),original);self.assertFalse(sent(t))
 
     def test_pty_transcript_coalesced_resize_forces_a_fresh_screen(self):
         self.context_log(conversation(6))

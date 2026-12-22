@@ -538,7 +538,11 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
         if (self.hold_enter and k == .enter) return;
-        if (self.restoring == .view and (k == .interrupt or k == .eof or k == .escape)) return;
+        if (self.restoring == .view) switch (k) {
+            .escape => return self.parser.dismissedEscape(),
+            .interrupt, .eof => return,
+            else => {},
+        };
         if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
@@ -812,9 +816,13 @@ const Ui = struct {
                 }
                 if (got < 0 and c.errno(got) == .INTR) continue;
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
-                if (self.restoring != .none) self.parser.discardPartial();
-                if (self.restoring == .view) try self.term.cursor(true);
-                self.restoring = .none;
+                // Resolve a second bare ESC on the old side of the handoff. Otherwise the
+                // next fresh text (even "OK", an apparent SS3 key) can disappear.
+                if (self.restoring != .view or self.parser.state != .esc) {
+                    if (self.restoring != .none) self.parser.discardPartial();
+                    if (self.restoring == .view) try self.term.cursor(true);
+                    self.restoring = .none;
+                }
                 // Completion protects submission only. Preserve edits and pastes following Tab.
                 if (self.hold_enter and !self.parser.pendingKey()) {
                     self.hold_enter = false;
