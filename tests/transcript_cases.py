@@ -243,6 +243,18 @@ class TranscriptCases:
             t.send(b'\x03\x04')
         self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
 
+    def test_pty_transcript_return_inside_a_partial_key_cannot_repeat_across_handoff(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        for prefix in (b'\x1b',b'\x1b[1',b'\x1bO'):
+            for split_at_cursor in (False,True):
+                with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                    t.until(READY);t.send(b'/compact');g=Grid(t);g.frame(F6);g.frame(UP)
+                    t.send(F6+prefix+(b'' if split_at_cursor else b'\r'));returned(t)
+                    t.send(b'\r\r' if split_at_cursor else b'\r');t.until(b'Ctrl+Y to confirm: summary')
+                    t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+                self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_transcript_control_inside_an_escape_cannot_repeat_across_handoff(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'draft');t.until(READY+b'draft');t.send(b'\x1b\x03\x03')

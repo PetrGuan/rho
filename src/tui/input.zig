@@ -62,6 +62,7 @@ pub const Parser = struct {
     need: usize = 0,
     last: i64 = 0,
     stale: bool = false,
+    stale_view: bool = false,
     pressed: ?u21 = null,
     encoding: Encoding = .legacy,
     handoff: enum { none, draft, view } = .none,
@@ -153,6 +154,7 @@ pub const Parser = struct {
     // The next read can finish an old key (ESC + CR, CSI-u, even a paste).
     // Resetting here could turn its suffix into a fresh submit.
     pub fn discardPartial(self: *Parser) void {
+        self.stale_view = self.handoff == .view;
         self.pressed = null; // No held key belongs to the newly focused draft.
         // In an unfinished OSC, an ESC already seen belongs to the old stream.
         // Its ST or key suffix must be discarded. An ESC read later starts a new key.
@@ -303,6 +305,8 @@ pub const Parser = struct {
             // changes. Paste payload has already been handled above and is never a key.
             if ((self.handoff != .none or self.stale) and self.state != .normal) if (control(byte)) |key| switch (key) {
                 .interrupt, .eof, .pause, .confirm => self.discardKey(key),
+                // Even if ESC would map CR to a newline, a held key can next emit a bare CR.
+                .enter => if (self.handoff == .view or (self.stale and self.stale_view)) self.discardKey(key),
                 else => {},
             };
             if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
