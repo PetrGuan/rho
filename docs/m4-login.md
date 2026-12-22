@@ -31,3 +31,9 @@ python3 -B tests/compare_login.py /path/to/pinned-pi zig-out/test/rho-login-test
 ```
 
 `zig build test` 也运行前一个进程检查。非发行探针只接收合成适配器，既不写用户文件，也不发令牌请求。回跳状态只在临时进程间的私有描述符上传递。检查在进程退出前验证端口、备用连接和真实 PTY 的恢复；`lsof` 只核对测试子进程的监听。差分用替身核对上游两种模块入口，在本机回环对照浏览器和手工输入的获胜方，并在模拟时钟下对照设备轮询时序。
+
+## 实测 · `501fbdd`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[独立 ReleaseSmall 探针](measurements/m4-login-loop-macos-arm64.json) 361,920 B，每轮新进程，预热 5 次、实测 50 次。启动至回调就绪 P50/P95 为 1.9766/2.1444 ms，回环请求至收到本地收尾结果为 0.2047/0.2357 ms。另一次等待中和结束后的 physical footprint 都是 1,245,184 B。不含浏览器进程、用户操作、真实授权、令牌请求或文件提交。
+
+[标准版](measurements/m4-login-macos-arm64.json) ReleaseSmall 1,034,416 B、ReleaseFast 1,641,936 B；[headless](measurements/m4-login-headless-macos-arm64.json) ReleaseSmall 977,696 B。与 `2ec3ccd` 大小相同，headless 的程序哈希不变。[交错各 150 次](measurements/m4-login-ab-macos-arm64.json)，首次 `get_state` P50/P95 3.3750/3.6163 → 3.3828/3.7500 ms；PTY 首帧 4.4943/4.8791 → 4.4870/4.8496 ms。
