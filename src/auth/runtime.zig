@@ -174,7 +174,7 @@ pub const Runtime = struct {
     fn inspect(self: Runtime, job: *Job) !Availability {
         try job.cancel.check();
         const native = self.owner.storage.native;
-        const check = if (native) |store| try store.check(job.id, .availability, job.cancel) else auth.Store.Check{ .pending = null };
+        const check = if (native) |store| try store.check(job.id, job.cancel) else auth.Store.Check{ .pending = null };
         if (check.pending orelse (!job.writer and job.review)) return error.RotationNeedsReview;
         try job.cancel.check();
         const candidate = try self.local.inspect(self.local.ctx, job.id, job.cancel);

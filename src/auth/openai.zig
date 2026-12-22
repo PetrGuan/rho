@@ -24,15 +24,7 @@ pub const Source = struct {
     fn select(self: *Source, cancel: *const os.Cancel) !Grant {
         if (self.runtime_key) |value| return .{ .runtime = value };
         const store = if (self.store) |*s| s else return error.NoUserState;
-        const state = try store.check(.openai, .api_key, cancel);
-        if (state.pending == true) return error.RotationNeedsReview;
-        if (state.kind != null) {
-            const stored = try store.readKey(.openai, cancel) orelse return error.CredentialChanged;
-            errdefer stored.deinit();
-            try state.verify(store, .openai, .api_key, cancel);
-            return .{ .stored = stored };
-        }
-        try state.verify(store, .openai, null, cancel);
+        if (try store.readKey(.openai, cancel)) |stored| return .{ .stored = stored };
         const name = if (fixture) "RHO_TEST_TLS_KEY" else "OPENAI_API_KEY";
         const env = std.c.getenv(name) orelse return error.MissingOpenAIKey;
         return .{ .environment = std.mem.span(env) };

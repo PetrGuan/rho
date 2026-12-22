@@ -353,14 +353,7 @@ pub const Store = struct {
         return self.reader.last;
     }
     pub fn readKey(self: *Store, id: Provider, cancel: *const os.Cancel) !?Key {
-        const lease = try self.reader.borrow(cancel, false) orelse return null;
-        defer lease.close();
-        const value = lease.data.values[@backingInt(id)] orelse return null;
-        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
-        const bytes = try private.dupe(u8, value.api_key);
-        errdefer private.free(bytes);
-        try lease.check(cancel);
-        return .{ .bytes = bytes };
+        return self.inspect(id, .api_key, cancel);
     }
     pub fn modify(self: *Store, id: Provider, change: Modify, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .modify = change }, cancel);
@@ -386,23 +379,42 @@ pub const Store = struct {
             try cancel.check();
             if (inspected == .oauth and store.oauthSealed(id)) return error.RotationNeedsReview;
             if (inspected != self.kind) return error.CredentialChanged;
+            try self.verifyFiles(store, id, .availability);
+        }
+        fn verifyFiles(self: Check, store: *Store, id: Provider, comptime mode: Inspection) !void {
             const dir = try store.reader.open(false) orelse {
                 if (self.credentials != null or self.marker != null) return error.CredentialChanged;
                 return;
             };
             defer dir.close();
-            if (!same(self.credentials, try tree.lookup(dir.root.fd, filename)) or
-                !same(self.marker, try tree.lookup(dir.root.fd, lock_names[@backingInt(id)].ptr))) return error.CredentialChanged;
+            const credentials = try tree.lookup(dir.root.fd, filename);
+            const marker = try tree.lookup(dir.root.fd, lock_names[@backingInt(id)].ptr);
+            if (mode == .api_key) try store.requireClear(id, marker != null and marker.?.size != 0);
+            if (!same(self.credentials, credentials) or !same(self.marker, marker)) return error.CredentialChanged;
         }
     };
 
     /// A missing lock is not evidence that a previously pending rotation was resolved.
     pub fn pending(self: *Store, id: Provider, cancel: *const os.Cancel) !?bool {
-        return (try self.check(id, .availability, cancel)).pending;
+        return (try self.check(id, cancel)).pending;
     }
-    pub fn check(self: *Store, id: Provider, comptime mode: enum { availability, api_key }, cancel: *const os.Cancel) !Check {
+    pub fn check(self: *Store, id: Provider, cancel: *const os.Cancel) !Check {
+        return self.inspect(id, .availability, cancel);
+    }
+    // A literal-only transport cannot reconcile a pending exchange, even if its marker disappears.
+    fn requireClear(self: *Store, id: Provider, pending_marker: bool) !void {
+        if (pending_marker) self.requireMarker(id, true);
+        if (self.needsMarker(id)) return error.RotationNeedsReview;
+    }
+    const Inspection = enum { availability, api_key };
+    fn inspect(self: *Store, id: Provider, comptime mode: Inspection, cancel: *const os.Cancel) !(if (mode == .api_key) ?Key else Check) {
         try cancel.check();
-        const dir = try self.reader.open(false) orelse return .{ .pending = if (self.needsMarker(id)) true else null };
+        const dir = try self.reader.open(false) orelse {
+            if (mode == .availability) return .{ .pending = if (self.needsMarker(id)) true else null };
+            try self.requireClear(id, false);
+            try (Check{ .pending = null }).verifyFiles(self, id, mode);
+            return null;
+        };
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
@@ -411,12 +423,9 @@ pub const Store = struct {
             else => return err,
         };
         defer if (lane) |lock| lock.close();
-        // A literal-only transport cannot reconcile pending exchanges. Remember the observation
-        // even when a later restore omits the marker and only an environment key remains.
-        if (mode == .api_key) {
-            if (lane != null and lane.?.pending()) self.requireMarker(id, true);
-            if (self.needsMarker(id)) return error.RotationNeedsReview;
-        }
+        // Capture the marker before the potentially blocking read, not after it.
+        const marker = if (lane) |lock| try tree.stat(lock.fd) else null;
+        if (mode == .api_key) try self.requireClear(id, lane != null and (lane.?.pending() or marker.?.size != 0));
         try self.reader.verifyTarget(dir.root);
         if (mode == .availability) if (lane) |*lock| {
             _ = self.observe(lock, id);
@@ -425,12 +434,20 @@ pub const Store = struct {
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
         const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
-        return .{
+        const state = Check{
             .pending = if (mode == .api_key) false else if (lane) |*lock| self.blocked(lock, id, current) else if (self.needsMarker(id) or self.suspect(id, current, false)) true else null,
             .kind = if (current) |v| std.meta.activeTag(v) else null,
             .credentials = if (lease) |v| v.version() else null,
-            .marker = if (lane) |lock| try tree.stat(lock.fd) else null,
+            .marker = marker,
         };
+        if (mode == .availability) return state;
+        try state.verifyFiles(self, id, mode);
+        const value = current orelse return null;
+        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
+        const bytes = try private.dupe(u8, value.api_key);
+        errdefer private.free(bytes);
+        try lease.?.check(cancel);
+        return .{ .bytes = bytes };
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);
