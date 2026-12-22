@@ -108,6 +108,22 @@ pub const Terminal = struct {
     pub fn start(self: *Terminal) !void {
         return self.acquire(false);
     }
+    /// No terminal queries, queued typeahead, history or echo during a login prompt.
+    pub fn startHidden(self: *Terminal) !void {
+        if (!canAsk() or self.raw) return error.BackgroundTerminal;
+        self.ansi = false;
+        try self.acquire(true);
+    }
+    pub fn closeHidden(self: *Terminal) !void {
+        if (self.raw) self.output("\r\n", 50) catch {};
+        const restored = self.stop();
+        self.close();
+        // Uninstall the prompt's handlers before consuming any final signals.
+        const stop_requested = interrupted.swap(false, .acq_rel);
+        const suspend_requested = pause_requested.swap(false, .acq_rel);
+        try restored;
+        if (stop_requested or suspend_requested) return error.Aborted;
+    }
     fn acquire(self: *Terminal, resuming: bool) !void {
         if (self.raw) return;
         if (active != null) return error.TerminalBusy;

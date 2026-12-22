@@ -102,6 +102,15 @@ pub fn build(b: *std.Build) void {
     store_probe.root_module.addImport("system", header);
     const install_store = b.addInstallArtifact(store_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("store-probe", "Build the model cache test host").dependOn(&install_store.step);
+    const login_probe = b.addExecutable(.{ .name = "rho-login-test", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/login_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    login_probe.root_module.addImport("system", header);
+    const install_login = b.addInstallArtifact(login_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
+    b.step("login-probe", "Build the isolated login lifecycle test host").dependOn(&install_login.step);
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
     // Unit stores have their own temporary paths; never resolve the host's Pi aliases.
     tests.clearEnvironment();
@@ -125,4 +134,9 @@ pub fn build(b: *std.Build) void {
     store_tests.addFileArg(b.path("tests/check_model_store.py"));
     store_tests.addArtifactArg(store_probe);
     test_step.dependOn(&store_tests.step);
+    const login_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    login_tests.addFileArg(b.path("tests/check_login.py"));
+    login_tests.addArtifactArg(login_probe);
+    login_tests.addArtifactArg(exe);
+    test_step.dependOn(&login_tests.step);
 }
