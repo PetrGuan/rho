@@ -49,6 +49,8 @@ def capture(app):
         work=home/('w'*(191-len(str(home).encode('utf-16-le'))//2));work.mkdir(mode=0o700)
         assert len(str(work).encode('utf-16-le'))==384
         sp.run([app,'--set-settings',pack(dict(compaction=dict(keepRecentTokens=1)))],cwd=work,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=6,check=True)
+        models=home/'.rho/agent/models.json'
+        models.write_text(pack(dict(providers=dict(local=dict(models=[dict(id='mock'),dict(id='other')])))));models.chmod(0o600)
         rows=[message('first',None,'user','summarized'),message('keep','first','user','original'),
               dict(compact('cp','keep','keep','handoff'),systemMessage=None),edit('fix','cp','keep','replacement'),
               message('last','fix','assistant','prior answer',provider='local',model='mock',stopReason='stop')]
@@ -59,7 +61,7 @@ def capture(app):
         assert (imported.returncode,imported.stdout,imported.stderr)==(0,b'source\n',b'')
         log,=home.glob('.rho/agent/sessions/*/source.jsonl')
         with Server([stream([dict(content='prefix')]),stream([dict(content='ok')])]) as peer, sp.Popen(
-                [app,'--mode','rpc','--session','source','--model','mock','--base-url',peer.url,'--no-tools'],
+                [app,'--mode','rpc','--session','source','--model','mock','--models','mock,other:high','--base-url',peer.url,'--no-tools'],
                 cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
             c=Client(proc)
             def command(kind,until=None,**fields):
@@ -85,6 +87,10 @@ def capture(app):
                 assert projected[0]['summary']=='handoff' and projected[1]['content'][0]['text']=='replacement'
                 assert command('get_last_assistant_text')==dict(text='prior answer')
                 assert command('get_fork_messages')['messages'][-1]==dict(entryId='keep',text='original')
+                models=command('get_available_models')['models']
+                assert [m['id'] for m in models]==['mock','other']
+                assert command('set_model',provider='local',modelId='other')==models[1]
+                assert command('cycle_model')==dict(model=models[0],thinkingLevel='off',isScoped=True)
                 command('get_commands');command('get_available_thinking_levels')
                 command('set_thinking_level',level='low');command('cycle_thinking_level')
                 command('set_steering_mode',mode='all');command('set_follow_up_mode',mode='one-at-a-time')
@@ -93,8 +99,7 @@ def capture(app):
                 assert command('clear_queue')==dict(steering=['interrupt'],followUp=['next'])
                 command('abort')
                 command('set_auto_retry',enabled=False);command('abort_retry')
-                unsupported={'set_model':dict(provider='local',modelId='other'),
-                             'bash':dict(command='touch never',excludeFromContext=True)}
+                unsupported={'bash':dict(command='touch never',excludeFromContext=True)}
                 before=log.read_bytes()
                 exported=Path(command('export_html',outputPath='sample.html')['path'])
                 assert exported==home/'.rho/agent/exports/sample.html' and 'prior answer' in exported.read_text()

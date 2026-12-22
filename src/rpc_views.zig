@@ -216,11 +216,13 @@ test "an empty memory delta needs space only for the cursor" {
     try t.expectEqual(0, result.entries.len);
 }
 
+pub const Model = struct { id: Bytes, provider: Bytes, api: enum { @"openai-completions" } = .@"openai-completions" };
+
 pub const State = struct {
     sessionId: Bytes,
     sessionName: ?Bytes,
     sessionFile: ?Bytes = null,
-    model: ?struct { id: Bytes, provider: Bytes, api: enum { @"openai-completions" } = .@"openai-completions" },
+    model: ?Model,
     isStreaming: bool,
     isPreflighting: ?bool = null,
     isNavigating: ?bool = null,

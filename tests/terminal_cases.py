@@ -576,6 +576,14 @@ class TerminalCases:
         self.saved('--session','local-id','--model','m','--base-url','http://127.0.0.1:8002/v1',prompt='private')
         self.assertIn('session advanced',self.manage(*argv[1:],'--mode','rpc',fail=True))
 
+    def test_pty_cannot_advertise_automatic_local_resume_for_mixed_history(self):
+        self.saved('--session-id','mixed','--model','openai/cloud')
+        self.saved('--session','mixed','--model','local/one')
+        token='synthetic-resume-key';self.env['OSC7577_TOKEN']=token
+        with terminal(self,'--model','one','--session','mixed','--base-url','http://127.0.0.1:1/v1',script={}) as t:
+            t.until(READY);t.send(b'\x04')
+        self.assertFalse(any(commands(t,token)))
+
     def test_pty_stale_route_is_not_an_explicit_model_override(self):
         token='synthetic-resume-key'
         self.env['OSC7577_TOKEN']=token

@@ -75,6 +75,7 @@ pub const State = struct {
     cwd: Bytes,
     preamble: Bytes,
     default_model: Bytes,
+    switched_system: ?Bytes = null,
     agent_path: ?Bytes,
     // Both snapshots borrow process-lifetime launch arguments, never the active journal.
     flags: *const cli.Options,
@@ -91,7 +92,36 @@ pub const State = struct {
         return state;
     }
     pub fn deinit(self: *State) void {
+        self.clearSwitched();
         self.current.pool.deinit();
+    }
+    fn clearSwitched(self: *State) void {
+        if (self.switched_system) |text| self.gpa.free(text);
+        self.switched_system = null;
+    }
+    /// Keep just one alternate prompt. Appending to the resource arena on each cycle would leak.
+    pub fn switchModel(self: *State, s: *Session, item: @import("models/scope.zig").Member) !void {
+        if (s.busy() or s.pendingCount() != 0) return error.Busy;
+        if (!self.ready) return error.ResourceReloadRequired;
+        if (!std.mem.eql(u8, s.model.provider, "local")) return error.ProviderMismatch;
+        if (std.mem.eql(u8, s.model.id, item.id)) return;
+        const next = try std.math.add(u64, s.generation, 1);
+        const custom = !std.mem.eql(u8, item.id, self.default_model);
+        const system = if (custom) try instructions(self.gpa, self.current.prefix, s.model.provider, item.id, self.cwd) else self.current.default_system;
+        errdefer if (custom) self.gpa.free(system);
+        if (s.journal) |j| {
+            try j.check();
+            // Loading a different provider's branch first must not bypass the route check either.
+            if (j.saved.has_openai and !s.explicitRoute(item.id)) return error.ExplicitModelRequired;
+        }
+        if (os.signalStatus() != 0) return error.Aborted;
+        self.clearSwitched();
+        if (custom) self.switched_system = system;
+        s.history.invalidateSystem(s.history.entries.items.len);
+        s.system = system;
+        s.model = .{ .id = item.id, .thinking = @tagName(item.thinking), .images = s.model.images, .require_finish = s.model.require_finish };
+        if (s.warming) |w| w.plan = null;
+        s.generation = next;
     }
 
     /// Caller has joined any worker and rejected pending questions. No model or tools run here.
@@ -100,6 +130,7 @@ pub const State = struct {
         const next = try std.math.add(u64, s.generation, 1);
         var candidate = Snapshot{ .pool = std.heap.ArenaAllocator.init(self.gpa) };
         defer candidate.pool.deinit();
+        defer self.clearSwitched();
         // A failed refresh may reflect revoked trust. Never fall back to the last good authority.
         errdefer {
             self.ready = false;

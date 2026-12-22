@@ -553,9 +553,10 @@ pub const Journal = struct {
         if (!std.mem.eql(u8, move.saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
         self.saved.provider = move.saved.provider;
         self.saved.thinking = move.saved.thinking;
+        self.saved.has_openai = move.saved.has_openai;
     }
 
-    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, warm: bool = false, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
+    pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, warm: bool = false, openai_summary: bool = false, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
 
     /// Preview against a private node table. The new cut always names an existing
     /// entry, so the read-only ID map can stay shared until the final append.
@@ -564,7 +565,8 @@ pub const Journal = struct {
         const id = try freshId(a);
         if (self.index.ids.contains(id)) return error.DuplicateEntryId;
         var buf: [32]u8 = undefined;
-        const raw = try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = self.index.parentValue(self.index.leaf()), .timestamp = try os.timestamp(&buf), .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .usage = usage, .details = plan.details });
+        const restricted = self.saved.has_openai or std.mem.eql(u8, plan.model.provider, "openai");
+        const raw = try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = self.index.parentValue(self.index.leaf()), .timestamp = try os.timestamp(&buf), .summary = summary, .firstKeptEntryId = plan.firstKeptEntryId, .tokensBefore = plan.tokensBefore, .usage = usage, .details = plan.details, .rhoOpenAIHistory = if (restricted) @as(?bool, true) else null });
         try wire.validate(a, raw, limits.max.record);
         var view = self.index;
         const count = view.nodes.items.len;
@@ -572,14 +574,14 @@ pub const Journal = struct {
         try limits.check(view.id_bytes, id.len, limits.max.frame);
         const nodes = try a.alloc(records.Node, count + 1);
         @memcpy(nodes[0..count], view.nodes.items);
-        nodes[count] = .{ .id = id, .kind = .compaction, .parent = view.leaf(), .offset = 0, .len = raw.len, .line = view.lines + 1 };
+        nodes[count] = .{ .id = id, .kind = .compaction, .openai_summary = restricted, .parent = view.leaf(), .offset = 0, .len = raw.len, .line = view.lines + 1 };
         view.nodes = .fromOwnedSlice(nodes);
         view.current = count;
         var problem: usize = 0;
         _ = try transcript.restore(self.gpa, a, &view, self.source(), 3, history, &problem, .{ .draft = raw, .cancel = cancel });
         const after = try @import("compaction.zig").tokens(a, history.entries.items, plan.model, plan.system, count);
         const result = try plan.result(a, summary, usage, after);
-        return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result, .estimated_after = after };
+        return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = result, .estimated_after = after, .openai_summary = restricted };
     }
 
     /// A private stat snapshot borrows the locked descriptor. No observable
@@ -602,7 +604,7 @@ pub const Journal = struct {
         try self.index.reserve(owned, cp.id, label);
         const prefix: Bytes = if (self.index.needs_lf) "\n" else "";
         const offset = try std.math.add(usize, @intCast(file.info.size), prefix.len);
-        var reservation: Publication = .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = if (cp.warm) .usage else if (cp.branch != null) .branch_summary else .compaction, .parent = if (cp.branch) |branch| branch.parent else self.index.leaf(), .offset = offset, .len = if (cp.branch != null) cp.result.len else cp.line.len - 1, .line = self.index.lines + 1 } };
+        var reservation: Publication = .{ .file = file, .prefix = prefix, .node = .{ .id = try owned.dupe(u8, cp.id), .kind = if (cp.warm) .usage else if (cp.branch != null) .branch_summary else .compaction, .openai_summary = cp.openai_summary, .parent = if (cp.branch) |branch| branch.parent else self.index.leaf(), .offset = offset, .len = if (cp.branch != null) cp.result.len else cp.line.len - 1, .line = self.index.lines + 1 } };
         if (label) |key| {
             const start = cp.result.len + 1;
             reservation.label = .{ .id = try owned.dupe(u8, key), .kind = .label, .parent = self.index.nodes.items.len, .offset = try std.math.add(usize, offset, start), .len = cp.line.len - start - 1, .line = reservation.node.line + 1 };
@@ -614,6 +616,7 @@ pub const Journal = struct {
         if (!p.confirmed) return;
         self.file.?.info = p.file.info;
         self.index.addReserved(p.node);
+        if (p.node.openai_summary) self.saved.has_openai = true;
         if (p.label) |label| self.index.addReserved(label);
         self.index.needs_lf = false;
         self.index.lines = if (p.label) |label| label.line else p.node.line;
@@ -739,6 +742,7 @@ pub const Journal = struct {
         if (last.role == .user or last.role == .assistant) {
             const extra = try self.changes(model, title);
             if (extra.provider) |provider| {
+                if (provider == .openai) next.has_openai = true;
                 next.provider = provider;
                 next.model = try owned.dupe(u8, model.id);
                 try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });

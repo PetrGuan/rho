@@ -303,7 +303,10 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     const time = os.nowMs(.REALTIME);
     var buf: [32]u8 = undefined;
     const stamp = try os.timestampMs(&buf, time);
-    const raw = try wire.encode(a, .{ .type = .branch_summary, .id = id, .parentId = index.parentValue(move.leaf), .fromId = from, .timestamp = stamp, .summary = text.bytes.items, .details = details, .usage = usage.* });
+    // The source branch is not an ancestor of the summary and may be absent from a fork.
+    const restricted = j.saved.has_openai or std.mem.eql(u8, s.model.provider, "openai");
+    if (restricted) move.saved.has_openai = true;
+    const raw = try wire.encode(a, .{ .type = .branch_summary, .id = id, .parentId = index.parentValue(move.leaf), .fromId = from, .timestamp = stamp, .summary = text.bytes.items, .details = details, .usage = usage.*, .rhoOpenAIHistory = if (restricted) @as(?bool, true) else null });
     try wire.validate(a, raw, limits.max.record);
     const label_id = if (label) try @import("store/journal.zig").freshId(a) else null;
     var line: std.ArrayList(u8) = .empty;
@@ -318,7 +321,7 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     }
     _ = try move.history.append(s.gpa, .{ .role = .branchSummary, .summary = text.bytes.items, .timestamp = time, .fromId = from });
     move.history.entries.items[move.history.entries.items.len - 1].source = index.nodes.items.len;
-    return .{ .id = id, .line = line.items, .result = raw, .branch = .{ .parent = move.leaf, .label_id = label_id } };
+    return .{ .id = id, .line = line.items, .result = raw, .openai_summary = restricted, .branch = .{ .parent = move.leaf, .label_id = label_id } };
 }
 
 test "a second summary request rejected before submission cannot erase the first bill" {

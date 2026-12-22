@@ -36,7 +36,7 @@ pub const help =
     \\      --list-models [FILTER]   Offline inventory (text or --mode json), not account access
     \\      --provider NAME    local or openai; provider is fixed for this process
     \\      --model ID[:LEVEL] Plain IDs are local. Use openai/ID to send data to OpenAI
-    \\      --models IDS       Comma-separated exact catalog references; first on fresh local sessions
+    \\      --models PATTERNS  Ordered catalog scope, e.g. 'team/**:high,local/chat-?'; local RPC switching
     \\      --base-url URL     Local only: loopback HTTP(S) API base, never gets a key
     \\      --cache-warming JSON  RPC only, explicit local --model and --base-url. May bill one
     \\                         idle refresh per prompt; set ttlMs,input,output,cacheRead,cacheWrite.
@@ -106,6 +106,7 @@ pub const Options = struct {
     selected: ?Mode = null,
     model: ?Bytes = null,
     scope: ?Bytes = null,
+    scoped_models: []const @import("models/scope.zig").Member = &.{},
     list_models: ?Bytes = null,
     refresh_models: bool = false,
     auth: ?enum { list, check, login, logout } = null,

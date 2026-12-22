@@ -114,10 +114,21 @@ pub fn malformed(err: anyerror) bool {
 }
 
 pub const Saved = struct {
+    // A later local turn, edit or checkpoint doesn't authorize a different local recipient.
+    has_openai: bool = false,
     provider: ?msg.ProviderId = null,
     model: ?Bytes = null,
     thinking: ?msg.Thinking = null,
     title: ?Bytes = null,
+
+    /// An OSC resume precondition is not a new grant to send history across providers.
+    pub fn canResumeAs(self: Saved, target: Bytes, expected: Bytes) bool {
+        const provider = self.provider orelse return false;
+        const id = self.model orelse return false;
+        if (!std.mem.eql(u8, @tagName(provider), target) or !std.mem.eql(u8, id, expected)) return false;
+        _ = self.resumeModel(target, expected) catch return false;
+        return true;
+    }
 
     /// A log never selects a remote route, a paid model or a different provider.
     pub fn resumeModel(self: Saved, target: Bytes, configured: Bytes) !Bytes {
@@ -125,7 +136,7 @@ pub const Saved = struct {
             if (self.provider != .openai or self.model == null or !std.mem.eql(u8, self.model.?, configured)) return error.ExplicitModelRequired;
             return configured;
         }
-        if (self.provider == .openai) return error.ExplicitModelRequired;
+        if (self.has_openai or self.provider == .openai) return error.ExplicitModelRequired;
         return self.model orelse configured;
     }
 };
@@ -272,6 +283,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
         const node = index.nodes.items[i];
         problem.* = node.line;
         if (turns.count != 0 and !turns.truncated and (i == plan.first or node.kind == .compaction or node.kind == .branch_summary)) return error.IncompleteSessionTurn;
+        if (node.openai_summary) selected.has_openai = true;
         if (node.kind == .context_edit or node.kind == .compaction) continue;
         var row = std.heap.ArenaAllocator.init(gpa);
         defer row.deinit();
@@ -353,6 +365,7 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
             const provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            if (provider == .openai) selected.has_openai = true;
             if (provider != selected.provider) selected.thinking = null;
             selected.provider = provider;
             selected.model = if (selected.provider != null) model_buf[0..id.len] else null;
@@ -367,6 +380,7 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
     if (m.role != .assistant) return m;
     if (m.provider) |name| {
         const provider = std.meta.stringToEnum(msg.ProviderId, name);
+        if (provider == .openai) selected.has_openai = true;
         if (provider == null or provider != selected.provider) {
             selected.model = null;
             selected.thinking = null;
