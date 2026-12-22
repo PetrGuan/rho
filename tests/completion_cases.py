@@ -1,6 +1,7 @@
 """Real terminal completion, including two scans deliberately returned in reverse order."""
 import os
 import select
+import signal
 import socket
 from contract import CASES,Server,stream
 from instruction_cases import put
@@ -28,6 +29,41 @@ class CompletionCases:
         texts=sent(t);self.assertEqual(texts[:2],['first','chosen arg']);self.assertEqual(len(texts),3)
         self.assertIn('instructions',texts[-1]);self.assertTrue(texts[-1].endswith('go'))
         self.assertNotIn(b'Ctrl+P/N history',t.data)
+
+    def test_pty_completion_rejects_a_builtin_that_would_submit_its_suffix_as_a_prompt(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'/ne private-id\x01'+b'\x1b[C'*3+b'\t');t.until(b'No completions')
+            t.until(READY+b'/ne\x1b7 private-id');t.send(b'\x03');t.until(READY)
+            t.send(b'/tre id\x01'+b'\x1b[C'*4+b'\t');t.until(b'[1/2] /tree')
+            t.send(b'\t');displayed(t,b'/tree\x1b7 id');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_completion_keeps_buffered_edits_and_paste_but_not_a_submit(self):
+        put(self.resource_home()/'prompts'/'public.md','chosen $1')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY)
+            for suffix in (b'arg',paste('arg')):
+                t.send(b'/pu\t');t.until(b'[1/1] /public');t.send(b'\t'+suffix+b'\r')
+                displayed(t,b'/public arg');t.send(b'\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x04')
+        self.assertEqual(sent(t),['chosen arg']*2)
+
+    def test_pty_completion_directory_trigger_is_not_reinterpreted_as_a_second_search(self):
+        put(self.wd/'@scope'/'real','a');put(self.wd/'scope'/'wrong','b')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'@@sc\t');displayed(t,b'./@scope/');t.send(b'\t');displayed(t,b'./@scope/real')
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['./@scope/real'])
+
+    def test_pty_completion_shutdown_does_not_wait_forever_for_unresponsive_io(self):
+        put(self.wd/'alpha','body')
+        for stop in ('quit','term'):
+            a,b=socket.socketpair();self.env['RHO_TEST_COMPLETION_1_FD']=str(b.fileno());code=1 if stop=='quit' else 143
+            with self.subTest(stop=stop),a,b,terminal(self,'--no-session',script={},pass_fds=(b.fileno(),),status=code,error=b'CompletionShutdownTimeout') as t:
+                a.settimeout(4);b.close();t.until(READY);t.send(b'./al\t');self.assertEqual(a.recv(1),b'!')
+                if stop=='quit':t.send(b'\x03/quit\r')
+                else:t.proc.send_signal(signal.SIGTERM)
+                self.assertEqual(t.proc.wait(1.5),code)
 
     def test_pty_completion_paths_only_insert_text_and_quote_one_directory_at_a_time(self):
         put(self.wd/'two words'/'file.txt','do not read');put(self.wd/'two.txt','hidden body')
@@ -113,6 +149,12 @@ class CompletionCases:
             t.until(READY);t.send(b'name-\t');t.until(b'Too many completions');displayed(t,b'name-')
             t.send(b'256\t');displayed(t,b'name-256');t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['name-256'])
+
+    def test_pty_completion_directory_scan_limit_is_not_a_prefix_error(self):
+        for i in range(4097):(self.wd/f'scan-{i}').touch()
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'scan-4096\t');t.until(b'Directory too large');t.until(READY);t.send(b'\x03\x04')
+        self.assertNotIn(b'longer prefix',t.data);self.assertFalse(sent(t))
 
     def test_pty_completion_status_and_tab_inside_a_paste_or_dumb_terminal_remain_inert(self):
         for term in ('dumb','xterm-256color'):

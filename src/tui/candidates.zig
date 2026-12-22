@@ -37,6 +37,8 @@ pub const Token = struct {
     end: usize,
     raw: Bytes,
     command: bool = false,
+    delimiter: ?u8 = null,
+    arguments: bool = false,
     mention: bool = false,
     quoted: bool = false,
     space: bool = false,
@@ -61,7 +63,8 @@ pub const Token = struct {
         if (start == 0 and std.mem.startsWith(u8, prefix, "/")) {
             if (prefix.len > 257 or std.mem.findScalar(u8, prefix[1..], '/') != null or !safe(prefix)) return null;
             if (after.len != 0 and !std.ascii.isWhitespace(after[0])) return null;
-            return .{ .start = 0, .end = cursor, .command = true, .raw = prefix[1..], .space = after.len == 0 };
+            const rest = cli.trimPipe(after) catch return null;
+            return .{ .start = 0, .end = cursor, .command = true, .raw = prefix[1..], .space = after.len == 0, .delimiter = if (after.len == 0) null else after[0], .arguments = rest.len != 0 };
         }
         // Built-in arguments are opaque IDs, export names or summary instructions, not paths.
         if (start > 0) {
@@ -102,10 +105,12 @@ fn addCommand(a: Allocator, list: *std.ArrayList(Item), token: Token, name: Byte
 pub fn slash(a: Allocator, token: Token, catalog: ?Catalog) ![]const Item {
     var list: std.ArrayList(Item) = .empty;
     for (std.enums.values(commands.Builtin)) |action| {
+        if (token.arguments and !commands.acceptsArguments(action, token.delimiter.?)) continue;
         if (catalog != null or commands.offline(action)) try addCommand(a, &list, token, @tagName(action));
     }
     if (catalog) |current| for (current.invocations()) |cmd| {
         if (std.meta.stringToEnum(commands.Builtin, cmd.name) != null) continue;
+        if (cmd.source == .skill and token.delimiter != null and token.delimiter != ' ') continue;
         try addCommand(a, &list, token, cmd.name);
     };
     std.mem.sortUnstable(Item, list.items, {}, Item.earlier);
@@ -118,7 +123,8 @@ fn reserved(name: Bytes) bool {
 
 fn pathItem(a: Allocator, token: Token, base: Bytes, name: Bytes, directory: bool) !Item {
     const quote = token.quoted or needsQuotes(base) or needsQuotes(name);
-    const escape = std.mem.startsWith(u8, if (base.len == 0) name else base, "!");
+    // A literal first component must not become a trigger or wrapper on the next Tab.
+    const escape = std.mem.findScalar(u8, "!@~([{<`", if (base.len == 0) name[0] else base[0]) != null;
     var out: std.ArrayList(u8) = .empty;
     if (quote) try out.append(a, '"');
     if (escape) try out.appendSlice(a, "./");
@@ -166,7 +172,7 @@ pub fn paths(a: Allocator, token: Token, cwd: Bytes, credentials: tree.Credentia
         const name = row.name[0..row.namlen];
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         scanned += 1;
-        if (scanned > 4096) return error.TooManyChoices;
+        if (scanned > 4096) return error.DirectoryTooLarge;
         if (!std.ascii.startsWithIgnoreCase(name, needle) or (name[0] == '.' and needle.len == 0) or reserved(name) or !safe(name)) continue;
         const z = try std.posix.toPosixPath(name);
         const info = try tree.lookup(fd, &z) orelse return error.FileChanged;
