@@ -368,6 +368,15 @@ class TranscriptCases:
                 t.send(repeat+b'\r');t.until(b'Ctrl+Y to confirm: send original text');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_transcript_dropping_a_modifier_cannot_exit_memory_even_if_the_encoding_changes(self):
+        for tail,repeat in ((b'[100;6u',b'\x1b[100;5u'),(b'[27;6;68~',b'\x04'),(b'[100;7u',b'\x1b[27;5;100~')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
+                g=Grid(t);first=g.frame(F6);t.send(b'\x1b');returned(t);self.assertEqual(g.frame(tail+repeat+F6),first)
+                t.send(b'\x03\x1b'+tail);returned(t);self.assertEqual(g.frame(repeat+F6),first)
+                t.send(b'\x03\x1b'+tail);returned(t);t.send(b'\x1b[100;5:1u')
+            self.assertEqual(sent(t),['hello'])
+
     def test_pty_transcript_discarded_modified_enter_cannot_repeat_as_submit(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()

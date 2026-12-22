@@ -67,7 +67,7 @@ pub const Parser = struct {
     encoding: Encoding = .legacy,
     handoff: enum { none, draft, view } = .none,
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
-    returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
+    returned_by: ?struct { key: std.meta.Tag(Key), encoding: ?Encoding } = null,
     check_submission: bool = false,
 
     // A lost press may repeat, but suppressing arbitrary fresh text is unsafe.
@@ -92,7 +92,7 @@ pub const Parser = struct {
             .attributes, .kitty, .status, .ambiguous_edit, .review_restored => return false,
             else => {},
         }
-        if (self.encoding == last.encoding and std.meta.activeTag(k) == last.key) {
+        if (self.encoding != .event and (last.encoding == null or self.encoding == last.encoding) and std.meta.activeTag(k) == last.key) {
             if (k == .escape) self.dismissedEscape();
             return true;
         }
@@ -555,12 +555,19 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     // A released modifier can change a repeat into ordinary text or Enter, even if
     // the original chord has no binding. Classify before filtering by modifiers.
     if (parser.encoding != .event and (flags != 0 or cp == 13 or cp == 57414)) parser.lostPress();
-    if (flags == 4) {
+    if (flags & 4 != 0) {
         const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
         const code: u8 = @intCast(ch);
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
-        return keyEvent(action, repeated, sink);
+        if (flags == 4) return keyEvent(action, repeated, sink);
+        // Dropping Shift/Option can change both the binding and its wire encoding.
+        if (parser.encoding != .event and (parser.handoff != .none or parser.stale)) {
+            if (action) |key| if (key != .enter) {
+                parser.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null };
+            };
+        }
+        return;
     }
     if ((cp == 13 or cp == 57414) and flags <= 3) return keyEvent(if (flags != 0) .newline else .enter, repeated, sink);
     if (flags > 1) return;
