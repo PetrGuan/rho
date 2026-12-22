@@ -504,6 +504,7 @@ pub const Session = struct {
         // Snapshot readers never hold this lock across a listener or a stdout write.
         self.commits.lock();
         defer self.commits.unlock();
+        if (routing.enabled) try routing.checkSelection(self);
         const start = self.history.entries.items.len;
         const selection = self.history.selection;
         const excluded = self.history.excluded;
@@ -605,7 +606,7 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled) self.checkBatch(batch.items) catch |err| {
+        if (self.compaction.enabled or self.model.virtual or self.history.selection != null) self.checkBatch(batch.items) catch |err| {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };
@@ -707,12 +708,12 @@ pub const Session = struct {
         return result;
     }
     fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {
+        try routing.checkSelection(self);
         const binding = tools.Binding.pin(&self.cwd, &self.writes);
         if (initial) |input| if (self.hooks.preflight) |check| {
             try check(self.hooks.ctx, input, &self.cancel);
         };
         try self.cancel.check();
-        try routing.checkSelection(self);
         if (self.model.virtual) {
             try self.router.?.validate();
         } else try request.check(self, self.model);
@@ -789,6 +790,7 @@ pub const Session = struct {
     pub fn batchBytes(self: *Session, batch: []const msg.Message) !usize {
         // Even an empty answer promotes the model identity and stop metadata.
         var needed = try msg.Entry.ownedSize(self.gpa, .{ .role = .assistant, .provider = self.model.provider, .api = @import("providers/chat_context.zig").api, .model = self.model.id, .thinkingLevel = self.model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
+        if (routing.enabled and self.journal == null) needed +|= try @import("store/memory.zig").selectionBytes(self.gpa, &self.history, self.model);
         for (batch) |m| needed +|= try msg.Entry.ownedSize(self.gpa, m);
         return needed;
     }

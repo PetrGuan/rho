@@ -120,6 +120,49 @@ test "a journal preview owns space to install the selected route without a sessi
     try t.expectEqualStrings("auto", j.saved.model.?);
 }
 
+test "installing a virtual memory history never turns its selected ID into a literal request" {
+    var peer = Fake{};
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
+    var source: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .model = .{ .id = "auto", .virtual = true }, .provider = .{ .ctx = &peer, .send = Fake.send } };
+    defer source.deinit();
+    _ = try source.prompt(prompt);
+    const Host = struct {
+        fn send(p: *anyopaque, _: request.Request, _: *chat.Decoder) !?msg.Message {
+            const sent: *bool = @ptrCast(p);
+            sent.* = true;
+            return .{ .role = .assistant, .stopReason = .stop };
+        }
+    };
+    var sent = false;
+    var target: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "test", .registry = &.{}, .model = .{ .id = "auto" }, .provider = .{ .ctx = &sent, .send = Host.send } };
+    defer target.deinit();
+    try target.install(&source.history, null);
+    const leaf = target.leaf();
+    try t.expectError(error.VirtualModelUnavailable, target.prompt(prompt));
+    try t.expectError(error.VirtualModelUnavailable, target.appendStartup(&.{.{ .text = "note" }}));
+    try t.expectError(error.VirtualModelUnavailable, routing.choose(&target, t.allocator, true, null));
+    try t.expect(!sent and leaf == target.leaf());
+}
+
+test "capacity includes one pending virtual level change before committing any claimed input" {
+    var peer = Fake{};
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .model = .{ .id = "auto", .virtual = true, .thinking = "low" }, .provider = .{ .ctx = &peer, .send = Fake.send }, .compaction = .{ .enabled = true, .keepRecentTokens = 1, .reserveTokens = 1 } };
+    defer s.deinit();
+    _ = try s.prompt(prompt);
+    const leaf = s.leaf();
+    try s.queue(.steer, prompt);
+    const previous = s.history.bytes;
+    const room = try s.batchBytes(&.{ prompt, prompt });
+    s.history.bytes = @import("../limits.zig").max.history - room;
+    s.model.thinking = "max";
+    try t.expectError(error.HistoryLimitExceeded, s.prompt(prompt));
+    try t.expect(s.pendingCount() == 1 and s.leaf() == leaf and peer.sent == 1);
+    s.history.bytes = previous;
+    _ = try s.prompt(prompt);
+    try t.expect(s.pendingCount() == 0 and peer.sent == 2);
+}
+
 test "a custom first prompt stages router state until the assistant creates the journal" {
     const temp = @import("../store/fixture.zig");
     const dir = try temp.directory();

@@ -128,9 +128,33 @@ fn reason(items: []const msg.Entry) Reason {
     return .continuation;
 }
 
+fn memorySelection(s: *const Session) !@import("../store/transcript.zig").Saved {
+    const items = s.history.entries.items;
+    if (s.history.selection) |i| {
+        if (i >= items.len or (items[i].memory != .model_change and items[i].memory != .thinking_level_change)) return error.InvalidSavedModel;
+        const m = items[i].message;
+        const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "") orelse return error.InvalidSavedModel;
+        return .{ .model = m.model, .provider = provider, .has_openai = provider == .openai, .virtual = std.mem.eql(u8, m.api orelse "", api) };
+    }
+    // Ordinary in-memory sessions have no selection records. A newly registered router must
+    // not silently reinterpret an earlier literal response of the same name.
+    if (s.model.virtual) {
+        var cursor = std.mem.reverseIterator(items);
+        while (cursor.next()) |entry| {
+            if (entry.message.role != .assistant) continue;
+            const provider = std.meta.stringToEnum(msg.ProviderId, entry.message.provider orelse "");
+            return .{ .model = entry.message.model, .provider = provider, .has_openai = provider == .openai };
+        }
+    }
+    return .{};
+}
+
 pub fn checkSelection(s: *const Session) !void {
-    if (s.journal) |j| try j.saved.checkRouting(s.model.provider, s.model.id, s.model.virtual, s.explicitRoute(s.model.id));
-    if (s.model.virtual and (!registered(s.router, s.model.provider, s.model.id) or s.warming != null)) return error.VirtualModelUnavailable;
+    const active = registered(s.router, s.model.provider, s.model.id);
+    if (!s.model.virtual and active) return error.UnroutedVirtualModel;
+    if (s.model.virtual and (!active or s.warming != null)) return error.VirtualModelUnavailable;
+    const saved = if (s.journal) |j| j.saved else if (enabled) try memorySelection(s) else return;
+    try saved.checkRouting(s.model.provider, s.model.id, s.model.virtual, s.explicitRoute(s.model.id));
 }
 
 pub fn choose(s: *Session, a: Allocator, direct: bool, failed: ?msg.Message) !Binding {

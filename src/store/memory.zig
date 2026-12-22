@@ -14,25 +14,43 @@ pub fn message(a: Allocator, item: msg.Entry, id: Bytes, parent: std.json.Value)
     return .{ .bytes = try wire.encode(a, .{ .type = .message, .id = id, .parentId = parent, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message, .argumentText = try Journal.originals(a, item.message) }) };
 }
 
+const Model = @import("../providers/chat.zig").Model;
+
 /// A physical response alone cannot reconstruct a virtual selection after JSONL export.
-/// Called under the same rollback guard as the pending message.
-pub fn remember(gpa: Allocator, history: *msg.History, model: @import("../providers/chat.zig").Model) !void {
-    if (!model.virtual and history.selection == null) return;
+fn changes(history: *const msg.History, model: Model) [2]?msg.Message {
+    const none = [2]?msg.Message{ null, null };
+    if (!model.virtual and history.selection == null) return none;
     const api = if (model.virtual) @import("../models/virtual.zig").api else @import("../providers/chat_context.zig").api;
     const previous = if (history.selection) |i| history.entries.items[i].message else msg.Message{ .role = .custom };
     const changed = !std.mem.eql(u8, previous.model orelse "", model.id) or !std.mem.eql(u8, previous.provider orelse "", model.provider) or !std.mem.eql(u8, previous.api orelse "", api);
-    if (!changed and std.mem.eql(u8, previous.thinkingLevel orelse "", model.thinking)) return;
-    var row = msg.Message{ .role = .custom, .model = model.id, .provider = model.provider, .api = api, .timestamp = os.nowMs(.REALTIME) };
-    const start = history.entries.items.len;
-    if (changed) _ = try history.append(gpa, row);
-    row.thinkingLevel = model.thinking;
-    _ = try history.append(gpa, row);
-    for (history.entries.items[start..], start..) |*entry, i| {
+    if (!changed and std.mem.eql(u8, previous.thinkingLevel orelse "", model.thinking)) return none;
+    const row = msg.Message{ .role = .custom, .model = model.id, .provider = model.provider, .api = api };
+    var level = row;
+    level.thinkingLevel = model.thinking;
+    return .{ if (changed) row else null, level };
+}
+
+pub fn selectionBytes(gpa: Allocator, history: *const msg.History, model: Model) !usize {
+    var bytes: usize = 0;
+    for (changes(history, model)) |change_row| if (change_row) |m| {
+        bytes += try msg.Entry.ownedSize(gpa, m);
+    };
+    return bytes;
+}
+
+/// Called under the same rollback guard as the pending message.
+pub fn remember(gpa: Allocator, history: *msg.History, model: Model) !void {
+    for (changes(history, model)) |change_row| if (change_row) |m| {
+        var row = m;
+        row.timestamp = os.nowMs(.REALTIME);
+        const i = history.entries.items.len;
+        _ = try history.append(gpa, row);
+        const entry = &history.entries.items[i];
         entry.source = i;
         entry.memory = if (entry.message.thinkingLevel == null) .model_change else .thinking_level_change;
         history.hide(i);
         history.selection = i;
-    }
+    };
 }
 
 pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize) !wire.Raw {
