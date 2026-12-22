@@ -72,8 +72,7 @@ pub fn possibleOsc(p: ?*const Reports, text: Bytes) bool {
         var body = std.mem.cutPrefix(u8, text, prefix) orelse continue;
         if (prefix[0] == '4') {
             const id = std.mem.sliceTo(body, ';');
-            if (id.len == 0 or id.len > 3) return false;
-            for (id) |b| if (!std.ascii.isDigit(b)) return false;
+            if (colors.paletteIndex(id) == null) return false;
             if (body.len == id.len) return true;
             body = body[id.len + 1 ..];
         }
@@ -83,13 +82,24 @@ pub fn possibleOsc(p: ?*const Reports, text: Bytes) bool {
     return false;
 }
 
+// A signal cancels a draft, not the terminal's reply. Keep its prefix separately
+// from the point where fresh typed bytes must be replayed on a mismatch.
+pub fn interrupted(p: ?*const Reports, buf: []u8, n: usize, osc: bool, st: bool) ?usize {
+    if (p == null or n + 2 >= buf.len) return null;
+    if (!(if (osc) possibleOsc(p, buf[0..n]) else possiblePrivate(p, buf[0..n]))) return null;
+    std.mem.copyBackwards(u8, buf[1..][0..n], buf[0..n]);
+    buf[0] = if (osc) ']' else '[';
+    if (st) buf[n + 1] = 27;
+    return n + 1 + @intFromBool(st);
+}
+
 pub const Result = struct { decision: Decision, taken: usize };
 
 /// Reuse the still-empty ESC buffer. An unmatched control is left for ordinary key handling.
 pub fn probe(p: ?*const Reports, gap: i64, buffer: []u8, len: *usize, input: Bytes) Result {
     const expired: Result = .{ .decision = .literal, .taken = 0 };
     const reports = p orelse return expired;
-    if (gap >= 150 or (!reports.automatic and reports.pending == null)) return expired;
+    if (gap >= 150 or (len.* == 0 and !reports.automatic and reports.pending == null)) return expired;
     for (input, 0..) |b, i| {
         buffer[len.*] = b;
         const decision = classify(reports, buffer[0 .. len.* + 1]);

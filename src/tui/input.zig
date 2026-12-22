@@ -45,7 +45,7 @@ pub const Key = union(enum) {
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const status_prefix = "7501;?";
-const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, old_st, pasting };
+const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, old_st, interrupted, pasting };
 const PasteMode = enum { insert, reject, ignore };
 pub const Encoding = enum { legacy, modify_other, csi, event };
 
@@ -62,6 +62,7 @@ pub const Parser = struct {
     paste_mode: PasteMode = .insert,
     prefix: usize = 0,
     cut: usize = 0,
+    signal_len: usize = 0,
     ambiguous_return: bool = false,
     deferred_cancel: bool = false,
     utf: [4]u8 = undefined,
@@ -140,6 +141,7 @@ pub const Parser = struct {
     }
     fn restorePrefix(self: *Parser) void {
         if (self.possibleTerminator()) self.begin(.esc);
+        if (self.state == .interrupted) self.state = .esc;
         if (self.state != .esc or self.len == 0) return;
         self.osc = self.sequence[0] == ']';
         self.state = if (self.osc) .control else .csi;
@@ -151,21 +153,22 @@ pub const Parser = struct {
         std.mem.copyForwards(u8, self.sequence[0..self.len], self.sequence[1..][0..self.len]);
     }
     pub fn interrupt(self: *Parser) void {
+        const again = self.state == .interrupted;
         self.restorePrefix();
         if (self.state == .pasting) {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
             return;
         }
-        // The terminal can still be finishing a color reply after SIGINT cleared the editor.
         if (self.palette != null and self.state == .control_esc) self.state = .old_st;
-        // Never keep unrelated control strings across a cancel. A second interrupt
-        // releases even an apparently solicited prefix if the peer never finishes it.
-        const control_reply = (self.state == .control or self.state == .old_st) and self.osc and replies.possibleOsc(self.palette, self.sequence[0..self.len]);
-        const private_csi = self.state == .csi and replies.possiblePrivate(self.palette, self.sequence[0..self.len]);
-        if (self.palette != null and !self.stale and !self.full and (control_reply or private_csi)) {
-            self.pressed = null;
-            self.stale = true;
-            return;
+        const osc = (self.state == .control or self.state == .old_st) and self.osc;
+        if (!again and !self.stale and !self.full and (osc or self.state == .csi)) {
+            if (replies.interrupted(self.palette, &self.sequence, self.len, osc, self.state == .old_st)) |count| {
+                self.reset();
+                self.state = .interrupted;
+                self.signal_len = count;
+                self.len = count;
+                return;
+            }
         }
         const prefix = switch (self.state) {
             .esc, .old_st => 1,
@@ -203,22 +206,29 @@ pub const Parser = struct {
             self.stale = false;
             self.begin(.esc);
         }
-        if (!self.stale and self.state == .esc) _ = try self.afterGap(now, "", sink);
+        if (!self.stale and (self.state == .esc or (self.state == .interrupted and self.len > self.signal_len))) _ = try self.afterGap(now, "", sink);
     }
     fn afterGap(self: *Parser, now: i64, input: Bytes, sink: anytype) !usize {
-        const answer = replies.probe(self.palette, now - self.last, &self.sequence, &self.len, input);
-        if (answer.decision == .wait) return answer.taken;
+        const interrupted = self.state == .interrupted;
+        const gap = if (interrupted and self.len == self.signal_len) 0 else now - self.last;
+        const answer = replies.probe(self.palette, gap, &self.sequence, &self.len, input);
+        if (answer.decision == .wait) {
+            if (interrupted and answer.taken != 0) self.last = now;
+            return answer.taken;
+        }
         const saved = self.sequence;
         const len = self.len;
         self.len = 0;
+        const from = if (interrupted and answer.decision == .literal) self.signal_len else 0;
+        if (interrupted) self.state = if (answer.decision == .literal) .normal else .esc;
         // Even a valid suffix can be text and Ctrl+G after a real Escape.
-        if (answer.decision == .literal) try self.cancelEscape(sink) else try sink.key(.report_guard);
-        if (len != 0) {
+        if (answer.decision == .report) try sink.key(.report_guard) else if (!interrupted) try self.cancelEscape(sink);
+        if (len > from) {
             // A rejected prefix must not be claimed again by lateKey after cancellation.
             const palette = self.palette;
             defer self.palette = palette;
             if (answer.decision == .literal) self.palette = null;
-            try self.parse(saved[0..len], now, sink);
+            try self.parse(saved[from..len], now, sink);
         }
         return answer.taken;
     }
@@ -323,7 +333,9 @@ pub const Parser = struct {
             if (report) |event| try sink.key(event);
         }
         // A stale OSC can have handed the same read back with a new ESC pending.
-        if (!self.stale and now - self.last >= 35) {
+        if (self.state == .interrupted) {
+            start += try self.afterGap(now, input[start..], sink);
+        } else if (!self.stale and now - self.last >= 35) {
             if (self.possibleTerminator() and (now - self.last >= 150 or (start < input.len and input[start] != '\\'))) try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
         }

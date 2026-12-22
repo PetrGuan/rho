@@ -322,14 +322,26 @@ class ThemeCases:
         self.env.pop('NO_COLOR')
         for prefix,tail,again in ((b'\x1b]0;',b'',False),(b'\x1b]11;not-rgb',b'',False),
                                   (DA+b'\x1b]11;',b'',False),(b'\x1b]11;',b'',True),
-                                  (DA+b'\x1b[?42;',b'',False),(b'\x1b[?1:',b'',False),
+                                  (DA+b'\x1b[?42;',b'',False),(b'\x1b[?1:',b'',False),(b'\x1b]4;16;',b'',False),
                                   (b'\x1b]11;rgb:f/',b'f/f\x07'+DA,False)):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(PROMPT);t.send(b'old'+prefix);t.until(PROMPT+b'old')
                 for _ in range(2 if again else 1):
                     t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
-                t.send(tail+b'hello\r');t.until('done:月'.encode(),1);t.until((SUN if tail else INDEX)+PROMPT);t.send(b'\x04')
+                t.send(tail+b'hello\r')
+                if tail:
+                    t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(b'\x19')
+                t.until('done:月'.encode(),1);t.until((SUN if tail else INDEX)+PROMPT);t.send(b'\x04')
             self.assertEqual(sent(t),['hello'])
+
+    def test_pty_theme_interrupted_report_replays_only_post_signal_text_on_mismatch(self):
+        self.env.pop('NO_COLOR')
+        for prefix in (DA+b'\x1b[?997;', b'\x1b]11;rgb:f', b'\x1b]4;5;rgb:a',b'\x1b]7501;?'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(b'old'+prefix);t.until(PROMPT+b'old')
+                t.proc.send_signal(signal.SIGINT);t.until(PROMPT);t.send(b'/');t.send(b'tree private-id\r')
+                t.until(b'InMemorySession',1);t.until(PROMPT);t.send(b'\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')

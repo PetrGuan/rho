@@ -60,6 +60,12 @@ fn color(raw: Bytes) ?Rgb {
     return if (parts.next() != null) null else rgb;
 }
 
+pub fn paletteIndex(text: Bytes) ?u4 {
+    if (text.len == 0 or text.len > 3) return null;
+    for (text) |b| if (!std.ascii.isDigit(b)) return null;
+    return std.fmt.parseInt(u4, text, 10) catch null;
+}
+
 const Reply = struct { slot: u5, rgb: Rgb };
 pub fn parse(body: Bytes) ?Reply {
     const first = std.mem.cutScalar(u8, body, ';') orelse return null;
@@ -67,10 +73,8 @@ pub fn parse(body: Bytes) ?Reply {
     const slot: u5 = if (std.mem.eql(u8, first[0], "10")) foreground else if (std.mem.eql(u8, first[0], "11")) background else blk: {
         if (!std.mem.eql(u8, first[0], "4")) return null;
         const second = std.mem.cutScalar(u8, value, ';') orelse return null;
-        if (second[0].len == 0 or second[0].len > 3) return null;
-        for (second[0]) |b| if (!std.ascii.isDigit(b)) return null;
         value = second[1];
-        break :blk std.fmt.parseInt(u4, second[0], 10) catch return null;
+        break :blk paletteIndex(second[0]) orelse return null;
     };
     return .{ .slot = slot, .rgb = color(value) orelse return null };
 }
