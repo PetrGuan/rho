@@ -17,6 +17,11 @@ def returned(t,draft=b''):
     t.until(MAIN);t.until(READY+draft);t.until(b'\x1b[?25h')
 
 
+def check_undo(t,original=b'draft',keys=b'\x1f'):
+    # Check the restored cursor by insertion, and the full row through cursor restore.
+    t.send(keys+b'X\x01');t.until(READY+b'\x1b7'+original+b'X\x1b8')
+
+
 class Grid:
     def __init__(self,screen):self.t=screen;self.rows={}
     def frame(self,keys=None):
@@ -404,7 +409,7 @@ class TranscriptCases:
             t.until(READY);t.send(b'private\x1b[200~ tail\x1b[201~'+F6);t.until(END)
             t.send(b'\x1b\x04\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.proc.send_signal(signal.SIGINT);returned(t)
             t.send(b'\x1b');t.read(.12);t.send(b'd\r');t.until(b'Ctrl+Y to confirm');t.until(READY+b'private tail')
-            t.until(b'\x1b[?25h');t.send(b'\x1f');t.until(READY+b'private');t.send(b'\x03\x04')
+            t.until(b'\x1b[?25h');check_undo(t,b'private');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
     def test_pty_transcript_shifted_symbol_repeat_cannot_cancel_the_previous_draft(self):
@@ -412,7 +417,7 @@ class TranscriptCases:
             t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'\x1b');returned(t,b'draft')
             t.send(b'!');t.until(READY+b'draft!');t.send(b'\x1b');t.read(.12);t.send(b'1\r')
             t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft!1');t.until(b'\x1b[?25h')
-            t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+            check_undo(t);t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
     def test_pty_transcript_unshifted_option_prefix_is_still_held_after_literal_replay(self):
@@ -422,17 +427,24 @@ class TranscriptCases:
                 t.send(first);t.until(READY+b'draft'+first);t.send(b'\x1b');t.read(.12)
                 t.send(repeat+b'\x1b');t.until(READY+b'draft'+first+repeat);t.read(.12);t.send(repeat+b'\r')
                 t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft'+first+repeat*2);t.until(b'\x1b[?25h')
-                t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+                check_undo(t);t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
     def test_pty_transcript_held_q_only_suppresses_identical_return_bytes(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'q');returned(t,b'draft')
             t.send(b'qqxq');t.until(READY+b'draftxq')
-            for other in (b'x',b'\x1b[113u',b'\x1b[120;1:1u'):
+            for other in (b'x',b'\r',b'\x1b[113u',b'\x1b[120;1:1u'):
                 t.send(b'\x03draft'+F6);t.until(END);t.send(b'q'+other);returned(t,b'draft')
                 t.send(b'q!');t.until(READY+b'draftq!')
             t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_transcript_inner_escape_keeps_the_closing_q_repeat_guard(self):
+        self.context_log(conversation(1))
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.send(b'draft');g=Grid(t);listing=g.frame(F6);g.frame(b'\r');self.assertEqual(g.frame(b'\x1b'),listing)
+            t.send(b'q');returned(t,b'draft');t.send(b'qqx');t.until(READY+b'draftx');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
     def test_pty_transcript_both_initial_and_repeated_option_chords_split_after_escape(self):
@@ -441,7 +453,7 @@ class TranscriptCases:
                 t.until(READY);t.send(b'draft\x1b[200~ tail\x1b[201~'+F6);t.until(END);t.send(b'\x1b');returned(t,b'draft tail')
                 t.send(suffix+b'\x1b');t.read(.12);t.send(suffix+b'\r')
                 t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft tail');t.until(b'\x1b[?25h')
-                t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+                check_undo(t);t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
     def test_pty_transcript_legacy_option_suffix_survives_a_signal_and_split_repeat(self):
@@ -451,7 +463,7 @@ class TranscriptCases:
                 t.send(b'\x1b'+suffix+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.proc.send_signal(signal.SIGINT)
                 returned(t,b'draft tail');t.send(b'\x1b');t.read(.12);t.send(suffix+b'\r')
                 t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft tail');t.until(b'\x1b[?25h')
-                t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+                check_undo(t);t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
     def test_pty_transcript_uncertain_cancel_cannot_send_old_text_with_fresh_input(self):
@@ -526,7 +538,7 @@ class TranscriptCases:
                 t.send(b'draft\x15');g=Grid(t);g.frame(F6);self.assertIn('1/2',g.frame(UP)[0])
                 if leave:t.send(leave)
                 else:t.proc.send_signal(signal.SIGINT)
-                returned(t);t.send(repeat+b'\x0e\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+                returned(t);check_undo(t,keys=repeat+b'\x0e\x1f');t.send(b'\x03\x04')
             self.assertEqual(sent(t),['hello'])
 
     def test_pty_transcript_signal_preserves_undo_after_inner_escape_or_empty_enter(self):
@@ -537,7 +549,7 @@ class TranscriptCases:
                 t.until(READY);t.send(b'draft'+suffix);g=Grid(t);listing=g.frame(F6);g.frame(b'\r')
                 if key==b'\x1b':self.assertEqual(g.frame(key),listing)
                 t.proc.send_signal(signal.SIGINT);returned(t);t.send(key+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m')
-                t.send(undo);t.until(READY+b'draft');t.send(b'\x03\x04')
+                check_undo(t,keys=undo);t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
     def test_pty_transcript_interrupt_after_enter_cannot_submit_a_held_key(self):

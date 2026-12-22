@@ -80,7 +80,7 @@ pub const Parser = struct {
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
         // Typeahead can also end the run of identical q presses that closed the view.
-        if (k == .text and self.returned_by != null and self.returned_by.?.key == .text) _ = self.held(k);
+        if (self.returned_by != null and self.returned_by.?.key == .text) _ = self.held(k);
         if (self.encoding == .event) return;
         // A held Shift/Option+Enter may repeat as Enter after the modifier is released.
         if (k == .newline and (self.handoff == .view or (self.stale and self.stale_view))) self.check_submission = true;
@@ -433,7 +433,7 @@ pub const Parser = struct {
                 },
                 .normal => {
                     // The first press and a later repeat may both split after the ESC.
-                    defer if (after_escape) self.optionKey(byte, control(byte));
+                    defer if (after_escape and self.handoff != .view) self.optionKey(byte, control(byte));
                     if (!self.stale) self.pressed = byte;
                     if (byte >= 128) {
                         self.need = std.unicode.utf8ByteSequenceLength(byte) catch continue;
