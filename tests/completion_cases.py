@@ -81,6 +81,14 @@ class CompletionCases:
             t.send(b'\x03\x04')
         self.assertEqual(len(sent(t)),0);self.assertNotIn(b'[working',t.data)
 
+    def test_pty_completion_late_printable_at_menu_exit_cannot_silently_change_a_command(self):
+        for tail in (b'[98u',b'[27;3;98~'):
+            with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree private-id\x01'+b'\x1b[C'*5+b'\t');t.until(b'[1/2] /tree')
+                t.send(b'\x1b');displayed(t,b'/tree');t.send(tail+b'\x1b[98u\r')
+                t.until(b'Ctrl+Y to confirm: send original text');t.until(b'/treeb');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
     def test_pty_completion_pending_picker_navigation_cannot_resubmit_history(self):
         put(self.wd/'alpha','a');put(self.wd/'beta','b')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:

@@ -362,7 +362,8 @@ class TranscriptCases:
             self.assertFalse(sent(t))
 
     def test_pty_transcript_discarded_text_cannot_repeat_into_an_unreviewed_request(self):
-        for key,repeat in ((b'b',b'b'),(b'\x1b[98u',b'\x1b[98u'),(b'\x1bb',b'b'),(b'\x1b[b',b'b'),(b'\x1bOb',b'b')):
+        for key,repeat in ((b'b',b'b'),(b'\x1b[98u',b'\x1b[98u'),(b'\x1bb',b'b'),(b'\x1b[b',b'b'),(b'\x1bOb',b'b'),
+                           (b'\x1b[27;3;98~',b'b'),(b'\x1b[98;3u',b'b'),(b'\x1b[98;5u',b'b')):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);g=Grid(t)
                 t.send(b'/tree private-id\x01');g.frame(F6);g.frame(UP);t.send(b'\x03'+key);returned(t)

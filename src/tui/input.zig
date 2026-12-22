@@ -72,7 +72,7 @@ pub const Parser = struct {
 
     // A lost printable press may repeat, but suppressing arbitrary fresh text is unsafe.
     fn lostText(self: *Parser) void {
-        if (self.handoff == .view or (self.stale and self.stale_view)) self.check_submission = true;
+        if (self.handoff == .view or self.stale) self.check_submission = true;
     }
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
@@ -439,7 +439,7 @@ pub const Parser = struct {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
                 self.encoding = .modify_other;
                 defer self.encoding = .legacy;
-                return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
+                return modified(self, decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
             var groups = std.mem.splitScalar(u8, params, ';');
             const number = decimal(groups.next().?) orelse return;
@@ -532,7 +532,7 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
     }
     parser.encoding = if (std.mem.findScalar(u8, attributes, ':') != null) .event else .csi;
     defer parser.encoding = .legacy;
-    try modified(cp, shifted, base, encoded, event == 2, sink);
+    try modified(parser, cp, shifted, base, encoded, event == 2, sink);
 }
 fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     const key = action orelse return;
@@ -543,9 +543,11 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     };
     try sink.key(key);
 }
-fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, repeated: bool, sink: anytype) !void {
+fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, repeated: bool, sink: anytype) !void {
     if (encoded == 0) return;
     const flags = (encoded - 1) & ~@as(u21, 192);
+    // Releasing the modifier first may repeat a printable key, even one with no binding.
+    if (flags > 1 and parser.encoding != .event and cp >= 32 and cp != 127 and (cp < 57344 or cp > 63743)) parser.lostText();
     if (flags == 4) {
         const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
