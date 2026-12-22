@@ -174,6 +174,17 @@ class GraphicsCases:
             self.assertEqual(list(g.images.values()),[image['data'].encode()])
             start=t.mark;t.send(F6);returned(t,b'draft');g.released(start);t.send(b'\x03\x04')
 
+    def test_pty_graphics_stopped_reader_can_recover_after_preview_idle_deadline(self):
+        self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
+        self.context_log([message('u',None,'user',[png(384,384,42)])])
+        with terminal(self,'--session','context') as t:
+            t.until(READY);t.send(b'private');g=Grid(t);g.frame(F6);t.send(b'\r');t.until(BEGIN);start=t.mark
+            t.until(b'\x1b_Gq=2,i=');time.sleep(1.25) # past the upload deadline but within the cleanup deadline
+            t.until(FRAME_END);partial=bytes(t.data[start:t.mark]);ident=re.search(rb'\x1b_Gq=2,i=(\d+),',partial)[1]
+            self.assertIn(b'\x1b_Gq=2,i='+ident+b',d=I,a=d\x1b\\',partial)
+            self.assertEqual(g.frame()[1],'[image]');self.assertTrue(g.full)
+            t.send(F6);returned(t,b'private');t.send(b'\x03\x04')
+
     def test_pty_graphics_pending_input_breaks_backpressure_and_redraws_as_text(self):
         self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
         image=png(384,384,42);self.context_log([message('u',None,'user',[image])])

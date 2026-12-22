@@ -295,7 +295,7 @@ pub const Terminal = struct {
                 .AGAIN => {
                     if (self.raw and os.signalStatus() != 0) return error.Aborted;
                     if (deadline == null) deadline = os.nowMs(.MONOTONIC) + budget;
-                    if (os.nowMs(.MONOTONIC) >= deadline.?) return error.TerminalStalled;
+                    if (os.nowMs(.MONOTONIC) >= deadline.?) return if (policy == .preview) error.PreviewInterrupted else error.TerminalStalled;
                     // Only large optional graphics use an idle deadline. Yield to input
                     // without reading it; restoration and diagnostics retain a total bound.
                     const events: i16 = if (policy == .preview) c.POLL.OUT | c.POLL.IN else c.POLL.OUT;
