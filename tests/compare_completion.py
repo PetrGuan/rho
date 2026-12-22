@@ -8,10 +8,10 @@ import tempfile
 import unittest
 
 from contract import CASES,PI_SHA,isolated,pack
-from completion_cases import displayed
+from completion_cases import displayed,replay_completion
 from instruction_cases import put
 from paste_cases import sent
-from terminal_cases import READY,terminal
+from terminal_cases import READY
 
 REFERENCE=r'''
 import {text} from 'node:stream/consumers';
@@ -54,7 +54,7 @@ def main(pi,app):
             cases.append(dict(query='look '+prefix+'fi',slash=False,marker='look '+value))
         expected=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',REFERENCE],cwd=pi,env=case.env,
             input=pack(dict(root=str(case.wd),cases=cases,commands=commands)).encode(),timeout=15))
-        with terminal(case,'--no-session','--no-tools',script=dict(responses=[CASES['read'][1]]*len(cases))) as t:
+        with replay_completion(case,'--no-session','--no-tools',script=dict(responses=[CASES['read'][1]]*len(cases))) as t:
             t.until(READY)
             for sample in cases:
                 t.send(sample['query'].encode()+b'\t')

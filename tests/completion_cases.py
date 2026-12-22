@@ -1,4 +1,5 @@
 """Real terminal completion, including two scans deliberately returned in reverse order."""
+import contextlib
 import os
 import select
 import signal
@@ -10,18 +11,34 @@ from terminal_cases import READY,terminal
 from paste_cases import paste,sent
 
 
+@contextlib.contextmanager
+def replay_completion(case,*args,script,pass_fds=()):
+    # Seeing a redraw or a worker retire does not imply that typeahead has been drained.
+    original=case.env
+    done,w=socket.socketpair()
+    with done,w:
+        done.settimeout(4);case.env=dict(original,RHO_TEST_COMPLETION_DRAIN_FD=str(w.fileno()))
+        try:
+            with terminal(case,*args,script=script,pass_fds=(*pass_fds,w.fileno())) as t:
+                w.close();t.drained=done;yield t
+        finally:case.env=original
+
+
 def displayed(screen,marker):
     screen.until(READY+marker)
-    while screen.read(.03):pass
+    if hasattr(screen,'drained'):assert screen.drained.recv(1)==b'.'
+    else:
+        # Production binary in the loopback test has no replay-only synchronization FD.
+        while screen.read(.03):pass
 
 
 class CompletionCases:
     def test_pty_completion_slash_and_history_keys_never_submit_the_picker(self):
         home=self.resource_home();put(home/'prompts'/'public.md','chosen $1');skill(home/'skills'/'probe','instructions')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*3)) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]]*3)) as t:
             t.until(READY);t.send(b'first\r');t.until('done:月'.encode());t.until(READY)
-            t.send(b'/he\t');t.until(b'[1/1] /help');t.send(b'\x10');t.until(READY+b'first');t.send(b'\x0e');t.until(READY+b'/he')
-            t.send(b'\t');t.until(b'[1/1] /help');t.send(b'\x1b');t.until(READY+b'/he')
+            t.send(b'/he\t');t.until(b'[1/1] /help');t.send(b'\x10');displayed(t,b'first');t.send(b'\x0e');t.until(READY+b'/he')
+            t.send(b'\t');t.until(b'[1/1] /help');t.send(b'\x1b');displayed(t,b'/he')
             t.send(b'\x15/pu\t');t.until(b'[1/1] /public');t.send(b'\r');displayed(t,b'/public ')
             t.send(b'arg\r');t.until('done:月'.encode());t.until(READY)
             t.send(b'/pro\t');t.until(b'[1/1] /skill:probe');t.send(b'\t');displayed(t,b'/skill:probe ')
@@ -31,9 +48,9 @@ class CompletionCases:
         self.assertNotIn(b'Ctrl+P/N history',t.data)
 
     def test_pty_completion_rejects_a_builtin_that_would_submit_its_suffix_as_a_prompt(self):
-        with terminal(self,'--no-session',script={}) as t:
+        with replay_completion(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'/ne private-id\x01'+b'\x1b[C'*3+b'\t');t.until(b'No completions')
-            t.until(READY+b'/ne\x1b7 private-id');t.send(b'\x03');t.until(READY)
+            displayed(t,b'/ne\x1b7 private-id');t.send(b'\x03');t.until(READY)
             t.send(b'/tre id\x01'+b'\x1b[C'*4+b'\t');t.until(b'[1/2] /tree')
             t.send(b'\t');displayed(t,b'/tree\x1b7 id');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
@@ -74,7 +91,7 @@ class CompletionCases:
         self.assertEqual(sent(t),['previous'])
 
     def test_pty_completion_edit_dismisses_menu_without_sending_a_buffered_enter(self):
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'/he\t');t.until(b'[1/1] /help');t.send(b'Z\r');displayed(t,b'/heZ')
             self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['/heZ'])
@@ -90,7 +107,7 @@ class CompletionCases:
         self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
     def test_pty_completion_builtin_suffix_respects_the_command_whitespace_policy(self):
-        with terminal(self,'--no-session',script={}) as t:
+        with replay_completion(self,'--no-session',script={}) as t:
             t.until(READY);t.send('/exp　report'.encode()+b'\x01'+b'\x1b[C'*4+b'\t');t.until(b'[1/1] /export')
             t.send(b'\t');displayed(t,b'/export\x1b7'+'　report'.encode());t.send(b'\x03');t.until(READY)
             t.send('/tre　id'.encode()+b'\x01'+b'\x1b[C'*4+b'\t');t.until(b'No completions');t.until(READY);t.send(b'\x03\x04')
@@ -98,7 +115,7 @@ class CompletionCases:
 
     def test_pty_completion_keeps_buffered_edits_and_paste_but_not_a_submit(self):
         put(self.resource_home()/'prompts'/'public.md','chosen $1')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
             t.until(READY)
             for suffix in (b'arg',paste('arg')):
                 t.send(b'/pu\t');t.until(b'[1/1] /public');t.send(b'\t'+suffix+b'\r')
@@ -108,7 +125,7 @@ class CompletionCases:
 
     def test_pty_completion_directory_trigger_is_not_reinterpreted_as_a_second_search(self):
         put(self.wd/'@scope'/'real','a');put(self.wd/'scope'/'wrong','b')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'@@sc\t');displayed(t,b'./@scope/');t.send(b'\t');displayed(t,b'./@scope/real')
             t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['./@scope/real'])
@@ -154,9 +171,9 @@ class CompletionCases:
 
     def test_pty_completion_movement_closes_an_open_menu_and_undo_is_one_edit(self):
         put(self.wd/'alpha','a');put(self.wd/'alpine','b')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
             t.until(READY);t.send(b'./al\t');t.until(b'[1/2] ./alpha')
-            t.send(b'\x1b[D');t.until(b'./a\x1b7l\x1b8');t.send(b'\x1b[C!\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x1b[D');displayed(t,b'./a\x1b7l\x1b8');t.send(b'\x1b[C!\r');t.until('done:月'.encode());t.until(READY)
             t.send(paste('P'*1100)+b' ./alph\t');displayed(t,b'[paste #1 1100 chars] ./alpha')
             t.send(b'\x1f!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['./al!','P'*1100+' ./alph!'])
@@ -165,10 +182,10 @@ class CompletionCases:
         put(self.wd/'alpha','body')
         old,a=socket.socketpair();new,b=socket.socketpair()
         self.env.update(RHO_TEST_COMPLETION_1_FD=str(a.fileno()),RHO_TEST_COMPLETION_2_FD=str(b.fileno()))
-        with old,a,new,b,terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]),pass_fds=(a.fileno(),b.fileno())) as t:
+        with old,a,new,b,replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]]),pass_fds=(a.fileno(),b.fileno())) as t:
             old.settimeout(4);new.settimeout(4);a.close();b.close();t.until(READY)
             t.send(b'./al\t');self.assertEqual(old.recv(1),b'!');put(self.wd/'alpine','second')
-            t.send(b'\x1b[D\x1b[C!\x7f\t');self.assertEqual(new.recv(1),b'!')
+            t.send(b'\x1b[D\x1b[C!\x7f\t');self.assertEqual(new.recv(1),b'!');self.assertEqual(t.drained.recv(1),b'.')
             new.sendall(b'+');self.assertEqual(new.recv(1),b'.');t.until(b'[1/2] ./alpha')
             old.sendall(b'+');self.assertEqual(old.recv(1),b'.');t.send(b'\x1b[B');t.until(b'[2/2] ./alpine')
             t.send(b'\r');displayed(t,b'./alpine');t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
@@ -200,7 +217,7 @@ class CompletionCases:
 
     def test_pty_completion_disappears_on_interrupt_and_reloads_command_names(self):
         home=self.resource_home();old=put(home/'prompts'/'sample.md','before')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'/sam\t');t.until(b'[1/1] /sample');t.send(b'\x03');t.until(READY)
             old.unlink();put(home/'prompts'/'sample-new.md','after');t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(READY)
             t.send(b'/sam\t');t.until(b'[1/1] /sample-new');t.send(b'\r\r');displayed(t,b'/sample-new ')
@@ -211,7 +228,7 @@ class CompletionCases:
         home=self.resource_home();put(self.wd/'outside'/'hidden','fixture');(self.wd/'link').symlink_to('outside')
         os.mkfifo(self.wd/'fifo');secret=put(home/'auth.json','{}');os.link(secret,self.wd/'hard-alias')
         put(self.wd/'bad\x1b]52;danger\x07','ignored');put(self.wd/'nested'/'normal','normal')
-        with terminal(self,'--no-session',script={}) as t:
+        with replay_completion(self,'--no-session',script={}) as t:
             t.until(READY)
             for prefix in ('../','link/','.git/'):
                 t.send(prefix.encode()+b'\t');t.until(b'Completion unavailable');displayed(t,prefix.encode());t.send(b'\x03');t.until(READY)
@@ -222,7 +239,7 @@ class CompletionCases:
 
     def test_pty_completion_directory_cap_never_auto_selects_a_truncated_list(self):
         for i in range(257):put(self.wd/f'name-{i:03d}','')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+        with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'name-\t');t.until(b'Too many completions');displayed(t,b'name-')
             t.send(b'256\t');displayed(t,b'name-256');t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['name-256'])
