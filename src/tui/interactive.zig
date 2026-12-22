@@ -801,7 +801,8 @@ const Ui = struct {
     // Releasing a borrowed event can start tools or a second positional prompt. Resolve
     // a possible cancel first, without spinning on a readable worker pipe.
     fn waitingForEscape(self: *const Ui) bool {
-        return self.parser.state == .esc and !self.parser.stale and !self.stopping and !self.pause and !self.out.session.cancel.stopped();
+        // A finished projection has no next action. Its draft handoff must own the suffix.
+        return self.run.change == null and self.parser.state == .esc and !self.parser.stale and !self.stopping and !self.pause and !self.out.session.cancel.stopped();
     }
     fn event(self: *Ui) !void {
         if (self.run.change != null) return self.finishChange();

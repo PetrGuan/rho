@@ -129,6 +129,13 @@ class ThemeCases:
                 time.sleep(.075);t.send(suffix+b'\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
+    def test_pty_theme_ready_tree_change_owns_its_split_alt_enter(self):
+        self.env.pop('NO_COLOR');log=self.context_log([message('u',None,'user','private')]);before=log.read_bytes()
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(PROMPT);t.send(b'/tree u\r\x1b');t.until(b'Draft restored');t.until(PROMPT+b'private');t.until(b'\x1b[?25h')
+            t.send(b'\r!');t.until(PROMPT+b'private!');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_theme_escape_after_an_unfinished_osc_clears_the_restored_draft(self):
         self.env.pop('NO_COLOR')
         self.context_log([message('u',None,'user','private'),message('a','u','assistant','other',stopReason='stop')])
