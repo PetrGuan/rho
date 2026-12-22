@@ -47,38 +47,44 @@ pub const Catalog = struct {
         return self.commands;
     }
 
-    pub fn expand(self: Catalog, a: Allocator, text: Bytes) !Bytes {
-        if (self.commands.len == 0 or text.len < 2 or text[0] != '/') return text;
+    pub fn lookup(self: Catalog, text: Bytes) !?struct { command: *const Command, args: Bytes } {
+        if (self.commands.len == 0 or text.len < 2 or text[0] != '/') return null;
         const invocation = text[1..];
         if (std.mem.startsWith(u8, invocation, skill_prefix)) {
-            if (!self.skill_commands) return text;
+            if (!self.skill_commands) return null;
             const space = std.mem.findScalar(u8, invocation, ' ') orelse invocation.len;
-            for (self.commands) |cmd| {
-                if (cmd.source != .skill or !eq(cmd.name, invocation[0..space])) continue;
-                const args = try cli.trimPipe(invocation[space..]);
-                var out: std.ArrayList(u8) = .empty;
-                try out.appendSlice(a, "<skill name=\"");
-                try instructions.escape(a, &out, cmd.name[skill_prefix.len..]);
-                try out.appendSlice(a, "\" location=\"");
-                try instructions.escape(a, &out, cmd.sourceInfo.path);
-                try out.appendSlice(a, "\">\nReferences are relative to ");
-                try out.appendSlice(a, cmd.sourceInfo.baseDir);
-                try out.appendSlice(a, ".\n\n");
-                try out.appendSlice(a, try cli.trimPipe(cmd.document.body));
-                try out.appendSlice(a, "\n</skill>");
-                if (args.len != 0) {
-                    try out.appendSlice(a, "\n\n");
-                    try limits.append(a, &out, args, limits.max.frame);
-                }
-                return out.items;
+            for (self.commands) |*cmd| {
+                if (cmd.source == .skill and eq(cmd.name, invocation[0..space])) return .{ .command = cmd, .args = invocation[space..] };
             }
-            return text;
+            return null;
         }
         const call = try templates.split(invocation);
-        for (self.commands) |cmd| {
-            if (cmd.source == .prompt and eq(cmd.name, call.name)) return templates.expand(a, cmd.document.body, call.args);
+        for (self.commands) |*cmd| {
+            if (cmd.source == .prompt and eq(cmd.name, call.name)) return .{ .command = cmd, .args = call.args };
         }
-        return text;
+        return null;
+    }
+
+    pub fn expand(self: Catalog, a: Allocator, text: Bytes) !Bytes {
+        const call = try self.lookup(text) orelse return text;
+        const cmd = call.command;
+        if (cmd.source == .prompt) return templates.expand(a, cmd.document.body, call.args);
+        const args = try cli.trimPipe(call.args);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, "<skill name=\"");
+        try instructions.escape(a, &out, cmd.name[skill_prefix.len..]);
+        try out.appendSlice(a, "\" location=\"");
+        try instructions.escape(a, &out, cmd.sourceInfo.path);
+        try out.appendSlice(a, "\">\nReferences are relative to ");
+        try out.appendSlice(a, cmd.sourceInfo.baseDir);
+        try out.appendSlice(a, ".\n\n");
+        try out.appendSlice(a, try cli.trimPipe(cmd.document.body));
+        try out.appendSlice(a, "\n</skill>");
+        if (args.len != 0) {
+            try out.appendSlice(a, "\n\n");
+            try limits.append(a, &out, args, limits.max.frame);
+        }
+        return out.items;
     }
 
     pub fn appendSkills(self: Catalog, a: Allocator, system: *std.ArrayList(u8)) !void {

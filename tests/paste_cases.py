@@ -60,6 +60,33 @@ class PasteCases:
                 t.send(b'\x03');t.until(b'> ');t.send(b'safe\r');t.until('done:月'.encode());t.until(b'> ');t.send(b'\x04')
             self.assertEqual(sent(t),['safe'])
 
+    def test_pty_paste_block_reveals_real_template_dispatch_with_or_without_leading_spaces(self):
+        from instruction_cases import put
+        put(self.resource_home()/'prompts'/'public.md','safe')
+        for leading in (True,False):
+            text=(' '*1001 if leading else '')+'/public private-id'+('' if leading else ' '*1001)
+            with self.subTest(leading=leading):
+                with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(READY);t.send(paste(text)+b'\r\r');t.until(b'[Paste expanded');t.until(b'/public private-id')
+                    while t.read(.05):pass
+                    self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                self.assertEqual(sent(t),[text if leading else 'safe'])
+                self.assertIn(b'leading whitespace: send original text' if leading else b'send expanded template',t.data)
+
+    def test_pty_paste_block_changed_dispatch_needs_a_fresh_review_before_sending(self):
+        from instruction_cases import put
+        put(self.resource_home()/'prompts'/'public.md','safe')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste('/public private-id'+' '*1001)+b'\r')
+            t.until(b'send expanded template');t.until(b'/public private-id')
+            while t.read(.05):pass
+            t.send(b' \r\r');t.until(b'leading whitespace: send original text');t.until(b'/public private-id')
+            while t.read(.05):pass
+            t.send(b'\x7f\r\r');t.until(b'send expanded template');t.until(b'/public private-id')
+            while t.read(.05):pass
+            self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['safe'])
+
     def test_pty_paste_block_buffered_eof_cannot_delete_a_local_command_prefix(self):
         for key in (b'\x04',b'\x1b[100;5u',b'\x1b[27;5;100~'):
             with self.subTest(key=key):

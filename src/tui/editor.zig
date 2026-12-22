@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Review = struct {
     start: usize,
     end: usize,
+    intent: ?@import("commands.zig").Intent = null,
 
     // Keep both omission indicators through edits without rescanning the middle of a large paste.
     fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
@@ -23,7 +24,7 @@ const Review = struct {
                 if (!whitespace(cp)) break;
             } else {
                 if (from >= self.end) return self;
-                return .{ .start = self.start - (to - from) + added, .end = last };
+                return .{ .start = self.start - (to - from) + added, .end = last, .intent = self.intent };
             }
         }
         while (first < last) {
@@ -37,7 +38,7 @@ const Review = struct {
             if (!whitespace(std.unicode.utf8Decode(text[pos..last]) catch unreachable)) break;
             last = pos;
         }
-        return if (first == last) null else .{ .start = first, .end = last };
+        return if (first == last) null else .{ .start = first, .end = last, .intent = self.intent };
     }
 };
 

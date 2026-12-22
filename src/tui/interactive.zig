@@ -11,18 +11,13 @@ const cli = @import("../cli.zig");
 const Run = @import("../run_channel.zig").Run;
 const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
+const commands = @import("commands.zig");
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
 const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
-
-fn commandTail(command: Bytes, verb: Bytes) !?Bytes {
-    const tail = std.mem.cutPrefix(u8, command, verb) orelse return null;
-    const arg = try cli.trimPipe(tail);
-    return if (tail.len == 0 or arg.len < tail.len) arg else null;
-}
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -243,37 +238,46 @@ const Ui = struct {
         const text = expanded orelse self.editor.text.items;
         const command = try cli.trimPipe(text);
         self.redraw = true;
-        if (expanded != null and std.mem.startsWith(u8, command, "/")) {
-            // Never execute a command hidden inside a badge, even with a buffered second Enter.
-            try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?, command.len);
-            self.restoring = true;
-            try self.term.write("\r\n[Paste expanded · unknown slash input goes to the model · nothing sent]\r\n");
-            // Preserve the verb even if the editable row itself cannot fit it.
-            if (self.term.columns() < 32) {
-                var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
-                while (it.i < it.bytes.len) {
-                    const at = it.i;
-                    if (cli.whitespace(it.nextCodepoint().?)) {
-                        it.i = at;
-                        break;
-                    }
-                }
-                try self.term.display(command[0..it.i], false);
-                try self.newline();
-            }
-            return;
-        }
         if (command.len == 0) {
             self.editor.reset();
             return self.newline();
         }
-        if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
+        const action = try commands.builtin(command);
+        if (expanded != null and command[0] == '/') try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?, command.len);
+        if (self.editor.review) |*review| {
+            const catalog = if (self.out.sources) |src| src.current.catalog else @import("../resources.zig").Catalog{};
+            const intent = try commands.Intent.resolve(action, if (self.out.ready()) catalog else null, text);
+            if (review.intent != intent) {
+                // An edit can turn a template into a raw submission without changing its visible verb.
+                review.intent = intent;
+                if (command[0] == '/') self.editor.cursor = review.start;
+                self.restoring = true;
+                try self.term.write("\r\n[Paste expanded · next Enter: ");
+                try self.term.write(intent.notice());
+                try self.term.write(" · nothing sent]\r\n");
+                // Preserve the verb even if the editable row itself cannot fit it.
+                if (command[0] == '/' and self.term.columns() < 32) {
+                    var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
+                    while (it.i < it.bytes.len) {
+                        const at = it.i;
+                        if (cli.whitespace(it.nextCodepoint().?)) {
+                            it.i = at;
+                            break;
+                        }
+                    }
+                    try self.term.display(command[0..it.i], false);
+                    try self.newline();
+                }
+                return;
+            }
+        }
+        if (action == .quit or action == .exit) {
             self.stopping = true;
             return;
         }
-        if (try commandTail(command, "/bug")) |tail| {
+        if (action == .bug) {
             try self.newline();
-            if (tail.len != 0) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
+            if (command.len != "/bug".len) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
             self.editor.reset();
             const s = self.out.session;
             const report = try @import("../bug_report.zig").Report.preview(s.gpa, &s.history);
@@ -282,11 +286,11 @@ const Ui = struct {
             try self.term.write(report);
             return self.term.write("\r\n");
         }
-        if (try commandTail(command, "/share") != null) {
+        if (action == .share) {
             self.editor.reset();
             return self.term.write("\r\n[Sharing unavailable · use /export for a local copy · nothing sent]\r\n");
         }
-        if (std.mem.eql(u8, command, "/reload")) {
+        if (action == .reload) {
             self.editor.reset();
             try self.newline();
             const sources = self.out.sources.?;
@@ -306,7 +310,8 @@ const Ui = struct {
             try self.term.display(catalog.warnings, true);
             return self.term.write("[Resources reloaded]\r\n");
         }
-        if (try commandTail(command, "/export")) |tail| {
+        if (action == .@"export") {
+            const tail = try cli.trimPipe(command["/export".len..]);
             try self.newline();
             const s = self.out.session;
             var pool = std.heap.ArenaAllocator.init(s.gpa);
@@ -321,14 +326,14 @@ const Ui = struct {
             return self.term.write("[Exporting raw branch locally, including hidden entries · Ctrl+C to cancel]\r\n");
         }
         if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
-        if (std.mem.eql(u8, command, "/session")) {
+        if (action == .session) {
             try self.newline();
             try self.run.startChange(.stats);
             self.editor.reset();
             try self.reporter.set(.working);
             return self.term.write("[Reading session stats · Ctrl+C to cancel]\r\n");
         }
-        if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
+        if (action == .compact) {
             try self.newline();
             self.warned = false;
             try self.run.startChange(.{ .compact = try cli.trimPipe(command[8..]) });
@@ -336,8 +341,8 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
         }
-        const summarize = std.mem.eql(u8, command, "/tree-summary") or std.mem.startsWith(u8, command, "/tree-summary ");
-        if (summarize or std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
+        const summarize = action == .@"tree-summary";
+        if (summarize or action == .tree) {
             try self.newline();
             // Entry IDs are opaque. Only the first separating space belongs to the command.
             const verb: Bytes = if (summarize) "/tree-summary" else "/tree";
@@ -354,10 +359,10 @@ const Ui = struct {
             self.editor.reset();
             return;
         }
-        if (std.mem.eql(u8, command, "/help")) {
+        if (action == .help) {
             try self.newline();
             try self.term.write(guide);
-        } else if (std.mem.eql(u8, command, "/new")) {
+        } else if (action == .new) {
             try self.out.session.reset();
             try self.reporter.clear();
             try self.reporter.set(.idle);
