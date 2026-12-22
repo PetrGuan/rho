@@ -1,6 +1,7 @@
 """One-shot login lifecycle: synthetic adapter, private PTY and IPv4 loopback only."""
 import contextlib
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -41,8 +42,8 @@ def closed(port):
 
 
 class Peer:
-    def __init__(self,proc,control,reader,master):
-        self.proc,self.control,self.reader,self.master=proc,control,reader,master
+    def __init__(self,proc,control,reader,master,slave):
+        self.proc,self.control,self.reader,self.master,self.slave=proc,control,reader,master,slave
         self.screen=bytearray();self.nonce='';self.finished=False
 
     def line(self):
@@ -122,7 +123,7 @@ def attempt(probe,work,env,mode='browser',*,tty=False,term='xterm',**flags):
         with first,second,first.makefile('rb') as reader,sp.Popen(argv,cwd=work,pass_fds=(second.fileno(),),
                 env=settings,stdin=slave if tty else sp.DEVNULL,
                 stdout=slave if tty else sp.PIPE,stderr=sp.PIPE) as proc:
-            second.close();p=Peer(proc,first,reader,master)
+            second.close();p=Peer(proc,first,reader,master,slave)
             try:
                 yield p
                 assert p.finished
@@ -148,7 +149,7 @@ def check(probe,app,home):
     work=home/'project';work.mkdir(mode=0o700);env=isolated(home)
     def login(*args,**opts):return attempt(probe,work,env,*args,**opts)
     binary=app.read_bytes()
-    assert all(mark not in binary for mark in (b'RHO_TEST_LOGIN_FD',b'fixture+browser',b'Paste the full redirect URL',b'Callback route not found.'))
+    assert all(mark not in binary for mark in (b'RHO_TEST_LOGIN_FD',b'fixture+browser',b'callback-ready',b'Paste the full redirect URL',b'Callback route not found.'))
     with sp.Popen([app,'--no-session','--mode','rpc'],cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
         try:
             proc.stdin.write(b'{"type":"get_state"}\n');proc.stdin.flush()
@@ -218,15 +219,32 @@ def check(probe,app,home):
         with p.connect() as incomplete:
             incomplete.sendall(b'GET /callback?code=partial');p.submit(p.manual())
             p.finish(writes=1,exchanges=1,received='manual');disconnected(incomplete);closed(p.port)
-    with login('either',tty=True) as p:
-        p.ready(True)
-        with p.connect() as browser:
-            browser.sendall(b'GET ');assert p.get(path='/other')==404
-            p.proc.send_signal(signal.SIGSTOP)
-            Screen(p.master,None,p.proc).stopped()
-            browser.sendall(f'/callback?state={p.nonce}&code={BROWSER} HTTP/1.1\r\nHost: {HOST}:{p.port}\r\n\r\n'.encode())
-            p.submit(p.manual()[:-1]+'&extra='+'a'*650+'\r');p.proc.send_signal(signal.SIGCONT)
-            p.finish(writes=1,exchanges=1,received='manual');disconnected(browser);closed(p.port)
+    for how in ('together','late','partial','cancel','invalid','bad_byte'):
+        together=how=='together'
+        with login('either',tty=True,hold_peer=not together) as p:
+            p.ready(True)
+            with p.connect() as browser:
+                if together:
+                    browser.sendall(b'GET ');assert p.get(path='/other')==404
+                    p.proc.send_signal(signal.SIGSTOP);Screen(p.master,p.slave,p.proc).stopped()
+                request=f'/callback?state={p.nonce}&code={BROWSER} HTTP/1.1\r\nHost: {HOST}:{p.port}\r\n\r\n'.encode()
+                browser.sendall(request if together else b'GET '+request)
+                if not together:assert p.line()==b'callback-ready'
+                line=p.manual()[:-1]+'&extra='+'a'*650
+                line+=dict(partial='',cancel='\x03',invalid='&code=duplicate\r',bad_byte=' ').get(how,'\r')
+                p.submit(line)
+                queued=fcntl.ioctl(p.slave,termios.FIONREAD,b'\0'*4)
+                assert int.from_bytes(queued,sys.byteorder)==len(line)
+                if together:p.proc.send_signal(signal.SIGCONT)
+                else:p.control.sendall(b'!')
+                if how=='partial':
+                    assert p.response(browser)==200
+                    p.finish(writes=1,exchanges=1,received='browser')
+                else:
+                    if how in ('cancel','invalid','bad_byte'):p.finish('Aborted' if how=='cancel' else 'InvalidRedirect')
+                    else:p.finish(writes=1,exchanges=1,received='manual')
+                    disconnected(browser)
+                closed(p.port)
     for how in ('ok','abort','expiry'):
         with login('either',tty=True,exchange='wait',expires_ms=450 if how=='expiry' else 5000) as p:
             p.ready(True);p.submit('partial')
