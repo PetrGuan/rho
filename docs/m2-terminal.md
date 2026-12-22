@@ -34,18 +34,18 @@ zig build -Doptimize=ReleaseSmall
 
 `python3 -B tests/compare_graphics.py /path/to/pinned-pi zig-out/bin/rho` 对照固定 Pi 的图片尺寸和可见范围；[PTY 用例](../tests/graphics_cases.py)重建上传数据、占用行和按 ID 清理的结果，不等同于真实模拟器截图。
 
-### 图片预览实测 · `e1cec96`
+### 图片预览实测 · `ed610c7`
 
 Apple M5、macOS arm64 27.3、SDK 27.2，Zig 0.17.1 ReleaseSmall。80 × 14 PTY，256 × 256 合成 PNG（Base64 87,840 B），同一张图在详情里占 30 行。每批新进程，预热 5 次、采集 50 次，共 3 批，按交错顺序测到 PTY 收完同步帧。解析和核对上传内容在计时区外。[原始样本及哈希](measurements/m4-history-graphics-loop-macos-arm64.json)：
 
 | 动作 | 帧大小 | P50 / P95 |
 |---|---:|---:|
-| 收到 SIGWINCH，全绘重新上传 | 88,352–88,354 B | 1.5273 / 1.5822 ms |
-| 在图中滚动一行，复用已有上传 | 253–255 B | 0.0233 / 0.0296 ms |
+| 收到 SIGWINCH，全绘重新上传 | 88,352–88,354 B | 1.5265 / 1.7682 ms |
+| 在图中滚动一行，复用已有上传 | 253–255 B | 0.0260 / 0.0491 ms |
 
-两行是不同操作，不是旧版和新版的速度比。这里含 PTY 读写，不含终端解码和绘制。显示前、110 个动作后和返回编辑器后，三个进程的 physical footprint 中位数均为 3,130,368 B；不是峰值或终端自身的内存。另在 80 × 24、10,000 条纯文字下，两版移动一项都只更新 3 行、108–109 B。时延波动较大，不据此推断纯文字加速。
+两行是不同操作，不是旧版和新版的速度比。这里含 PTY 读写，不含终端解码和绘制。显示前、110 个动作后和返回编辑器后，三个进程的 physical footprint 中位数分别为 3,163,136、3,179,520、3,179,520 B；不是峰值或终端自身的内存。另在 80 × 24、10,000 条纯文字下，两版移动一项都只更新 3 行、108–109 B。时延波动较大，不据此推断纯文字加速。
 
-[标准版](measurements/m4-history-graphics-macos-arm64.json) ReleaseSmall 1,159,856 B（相对 `14239a1` 增加 16,304 B，1.43%），ReleaseFast 1,822,784 B；[headless](measurements/m4-history-graphics-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序字节不变。[与主线交错各 150 次](measurements/m4-history-graphics-ab-macos-arm64.json)，候选版 `--version`、首次 RPC 和空项目 PTY 首帧 P50/P95 分别为 4.9720/7.4051、4.5379/6.4958、5.9638/8.6543 ms；同轮主线为 4.7506/7.8020、4.4282/7.4352、5.8291/8.8865 ms。未测冷盘。
+[标准版](measurements/m4-history-graphics-macos-arm64.json) ReleaseSmall 1,159,856 B（相对 `c52e7c3` 增加 16,304 B，1.43%），ReleaseFast 1,822,784 B；[headless](measurements/m4-history-graphics-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序字节不变。[与主线交错各 150 次](measurements/m4-history-graphics-ab-macos-arm64.json)，候选版 `--version`、首次 RPC 和空项目 PTY 首帧 P50/P95 分别为 4.3068/5.9294、4.0640/5.6703、5.2416/7.1960 ms；同轮主线为 4.2865/5.7003、4.0572/5.5797、5.3093/7.0675 ms。未测冷盘。
 
 ### 历史视图实测 · `3f22275`
 
