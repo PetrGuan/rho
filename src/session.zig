@@ -712,17 +712,19 @@ pub const Session = struct {
         if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, self.progress.settled_aborted));
         return result;
     }
-    fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {
+    fn preflightModel(self: *Session) !void {
+        try self.cancel.check();
         try routing.checkSelection(self);
+        if (self.model.virtual) try self.router.?.validate() else try request.check(self, self.model);
+        try self.cancel.check();
+    }
+    fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {
         const binding = tools.Binding.pin(&self.cwd, &self.writes);
         if (initial) |input| if (self.hooks.preflight) |check| {
+            try routing.checkSelection(self);
             try check(self.hooks.ctx, input, &self.cancel);
         };
-        try self.cancel.check();
-        if (self.model.virtual) {
-            try self.router.?.validate();
-        } else try request.check(self, self.model);
-        try self.cancel.check();
+        try self.preflightModel();
         self.sink.progress = &self.progress;
         var runner: tools.Runner = .{
             .gpa = self.gpa,
@@ -855,8 +857,7 @@ pub const Session = struct {
             if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) {
                 if (self.hooks.prepareNext) |f| {
                     try f(self.hooks.ctx, self);
-                    try routing.checkSelection(self);
-                    if (self.model.virtual) try self.router.?.validate();
+                    try self.preflightModel();
                 }
             }
             if (!queued) try self.sink.emit(.{ .type = .turn_start });

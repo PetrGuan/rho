@@ -736,6 +736,40 @@ test "new steering during next-turn preparation; queued messages own their image
     for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, messages[5 + i].message.content[1].image.data[0]);
 }
 
+test "a literal replacing a virtual selection must pass preflight before claiming steer" {
+    const routing = @import("models/virtual.zig");
+    const Peer = struct {
+        fn route(_: *anyopaque, _: Allocator, _: routing.Query) !routing.Decision {
+            return .{ .id = "permitted", .thinking = .off };
+        }
+        fn check(ctx: *anyopaque, model: chat.Model, _: *const os.Cancel) !void {
+            Harness.get(ctx).auth += 1;
+            if (!std.mem.eql(u8, model.id, "permitted")) return error.NotAvailable;
+        }
+        fn prepare(_: ?*anyopaque, s: *Session) !void {
+            s.model = .{ .id = "denied" };
+            try s.queue(.steer, prompt);
+        }
+        fn send(ctx: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            const h = Harness.get(ctx);
+            h.calls += 1;
+            try d.feed(if (h.calls == 1) read_response else text_response);
+            return null;
+        }
+    };
+    var h: Harness = .{};
+    const router: routing.Router = .{ .ctx = &h, .id = "auto", .targets = &.{.{ .id = "permitted", .contextWindow = 50000 }}, .route = Peer.route };
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.model = .{ .id = "auto", .virtual = true };
+    s.router = &router;
+    s.hooks.prepareNext = Peer.prepare;
+    s.provider = .{ .ctx = &h, .check = Peer.check, .send = Peer.send };
+    try t.expectError(error.NotAvailable, s.prompt(prompt));
+    try t.expect(h.auth == 2 and h.calls == 1 and s.pendingCount() == 1);
+    try t.expectEqual(.toolResult, s.history.lastRole().?);
+}
+
 test "a tool continuation binds the thinking level selected by prepareNext" {
     const Peer = struct {
         fn prepare(_: ?*anyopaque, s: *Session) !void {
