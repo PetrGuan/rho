@@ -563,7 +563,7 @@ const Ui = struct {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
-        if (self.parser.held(k)) return;
+        if (self.parser.held(k) and !self.view.active) return;
         if (self.view.active) switch (k) {
             .pause, .attributes, .kitty, .status => {},
             .ambiguous_edit, .review_restored => return,
@@ -575,7 +575,7 @@ const Ui = struct {
                     if (self.parser.encoding != .event) {
                         self.parser.discardKey(k);
                         if ((self.view.previous == .opened and k == .transcript) or
-                            (self.view.previous == .back and (k == .text or k == .escape))) self.review_on_submit = true;
+                            (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
                     }
                     try self.leaveView();
                     if (k == .text) self.editor.guardCommand('q');

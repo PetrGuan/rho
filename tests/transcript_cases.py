@@ -173,6 +173,16 @@ class TranscriptCases:
             self.assertNotIn(MAIN,t.data);t.send(F6);returned(t);t.send(b'\x03\x04')
         self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
+    def test_pty_transcript_inner_escape_does_not_disable_the_next_list_exit(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        for key in (b'\x03',b'\x04'):
+            with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                t.until(READY);t.send(b'/compact');g=Grid(t);listing=g.frame(F6);g.frame(b'\r')
+                self.assertEqual(g.frame(b'\x1b'),listing);t.send(key+key);returned(t,b'/compact')
+                t.send(key+b'\r');t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_transcript_legacy_toggle_and_exit_repeats_are_not_fresh_actions(self):
         from compaction_cases import summary
         self.auto_settings(enabled=False,keepRecentTokens=1)
