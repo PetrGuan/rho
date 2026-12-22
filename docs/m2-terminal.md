@@ -35,6 +35,15 @@ F6 进入列表，再按 `/` 或支持增强键盘协议的 Ctrl+Shift+F。标�
 
 `python3 -B tests/compare_find.py /path/to/pinned-pi zig-out/bin/rho` 对照同一消息内的命中数与逐次选中位置。参考 Pi 的[导航和焦点恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L541-L678)，另以[真实 PTY](../tests/find_cases.py)核对内容、控制串、缩放与取消。
 
+### 历史查找实测 · `e4aef23`
+
+Apple M5，macOS arm64 27.3、SDK 27.2，Zig 0.17.1 ReleaseSmall，80 × 24 PTY。每批预热 5 次，采样 50 次，共 3 批。[原始数据与输入哈希](measurements/m4-history-search-loop-macos-arm64.json)计按键到收完目标帧，含输入、布局与 PTY 读写，不含真实模拟器绘制：
+
+- 已恢复 10,000 条合成消息，正文 840,012 B。在两条查询之间切换，等完整扫描结束 P50/P95 **6.7114/8.8216 ms**；在已有结果间切换 **0.1092/0.1185 ms**。查找前、110 次操作后与退出查找后，`vmmap` 的 physical footprint 中位数均约 15.9 MiB，包含会话本身，不能据此断言零分配。
+- 同一条 65,346 B 中文消息，991 处命中。与本 PR 内逐次分割整条消息的 `37feb55` 交错测量，导航 P50/P95 从 **1.0665/1.1880** 降至 **0.0559/0.0611 ms**。只分割当前摘录需要的字形，不重复查找。普通列表移动一项的主线/候选 P95 为 0.0231/0.0197 ms。
+
+[标准版](measurements/m4-history-search-macos-arm64.json) ReleaseSmall 1,160,528 B（比 `5b041cf` 增加 672 B，0.06%），ReleaseFast 1,839,200 B；[headless](measurements/m4-history-search-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序字节不变。[与主线交错各 150 次](measurements/m4-history-search-ab-macos-arm64.json)，候选 `--version`、首次 RPC、PTY 首帧 P50/P95 分别为 3.5748/4.1340、3.4325/3.9438、4.5323/5.1169 ms。未测冷盘。
+
 ### 图片预览
 
 在支持 Kitty 图形协议的直连终端中，可以用 `RHO_TERMINAL_IMAGES=kitty rho --session ID` 启动。按 F6 选中消息，Enter 打开详情才会向终端传送图片。**只在信任终端及图片来源时启用**：终端会收到原始 PNG（可能含元数据），录屏、日志或远程宿主也可能记录。`--block-images` 只限制模型请求，不负责隐藏本地历史。取消这个环境变量即关闭预览。此选项不联网、不改原始会话、不读剪贴板。
