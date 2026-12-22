@@ -152,6 +152,15 @@ class PasteCases:
             t.send(b'\x03\x04')
         self.assertEqual(sent(t),['safe'])
 
+    def test_pty_paste_block_branch_summary_requires_a_saved_session(self):
+        for flags,problem in ((['--no-session'],b'InMemorySession'),(['--session-id','unsaved'],b'UnsavedSession')):
+            with self.subTest(problem=problem):
+                with terminal(self,*flags,script={}) as t:
+                    t.until(READY);t.send(paste(' '*1001+'/tree-summary id')+b'\r');t.until(b'Paste expanded');t.until(READY)
+                    while t.read(.05):pass
+                    t.send(b'\r');t.until(problem);t.until(READY);t.send(b'\x04')
+                self.assertFalse(sent(t));self.assertIn(b'requires a saved session',t.data);self.assertNotIn(b'summary may send',t.data)
+
     def test_pty_paste_block_reviews_escaped_tree_id_before_navigation(self):
         import json
         from context_cases import message

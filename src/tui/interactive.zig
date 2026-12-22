@@ -143,13 +143,17 @@ const Ui = struct {
         try self.reporter.set(.working);
         try self.run.start(message);
     }
-    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
-        const t = self.term;
-        const s = self.out.session;
-        const j = s.journal orelse return error.InMemorySession;
+    fn treeProblem(self: *const Ui, id: Bytes, summarize: bool) ?error{ InMemorySession, UnsavedSession, EntryNotFound } {
+        const j = self.out.session.journal orelse return error.InMemorySession;
         if (j.file == null) return error.UnsavedSession;
+        if (id.len == 0 and summarize) return error.EntryNotFound;
+        return null;
+    }
+    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
+        if (self.treeProblem(id, summarize)) |err| return err;
+        const t = self.term;
+        const j = self.out.session.journal.?;
         if (id.len == 0) {
-            if (summarize) return error.EntryNotFound;
             try j.check();
             const nodes = j.index.nodes.items;
             try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
@@ -261,7 +265,14 @@ const Ui = struct {
             self.editor.typing = false;
             self.restoring = true;
             try self.term.write("\r\n[Paste expanded · next Enter: ");
-            try self.term.write(intent.notice());
+            var notice = intent.notice();
+            if (target != null and intent != .unavailable) if (self.treeProblem(target.?, action == .@"tree-summary")) |err| {
+                notice = switch (err) {
+                    error.InMemorySession, error.UnsavedSession => "built-in command requires a saved session",
+                    error.EntryNotFound => "branch summary requires an entry ID",
+                };
+            };
+            try self.term.write(notice);
             try self.term.write(" · nothing sent]\r\n");
             if (target) |id| {
                 if (id.len > 1024) return self.term.write("[Branch ID exceeds 1024 bytes · edit before submitting]\r\n");
