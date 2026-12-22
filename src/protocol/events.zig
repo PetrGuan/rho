@@ -109,6 +109,8 @@ pub const Progress = struct {
 pub const Sink = struct {
     listeners: []const Listener = &.{},
     progress: ?*Progress = null,
+    // An owner wakeup, never a public turn_start for an input that might be cleared.
+    beforeClaim: ?struct { ctx: *anyopaque, notify: *const fn (*anyopaque) anyerror!void } = null,
 
     pub fn emit(self: Sink, event: Event) !void {
         if (self.progress) |state| try state.apply(event);

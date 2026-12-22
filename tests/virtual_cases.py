@@ -322,7 +322,7 @@ class VirtualCases:
 
     def test_virtual_queued_continuation_refusal_releases_claimed_prefix(self):
         self.auto_settings(reserveTokens=1,keepRecentTokens=1)
-        fixture=script(['large'],[completion('first')],continuation_check='reject')
+        fixture=script(['large'],[completion('first')],continuation_check='reject',reject_input='held')
         with self.rpc(*FLAGS,'--no-session',script=fixture) as c:
             c.call('follow_up',message='later');c.call('prompt',message='first')
             self.assertEqual(c.until('agent_settled')['error'],'NotAvailable')
@@ -330,14 +330,34 @@ class VirtualCases:
             self.assertEqual(c.call('get_last_assistant_text')['text'],'first')
         self.assertEqual(len(requests(c)),1)
 
+    def test_virtual_queued_continuation_can_clear_input_before_model_preflight_finishes(self):
+        from rpc_cases import Client
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1)
+        self.script.write_text(pack(script(['large'],[completion('first')],continuation_check='wait')))
+        a,b=socket.socketpair()
+        with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(4);c=Client(p)
+            try:
+                c.call('follow_up',message='later');c.call('prompt',message='first');self.assertEqual(a.recv(1),b'!')
+                self.assertEqual(c.call('clear_queue'),dict(steering=['held'],followUp=['later']))
+                a.sendall(b'+');self.assertFalse(c.until('agent_settled')['aborted'])
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'first')
+                self.assertEqual(len(events(c,'turn_start')),1);c.finish();self.assertFalse(p.stderr.read())
+            finally:
+                if p.poll() is None:p.kill()
+                c.reader.join(4)
+
     def test_virtual_continuation_storage_failure_still_terminates_rpc(self):
         (self.wd/'example.txt').write_text('synthetic')
-        fixture=script(['large'],[CASES['read'][0]],continuation_check='fatal')
-        with self.rpc(*FLAGS,'--no-session',script=fixture,status=1,stderr=b'sync failed') as c:
-            c.call('prompt',message='inspect')
-            self.assertEqual(c.until('agent_settled')['error'],'SessionSyncFailed')
-            self.assertEqual(c.proc.wait(4),1)
-        self.assertEqual(len(requests(c)),1)
+        for mode in ('fatal','routed_fatal'):
+            with self.subTest(mode=mode):
+                fixture=script(['large','small'],[CASES['read'][0]],continuation_check=mode)
+                with self.rpc(*FLAGS,'--no-session',script=fixture,status=1,stderr=b'sync failed') as c:
+                    c.call('prompt',message='inspect')
+                    self.assertEqual(c.until('agent_settled').get('error'),'SessionSyncFailed')
+                    self.assertEqual(c.proc.wait(4),1)
+                self.assertEqual(len(requests(c)),1)
 
     def test_virtual_continuation_check_remains_cancellable_after_tool_result(self):
         from rpc_cases import Client

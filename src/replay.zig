@@ -32,7 +32,7 @@ const Script = struct {
     full_on_retry: bool = false,
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
-    continuation_check: ?enum { wait, reject, fatal } = null,
+    continuation_check: ?enum { wait, reject, fatal, routed_fatal } = null,
     reject_input: ?Bytes = null,
     wait_input: ?Bytes = null,
     replacement_text: ?Bytes = null,
@@ -136,22 +136,8 @@ pub const Replay = struct {
         const wait = if (self.script.wait_input) |text| for (input.content) |part| {
             if (part == .text and std.mem.eql(u8, part.text, text)) break true;
         } else false else false;
-        // A test can change the queue while a prefix is claimed, then release preflight.
-        if (wait) if (self.hold_fd) |hold| {
-            self.hold_fd = null;
-            try os.write(hold, "!");
-            var fds = [_]std.c.pollfd{.{ .fd = hold, .events = std.c.POLL.IN, .revents = 0 }};
-            while (true) {
-                try cancel.check();
-                const n = std.c.poll(&fds, 1, 10);
-                if (n > 0) break;
-                if (n < 0 and std.c.errno(n) != .INTR) return error.Aborted;
-            }
-            var byte: [1]u8 = undefined;
-            if (try os.read(hold, &byte) != 1) return error.Aborted;
-            return cancel.check();
-        };
-        if (self.script.wait_first_preflight or wait) {
+        if (wait) return self.waitAtBarrier(cancel);
+        if (self.script.wait_first_preflight) {
             self.script.wait_first_preflight = false;
             var none: [0]std.c.pollfd = .{};
             while (!cancel.stopped()) _ = std.c.poll(&none, 0, 10);
@@ -170,12 +156,29 @@ pub const Replay = struct {
     }
     pub fn check(ctx: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
         const self: *Replay = @ptrCast(@alignCast(ctx));
-        if (!std.mem.eql(u8, model.id, "literal")) return;
-        switch (self.script.continuation_check.?) {
+        const mode = self.script.continuation_check.?;
+        if (!std.mem.eql(u8, model.id, if (mode == .routed_fatal) "small" else "literal")) return;
+        switch (mode) {
             .reject => return error.NotAvailable,
-            .fatal => return error.SessionSyncFailed,
-            .wait => return self.waitForAbort(cancel),
+            .fatal, .routed_fatal => return error.SessionSyncFailed,
+            .wait => return self.waitAtBarrier(cancel),
         }
+    }
+    // Change the queue during either model or input preflight, then release the worker.
+    fn waitAtBarrier(self: *Replay, cancel: *const os.Cancel) !void {
+        const hold = self.hold_fd orelse return self.waitForAbort(cancel);
+        self.hold_fd = null;
+        try os.write(hold, "!");
+        var fds = [_]std.c.pollfd{.{ .fd = hold, .events = std.c.POLL.IN, .revents = 0 }};
+        while (true) {
+            try cancel.check();
+            const n = std.c.poll(&fds, 1, 10);
+            if (n > 0) break;
+            if (n < 0 and std.c.errno(n) != .INTR) return error.Aborted;
+        }
+        var byte: [1]u8 = undefined;
+        if (try os.read(hold, &byte) != 1) return error.Aborted;
+        return cancel.check();
     }
     fn waitForAbort(self: *Replay, cancel: *const os.Cancel) !void {
         if (self.hold_fd) |hold| {

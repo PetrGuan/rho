@@ -572,8 +572,13 @@ pub const Session = struct {
 
     const Restart = enum { none, refusal, recovery, continuation, queued, queued_turn };
     const Prepared = enum { ready, queue_empty, queue_full };
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart, answer: chat.Model) !Prepared {
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart, answer: chat.Model, recheck: bool) !Prepared {
         const queued = restart == .queued or restart == .queued_turn;
+        if (queued) {
+            if (self.pendingCount() == 0) return .queue_empty;
+            if (self.sink.beforeClaim) |wake| try wake.notify(wake.ctx);
+        }
+        if (recheck) try self.preflightNext();
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
             if (!entry.hidden and entry.message.role == .system) break;
@@ -619,7 +624,6 @@ pub const Session = struct {
         if (queued) {
             if (restart == .queued) try self.sink.emit(.{ .type = .agent_start });
             try self.sink.emit(.{ .type = .turn_start });
-            if (self.hooks.prepareNext != null) try self.preflightNext();
             try self.cancel.check();
         }
         for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null, null);
@@ -655,7 +659,7 @@ pub const Session = struct {
             // Keep this independent of history and listener success. A completed
             // response followed by an interrupted tool is not an uncertain POST.
             self.request_uncertain = decoder.request_sent and !decoder.terminated();
-            if (err == error.OutOfMemory or err == error.WriteFailed) return err;
+            if (request.fatal(err)) return err;
             const aborted = err == error.Aborted;
             if (!aborted and !decoder.request_sent and !decoder.started) switch (err) {
                 error.RateLimited, error.HttpTransport => observed.retry_after = decoder.retry_after_ms,
@@ -721,7 +725,6 @@ pub const Session = struct {
         if (self.model.virtual) try self.router.?.validate() else try request.check(self, self.model);
         try self.cancel.check();
     }
-    // turn_start hands the RPC owner back to poll before a provider check can block.
     fn preflightNext(self: *Session) !void {
         self.preflightModel() catch |err| {
             self.rejected_model = err;
@@ -866,17 +869,14 @@ pub const Session = struct {
             if (restart != .none and !queued) try self.sink.emit(.{ .type = .agent_start });
             const prepare_next = if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) self.hooks.prepareNext else null;
             if (prepare_next) |f| try f(self.hooks.ctx, self);
-            if (!queued) {
-                try self.sink.emit(.{ .type = .turn_start });
-                if (prepare_next != null) try self.preflightNext();
-            }
+            if (!queued) try self.sink.emit(.{ .type = .turn_start });
             // A refused request has already committed its inputs and previous tools.
             if (turns < limits.max.turns and restart != .refusal) {
                 const start = self.history.entries.items.len;
                 if (restart != .none) try self.cancel.check();
                 // A recovery rebuilds system/tool declarations only; new steering waits.
                 const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
-                const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart, self.model);
+                const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart, self.model, prepare_next != null);
                 if (prepared != .ready) {
                     if (restart == .queued_turn) try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
                     try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
@@ -904,7 +904,7 @@ pub const Session = struct {
                         target = routing.choose(self, a, false, failed) catch |err| break :answer try self.commit(try routing.failure(self, err));
                         if (try routing.compactBefore(self, a, target, trigger, &base)) {
                             // Rebuild system/tool declarations, without re-routing or claiming new input.
-                            _ = try self.prepare(a, null, null, runner.binding, .recovery, target.model);
+                            _ = try self.prepare(a, null, null, runner.binding, .recovery, target.model, false);
                         }
                         try routing.requireAnswer(self, target.model);
                     }

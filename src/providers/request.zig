@@ -33,6 +33,16 @@ pub const Provider = struct {
     credential: ?*const fn (*anyopaque, chat.Model, *const os.Cancel) anyerror!?Grant = null,
 };
 
+/// Failures of the host itself are not a model refusal, even inside a routing callback.
+pub fn fatal(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory, error.WriteFailed, error.RunChannelFailed => true,
+        error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown => true,
+        error.SessionWriteOutcomeUnknown, error.SessionSyncFailed, error.SessionChanged, error.SessionClosed, error.SessionCloseFailed, error.SessionReadFailed => true,
+        else => false,
+    };
+}
+
 pub fn check(s: *Session, model: chat.Model) !void {
     if (model.virtual or routing.registered(s.router, model.provider, model.id)) return error.UnroutedVirtualModel;
     const verify = s.provider.check orelse return;

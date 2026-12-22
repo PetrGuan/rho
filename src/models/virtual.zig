@@ -174,19 +174,13 @@ pub fn choose(s: *Session, a: Allocator, direct: bool, failed: ?msg.Message) !Bi
         .messages = items,
         .state = prior,
         .cancel = &s.cancel,
-    }) catch |err| return switch (err) {
-        error.OutOfMemory, error.Aborted => err,
-        else => error.ModelRoutingFailed,
-    };
+    }) catch |err| return if (err == error.Aborted or request.fatal(err)) err else error.ModelRoutingFailed;
     try s.cancel.check();
     const target = try router.physical(route.id);
     if (!target.available) return error.PhysicalModelUnavailable;
     var result = Binding.bind(s, target, route.thinking);
     if (!direct and result.policy.enabled) try result.policy.validate();
-    if (!direct) request.check(s, result.model) catch |err| return switch (err) {
-        error.OutOfMemory, error.Aborted => err,
-        else => error.PhysicalModelUnavailable,
-    };
+    if (!direct) request.check(s, result.model) catch |err| return if (err == error.Aborted or request.fatal(err)) err else error.PhysicalModelUnavailable;
     try s.cancel.check();
     if (!direct) if (route.state) |next| {
         result.pending = try state.update(s, a, prior, next);

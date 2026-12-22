@@ -177,10 +177,7 @@ pub fn compact(s: *Session, action: Action, point: Point, binding: Binding) !Out
     }
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
     publish(&change, inputs, action == .recover, binding.policy.contextWindow) catch |err| {
-        const fatal = switch (err) {
-            error.OutOfMemory, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed, error.SessionChanged, error.SessionClosed => true,
-            else => false,
-        };
+        const fatal = @import("providers/request.zig").fatal(err);
         const aborted = err == error.Aborted;
         s.sink.emit(.{ .type = .compaction_end, .reason = reason, .aborted = aborted, .willRetry = false, .errorMessage = if (aborted) null else @errorName(err), .usage = change.usage, .requestOutcomeUnknown = if (s.request_uncertain) true else null }) catch |delivery| return if (fatal) err else delivery;
         if (fatal) return err;

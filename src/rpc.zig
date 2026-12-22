@@ -181,20 +181,20 @@ const Controller = struct {
         self.queued = q.steering.len + q.followUp.len;
         try self.out.line(q.event());
     }
-    fn take(self: *Controller) !?events.Event {
+    fn take(self: *Controller) !?Run.Packet {
         if (self.preflight) |pending| {
             self.preflight = null;
             var reply = pending;
             defer reply.release();
-            const first = self.job.take() catch |err| {
+            const first = self.job.next() catch |err| {
                 try reply.fail(@errorName(err));
-                if (self.job.active() or err == error.OutOfMemory) {
+                if (self.job.active() or @import("providers/request.zig").fatal(err)) {
                     self.fatal = true;
                     return err;
                 }
                 return null;
             };
-            if (first == null or first.?.type != .agent_start) {
+            if (first == null or first.? != .event or first.?.event.type != .agent_start) {
                 self.fatal = true;
                 return error.MissingStart;
             }
@@ -202,7 +202,7 @@ const Controller = struct {
             self.settled = false;
             return first;
         }
-        return self.job.take() catch |err| {
+        return self.job.next() catch |err| {
             const recoverable = !self.settled and self.job.recoverable(err);
             if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
@@ -212,7 +212,7 @@ const Controller = struct {
             return err;
         };
     }
-    fn deliver(self: *Controller, event: events.Event) !bool {
+    fn deliver(self: *Controller, event: events.Event) !void {
         errdefer self.fatal = true;
         if ((event.type == .agent_end and event.willRetry != true) or event.type == .agent_settled) self.out.stream.?.draining = true;
         if (event.type == .compaction_start) self.auto_compacting = true;
@@ -232,15 +232,7 @@ const Controller = struct {
             }
         }
         if (event.type == .agent_settled) self.settled = true;
-        // A queued input can block in preflight before the next public start event.
-        // Inspect the queue while the worker is still pinned, before it claims its prefix.
-        const may_wait = switch (event.type) {
-            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and self.s.pendingCount() != 0,
-            else => false,
-        };
-        if (may_wait) self.out.stream.?.draining = false;
         self.job.release();
-        return may_wait;
     }
     fn startChange(self: *Controller, r: *Reply, action: Session.Action) !void {
         const pending = try r.hold();
@@ -387,9 +379,16 @@ const Controller = struct {
         if (self.refreshing()) return self.finishAbort(self.resumeAfterWarm());
         if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
-        while (self.take() catch |err| return self.finishAbort(err)) |e| {
+        while (self.take() catch |err| return self.finishAbort(err)) |packet| {
+            if (packet == .confirmation) return self.finishAbort(error.ApprovalUnavailable);
+            if (packet == .before_claim) {
+                if (!self.s.cancel.stopped()) self.out.stream.?.draining = false;
+                self.job.release();
+                return;
+            }
+            const e = packet.event;
             const may_wait = e.type == .entry_appended and e.entry.? != .custom_message;
-            if (try self.deliver(e)) return;
+            try self.deliver(e);
             if (may_wait) return; // An edit or route state may precede a long, cancellable wait.
             switch (e.type) {
                 .turn_end, .entry_appended, .agent_end, .agent_settled, .compaction_end => continue,

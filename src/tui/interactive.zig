@@ -570,6 +570,7 @@ const Ui = struct {
         };
         if (e) |packet| {
             if (packet == .confirmation) return self.showQuestion(packet.confirmation);
+            if (packet == .before_claim) return self.run.release();
             const item = packet.event;
             try self.render(item);
             const sink: events.Sink = .{ .listeners = self.out.listeners };
