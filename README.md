@@ -58,7 +58,7 @@ stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。
 ./zig-out/bin/rho --provider openai --model MODEL_ID --no-session --no-tools -p '解释 Zig 中 defer 的用途'
 ```
 
-普通 `--model ID` 为本地模型；`--model openai/ID` 是远程简写，用户设置含 `localBaseUrl` 或用户目录不可用时会要求通过 `--provider` 消歧。要保留同名本地 ID，使用 `--provider local --model openai/ID --base-url ...`。仅回环地址可用 `--base-url`。见[端点、凭据与超时](docs/m2-http.md)。[确认未被接受的请求](docs/m2-http.md#会话级重试)可显式开启重试，默认关闭。
+普通 `--model ID` 为本地模型；`--model openai/ID` 是远程简写，用户设置含 `localBaseUrl` 或用户目录不可用时会要求通过 `--provider` 消歧。要保留同名本地 ID，使用 `--provider local --model openai/ID --base-url ...`。仅回环地址可用 `--base-url`。`--model` 可带 `:high` 等思考等级，也可用 `--models` 给本地新会话指定有序的目录 ID；[完整 ID、后缀和恢复顺序](docs/m4-catalog.md#按引用选择模型)。见[端点、凭据与超时](docs/m2-http.md)。[确认未被接受的请求](docs/m2-http.md#会话级重试)可显式开启重试，默认关闭。
 
 ### 保存偏好与项目信任
 

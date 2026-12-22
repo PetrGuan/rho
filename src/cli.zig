@@ -35,7 +35,8 @@ pub const help =
     \\      --set-project-settings JSON   Merge settings only for a trusted project
     \\      --list-models [FILTER]   Offline inventory (text or --mode json), not account access
     \\      --provider NAME    local or openai; provider is fixed for this process
-    \\      --model ID         Plain IDs are local. Use openai/ID to send data to OpenAI
+    \\      --model ID[:LEVEL] Plain IDs are local. Use openai/ID to send data to OpenAI
+    \\      --models IDS       Comma-separated exact catalog references; first on fresh local sessions
     \\      --base-url URL     Local only: loopback HTTP(S) API base, never gets a key
     \\      --cache-warming JSON  RPC only, explicit local --model and --base-url. May bill one
     \\                         idle refresh per prompt; set ttlMs,input,output,cacheRead,cacheWrite.
@@ -104,10 +105,12 @@ pub const Options = struct {
     print: bool = false,
     selected: ?Mode = null,
     model: ?Bytes = null,
+    scope: ?Bytes = null,
     list_models: ?Bytes = null,
     refresh_models: bool = false,
     auth: ?enum { list, check, login, logout } = null,
     provider: ?@import("protocol/message.zig").ProviderId = null,
+    explicit_provider: bool = false,
     openai_shorthand: bool = false,
     expected_model: ?Bytes = null,
     expected_leaf: ?Bytes = null,
@@ -297,6 +300,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (o.list_models != null) return error.InvalidManagementOptions;
             o.list_models = if (i + 1 < argv.len and !starts(argv[i + 1], "-") and !starts(argv[i + 1], "@")) try take(argv, &i) else "";
         } else if (eql(arg, "--provider")) {
+            o.explicit_provider = true;
             o.provider = std.meta.stringToEnum(@import("protocol/message.zig").ProviderId, try take(argv, &i)) orelse return error.UnsupportedProvider;
         } else if (eql(arg, "--cache-warming")) {
             if (o.warming != null) return error.InvalidCacheWarming;
@@ -365,7 +369,12 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             if (path.len == 0) return error.MissingOptionValue;
             const target = if (eql(arg, "--skill")) &o.skill_paths else &o.prompt_paths;
             try target.append(arena, path);
-        } else if (member(arg, &.{ "--extension", "-e", "--theme", "--models" })) {
+        } else if (eql(arg, "--models")) {
+            if (o.scope != null) return error.InvalidModelScope;
+            const value = try take(argv, &i);
+            if (value.len == 0 or value.len > 8192 or starts(value, "--")) return error.InvalidModelScope;
+            o.scope = value;
+        } else if (member(arg, &.{ "--extension", "-e", "--theme" })) {
             // Recognize Pi resume arguments without pretending to run the requested resources.
             _ = try take(argv, &i);
             o.needs_resources = true;
@@ -444,6 +453,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
     if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
     const admin = o.management != null or o.context_edit != null or o.export_name != null or (o.session != null and (o.session.? == .list or o.session.? == .import));
+    if (o.scope != null and (admin or o.list_models != null or o.expected_model != null)) return error.InvalidManagementOptions;
     if (o.import_here and (o.session == null or o.session.? != .import)) return error.InvalidManagementOptions;
     if (admin and (o.session_name != null or o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;
     if (o.selected == .rpc and (o.files.items.len != 0 or o.messages.items.len != 0)) return error.RpcTakesStdin;

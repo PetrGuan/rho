@@ -99,6 +99,24 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
     if (filter.len > 128) return error.InvalidModelFilter;
     if (options.base_url) |url| _ = try http.loopback(a, url);
     const user = try dirs.Location.agent(a, cwd, options.agent_dir);
+    const result = try snapshot(a, gpa, cwd, user, options.provider, options.base_url, filter);
+    var partial = result.unsupportedProviders != 0 and options.provider == null;
+    if (partial) warn("rho: models.json contains unregistered providers\n");
+    for (result.providers) |status| if (status.problem) |problem| {
+        partial = true;
+        warn(try a.print("rho: {s}: {s}\n", .{ @tagName(status.provider), @tagName(problem) }));
+    };
+    if (options.selected == .json) {
+        try wire.checkFrame(gpa, result);
+        try listing.send(1, &.{ try wire.encode(a, result), "\n" }, 5000);
+    } else try printText(a, result.models);
+    return if (partial) 1 else 0;
+}
+
+pub const Snapshot = struct { providers: []const models.Status, models: []const models.Model, unsupportedProviders: usize };
+
+/// All rows borrow the supplied arena. No output or account lookup during composition.
+pub fn snapshot(a: Allocator, gpa: Allocator, cwd: Bytes, user: ?dirs.Location, constraint: ?models.Provider, base: ?Bytes, filter: Bytes) !Snapshot {
     const inputs = try Inputs.open(a, cwd, user);
     defer inputs.close();
     const config = try inputs.definitions(a);
@@ -114,12 +132,10 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
     for (config.object.keys()) |name| {
         if (std.meta.stringToEnum(models.Provider, name) == null) unsupported += 1;
     }
-    var partial = unsupported != 0 and options.provider == null;
-    if (partial) warn("rho: models.json contains unregistered providers\n");
     var statuses: std.ArrayList(models.Status) = .empty;
     var rows: std.ArrayList(models.Model) = .empty;
     for (std.enums.values(models.Provider)) |provider| {
-        if (options.provider != null and options.provider.? != provider) continue;
+        if (constraint != null and constraint.? != provider) continue;
         try cancel.check();
         const name = @tagName(provider);
         var invalid = false;
@@ -130,15 +146,11 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
                 break :blk null;
             },
         };
-        const source = if (provider == .openai) http.openai_base else options.base_url;
+        const source = if (provider == .openai) http.openai_base else base;
         var view = try models.compose(a, provider, entry, config.object.get(name), source, now);
         if (invalid) {
             view.status.cache = .invalid;
             if (view.status.problem == null) view.status.problem = .InvalidModelCache;
-        }
-        if (view.status.problem) |problem| {
-            partial = true;
-            warn(try a.print("rho: {s}: {s}\n", .{ name, @tagName(problem) }));
         }
         try statuses.append(a, view.status);
         for (view.models) |row| if (matches(row, filter)) try rows.append(a, row);
@@ -148,10 +160,5 @@ fn run(a: Allocator, gpa: Allocator, cwd: Bytes, options: *const cli.Options) !u
     defer latest.close();
     try inputs.verify(latest);
     try cancel.check();
-    if (options.selected == .json) {
-        const result = .{ .providers = statuses.items, .models = rows.items, .unsupportedProviders = unsupported };
-        try wire.checkFrame(gpa, result);
-        try listing.send(1, &.{ try wire.encode(a, result), "\n" }, 5000);
-    } else try printText(a, rows.items);
-    return if (partial) 1 else 0;
+    return .{ .providers = statuses.items, .models = rows.items, .unsupportedProviders = unsupported };
 }

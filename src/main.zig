@@ -62,6 +62,12 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.ProviderEndpointConflict => "--base-url is only for local models; OpenAI uses its fixed HTTPS endpoint",
             error.ResumeLeafChanged => "session advanced since this terminal report; explicitly choose the session, model and endpoint again",
             error.ExplicitModelRequired => "saved session and launch provider/model differ; explicitly choose --model to send this history",
+            error.InvalidModelScope => "use --models with 1 to 32 comma-separated catalog references",
+            error.ModelNotFound => "scope requires exact catalog IDs; see --list-models",
+            error.NotChatModel => "model is not a chat model; see --list-models",
+            error.UnsupportedModelAdapter => "selected model needs an unavailable protocol adapter; see --list-models",
+            error.ModelProviderRequired => "--models cannot choose a provider or paid default; specify --provider and --model",
+            error.InvalidSelectionCatalog => "model catalog is incomplete; check --list-models before choosing a model",
             error.RipgrepUnavailable => "grep requires a trusted rg executable outside the project on PATH",
             error.FdUnavailable => "find requires a trusted fd executable outside the project on PATH",
             error.HeadlessRequiresMode => "headless build: pass -p, --mode json or --mode rpc",
@@ -163,7 +169,21 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     defer startup.close();
     if (startup.handled) return 0;
     const configured = options;
-    const defaults: rpc.Defaults = .{ .model = options.model orelse if (replay) "mock" else "", .thinking = @tagName(options.thinking), .explicit_model = explicit_model, .explicit_thinking = options.explicit_thinking };
+    parsing.* = true;
+    if (!try @import("models/select.zig").apply(a, gpa, cwd, startup.user, &launch, &options)) return 1;
+    parsing.* = false;
+    const defaults: rpc.Defaults = .{
+        .model = options.model orelse if (replay) "mock" else "",
+        .thinking = @tagName(options.thinking),
+        .explicit_model = explicit_model,
+        .explicit_thinking = options.explicit_thinking,
+        .unscoped_model = configured.model orelse if (replay) "mock" else "",
+        .unscoped_thinking = @tagName(configured.thinking),
+    };
+    if (!explicit_model and options.session != null and (options.session.? == .open or options.session.? == .recent)) {
+        options.model = configured.model;
+        options.thinking = configured.thinking;
+    }
     var history: msg.History = .{};
     defer history.deinit(gpa);
     var journal: ?store.Journal = null;
@@ -209,7 +229,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
                     if (!std.mem.eql(u8, book.index.nodes.items[leaf].id, options.expected_leaf.?)) return error.ResumeLeafChanged;
                     options.model = expected;
                 } else if (!explicit_model and book.file != null) {
-                    const name = try prior.resumeModel(@tagName(options.provider.?), defaults.model);
+                    const name = try prior.resumeModel(@tagName(options.provider.?), defaults.unscoped_model);
                     options.model = try a.dupe(u8, name);
                 }
                 if (!options.explicit_thinking and prior.provider == options.provider) if (prior.thinking) |level| {
@@ -352,6 +372,7 @@ test {
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
     _ = openai;
+    _ = @import("models/resolve.zig");
     _ = @import("auth/login.zig");
     _ = @import("auth/store_test.zig");
     _ = @import("auth/runtime_test.zig");
