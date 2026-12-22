@@ -518,10 +518,6 @@ pub const Journal = struct {
         return dest;
     }
 
-    pub fn reserveRoute(self: *Journal) !void {
-        if (self.route_buffer == null) self.route_buffer = try self.pool.allocator().create([4096]u8);
-    }
-
     pub const Move = struct {
         history: msg.History = .{},
         saved: transcript.Saved = .{},
@@ -530,7 +526,7 @@ pub const Journal = struct {
     };
 
     /// The worker reads the locked file and immutable index; only the owner may append or move.
-    pub fn preview(self: *const Journal, a: Allocator, id: Bytes, move: *Move, model: @import("../providers/chat.zig").Model, explicit_model: bool, cancel: *const os.Cancel) !void {
+    pub fn preview(self: *Journal, a: Allocator, id: Bytes, move: *Move, model: @import("../providers/chat.zig").Model, explicit_model: bool, cancel: *const os.Cancel) !void {
         try cancel.check();
         try self.check();
         if (self.file == null) return error.UnsavedSession;
@@ -556,6 +552,7 @@ pub const Journal = struct {
             const route = try move.saved.resumeModel(model.provider, model.id);
             if (!std.mem.eql(u8, route, model.id)) return error.ExplicitModelRequired;
         }
+        if (move.saved.model != null and self.route_buffer == null) self.route_buffer = try self.pool.allocator().create([4096]u8);
     }
 
     pub fn applyMove(self: *Journal, move: *Move, id: Bytes, label: ?Bytes, history: *msg.History) !void {

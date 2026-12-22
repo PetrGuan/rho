@@ -19,6 +19,9 @@ pub fn storeSynced() void {
 pub fn storeContended() void {
     barrier("RHO_TEST_STORE_WAIT_FD");
 }
+pub fn beforeSettlement() void {
+    barrier("RHO_TEST_SETTLE_FD");
+}
 pub fn statsStarted() void {
     barrier("RHO_TEST_STATS_FD");
 }

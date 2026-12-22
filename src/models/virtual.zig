@@ -128,11 +128,15 @@ fn reason(items: []const msg.Entry) Reason {
     return .continuation;
 }
 
+pub fn checkSelection(s: *const Session) !void {
+    if (s.journal) |j| try j.saved.checkRouting(s.model.provider, s.model.id, s.model.virtual, s.explicitRoute(s.model.id));
+    if (s.model.virtual and (!registered(s.router, s.model.provider, s.model.id) or s.warming != null)) return error.VirtualModelUnavailable;
+}
+
 pub fn choose(s: *Session, a: Allocator, direct: bool, failed: ?msg.Message) !Binding {
+    try checkSelection(s);
     if (!s.model.virtual) return .selected(s);
     if (!enabled) return error.VirtualModelUnavailable;
-    if (!registered(s.router, s.model.provider, s.model.id) or s.warming != null) return error.VirtualModelUnavailable;
-    if (s.journal) |j| if (j.saved.has_openai) return error.ExplicitModelRequired;
     try s.cancel.check();
     const router = s.router.?;
     if (direct) try router.validate();

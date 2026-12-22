@@ -62,6 +62,64 @@ const Fake = struct {
 
 const Journal = @import("../store/journal.zig").Journal;
 
+test "a host cannot restore a virtual name into an ordinary physical dispatch or summary" {
+    const temp = @import("../store/fixture.zig");
+    const dir = try temp.directory();
+    defer temp.cleanup(dir);
+    var j = try Journal.init(t.allocator, .{ .name = dir }, "/", "alias");
+    defer j.deinit();
+    var history: msg.History = .{};
+    defer history.deinit(t.allocator);
+    _ = try history.append(t.allocator, prompt);
+    try j.record(history.entries.items, .{ .id = "auto", .virtual = true }, null);
+    try j.finish();
+    var reopened = try Journal.init(t.allocator, .{ .name = dir }, "/", null);
+    defer reopened.deinit();
+    const Host = struct {
+        fn send(p: *anyopaque, _: request.Request, _: *chat.Decoder) !?msg.Message {
+            const sent: *bool = @ptrCast(p);
+            sent.* = true;
+            return .{ .role = .assistant, .stopReason = .stop };
+        }
+    };
+    var sent = false;
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "test", .registry = &.{}, .journal = &reopened, .model = .{ .id = "" }, .provider = .{ .ctx = &sent, .send = Host.send } };
+    defer s.deinit();
+    const saved = try reopened.restore("alias", &s.history);
+    s.model.id = try saved.resumeModel("local", "");
+    const leaf = reopened.index.leaf();
+    const summary = routing.choose(&s, t.allocator, true, null);
+    try t.expectError(error.VirtualModelUnavailable, s.prompt(prompt));
+    try t.expectError(error.VirtualModelUnavailable, summary);
+    try t.expect(!sent and leaf == reopened.index.leaf());
+}
+
+test "a journal preview owns space to install the selected route without a session wrapper" {
+    const temp = @import("../store/fixture.zig");
+    const dir = try temp.directory();
+    defer temp.cleanup(dir);
+    var j = try Journal.init(t.allocator, .{ .name = dir }, "/", "move");
+    defer j.deinit();
+    var h: msg.History = .{};
+    defer h.deinit(t.allocator);
+    _ = try h.append(t.allocator, prompt);
+    try j.record(h.entries.items, .{ .id = "auto", .virtual = true }, null);
+    const id = j.index.nodes.items[0].id;
+    _ = try h.append(t.allocator, prompt);
+    try j.record(h.entries.items, .{ .id = "other" }, null);
+    {
+        var pool = std.heap.ArenaAllocator.init(t.allocator);
+        defer pool.deinit();
+        var move: Journal.Move = .{};
+        defer move.history.deinit(t.allocator);
+        try j.preview(pool.allocator(), id, &move, .{ .id = "other" }, true, &.{});
+        try t.expect(j.route_buffer != null);
+        try j.applyMove(&move, id, "selected", &h);
+    }
+    try t.expect(j.saved.virtual);
+    try t.expectEqualStrings("auto", j.saved.model.?);
+}
+
 test "a custom first prompt stages router state until the assistant creates the journal" {
     const temp = @import("../store/fixture.zig");
     const dir = try temp.directory();

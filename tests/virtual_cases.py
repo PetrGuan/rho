@@ -234,6 +234,27 @@ class VirtualCases:
                     if p.poll() is None:p.kill()
                     c.reader.join(4)
 
+    def test_virtual_final_agent_end_does_not_accept_a_stranded_followup(self):
+        from rpc_cases import Client
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)
+        self.script.write_text(pack(script(['large','large'],[completion('first'),completion('second')])))
+        a,b=socket.socketpair()
+        with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_SETTLE_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(4);c=Client(p)
+            try:
+                c.call('prompt',message='one');c.until('agent_end');self.assertEqual(a.recv(1),b'!')
+                key=c.send('prompt',message='two',streamingBehavior='followUp')
+                try:
+                    time.sleep(.08);self.assertTrue(c.incoming.empty())
+                finally:a.close()
+                self.assertEqual(c.next()['type'],'agent_settled');reply=c.until('response',key)
+                self.assertEqual(reply['data']['disposition'],'started');c.until('agent_settled')
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'second');c.finish()
+            finally:
+                if p.poll() is None:p.kill()
+                c.reader.join(4)
+
     def test_virtual_direct_route_after_agent_end_is_cancellable(self):
         self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)
         self.wait_route(script(['large',dict(id='large',wait=True),'large'],[completion('before',50000,0),completion('ok')]),True)

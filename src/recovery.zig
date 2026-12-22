@@ -156,12 +156,12 @@ pub fn compact(s: *Session, action: Action, point: Point, binding: Binding) !Out
     change.reservation = try memoryReserve(s, a, action, point);
     const inputs = summary.prepare(s, a, "", protect, change.reservation.initialBytes(s), binding.model) catch |err| switch (err) {
         error.AlreadyCompacted, error.NothingToCompact => return .nothing,
-        else => {
-            if (err != error.LimitExceeded and err != error.HistoryLimitExceeded and !@import("models/virtual.zig").rejected(err)) return err;
+        error.LimitExceeded, error.HistoryLimitExceeded => {
             try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
             try s.sink.emit(.{ .type = .compaction_end, .reason = reason, .aborted = false, .willRetry = false, .errorMessage = if (err == error.LimitExceeded) "SummaryInputTooLarge" else @errorName(err) });
             return .failed;
         },
+        else => return err,
     };
     // Checkpoint, restored system and at least one new answer for continuation.
     if (s.journal) |j| {

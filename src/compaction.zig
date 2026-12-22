@@ -102,7 +102,18 @@ const Text = struct {
     }
 };
 
-fn summaryRequest(s: *Session, a: Allocator, model: chat.Model, items: []const *const msg.Entry, previous: ?Bytes, instructions: Bytes, base: Bytes) !?Bytes {
+// A potentially blocking direct route must run after compaction_start releases the RPC owner.
+const Segment = union(enum) {
+    prepared: Bytes,
+    prompt: Bytes,
+    fn payload(self: Segment, s: *Session, a: Allocator, model: chat.Model) !Bytes {
+        return switch (self) {
+            .prepared => |body| body,
+            .prompt => |text| request(s, a, model, text),
+        };
+    }
+};
+fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, previous: ?Bytes, instructions: Bytes, base: Bytes) !?Segment {
     if (items.len == 0) return null;
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
@@ -113,7 +124,9 @@ fn summaryRequest(s: *Session, a: Allocator, model: chat.Model, items: []const *
         try contents.message(item.message);
     }
     if (contents.bytes.items.len == 0) return null;
-    return try request(s, a, model, try promptText(tmp, contents.bytes.items, previous, instructions, base));
+    const text = try promptText(tmp, contents.bytes.items, previous, instructions, base);
+    if (routing.enabled and s.model.virtual) return .{ .prompt = try a.dupe(u8, text) };
+    return .{ .prepared = try request(s, a, s.model, text) };
 }
 
 fn promptText(tmp: Allocator, contents: Bytes, previous: ?Bytes, instructions: Bytes, base: Bytes) !Bytes {
@@ -203,10 +216,8 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve
         try suffix.files(plan.previous_details);
         if (suffix.bytes.items.len != 0) previous = std.mem.cutSuffix(u8, value, suffix.bytes.items) orelse value;
     }
-    // A history/prefix pair shares one direct route, independent of the pending chat request.
-    const model = (try routing.choose(s, a, true, null)).model;
-    const history = try summaryRequest(s, a, model, plan.history, previous, focus, history_focus);
-    const prefix = try summaryRequest(s, a, model, plan.prefix, null, focus, prefix_focus);
+    const history = try summaryRequest(s, a, plan.history, previous, focus, history_focus);
+    const prefix = try summaryRequest(s, a, plan.prefix, null, focus, prefix_focus);
     if (history == null and prefix == null) return error.NothingToCompact;
     if (s.journal == null) {
         // Include the file lists and fixed split marker even for one-character answers.
@@ -217,23 +228,25 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve
         const cost = try msg.Entry.ownedSize(s.gpa, .{ .role = .compactionSummary, .summary = minimum.bytes.items, .details = .{ .bytes = try wire.encode(a, plan.details) } });
         try memory.require(s.history.bytes, cost, reserve);
     }
-    return .{ .plan = plan, .model = model, .previous = previous, .history = history, .prefix = prefix };
+    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix };
 }
 
 pub const Inputs = struct {
     plan: planning.Plan,
-    model: chat.Model,
     previous: ?Bytes,
-    history: ?Bytes,
-    prefix: ?Bytes,
+    history: ?Segment,
+    prefix: ?Segment,
 
     pub fn finish(self: Inputs, s: *Session, a: Allocator, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
-        try @import("providers/request.zig").check(s, self.model);
+        const model = (try routing.choose(s, a, true, null)).model;
+        const history = if (self.history) |part| try part.payload(s, a, model) else null;
+        const prefix = if (self.prefix) |part| try part.payload(s, a, model) else null;
+        try @import("providers/request.zig").check(s, model);
         var result: Text = .{ .a = a };
-        if (self.history) |input| try generate(s, self.model, input, &result, usage) else try result.add(self.previous orelse "No prior history.");
-        if (self.prefix) |input| {
+        if (history) |input| try generate(s, model, input, &result, usage) else try result.add(self.previous orelse "No prior history.");
+        if (prefix) |input| {
             try result.add(split_marker);
-            try generate(s, self.model, input, &result, usage);
+            try generate(s, model, input, &result, usage);
         }
         try result.files(self.plan.details);
         try s.cancel.check();

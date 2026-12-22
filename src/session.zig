@@ -204,10 +204,7 @@ pub const Session = struct {
             s.gate.lock();
             defer s.gate.unlock();
             if (s.active or s.steering.items.items.len != 0 or s.follow_up.items.items.len != 0) return error.Busy;
-            if (action == .tree) {
-                if (s.journal == null) return error.InMemorySession;
-                try s.journal.?.reserveRoute();
-            }
+            if (s.journal == null and action == .tree) return error.InMemorySession;
             var pool = std.heap.ArenaAllocator.init(s.gpa);
             errdefer pool.deinit();
             const a = pool.allocator();
@@ -707,10 +704,9 @@ pub const Session = struct {
             try check(self.hooks.ctx, input, &self.cancel);
         };
         try self.cancel.check();
+        try routing.checkSelection(self);
         if (self.model.virtual) {
-            if (!routing.registered(self.router, self.model.provider, self.model.id) or self.warming != null) return error.VirtualModelUnavailable;
             try self.router.?.validate();
-            if (self.journal) |j| try j.saved.checkRouting(self.model.provider, self.model.id, true, self.explicitRoute(self.model.id));
         } else try request.check(self, self.model);
         try self.cancel.check();
         self.sink.progress = &self.progress;
@@ -975,6 +971,7 @@ pub const Session = struct {
         try self.sink.emit(.{ .type = .agent_end, .messages = if (strip) filtered.items else entries, .willRetry = retrying });
     }
     fn settleAnswer(self: *Session, last: msg.Message) !msg.Message {
+        if (@hasDecl(@import("root"), "beforeSettlement")) @import("root").beforeSettlement();
         try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
         return last;
     }

@@ -230,10 +230,10 @@ const Controller = struct {
             }
         }
         if (event.type == .agent_settled) self.settled = true;
-        // A queued preflight or a direct summary route can wait before the next event.
+        // A queued input can block in preflight before the next public start event.
         // Inspect the queue while the worker is still pinned, before it claims its prefix.
         const may_wait = switch (event.type) {
-            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and (self.s.pendingCount() != 0 or (self.s.model.virtual and event.type == .agent_end)),
+            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and self.s.pendingCount() != 0,
             else => false,
         };
         if (may_wait) self.out.stream.?.draining = false;
