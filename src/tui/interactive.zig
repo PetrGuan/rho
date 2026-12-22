@@ -12,12 +12,13 @@ const Run = @import("../run_channel.zig").Run;
 const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
 const commands = @import("commands.zig");
+const completion = @import("completion.zig");
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -42,6 +43,7 @@ const Ui = struct {
     run: Run,
     parser: input.Parser,
     editor: Editor,
+    picker: completion.Picker = .{},
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -103,8 +105,12 @@ const Ui = struct {
             }
         }
         const cols = t.columns();
-        if (cols < 4) return t.write(">");
+        if (cols < 4) {
+            self.picker.dismiss();
+            return t.write(">");
+        }
         try t.write("> ");
+        if (self.picker.choices().len != 0) return self.drawChoice(cols - 3);
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
         try t.write(view.prefix);
@@ -116,6 +122,41 @@ const Ui = struct {
             if (view.after) try t.write("?");
             try t.write(view.suffix);
             if (t.ansi) try t.write("\x1b8");
+        }
+    }
+    fn drawChoice(self: *Ui, width: usize) !void {
+        const items = self.picker.choices();
+        const index = self.picker.selected;
+        var buf: [32]u8 = undefined;
+        const counter = try std.fmt.bufPrint(&buf, "[{d}/{d}] ", .{ index + 1, items.len });
+        const head = if (counter.len + 4 <= width) counter else "";
+        try self.term.write(head);
+        var label = Editor{ .gpa = self.editor.gpa };
+        defer label.deinit();
+        try label.loadDraft(std.mem.trimEnd(u8, items[index].value, " "));
+        label.cursor = 0;
+        const room = width - head.len;
+        var view = try label.window(room);
+        if (view.end == label.text.items.len) return self.term.display(label.text.items, false);
+        view = try label.window(room -| 1);
+        try self.term.display(label.text.items[0..view.end], false);
+        try self.term.write(">");
+    }
+    fn updatePicker(self: *Ui, result: anyerror!completion.Update) !void {
+        const update = result catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.LimitExceeded => return self.rejectEdit(false),
+            else => completion.Update.unavailable,
+        };
+        if (update == .none or update == .waiting) return;
+        self.redraw = true;
+        switch (update) {
+            .applied => self.restoring = true,
+            .empty => try self.term.write("\r\n[No completions]\r\n"),
+            .busy => try self.term.write("\r\n[Completion busy]\r\n"),
+            .too_many => try self.term.write("\r\n[Too many completions · type a longer prefix]\r\n"),
+            .unavailable => try self.term.write("\r\n[Completion unavailable]\r\n"),
+            else => {},
         }
     }
     fn newline(self: *Ui) !void {
@@ -399,6 +440,7 @@ const Ui = struct {
         try self.editor.remember();
     }
     fn cancel(self: *Ui) !void {
+        self.picker.dismiss();
         self.rest = &.{};
         if (self.dialog != null) {
             self.out.session.abort();
@@ -481,7 +523,32 @@ const Ui = struct {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
+        if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
+            if (k == .escape or (k == .enter and self.picker.waiting())) {
+                self.picker.dismiss();
+                self.redraw = true;
+                return;
+            }
+            if (k == .tab or k == .enter) {
+                if (self.picker.waiting() or self.redraw) return;
+                return self.updatePicker(self.picker.accept(&self.editor));
+            }
+            if ((k == .up or k == .down) and !self.picker.waiting()) {
+                self.picker.move(k == .up);
+                self.redraw = true;
+                return;
+            }
+            self.picker.dismiss();
+            self.redraw = true;
+        }
         switch (k) {
+            .tab => {
+                if (!self.term.ansi or self.run.active() or self.rejected or self.parser.stale or self.term.columns() < 4) return;
+                const s = self.out.session;
+                const sources = self.out.sources orelse return;
+                const catalog = if (sources.ready) sources.current.catalog else null;
+                return self.updatePicker(self.picker.start(&self.editor, catalog, s.cwd, s.credential_files));
+            },
             .interrupt, .escape => return self.cancel(),
             .pause => {
                 self.pause = true;
@@ -699,7 +766,7 @@ const Ui = struct {
                 self.restoring = false;
             }
             var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
-            const n = c.poll(&fds, fds.len, 50);
+            const n = c.poll(&fds, fds.len, if (self.picker.waiting() and !self.parser.partial()) 2 else 50);
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
                 return error.TerminalLost;
@@ -714,6 +781,8 @@ const Ui = struct {
                 } else try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
             } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
             if (fds[1].revents != 0) try self.event();
+            // A split escape sequence or paste may already be moving or replacing the draft.
+            if (!self.picker.waiting() or (!self.parser.partial() and fds[0].revents == 0)) try self.updatePicker(self.picker.poll(&self.editor));
         }
         if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
         try self.newline();
@@ -727,6 +796,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .rest = rest };
     defer self.reporter.deinit();
     defer self.editor.deinit();
+    defer self.picker.deinit();
     defer self.parser.deinit();
     const result = self.loop(initial, images);
     out.session.abort();
@@ -746,6 +816,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
 
 test {
     _ = commands;
+    _ = completion;
     _ = input;
     _ = Editor;
     _ = reports;

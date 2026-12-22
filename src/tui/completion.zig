@@ -1,0 +1,203 @@
+//! Only the terminal owner can publish or apply an answer. A cancelled scan may finish last.
+// Pi tui/src/components/editor.ts:requestAutocomplete, isAutocompleteRequestCurrent (MIT, Earendil Inc.).
+const std = @import("std");
+const os = @import("../platform.zig");
+const tree = @import("../platform/path.zig");
+const Catalog = @import("../resources.zig").Catalog;
+const Editor = @import("editor.zig").Editor;
+const candidates = @import("candidates.zig");
+const Bytes = []const u8;
+
+pub const Update = enum { none, waiting, menu, applied, empty, busy, too_many, unavailable };
+
+const Job = struct {
+    pool: ?std.heap.ArenaAllocator = null,
+    id: u64 = 0,
+    version: u64 = 0,
+    text: Bytes = "",
+    cursor: usize = 0,
+    token: candidates.Token = undefined,
+    items: []const candidates.Item = &.{},
+    thread: ?std.Thread = null,
+    cancel: os.Cancel = .{},
+    done: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+
+    fn current(self: *const Job, id: u64, editor: *const Editor) bool {
+        return self.id == id and !self.cancel.stopped() and self.version == editor.version and self.cursor == editor.cursor and std.mem.eql(u8, self.text, editor.text.items);
+    }
+    fn release(self: *Job) void {
+        std.debug.assert(self.thread == null);
+        if (self.pool) |*pool| pool.deinit();
+        self.* = .{};
+    }
+    fn scan(self: *Job, cwd: Bytes, files: tree.CredentialFiles) void {
+        defer self.done.store(true, .release);
+        self.items = candidates.paths(self.pool.?.allocator(), self.token, cwd, files, &self.cancel) catch |err| {
+            self.failure = err;
+            return;
+        };
+        if (@hasDecl(@import("root"), "completionReady")) @import("root").completionReady(self.id);
+    }
+};
+
+/// Address-stable until deinit. The old slot can be winding down while the new one runs.
+pub const Picker = struct {
+    slots: [2]Job = .{ .{}, .{} },
+    active: ?usize = null,
+    sequence: u64 = 0,
+    selected: usize = 0,
+
+    pub fn deinit(self: *Picker) void {
+        for (&self.slots) |*job| job.cancel.stop();
+        for (&self.slots) |*job| {
+            if (job.thread) |thread| thread.join();
+            job.thread = null;
+            job.release();
+        }
+    }
+    pub fn dismiss(self: *Picker) void {
+        const job = &self.slots[self.active orelse return];
+        self.active = null;
+        job.cancel.stop();
+        if (job.thread == null) job.release();
+    }
+    pub fn waiting(self: *const Picker) bool {
+        return self.slots[self.active orelse return false].thread != null;
+    }
+    pub fn choices(self: *const Picker) []const candidates.Item {
+        const job = &self.slots[self.active orelse return &.{}];
+        return if (job.thread == null) job.items else &.{};
+    }
+    pub fn move(self: *Picker, up: bool) void {
+        const n = self.choices().len;
+        if (n == 0) return;
+        self.selected = (self.selected + if (up) n - 1 else 1) % n;
+    }
+    pub fn start(self: *Picker, editor: *Editor, catalog: ?Catalog, cwd: Bytes, files: tree.CredentialFiles) !Update {
+        self.dismiss();
+        _ = try self.poll(editor);
+        const i = for (&self.slots, 0..) |*job, n| {
+            if (job.thread == null and job.pool == null) break n;
+        } else return .busy;
+        self.sequence = try std.math.add(u64, self.sequence, 1);
+        self.active = i;
+        self.selected = 0;
+        const job = &self.slots[i];
+        job.* = .{ .pool = std.heap.ArenaAllocator.init(editor.gpa), .id = self.sequence, .version = editor.version, .cursor = editor.cursor };
+        errdefer self.dismiss();
+        const a = job.pool.?.allocator();
+        job.text = try a.dupe(u8, editor.text.items);
+        job.token = candidates.Token.parse(job.text, job.cursor) orelse return self.finish(.empty);
+        if (job.token.command) {
+            job.items = candidates.slash(a, job.token, catalog) catch |err| return self.failed(err);
+            return self.publish(editor);
+        }
+        if (catalog == null) return self.finish(.unavailable);
+        job.thread = try std.Thread.spawn(.{}, Job.scan, .{ job, cwd, files });
+        return .waiting;
+    }
+    pub fn poll(self: *Picker, editor: *Editor) !Update {
+        var update: Update = .none;
+        for (&self.slots, 0..) |*job, i| {
+            const thread = job.thread orelse continue;
+            if (!job.done.load(.acquire)) continue;
+            thread.join();
+            job.thread = null;
+            if (@hasDecl(@import("root"), "completionRetired")) @import("root").completionRetired(job.id);
+            if (self.active != i) {
+                job.release();
+                continue;
+            }
+            update = try self.publish(editor);
+        }
+        return update;
+    }
+    fn finish(self: *Picker, update: Update) Update {
+        self.dismiss();
+        return update;
+    }
+    fn failed(self: *Picker, err: anyerror) !Update {
+        return switch (err) {
+            error.OutOfMemory => err,
+            error.TooManyChoices => self.finish(.too_many),
+            error.Aborted => self.finish(.none),
+            else => self.finish(.unavailable),
+        };
+    }
+    fn publish(self: *Picker, editor: *Editor) !Update {
+        const job = &self.slots[self.active.?];
+        if (!job.current(self.sequence, editor)) return self.finish(.none);
+        if (job.failure) |err| return self.failed(err);
+        if (job.items.len == 0) return self.finish(.empty);
+        if (job.items.len == 1 and !job.token.command) return self.accept(editor);
+        return .menu;
+    }
+    pub fn accept(self: *Picker, editor: *Editor) !Update {
+        const job = &self.slots[self.active orelse return .none];
+        defer self.dismiss();
+        if (job.thread != null or !job.current(self.sequence, editor)) return .none;
+        const item = job.items[self.selected];
+        try editor.complete(job.token.start, job.token.end, item.value, item.inside_quote);
+        return .applied;
+    }
+};
+
+test "a round trip to the same text and cursor cannot revive a completion" {
+    const t = std.testing;
+    var editor: Editor = .{ .gpa = t.allocator };
+    defer editor.deinit();
+    try editor.loadDraft("/he");
+    var picker: Picker = .{};
+    defer picker.deinit();
+    try t.expectEqual(Update.menu, try picker.start(&editor, .{}, "/", .{}));
+    const first = picker.sequence;
+    try editor.edit(.left);
+    try editor.edit(.right);
+    try t.expectEqual(Update.none, try picker.accept(&editor));
+    try t.expectEqualStrings("/he", editor.text.items);
+    try t.expectEqual(Update.menu, try picker.start(&editor, .{}, "/", .{}));
+    const current = &picker.slots[picker.active.?];
+    try t.expect(!current.current(first, &editor));
+    try editor.edit(.{ .text = "!" });
+    try editor.edit(.undo);
+    try t.expectEqual(Update.none, try picker.accept(&editor));
+    try t.expectEqualStrings("/he", editor.text.items);
+}
+
+test "the exact offered prefix is one undo step and cannot cut combining marks or a fold" {
+    const t = std.testing;
+    var editor: Editor = .{ .gpa = t.allocator };
+    defer editor.deinit();
+    try editor.loadDraft("e\u{301}b");
+    try t.expectError(error.InvalidCompletion, editor.complete(1, editor.cursor, "x", false));
+    try editor.edit(.{ .paste = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk" });
+    try t.expectError(error.InvalidCompletion, editor.complete(0, editor.cursor, "x", false));
+    try editor.loadDraft("/tree id");
+    for (0..3) |_| try editor.edit(.left);
+    var picker: Picker = .{};
+    defer picker.deinit();
+    try t.expectEqual(Update.menu, try picker.start(&editor, .{}, "/", .{}));
+    picker.move(false);
+    try t.expectEqual(Update.applied, try picker.accept(&editor));
+    try t.expectEqualStrings("/tree-summary id", editor.text.items);
+    try editor.edit(.undo);
+    try t.expectEqualStrings("/tree id", editor.text.items);
+    try t.expectEqual(5, editor.cursor);
+}
+
+fn failedSelection(a: std.mem.Allocator) !void {
+    var editor: Editor = .{ .gpa = a };
+    defer editor.deinit();
+    var picker: Picker = .{};
+    defer picker.deinit();
+    try editor.loadDraft("/t");
+    _ = try picker.start(&editor, .{}, "/", .{});
+    _ = try picker.accept(&editor);
+    try editor.edit(.undo);
+    try std.testing.expectEqualStrings("/t", editor.text.items);
+}
+
+test "an allocation failure cannot leak the menu or its draft" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, failedSelection, .{});
+}

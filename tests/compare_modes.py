@@ -19,9 +19,9 @@ def inspect(app,headless):
     assert symbols&tty==(set() if headless else tty)
     assert '_isatty' in symbols  # Mode selection and print sanitization are shared.
     for marker in (b'\x1b[?2004h',b'RHO_PROGRAM_STATUS',b'OSC7577_TOKEN',b'Allow once: type',
-                   b'CFStringGetRangeOfComposedCharactersAtIndex',b'u_getIntPropertyValue',b'[Selecting branch'):
+                   b'CFStringGetRangeOfComposedCharactersAtIndex',b'u_getIntPropertyValue',b'[Selecting branch',b'[Completion unavailable]'):
         assert (marker in binary)!=headless,(app,marker)
-    assert b'RHO_TEST_SCRIPT' not in binary and b'callback-fired' not in binary
+    assert b'RHO_TEST_SCRIPT' not in binary and b'RHO_TEST_COMPLETION_' not in binary and b'callback-fired' not in binary
     # Only inspect stripped distributions: build paths in debug information can contain these names.
     for marker in (b'radius.pi.dev',b'PI_RADIUS_GATEWAY',b'RADIUS_API_KEY',b'pi.dev/api/latest-version',
                    b'pi.dev/session/',b'clankolas.png',b'pi has joined Earendil',b'pi-coding-agent',

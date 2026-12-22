@@ -111,8 +111,11 @@ pub const Parser = struct {
         if (self.state == .control_esc) self.begin(.esc);
         self.trackStale();
     }
+    pub fn partial(self: *const Parser) bool {
+        return self.state != .normal or self.used != 0 or self.prefix != 0;
+    }
     fn trackStale(self: *Parser) void {
-        self.stale = self.state != .normal or self.used != 0 or self.prefix != 0;
+        self.stale = self.partial();
         if (self.state == .pasting) self.dropped = true;
     }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {

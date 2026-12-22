@@ -19,6 +19,16 @@ pub fn storeSynced() void {
 pub fn storeContended() void {
     barrier("RHO_TEST_STORE_WAIT_FD");
 }
+pub fn completionReady(id: u64) void {
+    if (id == 1) barrier("RHO_TEST_COMPLETION_1_FD");
+    if (id == 2) barrier("RHO_TEST_COMPLETION_2_FD");
+}
+pub fn completionRetired(id: u64) void {
+    if (id != 1 and id != 2) return;
+    const raw = std.c.getenv(if (id == 1) "RHO_TEST_COMPLETION_1_FD" else "RHO_TEST_COMPLETION_2_FD") orelse return;
+    const fd = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch return;
+    _ = std.c.write(fd, ".", 1);
+}
 pub fn beforeSettlement() void {
     barrier("RHO_TEST_SETTLE_FD");
 }

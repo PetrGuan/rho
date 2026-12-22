@@ -1,0 +1,212 @@
+//! Explicit Tab only. Candidates are text, never attachments, tool approvals or executable paths.
+// Pi tui/src/autocomplete.ts:getSuggestions, applyCompletion, getFileSuggestions (MIT, Earendil Inc.).
+const std = @import("std");
+const c = std.c;
+const sys = @import("system");
+const os = @import("../platform.zig");
+const tree = @import("../platform/path.zig");
+const cli = @import("../cli.zig");
+const Catalog = @import("../resources.zig").Catalog;
+const commands = @import("commands.zig");
+const Bytes = []const u8;
+const Allocator = std.mem.Allocator;
+const max_choices = 256;
+
+fn separator(cp: u21) bool {
+    return cli.whitespace(cp) or switch (cp) {
+        '。', '、', '，', '．', '：', '；', '！', '？', '（', '）', '「', '」', '【', '】', '《', '》', '“', '”', '‘', '’', '…', '—' => true,
+        else => false,
+    };
+}
+fn safe(name: Bytes) bool {
+    var it = (std.unicode.Utf8View.init(name) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...31, 0x7f...0x9f, '"', '\\', 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff => return false,
+        else => {},
+    };
+    return true;
+}
+fn needsQuotes(value: Bytes) bool {
+    var it = std.unicode.Utf8View.initUnchecked(value).iterator();
+    while (it.nextCodepoint()) |cp| if (separator(cp)) return true;
+    return false;
+}
+
+pub const Token = struct {
+    start: usize,
+    end: usize,
+    raw: Bytes,
+    command: bool = false,
+    mention: bool = false,
+    quoted: bool = false,
+    space: bool = false,
+
+    /// Never infer a prefix through a folded paste, or from a truncated start of a quoted token.
+    pub fn parse(text: Bytes, cursor: usize) ?Token {
+        const before = text[0..cursor];
+        const line = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
+        if (cursor - line > 4096) return null;
+        var it = std.unicode.Utf8View.initUnchecked(before[line..]).iterator();
+        var start = line;
+        var quoted = false;
+        while (it.i < it.bytes.len) {
+            const at = line + it.i;
+            const cp = it.nextCodepoint().?;
+            if (cp == '"') {
+                if (!quoted and (at == start or std.mem.eql(u8, text[start..at], "@"))) quoted = true else quoted = false;
+            } else if (!quoted and (separator(cp) or (at == start and (cp == '(' or cp == '[' or cp == '{' or cp == '<' or cp == '`')))) start = line + it.i;
+        }
+        const prefix = before[start..];
+        const after = text[cursor..];
+        if (start == 0 and std.mem.startsWith(u8, prefix, "/")) {
+            if (prefix.len > 257 or std.mem.findScalar(u8, prefix[1..], '/') != null or !safe(prefix)) return null;
+            if (after.len != 0 and !std.ascii.isWhitespace(after[0])) return null;
+            return .{ .start = 0, .end = cursor, .command = true, .raw = prefix[1..], .space = after.len == 0 };
+        }
+        // Built-in arguments are opaque IDs, export names or summary instructions, not paths.
+        if (start > 0) {
+            const leading = cli.trimPipe(before[0..start]) catch return null;
+            if ((commands.builtin(leading) catch return null) != null) return null;
+        }
+        const mention = std.mem.startsWith(u8, prefix, "@");
+        const path = prefix[@intFromBool(mention)..];
+        const raw = if (quoted) std.mem.cutPrefix(u8, path, "\"") orelse return null else path;
+        if (raw.len >= std.posix.PATH_MAX or !safe(raw) or std.mem.startsWith(u8, raw, "/") or std.mem.startsWith(u8, raw, "~")) return null;
+        const end = cursor + @intFromBool(quoted and std.mem.startsWith(u8, after, "\""));
+        return .{ .start = start, .end = end, .raw = raw, .mention = mention, .quoted = quoted, .space = mention and (end == text.len or !std.ascii.isWhitespace(text[end])) };
+    }
+};
+
+pub const Item = struct {
+    value: Bytes,
+    directory: bool = false,
+    inside_quote: bool = false,
+
+    fn earlier(_: void, a: Item, b: Item) bool {
+        if (a.directory != b.directory) return a.directory;
+        const x = std.mem.trimStart(u8, a.value, "\"");
+        const y = std.mem.trimStart(u8, b.value, "\"");
+        const order = std.ascii.orderIgnoreCase(x, y);
+        return if (order == .eq) std.mem.lessThan(u8, x, y) else order == .lt;
+    }
+};
+
+fn addCommand(a: Allocator, list: *std.ArrayList(Item), token: Token, name: Bytes) !void {
+    const bare = std.mem.cutPrefix(u8, name, "skill:") orelse name;
+    if (!std.ascii.startsWithIgnoreCase(name, token.raw) and !std.ascii.startsWithIgnoreCase(bare, token.raw)) return;
+    if (!safe(name)) return;
+    if (list.items.len == max_choices) return error.TooManyChoices;
+    try list.append(a, .{ .value = try a.print("/{s}{s}", .{ name, if (token.space) @as(Bytes, " ") else "" }) });
+}
+
+pub fn slash(a: Allocator, token: Token, catalog: ?Catalog) ![]const Item {
+    var list: std.ArrayList(Item) = .empty;
+    for (std.enums.values(commands.Builtin)) |action| {
+        if (catalog != null or commands.offline(action)) try addCommand(a, &list, token, @tagName(action));
+    }
+    if (catalog) |current| for (current.invocations()) |cmd| {
+        if (std.meta.stringToEnum(commands.Builtin, cmd.name) != null) continue;
+        try addCommand(a, &list, token, cmd.name);
+    };
+    std.mem.sortUnstable(Item, list.items, {}, Item.earlier);
+    return list.items;
+}
+
+fn reserved(name: Bytes) bool {
+    return std.ascii.eqlIgnoreCase(name, ".git") or std.ascii.eqlIgnoreCase(name, ".rho") or std.ascii.eqlIgnoreCase(name, ".pi");
+}
+
+fn pathItem(a: Allocator, token: Token, base: Bytes, name: Bytes, directory: bool) !Item {
+    const quote = token.quoted or needsQuotes(base) or needsQuotes(name);
+    const escape = std.mem.startsWith(u8, if (base.len == 0) name else base, "!");
+    var out: std.ArrayList(u8) = .empty;
+    if (quote) try out.append(a, '"');
+    if (escape) try out.appendSlice(a, "./");
+    try out.appendSlice(a, base);
+    try out.appendSlice(a, name);
+    if (directory) try out.append(a, '/');
+    if (quote) try out.append(a, '"');
+    if (token.space and !directory) try out.append(a, ' ');
+    return .{ .value = out.items, .directory = directory, .inside_quote = directory and quote };
+}
+
+/// A single local directory, descriptor-relative throughout. Never read a candidate's body.
+pub fn paths(a: Allocator, token: Token, cwd: Bytes, credentials: tree.CredentialFiles, cancel: *const os.Cancel) ![]const Item {
+    try cancel.check();
+    const deadline = os.nowMs(.MONOTONIC) + 500;
+    const cut = if (std.mem.findScalarLast(u8, token.raw, '/')) |i| i + 1 else 0;
+    const base = token.raw[0..cut];
+    const needle = token.raw[cut..];
+    var parts = std.mem.splitScalar(u8, base, '/');
+    while (parts.next()) |part| if (reserved(part)) return error.OutsideWorktree;
+    const root = try tree.Root.launch(cwd);
+    defer root.close();
+    const path = try std.mem.concat(a, u8, &.{ base, "_" });
+    const parent = try tree.Parent.open(root.fd, path, false, cancel);
+    defer parent.close();
+    const fd = try std.posix.openat(parent.dir, ".", .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    const dir = c.fdopendir(fd) orelse {
+        _ = c.close(fd);
+        return error.DirectoryReadFailed;
+    };
+    defer _ = c.closedir(dir);
+    var volume: sys.struct_statfs = undefined;
+    if (sys.fstatfs(fd, &volume) != 0 or volume.f_flags & sys.MNT_LOCAL == 0) return error.UnsupportedVolume;
+    var list: std.ArrayList(Item) = .empty;
+    var scanned: usize = 0;
+    while (true) {
+        try cancel.check();
+        if (os.nowMs(.MONOTONIC) >= deadline) return error.CompletionTimeout;
+        c._errno().* = 0;
+        const row = c.readdir(dir) orelse {
+            if (c._errno().* != 0) return error.DirectoryReadFailed;
+            break;
+        };
+        if (row.namlen == 0 or row.namlen >= row.name.len or row.name[row.namlen] != 0) return error.InvalidDirectoryEntry;
+        const name = row.name[0..row.namlen];
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        scanned += 1;
+        if (scanned > 4096) return error.TooManyChoices;
+        if (!std.ascii.startsWithIgnoreCase(name, needle) or (name[0] == '.' and needle.len == 0) or reserved(name) or !safe(name)) continue;
+        const z = try std.posix.toPosixPath(name);
+        const info = try tree.lookup(fd, &z) orelse return error.FileChanged;
+        const directory = c.S.ISDIR(info.mode);
+        if (!directory and !c.S.ISREG(info.mode)) continue;
+        if (base.len + name.len + @intFromBool(directory) >= std.posix.PATH_MAX) continue;
+        credentials.check(fd, name, info) catch |err| switch (err) {
+            error.ProtectedCredential => continue,
+            else => return err,
+        };
+        if (list.items.len == max_choices) return error.TooManyChoices;
+        try list.append(a, try pathItem(a, token, base, name, directory));
+    }
+    try cancel.check();
+    try root.verify();
+    const again = try tree.Parent.open(root.fd, path, false, cancel);
+    defer again.close();
+    if (!tree.sameFile(try tree.stat(fd), try tree.stat(again.dir))) return error.FileChanged;
+    if (os.nowMs(.MONOTONIC) >= deadline) return error.CompletionTimeout;
+    std.mem.sortUnstable(Item, list.items, {}, Item.earlier);
+    return list.items;
+}
+
+test "the token is cursor-relative and retains directory, quote and trigger context" {
+    const t = std.testing;
+    for ([_]Bytes{ "@/etc", "/a/b", "bad\x00name", "~/path", "quote\\test" }) |bad| try t.expect(Token.parse(bad, bad.len) == null);
+    const before = "look，(@\"a b/part";
+    const token = Token.parse(before ++ "\" after", before.len).?;
+    try t.expect(token.quoted and token.mention and !token.command and !token.space);
+    try t.expectEqualStrings("a b/part", token.raw);
+    try t.expectEqual("look，(".len, token.start);
+    try t.expectEqual(before.len + 1, token.end);
+    const slash_token = Token.parse("/tre id", 4).?;
+    try t.expect(slash_token.command and !slash_token.space);
+}
+
+test "unavailable resources leave only built-ins that can still run" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const list = try slash(pool.allocator(), Token.parse("/", 1).?, null);
+    try std.testing.expectEqual(6, list.len);
+    for (list) |item| try std.testing.expect(commands.offline(try commands.builtin(std.mem.trimEnd(u8, item.value, " "))));
+}
