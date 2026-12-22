@@ -32,7 +32,7 @@ const Script = struct {
     full_on_retry: bool = false,
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
-    continuation_check: ?enum { wait, reject, fatal, routed_fatal } = null,
+    continuation_check: ?enum { wait, reject, fatal, routed_fatal, stalled } = null,
     reject_input: ?Bytes = null,
     wait_input: ?Bytes = null,
     replacement_text: ?Bytes = null,
@@ -157,10 +157,11 @@ pub const Replay = struct {
     pub fn check(ctx: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
         const self: *Replay = @ptrCast(@alignCast(ctx));
         const mode = self.script.continuation_check.?;
-        if (!std.mem.eql(u8, model.id, if (mode == .routed_fatal) "small" else "literal")) return;
+        if (!std.mem.eql(u8, model.id, if (mode == .routed_fatal or mode == .stalled) "small" else "literal")) return;
         switch (mode) {
             .reject => return error.NotAvailable,
             .fatal, .routed_fatal => return error.SessionSyncFailed,
+            .stalled => return error.OutputStalled,
             .wait => return self.waitAtBarrier(cancel),
         }
     }

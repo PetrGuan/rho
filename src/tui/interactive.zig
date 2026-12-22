@@ -191,7 +191,7 @@ const Ui = struct {
                 else
                     "[Summary usage: no nonzero total reported]\r\n");
             }
-            if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
+            if (self.run.fatalChange(action, err)) return err;
             if (self.out.session.request_uncertain) {
                 try self.term.display(modes.request_warning, true);
                 self.warned = true;

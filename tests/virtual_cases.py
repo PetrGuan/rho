@@ -331,33 +331,52 @@ class VirtualCases:
         self.assertEqual(len(requests(c)),1)
 
     def test_virtual_queued_continuation_can_clear_input_before_model_preflight_finishes(self):
+        for enabled in (False,True):
+            with self.subTest(enabled=enabled):
+                self.auto_settings(enabled=enabled,reserveTokens=1,keepRecentTokens=1)
+                self.clear_before_model_check()
+
+    def clear_before_model_check(self):
         from rpc_cases import Client
-        self.auto_settings(reserveTokens=1,keepRecentTokens=1)
-        self.script.write_text(pack(script(['large'],[completion('first')],continuation_check='wait')))
+        from tempfile import TemporaryFile
+        self.script.write_text(pack(script(['large'],[completion('first'),completion('extra')],continuation_check='wait')))
         a,b=socket.socketpair()
-        with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
-                env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+        with a,b,TemporaryFile() as log,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno()),RHO_TEST_TRACE_FD=str(log.fileno())),
+                pass_fds=(b.fileno(),log.fileno()),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             b.close();a.settimeout(4);c=Client(p)
             try:
                 c.call('follow_up',message='later');c.call('prompt',message='first');self.assertEqual(a.recv(1),b'!')
                 self.assertEqual(c.call('clear_queue'),dict(steering=['held'],followUp=['later']))
                 a.sendall(b'+');self.assertFalse(c.until('agent_settled')['aborted'])
-                self.assertEqual(c.call('get_last_assistant_text')['text'],'first')
-                self.assertEqual(len(events(c,'turn_start')),1);c.finish();self.assertFalse(p.stderr.read())
+                last=c.call('get_last_assistant_text')['text'];c.finish();self.assertFalse(p.stderr.read())
+                log.seek(0);c.trace=[json.loads(line) for line in log]
+                self.assertEqual([r['model'] for r in requests(c)],['large'])
+                self.assertEqual(last,'first');self.assertEqual(len(events(c,'turn_start')),1)
             finally:
                 if p.poll() is None:p.kill()
                 c.reader.join(4)
 
-    def test_virtual_continuation_storage_failure_still_terminates_rpc(self):
+    def test_virtual_continuation_infrastructure_failure_still_terminates_rpc(self):
         (self.wd/'example.txt').write_text('synthetic')
-        for mode in ('fatal','routed_fatal'):
+        for mode in ('fatal','routed_fatal','stalled'):
             with self.subTest(mode=mode):
+                reason,diagnostic=('OutputStalled',b'OutputStalled') if mode=='stalled' else ('SessionSyncFailed',b'sync failed')
                 fixture=script(['large','small'],[CASES['read'][0]],continuation_check=mode)
-                with self.rpc(*FLAGS,'--no-session',script=fixture,status=1,stderr=b'sync failed') as c:
+                with self.rpc(*FLAGS,'--no-session',script=fixture,status=1,stderr=diagnostic) as c:
                     c.call('prompt',message='inspect')
-                    self.assertEqual(c.until('agent_settled').get('error'),'SessionSyncFailed')
+                    self.assertEqual(c.until('agent_settled').get('error'),reason)
                     self.assertEqual(c.proc.wait(4),1)
                 self.assertEqual(len(requests(c)),1)
+
+    def test_virtual_manual_summary_probe_propagates_output_failure(self):
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        fixture=script(['large','large','small'],[completion('one'),completion('two')],continuation_check='stalled')
+        with self.rpc(*FLAGS,'--no-session',script=fixture,status=1,stderr=b'OutputStalled') as c:
+            ask(c,'a');ask(c,'b')
+            self.assertEqual(c.call('compact',ok=False),'OutputStalled')
+        self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct'])
+        self.assertEqual(len(requests(c)),2)
 
     def test_virtual_continuation_check_remains_cancellable_after_tool_result(self):
         from rpc_cases import Client

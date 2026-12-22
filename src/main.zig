@@ -366,8 +366,8 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     if (replay) {
         listeners[1] = .{ .ctx = &provider, .notify = Transport.onEvent };
         agent.hooks = .{ .ctx = &provider, .bind = Transport.bind, .preflight = Transport.preflight, .finalText = Transport.finalText };
-        if (provider.script.continuation_check != null) {
-            if (provider.script.continuation_check != .routed_fatal) agent.hooks.prepareNext = Transport.prepareNext;
+        if (provider.script.continuation_check) |check| {
+            if (check != .routed_fatal and check != .stalled) agent.hooks.prepareNext = Transport.prepareNext;
             agent.provider.check = Transport.check;
         }
     }

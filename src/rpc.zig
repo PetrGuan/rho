@@ -269,7 +269,7 @@ const Controller = struct {
                 if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
             }
             try reply.fail(@errorName(err));
-            if (self.job.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
+            if (self.job.fatalChange(action, err)) return err;
             return;
         };
         defer result.deinit(self.s.gpa);

@@ -36,7 +36,7 @@ pub const Provider = struct {
 /// Failures of the host itself are not a model refusal, even inside a routing callback.
 pub fn fatal(err: anyerror) bool {
     return switch (err) {
-        error.OutOfMemory, error.WriteFailed, error.RunChannelFailed => true,
+        error.OutOfMemory, error.WriteFailed, error.OutputStalled, error.RunChannelFailed => true,
         error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown => true,
         error.SessionWriteOutcomeUnknown, error.SessionSyncFailed, error.SessionChanged, error.SessionClosed, error.SessionCloseFailed, error.SessionReadFailed => true,
         else => false,
@@ -74,7 +74,7 @@ pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Sourc
     // Resolve cancellation once for both the caller and the span. A failed refresh always
     // reports the transport error; a turn also preserves a broken output stream.
     const answer: anyerror!msg.Message = delivered catch |err| blk: {
-        if (err == error.OutOfMemory or source == .warm or (source == .request and err == error.WriteFailed)) break :blk err;
+        if (source == .warm or fatal(err)) break :blk err;
         break :blk if (s.cancel.stopped()) error.Aborted else err;
     };
     if (decoder.trace.active()) {

@@ -981,7 +981,8 @@ pub const Session = struct {
             if (!more and self.pendingCount() == 0 and next != .again) break;
             trigger = tool_source;
             follow = !more;
-            if (self.compaction.enabled and can_continue and last.stopReason == .stop and next != .again) restart = .queued_turn;
+            // clear_queue can withdraw the sole reason for a new turn during preflight.
+            if (can_continue and last.stopReason == .stop and next != .again) restart = .queued_turn;
         }
         try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
         try self.finishRetry(attempt, if (self.cancel.stopped()) "Retry cancelled" else last.errorMessage orelse "Retry failed");

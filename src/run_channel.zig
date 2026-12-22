@@ -39,6 +39,11 @@ pub const Run = struct {
             else => if (self.session.rejected_model) |failure| failure == err else false,
         };
     }
+    pub fn fatalChange(self: *const Run, action: Session.Action, err: anyerror) bool {
+        if (self.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return true;
+        const summary = action == .compact or (action == .tree and action.tree.summary != null);
+        return summary and @import("providers/request.zig").fatal(err);
+    }
     pub fn deinit(self: *Run) ?anyerror {
         if (self.active()) {
             self.session.abort();
