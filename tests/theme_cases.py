@@ -82,6 +82,28 @@ class ThemeCases:
             t.until(b'\x1b[>4;0m');peer.release.set();t.until('done:月'.encode());t.until(MOON+PROMPT);t.send(b'\x04')
         self.assertNotIn(b'[Cancelled]',t.data);self.assertEqual(len(peer.requests),1)
 
+    def test_pty_theme_escape_gap_does_not_dispatch_remaining_cli_prompts(self):
+        self.env.pop('NO_COLOR')
+        for reply in (b'',WHITE[1:]+DA):
+            with Server([CASES['read'][1]]*2) as peer:
+                peer.before_body=lambda:peer.release.wait(4)
+                with terminal(self,'--session-id','gap'+str(len(reply)),'--base-url',peer.url,'--model','m','first','private-second') as t:
+                    t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(WHITE[:1]);time.sleep(.075)
+                    if reply:t.send(reply);t.until(b'\x1b[>4;2m')
+                    peer.release.set()
+                    if reply:t.until(b'remaining command-line prompts not sent')
+                    t.until(PROMPT);t.send(b'\x04')
+            self.assertEqual(len(peer.requests),1);self.assertNotIn(b'private-second',t.data)
+            self.assertTrue(self.logs());self.assertTrue(all(b'private-second' not in log.read_bytes() for log in self.logs()))
+
+    def test_pty_theme_escape_gap_holds_a_returned_write_until_cancel(self):
+        self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
+        with Server([request,CASES['read'][1]]) as peer:
+            peer.before_body=lambda:peer.release.wait(4)
+            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b');time.sleep(.075);peer.release.set();t.until(PROMPT);t.send(b'\x04')
+        self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
+
     def test_pty_theme_escape_before_fresh_brackets_never_submits_old_private_text(self):
         self.env.pop('NO_COLOR')
         for before,fresh in ((DA,b'[note]'),(DA,b'[?thing]'),(b'',b'[123]'),(b'',b']4;note'),(b'',b']11;text'),

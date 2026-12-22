@@ -113,6 +113,24 @@ pub const Picker = struct {
         const job = self.slots[self.active orelse return &.{}].?;
         return if (job.thread == null) job.items else &.{};
     }
+    pub fn draw(self: *const Picker, term: *const @import("../platform/tty.zig").Terminal, gpa: std.mem.Allocator, width: usize) !void {
+        const items = self.choices();
+        const index = self.selected;
+        var buf: [32]u8 = undefined;
+        const counter = try std.fmt.bufPrint(&buf, "[{d}/{d}] ", .{ index + 1, items.len });
+        const head = if (counter.len + 4 <= width) counter else "";
+        try term.write(head);
+        var label = Editor{ .gpa = gpa };
+        defer label.deinit();
+        try label.loadDraft(std.mem.trimEnd(u8, items[index].value, " "));
+        label.cursor = 0;
+        const room = width - head.len;
+        var view = try label.window(room);
+        if (view.end == label.text.items.len) return term.display(label.text.items, false);
+        view = try label.window(room -| 1);
+        try term.display(label.text.items[0..view.end], false);
+        try term.write(">");
+    }
     pub fn move(self: *Picker, up: bool) void {
         const n = self.choices().len;
         if (n == 0) return;

@@ -130,7 +130,7 @@ const Ui = struct {
         }
         try t.write("> ");
         if (t.color) try t.write("\x1b[0m");
-        if (self.picker.choices().len != 0) return self.drawChoice(cols - 3);
+        if (self.picker.choices().len != 0) return self.picker.draw(t, self.editor.gpa, cols - 3);
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
         try t.write(view.prefix);
@@ -143,24 +143,6 @@ const Ui = struct {
             try t.write(view.suffix);
             if (t.ansi) try t.write("\x1b8");
         }
-    }
-    fn drawChoice(self: *Ui, width: usize) !void {
-        const items = self.picker.choices();
-        const index = self.picker.selected;
-        var buf: [32]u8 = undefined;
-        const counter = try std.fmt.bufPrint(&buf, "[{d}/{d}] ", .{ index + 1, items.len });
-        const head = if (counter.len + 4 <= width) counter else "";
-        try self.term.write(head);
-        var label = Editor{ .gpa = self.editor.gpa };
-        defer label.deinit();
-        try label.loadDraft(std.mem.trimEnd(u8, items[index].value, " "));
-        label.cursor = 0;
-        const room = width - head.len;
-        var view = try label.window(room);
-        if (view.end == label.text.items.len) return self.term.display(label.text.items, false);
-        view = try label.window(room -| 1);
-        try self.term.display(label.text.items[0..view.end], false);
-        try self.term.write(">");
     }
     fn updatePicker(self: *Ui, result: anyerror!completion.Update) !void {
         const update = result catch |err| switch (err) {
@@ -816,6 +798,11 @@ const Ui = struct {
             else => {},
         }
     }
+    // Releasing a borrowed event can start tools or a second positional prompt. Resolve
+    // a possible cancel first, without spinning on a readable worker pipe.
+    fn waitingForEscape(self: *const Ui) bool {
+        return self.parser.state == .esc and !self.parser.stale and !self.stopping and !self.pause and !self.out.session.cancel.stopped();
+    }
     fn event(self: *Ui) !void {
         if (self.run.change != null) return self.finishChange();
         const e = self.run.next() catch |err| blk: {
@@ -842,6 +829,10 @@ const Ui = struct {
         }
         self.out.session.request_uncertain = false;
         if (!self.completed) self.rest = &.{};
+        if (self.rest.len > 0 and self.review_on_submit) {
+            self.rest = &.{};
+            try self.term.write("[Ambiguous Escape · remaining command-line prompts not sent · review and re-enter manually]\r\n");
+        }
         if (self.rest.len > 0 and !self.stopping and !self.pause) {
             const next = self.rest[0];
             self.rest = self.rest[1..];
@@ -929,7 +920,7 @@ const Ui = struct {
             }
             var fds = [_]c.pollfd{
                 .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 },
-                .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = if (self.run.active() and !self.waitingForEscape()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 },
                 .{ .fd = self.picker.watch(0, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
                 .{ .fd = self.picker.watch(1, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
             };
@@ -947,7 +938,7 @@ const Ui = struct {
                     if (c.errno(got) != .AGAIN and c.errno(got) != .INTR) return error.TerminalLost;
                 } else try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
             } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
-            if (fds[1].revents != 0) try self.event();
+            if (fds[1].revents != 0 and !self.waitingForEscape()) try self.event();
             // A split escape sequence or paste may already be moving or replacing the draft.
             try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
