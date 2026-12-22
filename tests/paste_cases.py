@@ -60,6 +60,16 @@ class PasteCases:
                 t.send(b'\x03');t.until(b'> ');t.send(b'safe\r');t.until('done:月'.encode());t.until(b'> ');t.send(b'\x04')
             self.assertEqual(sent(t),['safe'])
 
+    def test_pty_paste_block_dumb_review_cannot_scroll_the_command_away(self):
+        with terminal(self,'--no-session',term='dumb',script={}) as t:
+            t.until(b'> ');t.send(paste(' '*1001+'/compact'+' '*3000)+b'\r\r')
+            t.until(b'[Paste expanded');t.until(b'> ');start=t.mark;t.until(b'/compact')
+            t.send(b'\x03');t.until(b'\r\n> ')
+            review=t.data[start:t.mark-len(b'\r\n> ')]
+            self.assertEqual(review.rstrip(b' '),b'/compact');self.assertLessEqual(len(review),77)
+            self.assertNotIn(b'\x1b',t.data);t.send(b'\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_paste_block_narrow_reveal_requires_a_fresh_submit(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.size(6);t.until(READY)

@@ -98,13 +98,15 @@ const Ui = struct {
         self.redraw = false;
         const t = self.term;
         const text = self.editor.text.items;
-        if (!t.ansi) {
-            if (text.len > 0) try t.write("\r\n");
-            try t.write("> ");
-            const start = if (self.editor.reviewing) self.editor.cursor else 0;
-            return self.preview(start, start + visible(text[start..], 4096).len, 4096, false);
+        if (t.ansi) {
+            try t.write("\r\x1b[2K");
+        } else {
+            if (text.len > 0) try self.newline();
+            if (!self.editor.reviewing) {
+                try t.write("> ");
+                return self.preview(0, visible(text, 4096).len, 4096, false);
+            }
         }
-        try t.write("\r\x1b[2K");
         const cols = t.columns();
         if (cols < 4) return t.write(">");
         try t.write("> ");
@@ -113,10 +115,10 @@ const Ui = struct {
         if (view.before) try t.write("?");
         try self.preview(view.start, cursor, cols - 3, false);
         if (view.end > cursor or view.after) {
-            try t.write("\x1b7");
+            if (t.ansi) try t.write("\x1b7");
             try self.preview(cursor, view.end, cols - 3, false);
             if (view.after) try t.write("?");
-            try t.write("\x1b8");
+            if (t.ansi) try t.write("\x1b8");
         }
     }
     fn newline(self: *Ui) !void {
