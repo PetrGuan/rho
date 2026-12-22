@@ -16,22 +16,34 @@ pub fn message(a: Allocator, item: msg.Entry, id: Bytes, parent: std.json.Value)
 
 const Model = @import("../providers/chat.zig").Model;
 
+fn selectionApi(model: Model) Bytes {
+    return if (model.virtual) @import("../models/virtual.zig").api else @import("../providers/chat_context.zig").api;
+}
+
 /// A fork can stop at the user input, before any reply identifying the recipient.
-fn changes(history: *const msg.History, model: Model) [2]?msg.Message {
-    const none = [2]?msg.Message{ null, null };
-    const api = if (model.virtual) @import("../models/virtual.zig").api else @import("../providers/chat_context.zig").api;
-    const previous = if (history.selection) |i| history.entries.items[i].message else msg.Message{ .role = .custom };
-    const changed = !std.mem.eql(u8, previous.model orelse "", model.id) or !std.mem.eql(u8, previous.provider orelse "", model.provider) or !std.mem.eql(u8, previous.api orelse "", api);
-    if (!changed and std.mem.eql(u8, previous.thinkingLevel orelse "", model.thinking)) return none;
-    const row = msg.Message{ .role = .custom, .model = model.id, .provider = model.provider, .api = api };
+pub fn pendingSelection(history: *const msg.History, model: Model) enum { none, model, level } {
+    if (model.id.len == 0) return .none; // Startup notes can precede model selection.
+    const i = history.selection orelse return .model;
+    const previous = &history.entries.items[i].message;
+    if (!std.mem.eql(u8, previous.model orelse "", model.id) or !std.mem.eql(u8, previous.provider orelse "", model.provider) or !std.mem.eql(u8, previous.api orelse "", selectionApi(model))) return .model;
+    return if (std.mem.eql(u8, previous.thinkingLevel orelse "", model.thinking)) .none else .level;
+}
+
+fn changes(history: *const msg.History, model: Model) ![2]?msg.Message {
+    const pending = pendingSelection(history, model);
+    if (pending == .none) return .{ null, null };
+    if (!msg.validModel(model.id) or !std.unicode.utf8ValidateSlice(model.id)) return error.InvalidSavedModel;
+    if (std.meta.stringToEnum(msg.ProviderId, model.provider) == null) return error.UnsupportedProvider;
+    if (std.meta.stringToEnum(msg.Thinking, model.thinking) == null) return error.InvalidSavedThinking;
+    const row = msg.Message{ .role = .custom, .model = model.id, .provider = model.provider, .api = selectionApi(model) };
     var level = row;
     level.thinkingLevel = model.thinking;
-    return .{ if (changed) row else null, level };
+    return .{ if (pending == .model) row else null, level };
 }
 
 pub fn selectionBytes(gpa: Allocator, history: *const msg.History, model: Model) !usize {
     var bytes: usize = 0;
-    for (changes(history, model)) |change_row| if (change_row) |m| {
+    for (try changes(history, model)) |change_row| if (change_row) |m| {
         bytes += try msg.Entry.ownedSize(gpa, m);
     };
     return bytes;
@@ -39,7 +51,7 @@ pub fn selectionBytes(gpa: Allocator, history: *const msg.History, model: Model)
 
 /// Called under the same rollback guard as the pending message.
 pub fn remember(gpa: Allocator, history: *msg.History, model: Model) !void {
-    for (changes(history, model)) |change_row| if (change_row) |m| {
+    for (try changes(history, model)) |change_row| if (change_row) |m| {
         var row = m;
         row.timestamp = os.nowMs(.REALTIME);
         const i = history.entries.items.len;

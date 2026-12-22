@@ -607,7 +607,8 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled or self.model.virtual) self.checkBatch(batch.items, answer) catch |err| {
+        const changing_model = self.journal == null and memory.pendingSelection(&self.history, self.model) != .none;
+        if (self.compaction.enabled or self.model.virtual or changing_model) self.checkBatch(batch.items, answer) catch |err| {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };

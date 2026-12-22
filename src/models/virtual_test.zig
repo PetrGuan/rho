@@ -262,6 +262,44 @@ test "capacity reserves the physical answer before consuming a queued input" {
     try t.expect(s.pendingCount() == 1 and s.leaf() == leaf and peer.sent == 1);
 }
 
+test "literal level changes reserve an answer before consuming steering without auto compaction" {
+    const Peer = struct {
+        fn send(ctx: *anyopaque, _: request.Request, _: *chat.Decoder) !?msg.Message {
+            Fake.get(ctx).sent += 1;
+            return .{ .role = .assistant, .stopReason = .stop };
+        }
+    };
+    var peer = Fake{};
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .model = .{ .id = "literal" }, .provider = .{ .ctx = &peer, .send = Peer.send } };
+    defer s.deinit();
+    _ = try s.prompt(prompt);
+    const leaf = s.leaf();
+    const used = s.history.bytes;
+    s.model.thinking = "high";
+    try s.queue(.steer, prompt);
+    const metadata = try @import("../store/memory.zig").selectionBytes(s.gpa, &s.history, s.model);
+    s.history.bytes = @import("../limits.zig").max.history - metadata - 2 * try msg.Entry.ownedSize(s.gpa, prompt);
+    try t.expectError(error.HistoryLimitExceeded, s.prompt(prompt));
+    try t.expect(s.pendingCount() == 1 and s.leaf() == leaf and peer.sent == 1);
+    s.history.bytes = used;
+    _ = try s.prompt(prompt);
+    try t.expect(s.pendingCount() == 0 and peer.sent == 2);
+}
+
+test "a startup note before model selection cannot produce an empty model_change" {
+    var peer = Fake{};
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .model = .{ .id = "" }, .provider = .{ .ctx = &peer, .send = Fake.send } };
+    defer s.deinit();
+    try s.appendStartup(&.{.{ .text = "note" }});
+    try t.expect(s.history.selection == null and s.history.entries.items.len == 1);
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
+    s.model = .{ .id = "auto", .virtual = true };
+    s.router = &router;
+    _ = try s.prompt(prompt);
+    try t.expect(s.history.entries.items[1].memory == .model_change);
+    try t.expectEqualStrings("auto", s.history.entries.items[1].message.model.?);
+}
+
 test "capacity includes one pending virtual level change before committing any claimed input" {
     var peer = Fake{};
     const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
