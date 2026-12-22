@@ -268,7 +268,7 @@ test "a queued virtual to literal switch admits both journal changes, input and 
         var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "test", .registry = &.{}, .journal = &j, .model = .{ .id = "auto", .virtual = true }, .router = &router, .provider = .{ .ctx = &peer, .send = Peer.send }, .hooks = .{ .ctx = &peer, .prepareNext = Peer.next } };
         defer s.deinit();
         try s.bind(.{ .listeners = &.{.{ .ctx = &peer, .notify = Peer.count }} });
-        try s.queue(.follow_up, prompt);
+        try s.queue(.follow_up, .{ .role = .user, .content = &.{.{ .text = "later question" }} });
         const answer = try s.prompt(prompt);
         const accepted = room == 4;
         try t.expectEqualStrings(if (accepted) "literal" else "child", answer.model.?);
@@ -276,7 +276,13 @@ test "a queued virtual to literal switch admits both journal changes, input and 
         try t.expectEqual(peer.sends, peer.starts);
         try t.expectEqual(@as(usize, @intFromBool(!accepted)), s.pendingCount());
         try t.expect(j.saved.virtual != accepted);
-        if (accepted) try t.expectEqual(@import("../limits.zig").max.frame, j.index.id_bytes);
+        if (accepted) {
+            try t.expectEqual(@import("../limits.zig").max.frame, j.index.id_bytes);
+        } else {
+            var pool = std.heap.ArenaAllocator.init(t.allocator);
+            defer pool.deinit();
+            try t.expectEqualStrings("later question", (try s.peek(pool.allocator()))[0].content[0].text);
+        }
     }
 }
 
