@@ -57,6 +57,7 @@ pub const Parser = struct {
     prefix: usize = 0,
     cut: usize = 0,
     ambiguous_return: bool = false,
+    deferred_cancel: bool = false,
     utf: [4]u8 = undefined,
     used: usize = 0,
     need: usize = 0,
@@ -97,6 +98,8 @@ pub const Parser = struct {
         const same_key = last.code == null or self.key_code == null or last.code == self.key_code;
         if (same_key and self.encoding != .event and (last.encoding == null or self.encoding == last.encoding) and std.meta.activeTag(k) == last.key) {
             if (k == .escape) self.dismissedEscape();
+            // A suppressed cancel could also mean the user expects an empty editor.
+            if (!self.in_view and (k == .escape or k == .interrupt or k == .eof)) self.check_submission = true;
             return !self.in_view;
         }
         self.returned_by = null;
@@ -113,6 +116,7 @@ pub const Parser = struct {
         self.used = 0;
         self.prefix = 0;
         self.ambiguous_return = false;
+        self.deferred_cancel = false;
         self.paste.clearRetainingCapacity();
     }
     pub fn interrupt(self: *Parser) void {
@@ -159,7 +163,10 @@ pub const Parser = struct {
             self.interrupt();
             // A held Option/CSI key can start another ESC-prefixed repeat. Wait for its
             // suffix without cancelling the restored draft or forgetting the held key.
-            if (!self.in_view and self.returned_by != null and self.returned_by.?.encoding != .legacy) return self.dismissedEscape();
+            if (!self.in_view and self.handoff == .none and self.returned_by != null and self.returned_by.?.encoding != .legacy) {
+                self.deferred_cancel = true;
+                return self.dismissedEscape();
+            }
             try sink.key(.escape);
         }
     }
@@ -239,6 +246,16 @@ pub const Parser = struct {
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
+            if (self.deferred_cancel and self.ambiguous_return and byte != '[' and byte != 'O' and byte != ']') {
+                const suffix = control(byte);
+                self.deferred_cancel = false;
+                if (suffix == null or byte == 0x1b or self.returned_by == null or std.meta.activeTag(suffix.?) != self.returned_by.?.key) {
+                    // Unlike an Esc that already closed the view, this one belongs to the editor.
+                    self.ambiguous_return = false;
+                    self.prefix = 0;
+                    try sink.key(.escape);
+                }
+            }
             if (self.ambiguous_return) {
                 self.ambiguous_return = false;
                 self.prefix = 0;
@@ -270,7 +287,13 @@ pub const Parser = struct {
                 // Legacy Option+letter looks exactly like fresh text after a timed-out Esc.
                 if (byte != 0x1b) try sink.key(.{ .ambiguous_edit = byte });
             }
-            if (self.state == .possible_key and try self.lateKey(byte, sink)) continue;
+            if (self.state == .possible_key and try self.lateKey(byte, sink)) {
+                if (self.state != .possible_key and self.deferred_cancel) {
+                    self.check_submission = true;
+                    self.deferred_cancel = false;
+                }
+                continue;
+            }
             if (self.prefix != 0) {
                 if (byte == paste_start[self.prefix]) {
                     self.prefix += 1;
@@ -425,7 +448,10 @@ pub const Parser = struct {
             }
         }
         self.state = .normal;
-        try sink.key(.{ .ambiguous_edit = start });
+        if (self.deferred_cancel) {
+            self.deferred_cancel = false;
+            try sink.key(.escape);
+        } else try sink.key(.{ .ambiguous_edit = start });
         try sink.key(.{ .text = self.sequence[0..self.len] });
         return false;
     }
@@ -624,6 +650,20 @@ test "an expired repeat of an Option chord cannot cancel or exit the restored ed
         try std.testing.expect(p.held(.eof));
     }
     try std.testing.expectEqual(sink.wanted.len, sink.index);
+}
+
+test "an unmatched suffix delivers a deferred editor Escape before fresh text" {
+    for ([_]Bytes{ "n", "[g", "OK", "]0" }) |text| {
+        var p: Parser = .{ .gpa = std.testing.allocator, .encoding = .csi };
+        defer p.deinit();
+        p.discardKey(.eof);
+        p.encoding = .legacy;
+        var sink: Probe = .{ .wanted = if (text.len == 1) &.{ .escape, .{ .text = text } } else &.{ .escape, .{ .text = text[0..1] }, .{ .text = text[1..] } } };
+        try p.feed("\x1b", 10, &sink);
+        try p.expire(60, &sink);
+        try p.feed(text, 70, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
+    }
 }
 
 test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {

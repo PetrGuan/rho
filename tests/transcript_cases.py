@@ -386,6 +386,21 @@ class TranscriptCases:
                 t.send(b'\x1b[100;5u');returned(t);t.send(b'\x1b[100;5:3u\x1b[100;5u')
             self.assertEqual(sent(t),['hello'])
 
+    def test_pty_transcript_new_escape_after_encoded_exit_clears_old_draft_before_new_text(self):
+        for text in ('next','[go]','OK',']0,1['):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'not-for-model'+F6);t.until(END);t.send(b'\x1b[100;5u');returned(t,b'not-for-model')
+                t.send(b'\x1b');t.read(.12);t.send(text.encode()+b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(sent(t),[text])
+
+    def test_pty_transcript_uncertain_cancel_cannot_send_old_text_with_fresh_input(self):
+        for close,tail in ((b'\x03',b'\x03'),(b'\x1b',b'\x1b'),(b'\x1b[100;5u',b'\x1b')):
+            with terminal(self,'--no-session',script={}) as t:
+                t.until(READY);t.send(b'old'+F6);t.until(END);t.send(close);returned(t,b'old')
+                t.send(tail);t.read(.12);t.send((b'[Apple]' if len(close)>1 else b'next')+b'\r')
+                t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
     def test_pty_transcript_split_option_repeat_and_distinct_home_keys_after_signal(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);g=Grid(t)
