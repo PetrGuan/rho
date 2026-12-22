@@ -39,6 +39,7 @@ pub const Editor = struct {
     draft: ?Snapshot = null,
     position: usize = 0,
     boundaries: std.bit_set.Dynamic = .{},
+    indexed_from: usize = 0,
     indexed: usize = 0,
     rows: @import("rows.zig").Rows = .{},
 
@@ -53,6 +54,7 @@ pub const Editor = struct {
         if (self.draft) |old| self.gpa.free(old.text);
         self.draft = null;
         self.text.clearRetainingCapacity();
+        self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
         self.cursor = 0;
@@ -71,6 +73,7 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
+        self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
         self.typing = false;
@@ -89,10 +92,33 @@ pub const Editor = struct {
         self.gpa.free(self.draft.?.text);
         self.draft = null;
     }
-    /// A join near the start of a large draft needs only the cluster containing `byte`.
-    pub fn indexThrough(self: *Editor, byte: usize) !void {
-        if (byte < self.indexed) return;
+    /// A jump can skip an unindexed gap. Restart only at a hard break or between plain bases.
+    fn localStart(text: Bytes, byte: usize) usize {
+        var start = byte -| 1024;
+        if (start == 0) return 0;
+        while (text[start] & 0xc0 == 0x80) start -= 1;
+        var it = std.unicode.Utf8View.initUnchecked(text[start..]).iterator();
+        var base = false;
+        while (start + it.i <= byte) {
+            const pos = start + it.i;
+            const cp = it.nextCodepoint().?;
+            if (cp == '\n' and pos < byte) return pos + 1;
+            const plain = switch (cp) {
+                0x20...0x7e, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xac00...0xd7a3 => true,
+                else => false,
+            };
+            if (plain and base) return pos;
+            base = plain;
+        }
+        return if (std.mem.findScalarLast(u8, text[0..start], '\n')) |lf| lf + 1 else 0;
+    }
+    fn indexThrough(self: *Editor, byte: usize) !void {
+        if (byte >= self.indexed_from and byte < self.indexed) return;
         const text = self.text.items;
+        if (byte < self.indexed_from or byte > self.indexed + 1024) {
+            self.indexed_from = localStart(text, byte);
+            self.indexed = self.indexed_from;
+        }
         const capacity = self.boundaries.capacity();
         if (capacity <= text.len) try self.boundaries.resize(self.gpa, @min(limits.max.frame + 1, @max(text.len + 1, capacity * 2)), false);
         var span: usize = 1024;
@@ -130,14 +156,17 @@ pub const Editor = struct {
         const suffix_delete = to == self.text.items.len and bytes.len == 0;
         try self.text.replaceRange(self.gpa, from, to - from, bytes);
         // Editing can join the preceding cluster with new text; earlier boundaries remain valid.
-        if (from <= self.indexed) {
+        if (from <= self.indexed_from) {
+            self.indexed_from = 0;
+            self.indexed = 0;
+        } else if (from <= self.indexed) {
             self.indexed = from;
             if (!suffix_delete and from > 0) {
                 self.indexed -= 1;
                 while (!self.boundaries.isSet(self.indexed)) self.indexed -= 1;
             }
         }
-        self.rows.invalidate();
+        self.rows.changed(from);
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
         if (self.cursor < self.text.items.len and self.cursor != 0 and (self.text.items[self.cursor] >= 128 or self.text.items[self.cursor - 1] >= 128)) {
@@ -303,6 +332,47 @@ test "dedicated history bypasses rows and undo snapshots cannot alias recalled e
     try e.edit(.history_next);
     try t.expectEqualStrings("pending\nxyz", e.text.items);
     try t.expectEqual("pending\nxy".len, e.cursor);
+}
+
+test "jumps index the visible suffix and moving in the first two rows ignores later lines" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    var body: [16384 * 3]u8 = undefined;
+    for (0..16384) |i| @memcpy(body[i * 3 ..][0..3], "中");
+    const text = try std.mem.concat(t.allocator, u8, &.{ "a\nb\n", &body, "\n末" });
+    defer t.allocator.free(text);
+    try e.loadDraft(text);
+    try e.edit(.home);
+    try e.edit(.{ .text = "补" });
+    try e.edit(.down);
+    try t.expectEqual("补a\nb".len, e.cursor);
+    try t.expect(e.rows.after <= "补a\nb\n".len and e.indexed < 1024);
+    try e.edit(.end);
+    const view = try e.window(77);
+    try t.expect(std.mem.endsWith(u8, e.text.items[view.start..view.end], "末"));
+    try t.expect(e.indexed_from > body.len - 2048);
+    try e.edit(.home);
+    try e.edit(.right);
+    try t.expectEqual("补".len, e.cursor);
+    try t.expect(e.indexed_from == 0 and e.indexed < 1024);
+}
+
+test "tail edits keep only the unaffected prefix of a long wrapped line" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const text: [8192]u8 = @splat('a');
+    e.rows.resize(10);
+    try e.loadDraft(&text);
+    try e.edit(.up);
+    try t.expectEqual(8182, e.cursor);
+    try e.edit(.{ .text = "Z" });
+    try t.expect(e.rows.after >= 8150 and e.rows.after <= 8180);
+    try e.edit(.up);
+    try t.expectEqual(8173, e.cursor);
+    try e.edit(.down);
+    try t.expectEqual(8183, e.cursor);
 }
 
 test "repair near the start is local and partial index pages never split a combining run" {

@@ -36,6 +36,13 @@ def cases():
             rows.append(' '.join(words))
         steps='D'*rng.randint(0,min(4,len(rows[-1])))+'AA'+rng.choice(['AA','BB','DAB','CAB','ABA'])
         yield dict(text='\n'.join(rows),cols=width,keys=['\x1b['+k for k in steps])
+    for i in range(32):
+        width=rng.randint(4,19)
+        text=' '.join('x'*rng.randint(1,20) for _ in range(46))
+        keys=['\x1b[A','\x1b[A']
+        for _ in range(10):
+            keys.extend([rng.choice([' ','z','\x7f']),rng.choice(['\x1b[A','\x1b[B'])])
+        yield dict(text=text,cols=width,keys=keys)
 
 
 def main(pi,probe):
@@ -60,7 +67,7 @@ def main(pi,probe):
         assert len(expected)==len(actual)==len(samples)
         for i,(got,want) in enumerate(zip(actual,expected)):
             assert got==want,(i,samples[i],got.index('!'),want.index('!'))
-    print(f'{PI_SHA}: {len(actual)} editor PTY submissions matched after soft wraps, blank lines and cursor moves')
+    print(f'{PI_SHA}: {len(actual)} editor PTY submissions matched after soft wraps, blank lines, edits and cursor moves')
 
 
 if __name__=='__main__':main(*sys.argv[1:])
