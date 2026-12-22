@@ -21,7 +21,13 @@ zig build -Doptimize=ReleaseSmall
 
 [行布局](../src/tui/rows.zig)按需延伸到光标和目标行，编辑后保留不受本次换行影响的前缀。远距离跳转时只从换行或[系统 Unicode 属性](../src/platform/unicode.zig)确认的分隔点重新分段。不能确认时退回硬行开头，不猜测长组合或旗帜序列的边界；首次定位超长单行的软行号仍需测量前缀。
 
-`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置；宽字形另做本机用例，不以 ASCII 差分代替。
+`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置，128 组 ASCII 换行、编辑和移动一致。宽字形、历史、SIGWINCH 和极长字素另做本机用例，不以 ASCII 差分代替。
+
+### 视觉行实测 · `c130166`
+
+Apple M5，macOS arm64 27.3，Zig 0.17.1。[ReleaseSmall 交错测量](measurements/m4-editor-rows-loop-macos-arm64.json)比较本次开发中已支持跨行、但仍需全稿索引的 `16dac1a` 和当前实现。80 × 24 PTY，1,482,760 B 多行中文草稿。每个动作各 3 批，预热 5 次、采样 50 次。先在稿首插入一字节并等预览更新，再计时按键到 PTY 收到目标位置：Ctrl+E 跳至末尾 P50/P95 为 25.0574/27.1127 → 0.0232/0.0291 ms，↓ 到第二行 38.7139/39.9475 → 0.0173/0.0213 ms。差别来自跳过未访问的正文。不含粘贴、编辑复制或终端模拟器绘制时间，也不是与未实现跨行的旧主线比较。
+
+[标准版](measurements/m4-editor-rows-macos-arm64.json) ReleaseSmall 1,105,904 B（相对 `51bab79` 增加 624 B），ReleaseFast 1,740,704 B；[headless](measurements/m4-editor-rows-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序哈希不变。[与主线交错各 150 次](measurements/m4-editor-rows-ab-macos-arm64.json)，PTY 首帧 P50/P95 4.4508/4.8671 → 4.4729/4.8975 ms，首次 RPC `get_state` 3.3695/3.7380 → 3.4003/3.7250 ms。
 
 ## 逐次确认
 
