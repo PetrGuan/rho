@@ -24,3 +24,11 @@ zig build install replay unit -j2
 python3 -B tests/e2e.py zig-out/bin/rho zig-out/test/rho -k test_virtual_
 python3 -B tests/compare_virtual.py /path/to/pinned-pi zig-out/test/rho
 ```
+
+固定 Pi `fae621042` 对照 32 组选择、160 次决策和 64 项分支状态一致；Rho 回放记录了 192 次物理请求，包含共用直接决定的两段摘要。另用 [Zig 宿主测试](../src/models/virtual_test.zig)和 [RPC 进程测试](../tests/virtual_cases.py)检查分叉、导出再导入、队列认领前取消、基础设施故障与容量边界。这些是合成样本，不代表账号或远程模型可用。
+
+## 实测 · `54a5738`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[同一 ReleaseSmall 回放程序](measurements/m4-virtual-loop-macos-arm64.json)启动两个已就绪的 RPC 进程，交错使用全新的内存会话、相同物理型号和合成 SSE 回答。各预热 5 次、测 50 次，从发送 `prompt` 计至 `agent_settled`，含 JSONL 事件，不含重置和 `vmmap`。字面选择 P50/P95 为 0.2434/0.2572 ms；虚拟选择加一次状态发布为 0.2704/0.2828 ms。末次 physical footprint 分别为 1,769,472 和 1,851,392 B。差值包括额外事件及跨进程交付，并非纯路由函数耗时。
+
+[标准版](measurements/m4-virtual-macos-arm64.json) ReleaseSmall 1,105,280 B，相对 `5c6042c` 增加 18,608 B（1.71%）；10 秒空闲 physical footprint 中位数 1,867,776 B。ReleaseFast 1,724,016 B。[Headless](measurements/m4-virtual-headless-macos-arm64.json) ReleaseSmall 1,031,584 B。正式程序包含选择记录、恢复校验和续轮边界处理，不含回放路由器。[与主线交错各 3 × 50 次](measurements/m4-virtual-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.8399/4.2300 → 3.8815/4.3596 ms，PTY 首帧 5.2015/5.7217 → 5.2455/5.7530 ms。
