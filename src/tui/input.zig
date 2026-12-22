@@ -94,7 +94,8 @@ pub const Parser = struct {
             .attributes, .kitty, .status, .ambiguous_edit, .review_restored => return false,
             else => {},
         }
-        if (self.encoding != .event and (last.encoding == null or self.encoding == last.encoding) and std.meta.activeTag(k) == last.key) {
+        const same_key = last.code == null or self.key_code == null or last.code == self.key_code;
+        if (same_key and self.encoding != .event and (last.encoding == null or self.encoding == last.encoding) and std.meta.activeTag(k) == last.key) {
             if (k == .escape) self.dismissedEscape();
             return !self.in_view;
         }
@@ -156,6 +157,9 @@ pub const Parser = struct {
         }
         if (!self.stale and self.state == .esc) {
             self.interrupt();
+            // A held Option/CSI key can start another ESC-prefixed repeat. Wait for its
+            // suffix without cancelling the restored draft or forgetting the held key.
+            if (!self.in_view and self.returned_by != null and self.returned_by.?.encoding != .legacy) return self.dismissedEscape();
             try sink.key(.escape);
         }
     }
@@ -229,6 +233,9 @@ pub const Parser = struct {
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
+    fn optionControl(self: *Parser, byte: u8, key: Key) void {
+        self.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null, .code = byte - 1 + 'a' };
+    }
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
@@ -249,7 +256,7 @@ pub const Parser = struct {
                 if (control(byte)) |key| switch (key) {
                     .interrupt, .eof, .pause, .confirm => {
                         // Don't let a late Option chord clear a draft or exit a memory session.
-                        self.discardKey(key);
+                        self.optionControl(byte, key);
                         try sink.key(.review_restored);
                         continue;
                     },
@@ -317,9 +324,7 @@ pub const Parser = struct {
                 .escape => {}, // Starts a new sequence.
                 // Even if ESC would map CR to a newline, a held key can next emit a bare CR.
                 .enter => if (self.handoff == .view or (self.stale and self.stale_view)) self.discardKey(key),
-                else => if (self.state == .esc and byte > 0 and byte <= 26) {
-                    self.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null, .code = byte - 1 + 'a' };
-                } else self.discardKey(key),
+                else => if (self.state == .esc and byte > 0 and byte <= 26) self.optionControl(byte, key) else self.discardKey(key),
             };
             if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
                 self.state = .normal;
@@ -604,6 +609,22 @@ const Probe = struct {
         self.index += 1;
     }
 };
+
+test "an expired repeat of an Option chord cannot cancel or exit the restored editor" {
+    var p: Parser = .{ .gpa = std.testing.allocator, .in_view = true };
+    defer p.deinit();
+    var sink: Probe = .{ .wanted = &.{ .review_restored, .review_restored } };
+    try p.feed("\x1b\x04", 0, &sink);
+    p.in_view = false;
+    p.discardPartial();
+    for ([_]i64{ 100, 200 }) |at| {
+        try p.feed("\x1b", at, &sink);
+        try p.expire(at + 50, &sink);
+        try p.feed("\x04", at + 60, &sink);
+        try std.testing.expect(p.held(.eof));
+    }
+    try std.testing.expectEqual(sink.wanted.len, sink.index);
+}
 
 test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
     var p: Parser = .{ .gpa = std.testing.allocator };

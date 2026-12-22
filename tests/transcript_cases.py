@@ -386,6 +386,15 @@ class TranscriptCases:
                 t.send(b'\x1b[100;5u');returned(t);t.send(b'\x1b[100;5:3u\x1b[100;5u')
             self.assertEqual(sent(t),['hello'])
 
+    def test_pty_transcript_split_option_repeat_and_distinct_home_keys_after_signal(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);g=Grid(t)
+            t.send(b'draft');first=g.frame(F6);t.send(b'\x1b\x04\x1b[?1;2c');t.until(b'\x1b[>4;2m')
+            t.proc.send_signal(signal.SIGINT);returned(t,b'draft');t.send(b'\x1b');t.read(.12)
+            self.assertEqual(g.frame(b'\x04'+F6),first);g.frame(b'\x1b[H');t.proc.send_signal(signal.SIGINT);returned(t,b'draft')
+            t.send(b'\x1b[97;5u!');t.until(READY+b'!\x1b7draft');t.send(b'\x03\x04')
+        self.assertEqual(sent(t),['hello'])
+
     def test_pty_transcript_arrow_release_reenables_only_the_matching_key_after_a_signal(self):
         for key in (UP,b'\x1b[1;2A'):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
