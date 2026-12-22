@@ -265,6 +265,26 @@ class TransportCases:
             p=self.transport('--no-session','--model','local/openai/mock','--base-url',srv.url,'-p','inspect',env=dict(self.env,OPENAI_API_KEY=FAKE))
             self.assertEqual((p.returncode,p.stdout,srv.auth),(0,b'local\n',[[]]))
 
+    def test_transport_rpc_missing_marker_cannot_clear_an_already_observed_review(self):
+        from rpc_cases import Client
+        if not self.tls_probe:self.skipTest('run zig build test for the isolated TLS probe')
+        cert=self.cert();state=self.resource_home();marker=state/'.auth-openai.lock'
+        marker.write_bytes(b'\0');marker.chmod(0o600)
+        with endpoint(lambda p,i:p.reply(stream([dict(content='unexpected')])),cert) as srv:
+            env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+            with sp.Popen([self.tls_probe,'--mode','rpc','--model','openai/mock'],cwd=self.wd,env=env,
+                          stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                c=Client(p)
+                try:
+                    self.assertEqual(c.call('prompt',message='first',ok=False),'RotationNeedsReview')
+                    marker.unlink()
+                    self.assertEqual(c.call('prompt',message='second',ok=False),'RotationNeedsReview')
+                    self.assertEqual(c.call('get_messages')['messages'],[]);c.finish()
+                    self.assertFalse(srv.requests or self.logs() or p.stderr.read())
+                finally:
+                    if p.poll() is None:p.kill()
+                    c.reader.join(4)
+
     def test_transport_rpc_cancels_a_locked_stored_key_before_sending_or_logging(self):
         import fcntl,socket
         from inventory_cases import save

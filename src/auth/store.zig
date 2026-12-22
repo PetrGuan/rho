@@ -411,11 +411,16 @@ pub const Store = struct {
             else => return err,
         };
         defer if (lane) |lock| lock.close();
-        try self.reader.verifyTarget(dir.root);
+        // A literal-only transport cannot reconcile pending exchanges. Remember the observation
+        // even when a later restore omits the marker and only an environment key remains.
         if (mode == .api_key) {
-            // Literal-only transports don't load recovery payloads or clear quarantine.
-            if (self.needsMarker(id) or (lane != null and lane.?.pending())) return error.RotationNeedsReview;
-        } else if (lane) |*lock| _ = self.observe(lock, id);
+            if (lane != null and lane.?.pending()) self.requireMarker(id, true);
+            if (self.needsMarker(id)) return error.RotationNeedsReview;
+        }
+        try self.reader.verifyTarget(dir.root);
+        if (mode == .availability) if (lane) |*lock| {
+            _ = self.observe(lock, id);
+        };
         const lease = try self.reader.borrow(cancel, false);
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);

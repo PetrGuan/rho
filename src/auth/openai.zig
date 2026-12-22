@@ -65,9 +65,14 @@ pub const Status = struct {
     source: ?key.Origin = null,
     reason: ?enum { credentials_not_configured, credential_not_available, invalid_state } = null,
 
-    pub fn check(a: std.mem.Allocator, cwd: Bytes, agent_dir: ?Bytes) Status {
+    pub fn check(gpa: std.mem.Allocator, agent_dir: ?Bytes) Status {
         const invalid = Status{ .status = .invalid, .reason = .invalid_state };
-        const user = dirs.Location.agent(a, cwd, agent_dir) catch return invalid;
+        var buf: [std.posix.PATH_MAX]u8 = undefined;
+        const cwd = os.cwd(&buf) catch return invalid;
+        if (!std.unicode.utf8ValidateSlice(cwd)) return invalid;
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        defer pool.deinit();
+        const user = dirs.Location.agent(pool.allocator(), cwd, agent_dir) catch return invalid;
         var source = Source.init(user) catch return invalid;
         defer source.deinit();
         const grant = Source.acquire(&source, &.{}) catch |err| return switch (err) {
@@ -93,6 +98,8 @@ test "a host override has priority and cannot change under a bound transport" {
         }
     };
     _ = try source.store.?.modify(.openai, .{ .ctx = &source, .apply = Seed.apply }, &.{});
+    const status = Status.check(t.allocator, path);
+    try t.expect(status.status == .ready and status.source == .stored);
     source.runtime_key = "host-fixture";
     const grant = try Source.acquire(&source, &.{});
     defer grant.deinit();

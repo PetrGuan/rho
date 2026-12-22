@@ -125,15 +125,15 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
     options.confirm_effects = !headless and mode == .interactive and @import("platform/tty.zig").canAsk();
-    var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
-    const cwd = try os.cwd(&cwd_buf);
-    if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
     if (options.auth == .check) {
-        const status = openai.Status.check(a, cwd, options.agent_dir);
+        const status = openai.Status.check(gpa, options.agent_dir);
         const text = if (options.selected == .json) try @import("protocol/wire.zig").encode(a, status) else @tagName(status.status);
         try @import("platform/listing.zig").send(1, &.{ text, "\n" }, 5000);
         return @backingInt(status.status);
     }
+    var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const cwd = try os.cwd(&cwd_buf);
+    if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
     if (options.auth == .list) {
         const user = try @import("store/directory.zig").Location.agent(a, cwd, options.agent_dir) orelse return error.NoUserState;
         var auth = try @import("auth/store.zig").Store.init(user);

@@ -22,7 +22,7 @@ rho auth check --json --provider openai --no-refresh --agent-dir /path/to/privat
 1. 已存的 `openai` 项（`stored`）。不支持的 OAuth、命令和变量引用返回 `credential_not_available`，不是未配置。不执行或展开。格式损坏、权限不合格、待核对轮换、用户状态不可确认等返回 `invalid_state`。这些情况一律不尝试其他来源。
 2. 仅确认没有该项时才检查 `OPENAI_API_KEY`（`environment`）；缺失或空值返回 `credentials_not_configured`。字面值最长 4 KiB，只接受 ASCII 字母、数字和 `-._~+/=`。不要在 `models.json` 或项目设置中存密钥。即使使用环境变量，也要能确认用户目录边界；可在项目外指定一个私有 `--agent-dir`。
 
-单个传输实例首次成功解析时固定来源与键指纹。普通调用、工具续轮、重试和摘要都重新解析；来源或键变化会阻止继续发送历史，请核实账号并重启。检查不能撤销已在途的请求，不跨进程绑定账号。存储读取返回独立副本，在传输返回或准备失败时清零；不保证擦除调用方环境或系统库内部的副本。
+单个传输实例首次成功解析时固定来源与键指纹。普通调用、工具续轮、重试和摘要都重新解析；来源或键变化会阻止继续发送历史。观察到待核对的轮换标记后，即使标记文件消失，本传输也不会用环境键继续；请核实账号、处理待核对状态并重启。检查不能撤销已在途的请求，不跨进程绑定账号。存储读取返回独立副本，在传输返回或准备失败时清零；不保证擦除调用方环境或系统库内部的副本。
 
 对照固定 Pi 的[认证解析](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/resolve.ts#L28-L94)、[环境键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/helpers.ts#L4-L32)及[离线检查](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-check.ts#L22-L56)。Rho 不提供输出密钥的选项。`tests/compare_openai_auth.py` 只比较字面值、环境和缺失项；不可解析、取消、权限、切换账号和 TLS 头部由隔离进程测试覆盖。
 

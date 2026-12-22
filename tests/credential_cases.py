@@ -56,6 +56,15 @@ class CredentialCases:
             check('invalid',2,reason='invalid_state');self.assertEqual(stamp(marker),before)
             self.assertFalse(peer.requests or self.logs() or (self.wd/'executed').exists())
 
+    def test_credential_check_unavailable_cwd_is_invalid_not_missing(self):
+        for flags in ([],['--json']):
+            gone=self.wd/'removed';gone.mkdir()
+            p=sp.run([self.app,'auth','check','--provider','openai',*flags],cwd=gone,preexec_fn=gone.rmdir,
+                     env=self.env,stdin=sp.DEVNULL,capture_output=True,timeout=4)
+            self.assertEqual((p.returncode,p.stderr),(2,b''))
+            if flags:self.assertEqual(json.loads(p.stdout),dict(status='invalid',reason='invalid_state',provider='openai'))
+            else:self.assertEqual(p.stdout,b'invalid\n')
+
     def test_credential_check_refuses_extra_inputs_and_invalid_scopes(self):
         args=['auth','check','--provider','openai']
         for flags in [[],['--provider'],['--provider','local'],['--provider',MARKER],['--json'],
