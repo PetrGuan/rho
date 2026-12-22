@@ -89,6 +89,14 @@ class CompletionCases:
                 t.until(b'Ctrl+Y to confirm: send original text');t.until(b'/treeb');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_completion_late_modified_delete_cannot_send_a_private_branch_id(self):
+        for tail in (b'[3;2~',b'[3;6~'):
+            with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree private-id\x01'+b'\x1b[C'*5+b'\t');t.until(b'[1/2] /tree')
+                t.send(b'\x1b');displayed(t,b'/tree');t.send(tail+b'\x1b[3~\r')
+                t.until(b'Ctrl+Y to confirm: send original text');t.until(b'/treeprivate-id');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
     def test_pty_completion_late_modified_enter_cannot_repeat_as_a_summary_request(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()

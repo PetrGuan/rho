@@ -456,7 +456,11 @@ pub const Parser = struct {
                 if (groups.next() != null) return;
                 return kittyEvent(self, code, null, null, attrs, sink);
             }
-            if (groups.next() != null) return;
+            if (groups.next()) |attributes| {
+                // Unbound tilde chords (e.g. Shift+Delete) can repeat without the modifier.
+                if (std.mem.findScalar(u8, attributes, ':') == null) self.lostPress();
+                return;
+            }
             return switch (number) {
                 1, 7 => sink.key(.home),
                 3 => sink.key(.delete),

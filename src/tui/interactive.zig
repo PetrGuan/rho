@@ -618,7 +618,10 @@ const Ui = struct {
         if (k == .enter and confirming and self.picker.active == null) return;
         if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
             if (k == .escape or (k == .enter and self.picker.waiting())) {
-                if (k == .escape) self.parser.dismissedEscape();
+                if (k == .escape) {
+                    self.parser.dismissedEscape();
+                    self.editor.guardCommand(null);
+                }
                 self.hold_enter = true;
                 self.picker.dismiss();
                 self.redraw = true;
