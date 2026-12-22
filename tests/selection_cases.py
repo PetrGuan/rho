@@ -205,6 +205,42 @@ class SelectionCases:
             self.assertEqual(current(c),('local','two','off'))
         self.assertFalse([e for e in c.trace if e['type']=='request'])
 
+    def test_selection_cross_provider_history_stays_restricted_after_local_answers_or_refusals(self):
+        from transport_cases import endpoint
+        from retry_cases import reject
+        self.choices()
+        for refused in (True,False):
+            name='refused' if refused else 'answered'
+            log=self.context_log([message('u',None,'user','root'),message('cloud','u','assistant','cloud content',
+                    stopReason='stop',provider='openai',model='other')],name=name)
+            def respond(peer,i):
+                if refused:reject(peer)
+                else:peer.reply(stream([dict(content='local response')]))
+            with endpoint(respond) as peer,self.rpc('--session',name,'--model','one','--models','one,two','--base-url',peer.url) as c:
+                ask(c,'new');before=log.read_bytes()
+                self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+                self.assertEqual(log.read_bytes(),before);self.assertEqual(current(c),('local','one','off'))
+                c.call('clone');self.assertEqual(c.call('set_model',provider='local',modelId='two',ok=False),'ExplicitModelRequired')
+                self.assertEqual([r['model'] for r in peer.requests],['one'])
+            with self.rpc('--session',name,'--model','one','--models','one,two',script={}) as c:
+                self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+            self.assertIn('explicitly choose',self.manage('--session',name,'--models','two','--mode','rpc',fail=True))
+
+    def test_selection_cross_provider_branch_summary_carries_the_source_restriction(self):
+        self.choices()
+        rows=[message('u',None,'user','branch root'),message('local','u','assistant','here',stopReason='stop',provider='local',model='one'),
+              message('cloud','u','assistant','cloud details',stopReason='stop',provider='openai',model='other')]
+        self.context_log(rows)
+        flags=['--model','one','--models','one,two','--session','context']
+        with self.rpc(*flags,script=dict(responses=[stream([dict(content='summary text')])])) as c:
+            summary=c.call('rho_navigate_tree',entryId='local',summarize=True)
+            self.assertIn('summary text',summary['summaryEntry']['summary'])
+            self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+            c.call('clone');self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+        with self.rpc(*flags,script={}) as c:
+            self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+            c.call('rho_navigate_tree',entryId='local');self.assertEqual(c.call('cycle_model')['model']['id'],'two')
+
     def test_selection_globstar_after_slash_means_descendants_not_the_bare_id(self):
         state=self.resource_home();save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id='team'),dict(id='team/chat')]))))
         for expr,ids in [('team/**',['team/chat']),('team,team/**',['team','team/chat'])]:

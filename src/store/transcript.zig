@@ -114,6 +114,8 @@ pub fn malformed(err: anyerror) bool {
 }
 
 pub const Saved = struct {
+    // A later local turn, edit or checkpoint doesn't authorize a different local recipient.
+    has_openai: bool = false,
     provider: ?msg.ProviderId = null,
     model: ?Bytes = null,
     thinking: ?msg.Thinking = null,
@@ -125,7 +127,7 @@ pub const Saved = struct {
             if (self.provider != .openai or self.model == null or !std.mem.eql(u8, self.model.?, configured)) return error.ExplicitModelRequired;
             return configured;
         }
-        if (self.provider == .openai) return error.ExplicitModelRequired;
+        if (self.has_openai or self.provider == .openai) return error.ExplicitModelRequired;
         return self.model orelse configured;
     }
 };
@@ -296,6 +298,10 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
             continue;
         }
         if (node.kind == .branch_summary) {
+            if (wire.field(value, "rhoOpenAIHistory")) |flag| {
+                if (flag != .bool) return error.InvalidSessionRecord;
+                if (flag.bool) selected.has_openai = true;
+            }
             if (i >= plan.first) try context.summary(gpa, history, value, i, node.kind);
             continue;
         }
@@ -353,6 +359,7 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
             const provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            if (provider == .openai) selected.has_openai = true;
             if (provider != selected.provider) selected.thinking = null;
             selected.provider = provider;
             selected.model = if (selected.provider != null) model_buf[0..id.len] else null;
@@ -367,6 +374,7 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
     if (m.role != .assistant) return m;
     if (m.provider) |name| {
         const provider = std.meta.stringToEnum(msg.ProviderId, name);
+        if (provider == .openai) selected.has_openai = true;
         if (provider == null or provider != selected.provider) {
             selected.model = null;
             selected.thinking = null;

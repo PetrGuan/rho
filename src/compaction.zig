@@ -303,7 +303,10 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     const time = os.nowMs(.REALTIME);
     var buf: [32]u8 = undefined;
     const stamp = try os.timestampMs(&buf, time);
-    const raw = try wire.encode(a, .{ .type = .branch_summary, .id = id, .parentId = index.parentValue(move.leaf), .fromId = from, .timestamp = stamp, .summary = text.bytes.items, .details = details, .usage = usage.* });
+    // The source branch is not an ancestor of the summary and may be absent from a fork.
+    const restricted = j.saved.has_openai or std.mem.eql(u8, s.model.provider, "openai");
+    if (restricted) move.saved.has_openai = true;
+    const raw = try wire.encode(a, .{ .type = .branch_summary, .id = id, .parentId = index.parentValue(move.leaf), .fromId = from, .timestamp = stamp, .summary = text.bytes.items, .details = details, .usage = usage.*, .rhoOpenAIHistory = if (restricted) @as(?bool, true) else null });
     try wire.validate(a, raw, limits.max.record);
     const label_id = if (label) try @import("store/journal.zig").freshId(a) else null;
     var line: std.ArrayList(u8) = .empty;

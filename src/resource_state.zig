@@ -112,7 +112,7 @@ pub const State = struct {
         if (s.journal) |j| {
             try j.check();
             // Loading a different provider's branch first must not bypass the route check either.
-            if (j.saved.provider == .openai and !s.explicitRoute(item.id)) return error.ExplicitModelRequired;
+            if (j.saved.has_openai and !s.explicitRoute(item.id)) return error.ExplicitModelRequired;
         }
         if (os.signalStatus() != 0) return error.Aborted;
         self.clearSwitched();

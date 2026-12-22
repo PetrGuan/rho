@@ -553,6 +553,7 @@ pub const Journal = struct {
         if (!std.mem.eql(u8, move.saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
         self.saved.provider = move.saved.provider;
         self.saved.thinking = move.saved.thinking;
+        self.saved.has_openai = move.saved.has_openai;
     }
 
     pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, warm: bool = false, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
@@ -739,6 +740,7 @@ pub const Journal = struct {
         if (last.role == .user or last.role == .assistant) {
             const extra = try self.changes(model, title);
             if (extra.provider) |provider| {
+                if (provider == .openai) next.has_openai = true;
                 next.provider = provider;
                 next.model = try owned.dupe(u8, model.id);
                 try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });
