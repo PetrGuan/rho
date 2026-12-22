@@ -465,7 +465,8 @@ const Ui = struct {
                     self.stopping = true;
                     self.rest = &.{};
                     self.out.session.abort();
-                } else {
+                } else if (!self.restoring and !self.parser.stale) {
+                    // An old Ctrl+D must not delete the slash of a newly revealed local command.
                     try self.editor.edit(.delete);
                     self.redraw = true;
                 }

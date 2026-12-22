@@ -60,6 +60,18 @@ class PasteCases:
                 t.send(b'\x03');t.until(b'> ');t.send(b'safe\r');t.until('done:月'.encode());t.until(b'> ');t.send(b'\x04')
             self.assertEqual(sent(t),['safe'])
 
+    def test_pty_paste_block_buffered_eof_cannot_delete_a_local_command_prefix(self):
+        for key in (b'\x04',b'\x1b[100;5u',b'\x1b[27;5;100~'):
+            with self.subTest(key=key):
+                with terminal(self,'--no-session',term='dumb',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(b'> ');t.send(paste(' '*4200+'/tree private-id')+b'\r'+key)
+                    t.until(b'[Paste expanded');t.until(b'> ')
+                    while t.read(.05):pass
+                    t.send(b'\r');t.until(b'> ')
+                    while t.read(.05):pass
+                    t.send(b'\x04')
+                self.assertEqual(len(sent(t)),0);self.assertIn(b'> /tree private-id',t.data);self.assertIn(b'[Tree: InMemorySession]',t.data)
+
     def test_pty_paste_block_dumb_review_cannot_scroll_the_command_away(self):
         with terminal(self,'--no-session',term='dumb',script={}) as t:
             t.until(b'> ');t.send(paste(' '*1001+'/compact'+' '*3000)+b'\r\r')
