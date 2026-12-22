@@ -272,10 +272,10 @@ pub const Editor = struct {
         return self.pastes.expand(self.gpa, self.text.items);
     }
     /// A delayed Alt shortcut must not silently turn a command into a request or vice versa.
-    pub fn guardCommand(self: *Editor, byte: u8) void {
+    pub fn guardCommand(self: *Editor, byte: ?u8) void {
         if (self.review) |*r| {
             r.reason = .focus;
-            self.reviewed = .pending;
+            if (self.reviewed == .shown) self.reviewed = .pending;
             return;
         }
         const range = Review.restored(self.text.items, .focus) orelse if (byte == '/') Review{ .start = 0, .end = 0, .reason = .focus } else return;
@@ -322,10 +322,13 @@ pub const Editor = struct {
         self.cursor = edge;
     }
     const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false, prefix: Bytes = "", suffix: Bytes = "" };
+    pub fn activeReview(self: *const Editor) ?Review {
+        return if (self.reviewed == .unchanged) null else self.review;
+    }
     pub fn window(self: *Editor, columns: usize) !Window {
         const width: usize = @min(columns, 4096);
         var view = try self.clip(width, width);
-        const review = self.review orelse return view;
+        const review = self.activeReview() orelse return view;
         if (review.end == 0) return view;
         var prefix: Bytes = "";
         var suffix: Bytes = "";
@@ -346,12 +349,13 @@ pub const Editor = struct {
     fn clip(self: *Editor, budget: usize, width: usize) !Window {
         const text = self.text.items;
         var room = budget;
-        if (self.review == null and self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
+        const review = self.activeReview();
+        if (review == null and self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
         var view: Window = .{ .start = self.cursor, .end = self.cursor };
         for ([_]bool{ true, false }) |left| {
             const edge = if (left) &view.start else &view.end;
             while (room > 0) {
-                if (left and self.review != null and edge.* <= self.review.?.start) break;
+                if (left and review != null and edge.* <= review.?.start) break;
                 const next = try self.step(edge.*, left);
                 if (next == edge.*) break;
                 const g = text[@min(next, edge.*)..@max(next, edge.*)];

@@ -361,6 +361,22 @@ class TranscriptCases:
                 t.send(key*2+b'\r');t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
             self.assertFalse(sent(t))
 
+    def test_pty_transcript_releasing_a_modifier_first_cannot_change_a_local_command_silently(self):
+        for leave,repeat in ((b'\x03',b'c'),(b'\x04',b'd'),(b'\x1b[99;5u',b'c'),(b'\x1b[27;5;100~',b'd')):
+            with terminal(self,'--no-session',script={}) as t:
+                t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(leave);returned(t)
+                t.send(repeat+b'\r');t.until(b'Ctrl+Y to confirm: send original text');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_transcript_discarded_modified_enter_cannot_repeat_as_submit(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        for key in (b'\x1b[27;2;13~',b'\x1b[13;2u',b'\x1b[57414;3u'):
+            with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                t.until(READY);t.send(b'/compact');g=Grid(t);g.frame(F6);g.frame(UP);t.send(F6+key);returned(t)
+                t.send(b'\r');t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_transcript_discarded_text_cannot_repeat_into_an_unreviewed_request(self):
         for key,repeat in ((b'b',b'b'),(b'\x1b[98u',b'\x1b[98u'),(b'\x1bb',b'b'),(b'\x1b[b',b'b'),(b'\x1bOb',b'b'),
                            (b'\x1b[27;3;98~',b'b'),(b'\x1b[98;3u',b'b'),(b'\x1b[98;5u',b'b')):

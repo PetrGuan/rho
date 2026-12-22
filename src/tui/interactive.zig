@@ -306,7 +306,7 @@ const Ui = struct {
             const argument = text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(action.?).len ..];
             break :blk std.mem.cutPrefix(u8, argument, " ") orelse "";
         } else null;
-        if (expanded != null and (command[0] == '/' or self.editor.review != null)) {
+        if (expanded != null and (command[0] == '/' or self.editor.activeReview() != null)) {
             const first = @intFromPtr(command.ptr) - @intFromPtr(text.ptr);
             try self.editor.reveal(text, first, command.len);
             if (command[0] != '/') self.editor.cursor = 0;
@@ -460,7 +460,8 @@ const Ui = struct {
         self.view.close();
         self.parser.check_submission = false; // The old view's inner layers did not hand off this draft.
         self.editor.typing = false;
-        self.editor.reviewed = .pending;
+        // A released modifier can turn any held exit chord into plain text.
+        self.editor.guardCommand(null);
         self.redraw = true;
         self.parser.handoff = .view;
     }
@@ -585,9 +586,7 @@ const Ui = struct {
                         if ((self.view.previous == .opened and k == .transcript) or
                             (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
                     }
-                    try self.leaveView();
-                    if (k == .text) self.editor.guardCommand('q');
-                    return;
+                    return self.leaveView();
                 }
                 self.redraw = true;
                 return;

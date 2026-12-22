@@ -77,6 +77,8 @@ pub const Parser = struct {
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
         if (self.encoding == .event) return;
+        // A held Shift/Option+Enter may repeat as Enter after the modifier is released.
+        if (k == .newline and (self.handoff == .view or (self.stale and self.stale_view))) self.check_submission = true;
         switch (k) {
             .enter => self.check_submission = true,
             .text => self.lostText(),
