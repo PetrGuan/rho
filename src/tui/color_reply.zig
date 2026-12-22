@@ -22,13 +22,28 @@ pub fn csi(params: Bytes, final: u8) ?enum { attributes, kitty, dark, light } {
     return .attributes;
 }
 
+pub fn possiblePrivate(p: ?*const Reports, text: Bytes) bool {
+    const fields = std.mem.cutPrefix(u8, text, "?") orelse return false;
+    if (p) |session| {
+        if (session.automatic and (std.mem.startsWith(u8, "997;1", fields) or std.mem.startsWith(u8, "997;2", fields))) return true;
+        if (session.pending == null and !session.keyboard_pending) return false;
+    }
+    var digit = false;
+    for (fields) |b| {
+        if (b == ';' and (!digit or (p != null and p.?.pending == null))) return false;
+        digit = std.ascii.isDigit(b);
+        if (!digit and b != ';') return false;
+    }
+    return true;
+}
+
 /// Both the grace period and an already-dismissed Escape need the same complete reply.
 pub fn classify(p: ?*const Reports, text: Bytes) Decision {
     if (text[0] == '[') {
         if (text.len == 1) return .wait;
         if (text[1] != '?') return .literal;
         const last = text[text.len - 1];
-        if (text.len == 2 or std.ascii.isDigit(last) or last == ';') return .wait;
+        if (text.len == 2 or std.ascii.isDigit(last) or last == ';') return if (possiblePrivate(p, text[1..])) .wait else .literal;
         const report = csi(text[1 .. text.len - 1], last) orelse return .literal;
         return switch (report) {
             .dark, .light => if (p != null and p.?.automatic) .report else .literal,
@@ -43,19 +58,29 @@ pub fn classify(p: ?*const Reports, text: Bytes) Decision {
     if (st and last != '\\') return .literal;
     if (st or last == 7) {
         const body = text[1 .. text.len - 1 - @intFromBool(st)];
-        if (std.mem.eql(u8, body, "7501;?")) return .report;
+        if (std.mem.eql(u8, body, "7501;?")) return if (p == null or p.?.status_pending) .report else .literal;
         return if (p != null and p.?.pending != null and colors.parse(body) != null) .report else .literal;
     }
-    if (std.mem.startsWith(u8, "]7501;?\x1b", text)) return .wait;
-    if (p == null or p.?.pending == null) return .literal;
-    for ([_]Bytes{ "]10;", "]11;", "]4;" }) |prefix| {
-        if (std.mem.startsWith(u8, prefix, text)) return .wait;
-        const body = std.mem.cutPrefix(u8, text, prefix) orelse continue;
-        if (last == 27) return .wait;
-        if (prefix[1] == '4' and std.mem.findScalar(u8, body, ';') == null) return if (body.len <= 3 and std.ascii.isDigit(last)) .wait else .literal;
-        if (std.ascii.isHex(last) or std.mem.findScalar(u8, " \t#;:/rRgG", last) != null) return .wait;
+    return if (possibleOsc(p, text[1..])) .wait else .literal;
+}
+
+pub fn possibleOsc(p: ?*const Reports, text: Bytes) bool {
+    if ((p == null or p.?.status_pending) and std.mem.startsWith(u8, "7501;?\x1b", text)) return true;
+    if (p == null or p.?.pending == null) return false;
+    for ([_]Bytes{ "10;", "11;", "4;" }) |prefix| {
+        if (std.mem.startsWith(u8, prefix, text)) return true;
+        var body = std.mem.cutPrefix(u8, text, prefix) orelse continue;
+        if (prefix[0] == '4') {
+            const id = std.mem.sliceTo(body, ';');
+            if (id.len == 0 or id.len > 3) return false;
+            for (id) |b| if (!std.ascii.isDigit(b)) return false;
+            if (body.len == id.len) return true;
+            body = body[id.len + 1 ..];
+        }
+        for (body) |b| if (!std.ascii.isHex(b) and std.mem.findScalar(u8, " \t#:/rRgG\x1b", b) == null) return false;
+        return true;
     }
-    return .literal;
+    return false;
 }
 
 pub const Result = struct { decision: Decision, taken: usize };

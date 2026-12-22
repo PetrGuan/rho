@@ -158,15 +158,17 @@ pub const Parser = struct {
         }
         // The terminal can still be finishing a color reply after SIGINT cleared the editor.
         if (self.palette != null and self.state == .control_esc) self.state = .old_st;
-        if (self.palette != null and ((self.state == .control and self.osc) or self.state == .old_st or
-            (self.state == .csi and self.len != 0 and self.sequence[0] == '?')))
-        {
+        // Never keep unrelated control strings across a cancel. A second interrupt
+        // releases even an apparently solicited prefix if the peer never finishes it.
+        const control_reply = (self.state == .control or self.state == .old_st) and self.osc and replies.possibleOsc(self.palette, self.sequence[0..self.len]);
+        const private_csi = self.state == .csi and replies.possiblePrivate(self.palette, self.sequence[0..self.len]);
+        if (self.palette != null and !self.stale and !self.full and (control_reply or private_csi)) {
             self.pressed = null;
             self.stale = true;
             return;
         }
         const prefix = switch (self.state) {
-            .esc => 1,
+            .esc, .old_st => 1,
             .csi => if (std.mem.startsWith(u8, "200", self.sequence[0..self.len])) 2 + self.len else 0,
             .possible_key => if (std.mem.startsWith(u8, "[200", self.sequence[0..self.len])) 1 + self.len else 0,
             else => self.prefix,

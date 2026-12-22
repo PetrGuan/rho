@@ -131,7 +131,6 @@ pub const Terminal = struct {
     graphics: kitty_graphics.Layer = .{},
     modify_keys: bool = false,
     status_supported: bool = false,
-    status_pending: bool = false,
 
     pub fn open() !Terminal {
         if (!sameDevice(0, 1)) return error.TerminalMismatch;
@@ -203,10 +202,10 @@ pub const Terminal = struct {
             try self.cursor(false);
             const override = if (c.getenv("RHO_PROGRAM_STATUS")) |raw| std.mem.span(raw) else "";
             self.status_supported = std.mem.eql(u8, override, "1");
-            self.status_pending = !self.status_supported and !std.mem.eql(u8, override, "0");
-            try self.write(if (!self.status_pending) "\x1b[?2004h\x1b[>7u\x1b[?u" else "\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\");
+            if (self.color) self.palette.start();
+            self.palette.status_pending = !self.status_supported and !std.mem.eql(u8, override, "0");
+            try self.write(if (!self.palette.status_pending) "\x1b[?2004h\x1b[>7u\x1b[?u" else "\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\");
             if (self.color) {
-                self.palette.start();
                 if (self.palette.automatic) try self.write(colors.enable);
                 if (self.palette.request(os.nowMs(.MONOTONIC))) try self.write(colors.query);
             } else {
@@ -269,7 +268,6 @@ pub const Terminal = struct {
             self.palette.stop();
             self.alternate = false;
             self.status_supported = false;
-            self.status_pending = false;
             self.cursor_hidden = false;
         }
     }

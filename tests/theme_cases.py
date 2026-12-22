@@ -318,6 +318,19 @@ class ThemeCases:
             t.until(b'[Denied]');t.until(PROMPT);t.send(b'\x04')
         self.assertFalse((self.wd/'never').exists());self.assertNotIn(b'[Allowed once]',t.data)
 
+    def test_pty_theme_interrupt_drops_unrelated_incomplete_osc_but_finishes_solicited_colors(self):
+        self.env.pop('NO_COLOR')
+        for prefix,tail,again in ((b'\x1b]0;',b'',False),(b'\x1b]11;not-rgb',b'',False),
+                                  (DA+b'\x1b]11;',b'',False),(b'\x1b]11;',b'',True),
+                                  (DA+b'\x1b[?42;',b'',False),(b'\x1b[?1:',b'',False),
+                                  (b'\x1b]11;rgb:f/',b'f/f\x07'+DA,False)):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(b'old'+prefix);t.until(PROMPT+b'old')
+                for _ in range(2 if again else 1):
+                    t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
+                t.send(tail+b'hello\r');t.until('done:月'.encode(),1);t.until((SUN if tail else INDEX)+PROMPT);t.send(b'\x04')
+            self.assertEqual(sent(t),['hello'])
+
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:

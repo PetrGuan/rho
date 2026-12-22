@@ -91,6 +91,7 @@ const Batch = struct {
 pub const Reports = struct {
     live: bool = false,
     keyboard_pending: bool = false,
+    status_pending: bool = false,
     automatic: bool = false,
     refresh: bool = false,
     older: bool = false,
