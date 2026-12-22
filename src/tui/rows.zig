@@ -45,9 +45,9 @@ pub const Rows = struct {
         self.after = at;
     }
     pub fn resize(self: *Rows, columns: usize) void {
-        const width = @max(1, columns);
-        if (self.columns == width) return;
-        self.columns = width;
+        const usable = @max(1, columns);
+        if (self.columns == usable) return;
+        self.columns = usable;
         self.invalidate();
     }
     /// Only lay out enough rows to locate `byte`. A hard newline needs no prior layout.
@@ -70,6 +70,10 @@ pub const Rows = struct {
             self.after = end;
         }
     }
+    fn width(self: *Rows, e: *Editor, at: usize, next: usize) !usize {
+        if (e.badge(at, self.columns)) |label| return label.len;
+        return self.cells.width(e.text.items[at..next]);
+    }
     fn nextRow(self: *Rows, e: *Editor, start_at: usize) !usize {
         const text = e.text.items;
         var pos = start_at;
@@ -80,7 +84,7 @@ pub const Rows = struct {
             const next = try e.step(pos, false);
             const unit = text[pos..next];
             if (unit[unit.len - 1] == '\n') return next;
-            const w = try self.cells.width(unit);
+            const w = try self.width(e, pos, next);
             const current = kind(unit);
             if (used != 0 and current != .space and (previous != .other or current == .cjk)) split = .{ .pos = pos, .used = used };
             if (used != 0 and used + w > self.columns) {
@@ -104,7 +108,7 @@ pub const Rows = struct {
         var at = from;
         while (at < e.cursor) {
             const next = try e.step(at, false);
-            x += try self.cells.width(e.text.items[at..next]);
+            x += try self.width(e, at, next);
             at = next;
         }
         return x;
@@ -129,7 +133,7 @@ pub const Rows = struct {
         while (x < wanted and at < e.text.items.len) {
             const next = try e.step(at, false);
             if (next == self.after or self.starts.isSet(next)) break; // Boundary belongs to the next row.
-            const w = try self.cells.width(e.text.items[at..next]);
+            const w = try self.width(e, at, next);
             if (x + w > wanted) break;
             x += w;
             at = next;

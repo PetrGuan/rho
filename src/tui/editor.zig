@@ -4,35 +4,99 @@ const std = @import("std");
 const unicode = @import("../platform/unicode.zig");
 const limits = @import("../limits.zig");
 const Key = @import("input.zig").Key;
+const Pastes = @import("pastes.zig").Pastes;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
-const Snapshot = struct { text: Bytes, cursor: usize };
+const Review = struct {
+    start: usize,
+    end: usize,
+
+    fn restored(text: Bytes) ?Review {
+        const empty: Review = .{ .start = 0, .end = 0 };
+        return empty.edited(text, 0, 0, text.len);
+    }
+
+    // Keep both omission indicators through edits without rescanning the middle of a large paste.
+    fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
+        if (text.len == 0) return null;
+        const whitespace = @import("../cli.zig").whitespace;
+        var first = if (self.end == 0) from else @min(from, self.start);
+        var last = from + added + (self.end -| to);
+        if (to <= self.start or from >= self.end) {
+            var insert = std.unicode.Utf8View.initUnchecked(text[from..][0..added]).iterator();
+            while (insert.nextCodepoint()) |cp| {
+                if (!whitespace(cp)) break;
+            } else {
+                if (from >= self.end) return self;
+                return .{ .start = self.start - (to - from) + added, .end = last };
+            }
+        }
+        while (first < last) {
+            const n = std.unicode.utf8ByteSequenceLength(text[first]) catch unreachable;
+            if (!whitespace(std.unicode.utf8Decode(text[first..][0..n]) catch unreachable)) break;
+            first += n;
+        }
+        while (first < last) {
+            var pos = last - 1;
+            while (text[pos] & 0xc0 == 0x80) pos -= 1;
+            if (!whitespace(std.unicode.utf8Decode(text[pos..last]) catch unreachable)) break;
+            last = pos;
+        }
+        // An empty visible range is not an empty draft: spaces still disable templates.
+        return if (first == last) .{ .start = 0, .end = 0 } else .{ .start = first, .end = last };
+    }
+};
+
+const Snapshot = struct {
+    text: Bytes,
+    cursor: usize,
+    needs_review: bool = false,
+    pastes: Pastes = .{},
+
+    fn size(self: Snapshot) usize {
+        return self.text.len + self.pastes.extra;
+    }
+    fn copy(self: Snapshot, gpa: Allocator) !Snapshot {
+        const text = try gpa.dupe(u8, self.text);
+        errdefer gpa.free(text);
+        return .{ .text = text, .cursor = self.cursor, .needs_review = self.needs_review, .pastes = try self.pastes.clone(gpa) };
+    }
+    fn free(self: Snapshot, gpa: Allocator) void {
+        gpa.free(self.text);
+        var pastes = self.pastes;
+        pastes.deinit(gpa);
+    }
+};
 const Archive = struct {
     entries: std.ArrayList(Snapshot) = .empty,
     bytes: usize = 0,
     fn clear(self: *Archive, gpa: Allocator) void {
-        for (self.entries.items) |s| gpa.free(s.text);
+        for (self.entries.items) |s| s.free(gpa);
         self.entries.deinit(gpa);
         self.* = .{};
     }
     fn push(self: *Archive, gpa: Allocator, value: Snapshot) !void {
-        const copy = try gpa.dupe(u8, value.text);
-        errdefer gpa.free(copy);
-        while (self.entries.items.len >= 64 or self.bytes + copy.len > limits.max.frame) {
+        try self.entries.ensureUnusedCapacity(gpa, 1);
+        const owned = try value.copy(gpa);
+        while (self.entries.items.len >= 64 or self.bytes + owned.size() > limits.max.frame) {
             const first = self.entries.orderedRemove(0);
-            self.bytes -= first.text.len;
-            gpa.free(first.text);
+            self.bytes -= first.size();
+            first.free(gpa);
         }
-        try self.entries.append(gpa, .{ .text = copy, .cursor = value.cursor });
-        self.bytes += copy.len;
+        self.entries.appendAssumeCapacity(owned);
+        self.bytes += owned.size();
     }
 };
 
 pub const Editor = struct {
     gpa: Allocator,
     text: std.ArrayList(u8) = .empty,
+    pastes: Pastes = .{},
     cursor: usize = 0,
+    review: ?Review = null,
+    // A displayed decision belongs to the exact live draft, never to an undo or history copy.
+    reviewed: bool = false,
     typing: bool = false,
     undo: Archive = .{},
     history: Archive = .{},
@@ -51,28 +115,40 @@ pub const Editor = struct {
         self.history.clear(self.gpa);
     }
     pub fn reset(self: *Editor) void {
-        if (self.draft) |old| self.gpa.free(old.text);
+        if (self.draft) |old| old.free(self.gpa);
         self.draft = null;
+        self.pastes.deinit(self.gpa);
         self.text.clearRetainingCapacity();
         self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
         self.cursor = 0;
+        self.review = null;
+        self.reviewed = false;
         self.typing = false;
         self.undo.clear(self.gpa);
     }
     pub fn remember(self: *Editor) !void {
-        if (self.text.items.len > 0) try self.history.push(self.gpa, .{ .text = self.text.items, .cursor = self.text.items.len });
+        if (self.text.items.len > 0) {
+            var item = self.capture();
+            item.cursor = self.text.items.len;
+            try self.history.push(self.gpa, item);
+        }
         self.reset();
     }
     fn capture(self: *const Editor) Snapshot {
-        return .{ .text = self.text.items, .cursor = self.cursor };
+        return .{ .text = self.text.items, .cursor = self.cursor, .needs_review = self.review != null, .pastes = self.pastes };
     }
     fn restore(self: *Editor, s: Snapshot) !void {
         try self.text.ensureTotalCapacity(self.gpa, s.text.len);
+        const pastes = try s.pastes.clone(self.gpa);
+        self.pastes.deinit(self.gpa);
+        self.pastes = pastes;
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
+        self.review = if (s.needs_review) Review.restored(s.text) else null;
+        self.reviewed = false;
         self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
@@ -82,14 +158,14 @@ pub const Editor = struct {
         const total = self.history.entries.items.len;
         if (total == 0 or (!previous and self.draft == null) or (previous and self.draft != null and self.position == 0)) return;
         if (self.draft == null) {
-            self.draft = .{ .text = try self.gpa.dupe(u8, self.text.items), .cursor = self.cursor };
+            self.draft = try self.capture().copy(self.gpa);
             self.position = total;
         }
         self.position = if (previous) self.position -| 1 else @min(total, self.position + 1);
         self.undo.clear(self.gpa);
         if (self.position < total) return self.restore(self.history.entries.items[self.position]);
         try self.restore(self.draft.?);
-        self.gpa.free(self.draft.?.text);
+        self.draft.?.free(self.gpa);
         self.draft = null;
     }
     fn indexThrough(self: *Editor, byte: usize) !void {
@@ -106,7 +182,15 @@ pub const Editor = struct {
             var end = @min(text.len, byte + span);
             if (std.mem.findScalar(u8, text[byte..end], '\n')) |i| end = byte + i + 1;
             while (end < text.len and text[end] & 0xc0 == 0x80) end += 1;
-            try unicode.markClusters(text[0..end], self.indexed, &self.boundaries);
+            // CoreFoundation can group a following combining mark with a control byte.
+            var pos = self.indexed;
+            for (self.pastes.slots.items) |slot| {
+                if (slot.at < pos) continue;
+                if (slot.at >= end) break;
+                try unicode.markClusters(text[0..slot.at], pos, &self.boundaries);
+                pos = slot.at + 1;
+            }
+            try unicode.markClusters(text[0..end], pos, &self.boundaries);
             self.indexed = end;
             if (end == text.len or text[end - 1] == '\n') return;
             // A partial final cluster can still grow. Extend geometrically if it spans the cursor.
@@ -129,12 +213,18 @@ pub const Editor = struct {
         }
         return at;
     }
-    fn replace(self: *Editor, from: usize, to: usize, bytes: Bytes, typing: bool) !void {
-        if (from == to and bytes.len == 0) return;
-        try limits.check(self.text.items.len - (to - from), bytes.len, limits.max.frame);
+    fn replace(self: *Editor, from: usize, to: usize, data: Bytes, mode: enum { plain, typing, paste }) !void {
+        if (from == to and data.len == 0) return;
+        try self.pastes.check(self.text.items.len, from, to, data.len);
+        const block = if (mode == .paste) try self.pastes.prepare(self.gpa, data) else null;
+        defer if (block) |b| b.release(self.gpa);
+        const bytes: Bytes = if (block != null) "\x00" else data;
+        const typing = mode == .typing;
+        try self.text.ensureTotalCapacity(self.gpa, self.text.items.len - (to - from) + bytes.len);
         if (!typing or !self.typing) try self.undo.push(self.gpa, self.capture());
         const suffix_delete = to == self.text.items.len and bytes.len == 0;
-        try self.text.replaceRange(self.gpa, from, to - from, bytes);
+        self.text.replaceRangeAssumeCapacity(from, to - from, bytes);
+        self.pastes.splice(self.gpa, from, to, bytes.len, block);
         // Editing can join the preceding cluster with new text; earlier boundaries remain valid.
         if (from <= self.indexed_from) {
             self.indexed_from = 0;
@@ -147,6 +237,8 @@ pub const Editor = struct {
             }
         }
         self.rows.changed(from);
+        self.reviewed = false;
+        if (self.review) |review| self.review = review.edited(self.text.items, from, to, bytes.len);
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
         if (self.cursor < self.text.items.len and self.cursor != 0 and (self.text.items[self.cursor] >= 128 or self.text.items[self.cursor - 1] >= 128)) {
@@ -161,7 +253,18 @@ pub const Editor = struct {
         self.reset();
         try self.restore(.{ .text = text, .cursor = text.len });
     }
+    pub fn expanded(self: *const Editor) !?[]u8 {
+        return self.pastes.expand(self.gpa, self.text.items);
+    }
+    pub fn reveal(self: *Editor, text: Bytes, start: usize, len: usize) !void {
+        try self.replace(0, self.text.items.len, text, .plain);
+        // Undo can cross the original paste. Never transplant expanded offsets into a folded draft.
+        for (self.undo.entries.items) |*prior| prior.needs_review = true;
+        self.cursor = start;
+        self.review = .{ .start = start, .end = start + len };
+    }
     fn pasted(self: *Editor, data: Bytes) !void {
+        if (std.mem.findScalar(u8, data, '\r') == null) return self.replace(self.cursor, self.cursor, data, .paste);
         const text = try self.gpa.alloc(u8, data.len);
         defer self.gpa.free(text);
         var n: usize = 0;
@@ -170,7 +273,7 @@ pub const Editor = struct {
             text[n] = if (b == '\r') '\n' else b;
             n += 1;
         }
-        try self.replace(self.cursor, self.cursor, text[0..n], false);
+        try self.replace(self.cursor, self.cursor, text[0..n], .paste);
     }
     fn vertical(self: *Editor, up: bool) !void {
         const edge = if (up) 0 else self.text.items.len;
@@ -185,21 +288,41 @@ pub const Editor = struct {
         self.rows.preferred = null;
         self.cursor = edge;
     }
-    const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false };
-    /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
+    const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false, prefix: Bytes = "", suffix: Bytes = "" };
     pub fn window(self: *Editor, columns: usize) !Window {
+        const width: usize = @min(columns, 4096);
+        var view = try self.clip(width, width);
+        const review = self.review orelse return view;
+        if (review.end == 0) return view;
+        var prefix: Bytes = "";
+        var suffix: Bytes = "";
+        // Reserving one side can cause the other side to clip as well.
+        for (0..2) |_| {
+            const reserved = prefix.len + suffix.len;
+            if (view.start > review.start) prefix = if (width >= 7) "..." else "<";
+            if (view.end < review.end) suffix = if (width >= 7) "..." else ">";
+            if (reserved == prefix.len + suffix.len) break;
+            if (prefix.len + suffix.len > width) return .{ .start = self.cursor, .end = self.cursor, .suffix = if (width == 0) "" else "*" };
+            view = try self.clip(width - prefix.len - suffix.len, width);
+        }
+        view.prefix = prefix;
+        view.suffix = suffix;
+        return view;
+    }
+    /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
+    fn clip(self: *Editor, budget: usize, width: usize) !Window {
         const text = self.text.items;
-        const width = @min(columns, 4096);
-        var room: usize = width;
-        if (text.len <= room / 2) return .{ .start = 0, .end = text.len };
+        var room = budget;
+        if (self.review == null and self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
         var view: Window = .{ .start = self.cursor, .end = self.cursor };
         for ([_]bool{ true, false }) |left| {
             const edge = if (left) &view.start else &view.end;
             while (room > 0) {
+                if (left and self.review != null and edge.* <= self.review.?.start) break;
                 const next = try self.step(edge.*, left);
                 if (next == edge.*) break;
                 const g = text[@min(next, edge.*)..@max(next, edge.*)];
-                const cells = previewCells(g, width);
+                const cells = if (self.badge(@min(next, edge.*), width)) |b| b.len else previewCells(g, width);
                 if (cells > room) {
                     if (edge.* == self.cursor and cells > width) {
                         if (left) view.before = true else view.after = true;
@@ -212,6 +335,10 @@ pub const Editor = struct {
             }
         }
         return view;
+    }
+    pub fn badge(self: *const Editor, at: usize, columns: usize) ?Bytes {
+        if (self.text.items[at] != 0) return null;
+        return self.pastes.badge(at, columns);
     }
     fn previewCells(g: Bytes, width: usize) usize {
         if (g[g.len - 1] == '\n') return 2;
@@ -226,28 +353,72 @@ pub const Editor = struct {
         if (key != .text) self.typing = false;
         if (key != .up and key != .down) self.rows.preferred = null;
         switch (key) {
-            .text => |s| try self.replace(self.cursor, self.cursor, s, true),
+            .text => |s| try self.replace(self.cursor, self.cursor, s, .typing),
             .paste => |s| try self.pasted(s),
-            .newline => try self.replace(self.cursor, self.cursor, "\n", false),
-            .backspace => try self.replace(try self.step(self.cursor, true), self.cursor, "", false),
-            .delete => try self.replace(self.cursor, try self.step(self.cursor, false), "", false),
+            .newline => try self.replace(self.cursor, self.cursor, "\n", .plain),
+            .backspace => try self.replace(try self.step(self.cursor, true), self.cursor, "", .plain),
+            .delete => try self.replace(self.cursor, try self.step(self.cursor, false), "", .plain),
             .left => self.cursor = try self.step(self.cursor, true),
             .right => self.cursor = try self.step(self.cursor, false),
             .home => self.cursor = 0,
             .end => self.cursor = self.text.items.len,
-            .kill => try self.replace(self.cursor, self.text.items.len, "", false),
-            .clear => try self.replace(0, self.cursor, "", false),
+            .kill => try self.replace(self.cursor, self.text.items.len, "", .plain),
+            .clear => try self.replace(0, self.cursor, "", .plain),
             .up, .down => try self.vertical(key == .up),
             .history_previous, .history_next => try self.recall(key == .history_previous),
-            .undo => if (self.undo.entries.pop()) |s| {
-                defer self.gpa.free(s.text);
-                self.undo.bytes -= s.text.len;
+            .undo => if (self.undo.entries.getLastOrNull()) |s| {
                 try self.restore(s);
+                self.undo.bytes -= s.size();
+                self.undo.entries.pop().?.free(self.gpa);
             },
             else => {},
         }
     }
 };
+
+test "review bounds follow trimmed text across edits to either end and the middle" {
+    const t = std.testing;
+    const trim = @import("../cli.zig").trimPipe;
+    const original = "　 /new  private-id \n　";
+    const before = try trim(original);
+    const start = std.mem.findScalar(u8, original, '/').?;
+    const range: Review = .{ .start = start, .end = start + before.len };
+    var buf: [96]u8 = undefined;
+    for (0..original.len + 1) |from| {
+        if (from < original.len and original[from] & 0xc0 == 0x80) continue;
+        for (from..original.len + 1) |to| {
+            if (to < original.len and original[to] & 0xc0 == 0x80) continue;
+            for ([_]Bytes{ "", "　 ", "🇬🇧", "\tfoo\n" }) |s| {
+                const edited = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ original[0..from], s, original[to..] });
+                const text = try trim(edited);
+                const actual = range.edited(edited, from, to, s.len);
+                if (edited.len == 0) {
+                    try t.expect(actual == null);
+                } else if (text.len == 0) {
+                    try t.expect(actual.?.start == 0 and actual.?.end == 0);
+                } else {
+                    const at = @intFromPtr(text.ptr) - @intFromPtr(edited.ptr);
+                    try t.expectEqual(at, actual.?.start);
+                    try t.expectEqual(at + text.len, actual.?.end);
+                }
+            }
+        }
+    }
+}
+
+test "review indicators and visible text together fit even when both ends are hidden" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const text = "/new                               private-id";
+    try e.reveal(text, 0, text.len);
+    for (0..22) |_| try e.edit(.right);
+    for (1..18) |width| {
+        const view = try e.window(width);
+        try t.expect(view.end - view.start + view.prefix.len + view.suffix.len <= width);
+        if (width == 1) try t.expectEqualStrings("*", view.suffix) else try t.expect(view.prefix.len > 0 and view.suffix.len > 0);
+    }
+}
 
 test "vertical movement restores the preferred display cell after short and wide targets" {
     const t = std.testing;

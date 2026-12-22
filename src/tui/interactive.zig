@@ -11,18 +11,13 @@ const cli = @import("../cli.zig");
 const Run = @import("../run_channel.zig").Run;
 const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
+const commands = @import("commands.zig");
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
 const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
-
-fn commandTail(command: Bytes, verb: Bytes) !?Bytes {
-    const tail = std.mem.cutPrefix(u8, command, verb) orelse return null;
-    const arg = try cli.trimPipe(tail);
-    return if (tail.len == 0 or arg.len < tail.len) arg else null;
-}
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -81,35 +76,52 @@ const Ui = struct {
         try t.display(self.out.session.cwd, false);
         try t.write("  ·  /help\r\n");
     }
+    fn preview(self: *Ui, from: usize, to: usize, columns: usize, multiline: bool) !void {
+        const text = self.editor.text.items;
+        var start = from;
+        for (self.editor.pastes.slots.items) |slot| {
+            if (slot.at < from) continue;
+            if (slot.at >= to) break;
+            try self.term.draft(text[start..slot.at], multiline);
+            try self.term.write(slot.block.badge(columns));
+            start = slot.at + 1;
+        }
+        try self.term.draft(text[start..to], multiline);
+    }
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
         const t = self.term;
         const text = self.editor.text.items;
-        if (!t.ansi) {
-            if (text.len > 0) try t.write("\r\n");
-            try t.write("> ");
-            return t.draft(visible(text, 4096), false);
+        if (t.ansi) {
+            try t.write("\r\x1b[2K");
+        } else {
+            if (text.len > 0) try self.newline();
+            if (self.editor.review == null) {
+                try t.write("> ");
+                return self.preview(0, visible(text, 4096).len, 4096, false);
+            }
         }
-        try t.write("\r\x1b[2K");
         const cols = t.columns();
         if (cols < 4) return t.write(">");
         try t.write("> ");
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
+        try t.write(view.prefix);
         if (view.before) try t.write("?");
-        try t.draft(text[view.start..cursor], false);
-        if (view.end > cursor or view.after) {
-            try t.write("\x1b7");
-            try t.draft(text[cursor..view.end], false);
+        try self.preview(view.start, cursor, cols - 3, false);
+        if (view.end > cursor or view.after or view.suffix.len != 0) {
+            if (t.ansi) try t.write("\x1b7");
+            try self.preview(cursor, view.end, cols - 3, false);
             if (view.after) try t.write("?");
-            try t.write("\x1b8");
+            try t.write(view.suffix);
+            if (t.ansi) try t.write("\x1b8");
         }
     }
     fn newline(self: *Ui) !void {
         try self.term.write("\r\n");
     }
-    fn launch(self: *Ui, text: Bytes, images: []const msg.Block) !void {
+    fn launch(self: *Ui, text: Bytes, images: []const msg.Block, draft: bool) !void {
         const a = self.out.session.gpa;
         const blocks = try a.alloc(msg.Block, images.len + 1);
         defer a.free(blocks);
@@ -119,8 +131,10 @@ const Ui = struct {
         const message = try self.out.prepareInput(input_pool.allocator(), text, blocks, true);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
-        try self.term.draft(visible(text, 4096), true);
-        if (text.len > 4096) try self.term.write(" …");
+        const shown = if (draft) self.editor.text.items else text;
+        const part = visible(shown, 4096);
+        if (draft) try self.preview(0, part.len, 4096, true) else try self.term.draft(part, true);
+        if (shown.len > part.len) try self.term.write(" …");
         try self.newline();
         self.completed = false;
         self.warned = false;
@@ -129,13 +143,17 @@ const Ui = struct {
         try self.reporter.set(.working);
         try self.run.start(message);
     }
-    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
-        const t = self.term;
-        const s = self.out.session;
-        const j = s.journal orelse return error.InMemorySession;
+    fn treeProblem(self: *const Ui, id: Bytes, summarize: bool) ?error{ InMemorySession, UnsavedSession, EntryNotFound } {
+        const j = self.out.session.journal orelse return error.InMemorySession;
         if (j.file == null) return error.UnsavedSession;
+        if (id.len == 0 and summarize) return error.EntryNotFound;
+        return null;
+    }
+    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
+        if (self.treeProblem(id, summarize)) |err| return err;
+        const t = self.term;
+        const j = self.out.session.journal.?;
         if (id.len == 0) {
-            if (summarize) return error.EntryNotFound;
             try j.check();
             const nodes = j.index.nodes.items;
             try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
@@ -219,20 +237,75 @@ const Ui = struct {
         try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
-        const text = self.editor.text.items;
+        const expanded = try self.editor.expanded();
+        defer if (expanded) |bytes| self.editor.gpa.free(bytes);
+        const text = expanded orelse self.editor.text.items;
         const command = try cli.trimPipe(text);
         self.redraw = true;
         if (command.len == 0) {
             self.editor.reset();
             return self.newline();
         }
-        if (std.mem.eql(u8, command, "/quit") or std.mem.eql(u8, command, "/exit")) {
+        const action = try commands.builtin(command);
+        // Entry IDs are opaque. Review and dispatch consume the same single separating space.
+        const target: ?Bytes = if (action == .tree or action == .@"tree-summary") blk: {
+            const argument = text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(action.?).len ..];
+            break :blk std.mem.cutPrefix(u8, argument, " ") orelse "";
+        } else null;
+        if (expanded != null and (command[0] == '/' or self.editor.review != null)) {
+            const first = @intFromPtr(command.ptr) - @intFromPtr(text.ptr);
+            try self.editor.reveal(text, first, command.len);
+            if (command[0] != '/') self.editor.cursor = 0;
+        }
+        if (self.editor.review != null and !self.editor.reviewed) {
+            const catalog = if (self.out.sources) |src| src.current.catalog else @import("../resources.zig").Catalog{};
+            const intent = try commands.Intent.resolve(action, if (self.out.ready()) catalog else null, text);
+            if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
+            self.editor.rows.preferred = null;
+            self.editor.typing = false;
+            self.restoring = true;
+            try self.term.write("\r\n[Paste expanded · next Enter: ");
+            var notice = intent.notice();
+            if (target != null and intent != .unavailable) if (self.treeProblem(target.?, action == .@"tree-summary")) |err| {
+                notice = switch (err) {
+                    error.InMemorySession, error.UnsavedSession => "built-in command requires a saved session",
+                    error.EntryNotFound => "branch summary requires an entry ID",
+                };
+            };
+            try self.term.write(notice);
+            try self.term.write(" · nothing sent]\r\n");
+            if (target) |id| {
+                if (id.len > 1024) return self.term.write("[Branch ID exceeds 1024 bytes · edit before submitting]\r\n");
+                const quoted = try approval.encode(self.editor.gpa, id, true);
+                defer self.editor.gpa.free(quoted);
+                try self.term.write("Branch ID: ");
+                try self.term.display(quoted, false);
+                try self.newline();
+            }
+            // Preserve the verb even if the editable row itself cannot fit it.
+            if (command[0] == '/' and self.term.columns() < 32) {
+                var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
+                while (it.i < it.bytes.len) {
+                    const at = it.i;
+                    if (cli.whitespace(it.nextCodepoint().?)) {
+                        it.i = at;
+                        break;
+                    }
+                }
+                try self.term.display(command[0..it.i], false);
+                try self.newline();
+            }
+            self.editor.reviewed = true;
+            return;
+        }
+        if (!self.out.ready() and !commands.offline(action)) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
+        if (action == .quit or action == .exit) {
             self.stopping = true;
             return;
         }
-        if (try commandTail(command, "/bug")) |tail| {
+        if (action == .bug) {
             try self.newline();
-            if (tail.len != 0) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
+            if (command.len != "/bug".len) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
             self.editor.reset();
             const s = self.out.session;
             const report = try @import("../bug_report.zig").Report.preview(s.gpa, &s.history);
@@ -241,11 +314,11 @@ const Ui = struct {
             try self.term.write(report);
             return self.term.write("\r\n");
         }
-        if (try commandTail(command, "/share") != null) {
+        if (action == .share) {
             self.editor.reset();
             return self.term.write("\r\n[Sharing unavailable · use /export for a local copy · nothing sent]\r\n");
         }
-        if (std.mem.eql(u8, command, "/reload")) {
+        if (action == .reload) {
             self.editor.reset();
             try self.newline();
             const sources = self.out.sources.?;
@@ -265,7 +338,8 @@ const Ui = struct {
             try self.term.display(catalog.warnings, true);
             return self.term.write("[Resources reloaded]\r\n");
         }
-        if (try commandTail(command, "/export")) |tail| {
+        if (action == .@"export") {
+            const tail = try cli.trimPipe(command["/export".len..]);
             try self.newline();
             const s = self.out.session;
             var pool = std.heap.ArenaAllocator.init(s.gpa);
@@ -279,15 +353,14 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Exporting raw branch locally, including hidden entries · Ctrl+C to cancel]\r\n");
         }
-        if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
-        if (std.mem.eql(u8, command, "/session")) {
+        if (action == .session) {
             try self.newline();
             try self.run.startChange(.stats);
             self.editor.reset();
             try self.reporter.set(.working);
             return self.term.write("[Reading session stats · Ctrl+C to cancel]\r\n");
         }
-        if (std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ")) {
+        if (action == .compact) {
             try self.newline();
             self.warned = false;
             try self.run.startChange(.{ .compact = try cli.trimPipe(command[8..]) });
@@ -295,14 +368,9 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
         }
-        const summarize = std.mem.eql(u8, command, "/tree-summary") or std.mem.startsWith(u8, command, "/tree-summary ");
-        if (summarize or std.mem.eql(u8, command, "/tree") or std.mem.startsWith(u8, command, "/tree ")) {
+        if (target) |id| {
             try self.newline();
-            // Entry IDs are opaque. Only the first separating space belongs to the command.
-            const verb: Bytes = if (summarize) "/tree-summary" else "/tree";
-            const argument = text[std.mem.find(u8, text, verb).? + verb.len ..];
-            const id = std.mem.cutPrefix(u8, argument, " ") orelse "";
-            self.tree(id, summarize) catch |err| switch (err) {
+            self.tree(id, action == .@"tree-summary") catch |err| switch (err) {
                 error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
                 else => {
                     try self.term.write("[Tree: ");
@@ -313,17 +381,17 @@ const Ui = struct {
             self.editor.reset();
             return;
         }
-        if (std.mem.eql(u8, command, "/help")) {
+        if (action == .help) {
             try self.newline();
             try self.term.write(guide);
-        } else if (std.mem.eql(u8, command, "/new")) {
+        } else if (action == .new) {
             try self.out.session.reset();
             try self.reporter.clear();
             try self.reporter.set(.idle);
             try self.out.bind();
             try self.newline();
             try self.term.write("New session\r\n");
-        } else self.launch(text, &.{}) catch |err| {
+        } else self.launch(text, &.{}, true) catch |err| {
             if (err == error.MissingPrompt) return self.term.write("\r\n[Empty expansion · draft kept]\r\n");
             if (err != error.LimitExceeded) return err;
             return self.term.write("\r\n[Expansion too large · draft kept]\r\n");
@@ -426,7 +494,8 @@ const Ui = struct {
                     self.stopping = true;
                     self.rest = &.{};
                     self.out.session.abort();
-                } else {
+                } else if (!self.restoring and !self.parser.stale) {
+                    // An old Ctrl+D must not delete the slash of a newly revealed local command.
                     try self.editor.edit(.delete);
                     self.redraw = true;
                 }
@@ -434,7 +503,7 @@ const Ui = struct {
             },
             .kitty, .attributes => return self.term.negotiate(k == .kitty),
             .status => return self.reporter.negotiated(),
-            .bad_paste => return self.rejectEdit(),
+            .bad_paste => return self.rejectEdit(false),
             .enter => {
                 if (self.rejected) {
                     self.rejected = false;
@@ -450,14 +519,15 @@ const Ui = struct {
         }
         if (k == .up or k == .down) self.editor.rows.resize(self.term.columns() -| 3);
         self.editor.edit(k) catch |err| switch (err) {
-            error.LimitExceeded => return self.rejectEdit(),
+            error.LimitExceeded => return self.rejectEdit(false),
+            error.TooManyPastes => return self.rejectEdit(true),
             else => return err,
         };
         self.rejected = false;
         self.redraw = true;
     }
-    fn rejectEdit(self: *Ui) !void {
-        if (!self.rejected) try self.term.write("\r\n[Input cancelled, invalid or over 8 MiB; edit rejected, draft kept]\r\n");
+    fn rejectEdit(self: *Ui, too_many: bool) !void {
+        if (!self.rejected) try self.term.write(if (too_many) "\r\n[Limit: 256 folded pastes; remove a block to continue, draft kept]\r\n" else "\r\n[Input cancelled, invalid or over 8 MiB; edit rejected, draft kept]\r\n");
         self.rejected = true;
         self.redraw = true;
     }
@@ -571,7 +641,7 @@ const Ui = struct {
         if (self.rest.len > 0 and !self.stopping and !self.pause) {
             const next = self.rest[0];
             self.rest = self.rest[1..];
-            return self.launch(next, &.{});
+            return self.launch(next, &.{}, false);
         }
         if (self.held and self.editor.text.items.len > 0) try self.term.write("[Draft kept · Enter to send]\r\n");
         self.redraw = true;
@@ -585,11 +655,11 @@ const Ui = struct {
         try self.reporter.refresh();
         try self.banner();
         if (initial.len > 0 or images.len > 0) {
-            try self.launch(initial, images);
+            try self.launch(initial, images, false);
         } else if (self.rest.len > 0) {
             const text = self.rest[0];
             self.rest = self.rest[1..];
-            try self.launch(text, &.{});
+            try self.launch(text, &.{}, false);
         }
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
@@ -675,6 +745,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
 }
 
 test {
+    _ = commands;
     _ = input;
     _ = Editor;
     _ = reports;

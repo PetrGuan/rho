@@ -338,7 +338,7 @@ fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, sink: anytype) !vo
         const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
         const code: u8 = @intCast(ch);
-        const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_') Key.undo else if (code < 32) control(code) else null;
+        const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
         if (action) |key| try sink.key(key);
         return;
     }
