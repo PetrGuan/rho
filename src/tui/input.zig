@@ -108,7 +108,9 @@ pub const Parser = struct {
             if (k == .escape) self.dismissedEscape();
             // A suppressed cancel could also mean the user expects an empty editor.
             if (!self.in_view and (k == .escape or k == .interrupt or k == .eof or k == .text)) self.check_submission = true;
-            return !self.in_view;
+            // Navigation may repeat in a view. Toggling Find again would route the
+            // following query to list shortcuts instead of the search editor.
+            return !self.in_view or k == .search;
         }
         self.returned_by = null;
         return false;

@@ -144,16 +144,28 @@ pub const Find = struct {
             self.current = @intCast(@mod(@as(i64, @intCast(self.current)) + delta, @as(i64, @intCast(self.hits.items.len))));
         }
     }
+    pub fn direction(k: Key) ?i32 {
+        return switch (k) {
+            .enter, .down, .search_next => 1,
+            .newline, .up, .search_previous => -1,
+            else => null,
+        };
+    }
     pub fn input(self: *Find, k: Key) !void {
         self.revision +%= 1;
+        if (direction(k)) |delta| {
+            if (self.len != 0) self.problem = null;
+            return self.cycle(delta);
+        }
         switch (k) {
-            .enter, .down, .search_next => return self.cycle(1),
-            .newline, .up, .search_previous => return self.cycle(-1),
             .left, .right, .home, .end => return self.query.edit(k),
             .backspace, .delete, .clear, .kill, .undo => try self.query.edit(k),
             .text, .paste => {
                 const bytes = if (k == .text) k.text else k.paste;
-                if (bytes.len > query_limit - self.query.text.items.len) return self.reject("Limit: 256 B");
+                if (bytes.len > query_limit - self.query.text.items.len) {
+                    self.problem = "Limit: 256 B";
+                    return;
+                }
                 var buf: [query_limit]u8 = undefined;
                 for (bytes, 0..) |ch, i| buf[i] = switch (ch) {
                     '\t', '\n', '\r' => ' ',
@@ -162,7 +174,10 @@ pub const Find = struct {
                 const value = buf[0..bytes.len];
                 try self.query.edit(if (k == .text) .{ .text = value } else .{ .paste = value });
             },
-            .bad_paste => return self.reject("Invalid paste"),
+            .bad_paste => {
+                self.problem = "Invalid paste";
+                return;
+            },
             else => return,
         }
         self.prepare() catch |err| {
@@ -191,12 +206,14 @@ pub const Find = struct {
 
 /// Narrow the selected row around the match without styling a partial grapheme.
 pub fn preview(t: *Terminal, e: *Editor, h: Hit, width: usize, more: bool) !void {
-    try e.indexAll();
     const text = e.text.items;
+    // Locate the containing cluster lazily; no need to segment an entire long
+    // message again when cycling between occurrences in the same few rows.
     var from: usize = h.from;
-    var to: usize = h.to;
-    while (!e.boundaries.isSet(from)) from -= 1;
-    while (!e.boundaries.isSet(to)) to += 1;
+    if (from != 0) {
+        const prev = try e.step(from, true);
+        if (try e.step(prev, false) > from) from = prev;
+    }
     const brackets = !t.color and width >= 6;
     var room: usize = if (brackets) width - 2 else width;
     var start = from;
@@ -213,17 +230,19 @@ pub fn preview(t: *Terminal, e: *Editor, h: Hit, width: usize, more: bool) !void
     }
     try t.draft(text[start..from], false);
     var end = from;
+    var to = from;
     while (end < text.len) {
         const next = try e.step(end, false);
         const part = text[end..next];
         const cells = @max(1, try e.rows.cells.width(part));
         if (cells > room or (end != from and cells == room and (next < text.len or more))) break;
+        if (end < h.to) to = next;
         end = next;
         room -= cells;
     }
     if (end == from) return t.write("?");
     if (t.color) try t.write("\x1b[1;4m") else if (brackets) try t.write("[");
-    try t.draft(text[from..@min(end, to)], false);
+    try t.draft(text[from..to], false);
     if (t.color) try t.write("\x1b[22;24m") else if (brackets) try t.write("]");
     if (end > to) try t.draft(text[to..end], false);
     if (room != 0 and (end != text.len or more)) try t.write(">");
@@ -262,8 +281,11 @@ test "Find rejects oversized edits, replaces partial work and bounds non-overlap
     try t.expect(f.next == 0 and f.hits.items.len == 0);
     const run: [(max_hits + 1) * 2]u8 = @splat('a');
     try f.input(.{ .paste = run[0..query_limit] });
-    try t.expect(f.problem != null and !f.pending);
+    try t.expect(f.problem != null and f.pending);
     try t.expectEqualStrings("abab", f.query.text.items);
+    try f.scan("abab");
+    try f.input(.bad_paste);
+    try t.expect(f.pending and f.next == 1 and f.hits.items.len == 1);
     try f.input(.clear);
     try f.input(.{ .text = "aa" });
     try f.input(.up);

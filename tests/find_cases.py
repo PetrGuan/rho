@@ -41,6 +41,24 @@ class FindCases:
             t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['草稿a!b']);self.assertTrue(log.read_bytes().startswith(before))
 
+    def test_pty_find_repeating_the_toggle_cannot_route_sqlite_to_list_or_prompt(self):
+        for toggle in (FIND,b'\x1b[27;6;102~'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'private');g=Grid(t);g.frame(F6);self.assertEqual(g.frame(toggle)[0],'Find |')
+                self.assertIn('sq|',g.frame(toggle+b'sq')[0]);self.assertEqual(g.frame(b'lite\r')[0],'No matches sqlite|')
+                self.assertIn('History',g.frame(toggle)[0]);t.send(F6);returned(t,b'private');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_find_cursor_and_rejected_edits_do_not_reposition_the_viewport(self):
+        self.context_log(messages([f'row{i} '+('abc' if i in (0,29) else '-') for i in range(30)]))
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);g=Grid(t);g.frame(F6);self.assertIn('2/2',g.frame(b'/abc')[0]);page=g.frame(PGUP)
+            moved=g.frame(b'\x1b[D');self.assertEqual(moved[1:],page[1:]);self.assertEqual(g.changed,[1]);self.assertIn('ab|c',moved[0])
+            bad=g.frame(paste('x'*257));self.assertEqual(bad[1:],page[1:]);self.assertIn('Limit: 256 B',bad[0])
+            first=g.frame(b'\r');self.assertIn('1/2 ab|c',first[0]);self.assertIn('row0 [abc]',selected(first))
+            t.send(F6);returned(t);t.send(b'\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_find_inside_one_message_selects_the_exact_occurrence_beyond_its_list_preview(self):
         text='needle early\n'+'line\n'*60+'needle late\nafter\n'+'filler\n'*7
         log=self.context_log(messages([text]));before=log.read_bytes()
