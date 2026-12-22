@@ -2,6 +2,7 @@
 // Pi tui/src/tui-{main,alt}-screen.ts and interactive-mode.ts:switchTuiMode (MIT, Earendil Inc.).
 const std = @import("std");
 const tty = @import("../platform/tty.zig");
+const kitty = @import("../platform/kitty.zig");
 const msg = @import("../protocol/message.zig");
 const Session = @import("../session.zig").Session;
 const Editor = @import("editor.zig").Editor;
@@ -17,7 +18,21 @@ const instructions = [_]Bytes{
     "U user   A assistant   T tool   S summary   C custom",
 };
 
-const Line = struct { from: u32, to: u32, wide: bool };
+const marker = "[image]";
+const Line = struct { from: u32, to: u32, wide: bool, picture: ?u8 = null };
+const Picture = struct { at: usize, image: kitty.Image, first: usize = 0, box: kitty.Box = undefined };
+const Pictures = struct {
+    items: [kitty.limit]Picture = undefined,
+    count: usize = 0,
+    budget: kitty.Budget = .{},
+
+    fn add(self: *Pictures, at: usize, block: msg.Image) void {
+        if (self.count == self.items.len) return;
+        const image = self.budget.take(block.mimeType, block.data) orelse return;
+        self.items[self.count] = .{ .at = at, .image = image };
+        self.count += 1;
+    }
+};
 const Paint = union(enum) {
     heading: usize,
     legend,
@@ -51,6 +66,7 @@ pub const View = struct {
     scratch: Editor,
     indices: std.ArrayList(u32) = .empty,
     lines: std.ArrayList(Line) = .empty,
+    pictures: Pictures = .{},
     detail: bool = false,
     help: bool = false,
     previous: enum { opened, back, other } = .opened,
@@ -93,6 +109,7 @@ pub const View = struct {
         self.help = false;
         self.previous = .opened;
         self.scratch.reset();
+        self.pictures = .{};
         self.lines.clearRetainingCapacity();
         self.last = null;
     }
@@ -137,9 +154,16 @@ pub const View = struct {
             if (self.indices.items.len == 0) return false;
             self.detail = !self.detail;
             self.last = null; // Several keys in one read can reopen detail on a different message.
+            self.pictures = .{};
             if (self.detail) {
-                self.clipped = try collect(&self.scratch, self.message(s, self.selected), detail_limit);
+                const m = self.message(s, self.selected);
+                self.clipped = try collect(&self.scratch, m, detail_limit, if (m.hasImages() and kitty.enabled()) &self.pictures else null);
                 try self.scratch.indexAll();
+                for (self.pictures.items[0..self.pictures.count]) |p| {
+                    // Adjacent user text cannot merge a marker into a surrounding grapheme.
+                    self.scratch.boundaries.set(p.at);
+                    self.scratch.boundaries.set(p.at + marker.len);
+                }
                 self.scroll = 0;
                 self.wrapped = 0;
                 try self.layout(size);
@@ -164,13 +188,34 @@ pub const View = struct {
         const width = @max(1, size.columns -| 1);
         if (self.wrapped != width) {
             // Keep the first visible character in view when width changes.
-            const anchor = if (self.wrapped != 0) self.lines.items[self.scroll].from else 0;
+            const anchor = if (self.wrapped != 0) self.lines.items[self.scroll] else null;
+            const old = if (anchor) |part| if (part.picture) |i| self.pictures.items[i] else null else null;
             self.lines.clearRetainingCapacity();
             const text = self.scratch.text.items;
             var at: usize = 0;
             var from: usize = 0;
             var used: usize = 0;
+            var index: usize = 0;
             while (at < text.len) {
+                if (index < self.pictures.count and at == self.pictures.items[index].at) {
+                    if (from < at) try self.line(from, at, used > width);
+                    const p = &self.pictures.items[index];
+                    p.box = p.image.fit(size.columns);
+                    p.first = self.lines.items.len;
+                    for (0..p.box.rows) |_| try self.lines.append(self.scratch.gpa, .{
+                        .from = @intCast(at),
+                        .to = @intCast(at + marker.len),
+                        .wide = false,
+                        .picture = @intCast(index),
+                    });
+                    index += 1;
+                    at += marker.len;
+                    if (std.mem.startsWith(u8, text[at..], "\r\n")) at += 1;
+                    if (at < text.len and text[at] == '\n') at += 1;
+                    from = at;
+                    used = 0;
+                    continue;
+                }
                 const next = try self.scratch.step(at, false);
                 defer at = next;
                 if (text[next - 1] == '\n') {
@@ -187,23 +232,64 @@ pub const View = struct {
                 }
                 used += cells;
             }
-            try self.line(from, at, used > width);
+            if (from < at or at == 0 or text[at - 1] == '\n') try self.line(from, at, used > width);
             self.wrapped = width;
-            self.scroll = 0;
-            for (self.lines.items, 0..) |part, i| {
-                if (part.from > anchor) break;
-                self.scroll = i;
-            }
+            if (old) |previous| {
+                const current = self.pictures.items[anchor.?.picture.?];
+                self.scroll = current.first + (self.scroll - previous.first) * current.box.rows / previous.box.rows;
+            } else if (anchor) |point| self.locate(point.from);
         }
         self.scroll = @min(self.scroll, self.lines.items.len -| page);
     }
+    fn locate(self: *View, byte: u32) void {
+        for (self.lines.items, 0..) |part, i| {
+            if (part.from > byte) break;
+            self.scroll = i;
+        }
+    }
+    fn placements(self: *const View, frame: Frame) kitty.Slots {
+        var slots: kitty.Slots = @splat(null);
+        for (0..frame.size.rows) |y| {
+            const item = frame.row(y);
+            if (item != .detail) continue; // Includes help, header and footer occlusion.
+            const i = self.lines.items[item.detail].picture orelse continue;
+            if (slots[i]) |*slot| {
+                slot.rows += 1;
+            } else {
+                const p = self.pictures.items[i];
+                slots[i] = .{ .image = p.image, .box = p.box, .row = y + 1, .hidden = item.detail - p.first, .rows = 1 };
+            }
+        }
+        return slots;
+    }
     pub fn paint(self: *View, term: *tty.Terminal, s: *const Session) !void {
+        self.paintFrame(term, s) catch |err| {
+            if (err != error.PreviewInterrupted) return err;
+            try term.graphics.erase(term, null);
+            try term.write("\x1b[?2026l");
+            // A slow upload must not own input. Keep this detail textual until reopened.
+            const anchor = self.lines.items[self.scroll].from;
+            self.pictures = .{};
+            try self.scratch.indexAll(); // Remove the boundaries forced around graphic rows.
+            self.wrapped = 0;
+            self.scroll = 0;
+            self.last = null;
+            try self.layout(term.size());
+            self.locate(anchor);
+            return self.paintFrame(term, s);
+        };
+    }
+    fn paintFrame(self: *View, term: *tty.Terminal, s: *const Session) !void {
         const size = term.size();
         try self.layout(size);
         const frame: Frame = .{ .size = size, .top = if (self.detail) self.scroll else self.top, .count = if (self.detail) self.lines.items.len else self.indices.items.len, .selected = self.selected, .detail = self.detail, .help = self.help };
         const full = self.last == null or !std.meta.eql(self.last.?.size, size) or self.last.?.detail != frame.detail;
         if (!full and std.meta.eql(self.last.?, frame)) return;
+        var next: kitty.Slots = undefined;
+        if (self.pictures.count != 0) next = self.placements(frame);
         try term.write("\x1b[?2026h");
+        // ED 2 can evict unplaced Kitty data; only reuse an upload on incremental frames.
+        try term.graphics.erase(term, if (full or self.pictures.count == 0) null else &next);
         if (full) try term.write("\x1b[2J\x1b[H");
         for (0..size.rows) |y| {
             const item = frame.row(y);
@@ -216,6 +302,8 @@ pub const View = struct {
             try self.drawRow(term, s, frame, item);
             if (highlight) try term.write("\x1b[0m");
         }
+        // Cell-backed terminals lose any image row touched by a later line clear.
+        if (self.pictures.count != 0) try term.graphics.draw(term, self.scratch.gpa, &next);
         try term.write("\x1b[?2026l");
         self.last = frame;
     }
@@ -233,6 +321,7 @@ pub const View = struct {
                 try std.fmt.bufPrint(&buf, "History {d}/{d} (read only)", .{ @min(pos + 1, frame.count), frame.count }),
             .detail => |i| {
                 const part = self.lines.items[i];
+                if (part.picture != null) return;
                 if (part.wide) return t.write("?");
                 return t.draft(self.scratch.text.items[part.from..part.to], false);
             },
@@ -250,7 +339,7 @@ pub const View = struct {
                 try t.write(prefix[0..@min(width, prefix.len)]);
                 if (width <= prefix.len) return;
                 const room = width - prefix.len;
-                const more = try collect(&self.scratch, m, 2 * room + 8);
+                const more = try collect(&self.scratch, m, 2 * room + 8, null);
                 const text = self.scratch.text.items;
                 const view = try self.scratch.window(room);
                 if (!more and view.end == text.len) return t.draft(text, false);
@@ -272,14 +361,18 @@ fn append(e: *Editor, bytes: Bytes, max: usize) !bool {
     return n != bytes.len;
 }
 
-fn collect(e: *Editor, m: msg.Message, max: usize) !bool {
+fn collect(e: *Editor, m: msg.Message, max: usize, pictures: ?*Pictures) !bool {
     e.reset();
     const clipped = blk: {
         if (m.summary) |text| break :blk try append(e, text, max);
         if (m.toolName) |name| if (try append(e, name, max) or try append(e, ": ", max)) break :blk true;
         for (m.content) |block| switch (block) {
             .text => |text| if (try append(e, text, max)) break :blk true,
-            .image => if (try append(e, "[image]", max)) break :blk true,
+            .image => |block_image| {
+                const at = e.text.items.len;
+                if (try append(e, marker, max)) break :blk true;
+                if (pictures) |p| p.add(at, block_image);
+            },
             .call => |call| if (try append(e, "[tool: ", max) or try append(e, call.name, max) or try append(e, "]", max)) break :blk true,
             .thinking => {},
         };
@@ -290,8 +383,15 @@ fn collect(e: *Editor, m: msg.Message, max: usize) !bool {
         // A byte cap may have cut the final grapheme, even if the UTF-8 scalar is intact.
         const end = try e.step(e.text.items.len, true);
         e.text.shrinkRetainingCapacity(end);
+        if (pictures) |p| {
+            while (p.count > 0 and p.items[p.count - 1].at + marker.len > end) p.count -= 1;
+        }
     }
     return clipped;
+}
+
+test {
+    _ = kitty;
 }
 
 test "viewer ordinal index follows memory checkpoint projection, not the raw journal" {

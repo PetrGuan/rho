@@ -5,6 +5,7 @@ const std = @import("std");
 const c = std.c;
 const sys = @import("system");
 const os = @import("../platform.zig");
+const kitty_graphics = @import("kitty.zig");
 const Bytes = []const u8;
 extern "c" fn atexit(handler: *const fn () callconv(.c) void) c_int;
 var active: ?*Terminal = null;
@@ -54,7 +55,7 @@ pub fn diagnostic(text: Bytes) void {
     const fd = independent(2) catch return;
     defer _ = c.close(fd);
     const tty: Terminal = .{ .fd = fd, .ansi = false, .color = false };
-    tty.output(text, 100) catch {};
+    tty.output(text, 100, .total) catch {};
 }
 
 pub fn supportsControls() bool {
@@ -102,6 +103,7 @@ pub const Terminal = struct {
     negotiated: bool = false,
     cursor_hidden: bool = false,
     alternate: bool = false,
+    graphics: kitty_graphics.Layer = .{},
     keyboard: bool = false,
     modify_keys: bool = false,
     status_supported: bool = false,
@@ -141,7 +143,7 @@ pub const Terminal = struct {
         try self.acquire(true);
     }
     pub fn closeHidden(self: *Terminal) !void {
-        if (self.raw) self.output("\r\n", 50) catch {};
+        if (self.raw) self.output("\r\n", 50, .total) catch {};
         const restored = self.stop();
         self.close();
         // Uninstall the prompt's handlers before consuming any final signals.
@@ -199,14 +201,17 @@ pub const Terminal = struct {
     fn resetDisplay(self: *Terminal) void {
         if (self.negotiated) {
             self.negotiated = false;
-            var buf: [192]u8 = undefined;
-            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+            var cleanup: kitty_graphics.Cleanup = undefined;
+            var buf: [192 + @sizeOf(kitty_graphics.Cleanup)]u8 = undefined;
+            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+                if (self.alternate) self.graphics.deletions(&cleanup, null) else "",
                 if (self.alternate) @as(Bytes, exit_view ++ "\r\n") else "",
                 if (self.status_supported) @as(Bytes, "\x1b]7501;state=clear:app=rho\x1b\\") else "",
                 if (self.cursor_hidden) @as(Bytes, "\x1b[?25h") else "",
                 if (self.modify_keys) @as(Bytes, "\x1b[>4;0m") else "",
             }) catch unreachable;
-            self.output(bytes, 100) catch {};
+            self.output(bytes, 100, .total) catch {};
+            self.graphics = .{};
             self.alternate = false;
             self.status_supported = false;
             self.status_pending = false;
@@ -223,6 +228,7 @@ pub const Terminal = struct {
     }
     pub fn leaveView(self: *Terminal) !void {
         if (!self.alternate) return;
+        try self.graphics.erase(self, null);
         try self.write(exit_view ++ "\x1b[?2004h");
         self.alternate = false;
     }
@@ -268,15 +274,19 @@ pub const Terminal = struct {
         }
     }
     pub fn write(self: *const Terminal, bytes: Bytes) !void {
-        return self.output(bytes, 1000);
+        return self.output(bytes, 1000, .total);
     }
-    fn output(self: *const Terminal, bytes: Bytes, budget: i64) !void {
+    pub fn writePreview(self: *const Terminal, bytes: Bytes) !void {
+        return self.output(bytes, 1000, .preview);
+    }
+    fn output(self: *const Terminal, bytes: Bytes, budget: i64, policy: enum { total, preview }) !void {
         var rest = bytes;
         var deadline: ?i64 = null;
         while (rest.len > 0) {
             const n = c.write(self.fd, rest.ptr, rest.len);
             if (n > 0) {
                 rest = rest[@intCast(n)..];
+                if (policy == .preview) deadline = null;
                 continue;
             }
             if (n == 0) return error.TerminalLost;
@@ -285,10 +295,14 @@ pub const Terminal = struct {
                 .AGAIN => {
                     if (self.raw and os.signalStatus() != 0) return error.Aborted;
                     if (deadline == null) deadline = os.nowMs(.MONOTONIC) + budget;
-                    if (os.nowMs(.MONOTONIC) >= deadline.?) return error.TerminalStalled;
-                    var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.OUT, .revents = 0 }};
+                    if (os.nowMs(.MONOTONIC) >= deadline.?) return if (policy == .preview) error.PreviewInterrupted else error.TerminalStalled;
+                    // Only large optional graphics use an idle deadline. Yield to input
+                    // without reading it; restoration and diagnostics retain a total bound.
+                    const events: i16 = if (policy == .preview) c.POLL.OUT | c.POLL.IN else c.POLL.OUT;
+                    var fds = [_]c.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
                     const ready = c.poll(&fds, 1, 50);
                     if (ready < 0 and c.errno(ready) != .INTR) return error.TerminalLost;
+                    if (policy == .preview and (fds[0].revents & c.POLL.IN != 0 or interrupted.load(.acquire) or pause_requested.load(.acquire))) return error.PreviewInterrupted;
                 },
                 else => return error.TerminalLost,
             }
