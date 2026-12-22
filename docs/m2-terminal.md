@@ -23,6 +23,14 @@ zig build -Doptimize=ReleaseSmall
 
 参照固定 Pi 的[输入分派](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L812-L892)、[请求身份与确认](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L2402-L2450)、[前缀替换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/autocomplete.ts#L427-L517)和[目录匹配](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/autocomplete.ts#L618-L750)。`python3 -B tests/compare_completion.py /path/to/pinned-pi zig-out/test/rho` 对照实际插入内容和光标位置；[PTY 进程用例](../tests/completion_cases.py)另以两个独立屏障让旧结果最后返回。
 
+### 补全实测 · `cf553d6`
+
+Apple M5，macOS arm64 27.3，Zig 0.17.1。上面的固定 Pi 对照中，16 个斜杠命令和 48 个目录/文件补全的插入结果与光标位置相同。另用正式程序和假端点确认只发送路径文字，不夹带文件正文。
+
+[标准 ReleaseSmall 同机交错各 3 × 50 次](measurements/m4-completion-loop-macos-arm64.json)：80 × 24 PTY，256 个文件，已回显固定前缀。从按 Tab 到收到唯一匹配的完整路径，PR 内定时查询版 `6988a77` P50/P95 为 2.3200/2.3308 ms，改为工作线程关闭私有管道唤醒后为 **0.1532/0.1997 ms**。每批另计末次 physical footprint，三批中位数为 2,031,616 → 2,097,152 B。不含真实终端绘制、冷盘或网络卷等待。
+
+[标准版](measurements/m4-completion-macos-arm64.json) ReleaseSmall 1,124,608 B（相对 `8660e60` 增加 17,824 B，1.61%），ReleaseFast 1,789,952 B；[headless](measurements/m4-completion-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序哈希不变。[与主线交错各 150 次](measurements/m4-completion-ab-macos-arm64.json)，PTY 首帧 P50/P95 为 4.5745/5.0950 → 4.6060/5.0324 ms，首次 RPC 为 3.4322/3.7780 → 3.4443/3.7571 ms。
+
 ## 折叠长粘贴
 
 只有括号粘贴会产生标记。规范换行后超过 10 行或 1,000 个 UTF-16 代码单元时，编辑器显示 `[paste #1 +11 lines]` 或 `[paste #1 1001 chars]`，整行容不下时缩为 `[+]` 或 `+`。左右移动、退格和 Delete 都把它当一个单位；上下移动不会落在标记中间。撤销和输入历史会恢复相应正文。单份草稿最多 256 个折叠块，8 MiB 限额按实际展开的 UTF-8 字节计，折叠不增加额度。
