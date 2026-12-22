@@ -24,6 +24,19 @@ zig build -Doptimize=ReleaseSmall
 
 参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑、鼠标选择、搜索或 Kitty/iTerm2 图像放置算作已支持。
 
+### 历史视图实测 · `3f22275`
+
+Apple M5，macOS arm64 27.3、SDK 27.2，Zig 0.17.1 ReleaseSmall。80 × 24，无颜色；恢复 5,000 轮合成问答，共 10,000 条短 ASCII 消息。每组 3 个新进程，每个动作分别预热 5 次、采集 50 次，交错方向和动作次序。[原始样本、输入哈希和每帧字节数](measurements/m4-history-view-loop-macos-arm64.json)：
+
+| 动作 | 布局与差分 P50 / P95 | PTY 端到端 P50 / P95 | 重绘行数 / 发送字节 |
+|---|---:|---:|---:|
+| 在可见列表移动一项 | 0.459 / 0.542 µs | 14.209 / 18.834 µs | 3 行 / 108–109 B |
+| 翻页 | 2.125 / 2.208 µs | 54.750 / 61.292 µs | 23 行 / 620–621 B |
+
+布局栏用独立临时构建，只把 `transcript.zig` 的终端换成固定尺寸、统计字节的输出端，计 `View.input` 到 `View.paint`，含预览排版和格式化，不含控制符过滤或系统写入。PTY 栏测安装版按键到读到同步刷新结束，两者逐帧字节数一致。没有计入真实模拟器绘制或模型延迟。会话已恢复后，3 次首次 F6 到完整帧分别为 0.249、0.271、0.265 ms；打开前、110 个动作后、返回时的 `vmmap` physical footprint 均约 16.8 MiB（含这份历史，非空实例；采样精度不能证明没有新增分配）。
+
+[标准版](measurements/m4-history-view-macos-arm64.json) ReleaseSmall 1,143,552 B（相对 `eb61f84` 增加 18,944 B，1.68%），ReleaseFast 1,822,784 B；[headless](measurements/m4-history-view-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，大小不变，因共享历史过滤代码而哈希不同。[与主线交错各 150 次](measurements/m4-history-view-ab-macos-arm64.json)，候选版 `--version`、首次 RPC 和空项目 PTY 首帧 P50/P95 分别为 3.6116/4.1737、3.4362/3.9203、4.5678/5.1650 ms。未测冷盘。
+
 ## 从视图或菜单回到草稿
 
 传统终端常用一个 Esc 字节开头表示组合键。如果它迟迟等不到后续字节，Rho 把它当作单独的 Esc，关闭历史视图或补全菜单。之后的第一个按键仍可能是拆包的后半段：
