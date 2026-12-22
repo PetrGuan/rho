@@ -117,7 +117,7 @@ pub const Probe = struct {
     guards: usize = 0,
     wanted: []const Key,
     pub fn key(self: *Probe, v: Key) !void {
-        if (v == .report_guard) {
+        if (v == .report_guard or v == .report_timeout) {
             self.guards += 1;
             return;
         }
@@ -159,7 +159,7 @@ test "OSC colors and scheme reports are not keys at any split, and stay literal 
         for (raw[cut..]) |b| try p.feed(&.{b}, 90, &sink);
         try p.feed("x", 91, &sink);
         try std.testing.expectEqual(sink.wanted.len, sink.index);
-        try std.testing.expectEqual(@as(usize, @intFromBool(cut > 0 and raw[cut - 1] == 27 and raw[cut] != '\\')), sink.guards);
+        try std.testing.expectEqual(@as(usize, @intFromBool(cut > 0 and raw[cut - 1] == 27)), sink.guards);
         try std.testing.expectEqual([3]u8{ 255, 136, 68 }, reports.current.bg.?);
         try std.testing.expect(reports.current.scheme == .light and reports.refresh);
     }

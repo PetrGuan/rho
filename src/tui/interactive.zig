@@ -558,7 +558,8 @@ const Ui = struct {
     }
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
-        if (k == .report_guard) {
+        if (k == .report_guard or k == .report_timeout) {
+            if (k == .report_timeout and self.run.active()) try self.cancel();
             if (self.dialog) |*d| d.invalid = true;
             // Even an empty line can recover an old command through undo or recall.
             self.review_on_submit = true;

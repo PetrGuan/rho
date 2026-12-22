@@ -11,6 +11,7 @@ pub const Key = union(enum) {
     ambiguous_edit: u8,
     review_restored,
     report_guard,
+    report_timeout,
     confirm,
     enter,
     newline,
@@ -45,7 +46,7 @@ pub const Key = union(enum) {
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const status_prefix = "7501;?";
-const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, old_st, interrupted, pasting };
+const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, expired_st, old_st, interrupted, pasting };
 const PasteMode = enum { insert, reject, ignore };
 pub const Encoding = enum { legacy, modify_other, csi, event };
 
@@ -143,6 +144,7 @@ pub const Parser = struct {
     }
     fn restorePrefix(self: *Parser) void {
         if (self.possibleTerminator()) self.begin(.esc);
+        if (self.state == .expired_st) self.state = .control_esc;
         if (self.state == .interrupted) self.state = .esc;
         if (self.state != .esc or self.len == 0) return;
         self.osc = self.sequence[0] == ']';
@@ -165,6 +167,11 @@ pub const Parser = struct {
     }
     fn expireTerminator(self: *Parser, now: i64, sink: anytype) !void {
         if (self.stale or now - self.last < 150 or self.len == 0) return;
+        // A plausible color can wait for ST, but an active run cannot keep starting effects.
+        if (self.state == .control_esc and self.expectsSt()) {
+            self.state = .expired_st;
+            return sink.key(.report_timeout);
+        }
         if (self.state == .esc and self.sequence[0] == ']') {
             // The initial Escape still owes a cancel. Preserve the possible OSC for
             // a late ST, but on mismatch replay all text typed after that Escape.
@@ -230,7 +237,7 @@ pub const Parser = struct {
         return self.osc and !self.full and p.expectsOsc(self.sequence[0..self.len]);
     }
     pub fn waitingForEscape(self: *const Parser) bool {
-        return !self.stale and (self.state == .esc or (self.state == .control_esc and self.palette != null and !self.expectsSt()));
+        return !self.stale and (self.state == .esc or (self.state == .control_esc and self.palette != null));
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
@@ -332,6 +339,7 @@ pub const Parser = struct {
 
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         try self.expireTerminator(now, sink);
+        if (self.state == .expired_st and input.len != 0) self.state = .control_esc;
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
@@ -380,7 +388,9 @@ pub const Parser = struct {
         if (self.state == .interrupted) {
             start += try self.afterGap(now, input[start..], sink);
         } else if (!self.stale and now - self.last >= 35) {
-            if (self.palette != null and self.state == .control_esc and (!self.expectsSt() or (start < input.len and input[start] != '\\'))) self.begin(.esc);
+            if (self.palette != null and self.state == .control_esc and start < input.len) {
+                if (input[start] == '\\' and self.expectsSt()) try sink.key(.report_guard) else self.begin(.esc);
+            }
             if (self.possibleTerminator() and start < input.len and input[start] != '\\') try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
         }
