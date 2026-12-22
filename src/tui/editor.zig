@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Snapshot = struct {
     text: Bytes,
     cursor: usize,
+    reviewing: bool = false,
     pastes: Pastes = .{},
 
     fn size(self: Snapshot) usize {
@@ -19,7 +20,7 @@ const Snapshot = struct {
     fn copy(self: Snapshot, gpa: Allocator) !Snapshot {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
-        return .{ .text = text, .cursor = self.cursor, .pastes = try self.pastes.clone(gpa) };
+        return .{ .text = text, .cursor = self.cursor, .reviewing = self.reviewing, .pastes = try self.pastes.clone(gpa) };
     }
     fn free(self: Snapshot, gpa: Allocator) void {
         gpa.free(self.text);
@@ -53,6 +54,7 @@ pub const Editor = struct {
     text: std.ArrayList(u8) = .empty,
     pastes: Pastes = .{},
     cursor: usize = 0,
+    reviewing: bool = false,
     typing: bool = false,
     undo: Archive = .{},
     history: Archive = .{},
@@ -79,6 +81,7 @@ pub const Editor = struct {
         self.indexed = 0;
         self.rows.invalidate();
         self.cursor = 0;
+        self.reviewing = false;
         self.typing = false;
         self.undo.clear(self.gpa);
     }
@@ -87,7 +90,7 @@ pub const Editor = struct {
         self.reset();
     }
     fn capture(self: *const Editor) Snapshot {
-        return .{ .text = self.text.items, .cursor = self.cursor, .pastes = self.pastes };
+        return .{ .text = self.text.items, .cursor = self.cursor, .reviewing = self.reviewing, .pastes = self.pastes };
     }
     fn restore(self: *Editor, s: Snapshot) !void {
         try self.text.ensureTotalCapacity(self.gpa, s.text.len);
@@ -97,6 +100,7 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
+        self.reviewing = s.reviewing;
         self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
@@ -185,6 +189,7 @@ pub const Editor = struct {
             }
         }
         self.rows.changed(from);
+        self.reviewing = false;
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
         if (self.cursor < self.text.items.len and self.cursor != 0 and (self.text.items[self.cursor] >= 128 or self.text.items[self.cursor - 1] >= 128)) {
@@ -202,9 +207,10 @@ pub const Editor = struct {
     pub fn expanded(self: *const Editor) !?[]u8 {
         return self.pastes.expand(self.gpa, self.text.items);
     }
-    pub fn reveal(self: *Editor, text: Bytes) !void {
+    pub fn reveal(self: *Editor, text: Bytes, start: usize) !void {
         try self.replace(0, self.text.items.len, text, .plain);
-        self.cursor = 0;
+        self.cursor = start;
+        self.reviewing = true;
     }
     fn pasted(self: *Editor, data: Bytes) !void {
         if (std.mem.findScalar(u8, data, '\r') == null) return self.replace(self.cursor, self.cursor, data, .paste);
@@ -237,9 +243,10 @@ pub const Editor = struct {
         const text = self.text.items;
         const width = @min(columns, 4096);
         var room: usize = width;
-        if (self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
+        if (!self.reviewing and self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
         var view: Window = .{ .start = self.cursor, .end = self.cursor };
         for ([_]bool{ true, false }) |left| {
+            if (left and self.reviewing) continue;
             const edge = if (left) &view.start else &view.end;
             while (room > 0) {
                 const next = try self.step(edge.*, left);
@@ -273,6 +280,10 @@ pub const Editor = struct {
         return cells;
     }
     pub fn edit(self: *Editor, key: Key) !void {
+        switch (key) {
+            .left, .right, .home, .end, .up, .down => self.reviewing = false,
+            else => {},
+        }
         if (key != .text) self.typing = false;
         if (key != .up and key != .down) self.rows.preferred = null;
         switch (key) {

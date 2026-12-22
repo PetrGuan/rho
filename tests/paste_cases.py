@@ -51,6 +51,30 @@ class PasteCases:
             t.send(b'\x03');t.until(READY);t.send(b'safe\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertNotIn(b'New session',t.data);self.assertEqual(sent(t),['safe'])
 
+    def test_pty_paste_block_reveal_starts_at_the_hidden_verb_after_leading_whitespace(self):
+        for term in ('xterm-256color','dumb'):
+            with terminal(self,'--no-session',term=term,script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(b'> ');t.send(paste('　'*4200+'/compact private focus')+b'\r\r')
+                t.until(b'[Paste expanded');t.until(b'> ');t.until(b'/compact')
+                self.assertNotIn(b'[Compacting',t.data)
+                t.send(b'\x03');t.until(b'> ');t.send(b'safe\r');t.until('done:月'.encode());t.until(b'> ');t.send(b'\x04')
+            self.assertEqual(sent(t),['safe'])
+
+    def test_pty_paste_block_narrow_reveal_requires_a_fresh_submit(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.size(6);t.until(READY)
+            t.send(paste(' '*1100+'/session')+b'\r\r');t.until(b'Paste expanded');t.until(b'/session\r\n');t.until(READY)
+            t.size(80);t.until(READY);t.until(b'/session');self.assertNotIn(b'[Session:',t.data)
+            t.send(b'\r');t.until(b'[Session: 0 messages');t.until(READY);t.send(b'\x04')
+        self.assertFalse(sent(t));self.assertEqual(t.data.count(b'[Session:'),1)
+
+    def test_pty_paste_block_limit_names_the_limit_and_preserves_the_draft(self):
+        text='a\n'*10+'b'
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste(text)*257+b'\r');t.until(b'256 folded pastes');t.until(READY)
+            t.send(b'\x7f'+paste('last')+b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),[text*255+'last'])
+
     def test_pty_paste_block_expanded_limit_preserves_the_rejected_draft(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(paste('x'*(8*1024*1024)));t.until(b'[paste #1 8388608 chars]',12)

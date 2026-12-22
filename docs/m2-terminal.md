@@ -17,7 +17,7 @@ zig build -Doptimize=ReleaseSmall
 
 只有括号粘贴会产生标记。规范换行后超过 10 行或 1,000 个 UTF-16 代码单元时，编辑器显示 `[paste #1 +11 lines]` 或 `[paste #1 1001 chars]`，整行容不下时缩为 `[+]` 或 `+`。左右移动、退格和 Delete 都把它当一个单位；上下移动不会落在标记中间。撤销和输入历史会恢复相应正文。单份草稿最多 256 个折叠块，8 MiB 限额按实际展开的 UTF-8 字节计，折叠不增加额度。
 
-发送时只展开当前草稿拥有的块，不根据外观替换用户输入的同名字符串，也不递归展开粘贴里的标记。模型请求和会话日志拿到的是正文，**折叠不是脱敏**。如果展开后去除首尾空白以 `/` 开头，第一次 Enter 只展开到编辑器并移至稿首，丢弃积压的提交键；检查草稿后再按 Enter。普通粘贴不把换行当成提交，也不能用于确认工具授权。
+发送时只展开当前草稿拥有的块，不根据外观替换用户输入的同名字符串，也不递归展开粘贴里的标记。模型请求和会话日志拿到的是正文，**折叠不是脱敏**。如果展开后去除首尾空白以 `/` 开头，第一次 Enter 只展开到编辑器，保留原文但从 `/` 开始预览，丢弃积压的提交键；检查草稿后再按 Enter。普通粘贴不把换行当成提交，也不能用于确认工具授权。
 
 参考 Pi 的[粘贴阈值](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1211-L1267)、[提交与删除](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1315-L1382)和[撤销恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/test/editor.test.ts#L4339-L4371)。Rho 保留原有的制表符和正文，不将 CSI-u 文本解释为控制键，不自动为路径补空格。删除后不重编号，撤销副本共享不可变正文而独立保存位置。恢复日志中的文字不会凭外观重新折叠。
 

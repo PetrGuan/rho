@@ -101,7 +101,8 @@ const Ui = struct {
         if (!t.ansi) {
             if (text.len > 0) try t.write("\r\n");
             try t.write("> ");
-            return self.preview(0, visible(text, 4096).len, 4096, false);
+            const start = if (self.editor.reviewing) self.editor.cursor else 0;
+            return self.preview(start, start + visible(text[start..], 4096).len, 4096, false);
         }
         try t.write("\r\x1b[2K");
         const cols = t.columns();
@@ -240,9 +241,23 @@ const Ui = struct {
         self.redraw = true;
         if (expanded != null and std.mem.startsWith(u8, command, "/")) {
             // Never execute a command hidden inside a badge, even with a buffered second Enter.
-            try self.editor.reveal(text);
+            try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?);
             self.restoring = true;
-            return self.term.write("\r\n[Paste expanded · check slash input before submitting · nothing sent]\r\n");
+            try self.term.write("\r\n[Paste expanded · check slash input before submitting · nothing sent]\r\n");
+            // Preserve the verb even if the editable row itself cannot fit it.
+            if (self.term.columns() < 32) {
+                var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
+                while (it.i < it.bytes.len) {
+                    const at = it.i;
+                    if (cli.whitespace(it.nextCodepoint().?)) {
+                        it.i = at;
+                        break;
+                    }
+                }
+                try self.term.display(command[0..it.i], false);
+                try self.newline();
+            }
+            return;
         }
         if (command.len == 0) {
             self.editor.reset();
@@ -456,7 +471,7 @@ const Ui = struct {
             },
             .kitty, .attributes => return self.term.negotiate(k == .kitty),
             .status => return self.reporter.negotiated(),
-            .bad_paste => return self.rejectEdit(),
+            .bad_paste => return self.rejectEdit(false),
             .enter => {
                 if (self.rejected) {
                     self.rejected = false;
@@ -472,14 +487,15 @@ const Ui = struct {
         }
         if (k == .up or k == .down) self.editor.rows.resize(self.term.columns() -| 3);
         self.editor.edit(k) catch |err| switch (err) {
-            error.LimitExceeded => return self.rejectEdit(),
+            error.LimitExceeded => return self.rejectEdit(false),
+            error.TooManyPastes => return self.rejectEdit(true),
             else => return err,
         };
         self.rejected = false;
         self.redraw = true;
     }
-    fn rejectEdit(self: *Ui) !void {
-        if (!self.rejected) try self.term.write("\r\n[Input cancelled, invalid or over 8 MiB; edit rejected, draft kept]\r\n");
+    fn rejectEdit(self: *Ui, too_many: bool) !void {
+        if (!self.rejected) try self.term.write(if (too_many) "\r\n[Limit: 256 folded pastes; remove a block to continue, draft kept]\r\n" else "\r\n[Input cancelled, invalid or over 8 MiB; edit rejected, draft kept]\r\n");
         self.rejected = true;
         self.redraw = true;
     }

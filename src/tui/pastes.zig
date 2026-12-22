@@ -47,7 +47,8 @@ pub const Pastes = struct {
         const line_count = 1 + std.mem.countScalar(u8, text, '\n');
         const chars = if (line_count <= 10 and text.len > 1000) try std.unicode.calcUtf16LeLen(text) else 0;
         if (line_count <= 10 and chars <= 1000) return null;
-        if (self.slots.items.len >= 256 or self.serial == std.math.maxInt(u32)) return error.LimitExceeded;
+        if (self.slots.items.len >= 256) return error.TooManyPastes;
+        if (self.serial == std.math.maxInt(u32)) return error.LimitExceeded;
         try self.slots.ensureUnusedCapacity(gpa, 1);
         const block = try gpa.create(Block);
         errdefer gpa.destroy(block);
@@ -169,7 +170,7 @@ test "active block count is bounded and a rejected edit keeps every slot" {
     var e: Editor = .{ .gpa = t.allocator };
     defer e.deinit();
     for (0..256) |_| try e.edit(.{ .paste = lines });
-    try t.expectError(error.LimitExceeded, e.edit(.{ .paste = lines }));
+    try t.expectError(error.TooManyPastes, e.edit(.{ .paste = lines }));
     try t.expectEqual(256, e.cursor);
     try t.expectEqualStrings("[paste #256 +11 lines]", e.badge(255, 80).?);
     try e.edit(.backspace);
@@ -197,7 +198,7 @@ fn exercise(gpa: Allocator) !void {
     const draft = (try e.expanded()).?;
     defer gpa.free(draft);
     try t.expectEqualStrings("draft\n" ++ lines, draft);
-    try e.reveal(draft);
+    try e.reveal(draft, 0);
     try t.expect(try e.expanded() == null);
     try e.edit(.undo);
     try t.expectEqualStrings("[paste #1 +12 lines]", e.badge(0, 80).?);
