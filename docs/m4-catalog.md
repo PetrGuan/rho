@@ -41,6 +41,12 @@ rho --mode rpc --base-url http://127.0.0.1:8080/v1 --models 'team/**:high,local/
 
 对照固定 Pi 的[范围展开](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L332-L416)、[字面方括号测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L429-L475)和[顺序循环](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2806-L2851)。`python3 -B tests/compare_scope.py /path/to/pinned-pi zig-out/bin/rho` 在隔离目录比较同一批本地 ID、等级和前向循环，不发模型请求。
 
+### 切换实测 · `149e080`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[已就绪的 ReleaseSmall RPC 进程](measurements/m4-model-scope-loop-macos-arm64.json)载入 1,024 个本地型号与 256 KiB 用户指令。预热 5 轮后测量 50 轮，每轮列出范围一次，再循环 10 次。计入管道和 JSONL，`get_available_models` 50 次 P50/P95 为 0.4417/0.4948 ms，`cycle_model` 500 次为 0.0488/0.0634 ms；第 50、550 次切换后的 physical footprint 为 4,341,760 / 4,358,144 B。没有提问或网络请求。
+
+[标准版](measurements/m4-model-scope-macos-arm64.json) ReleaseSmall 1,086,672 B（相对 `9fa4da9` 增加 17,664 B），ReleaseFast 1,707,600 B；[headless](measurements/m4-model-scope-headless-macos-arm64.json) ReleaseSmall 1,012,800 B（增加 17,696 B）。[交错各 150 次](measurements/m4-model-scope-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 3.4779/3.7840 → 3.5034/3.9464 ms，PTY 首帧 4.6335/5.0352 → 4.6700/5.1302 ms。
+
 ### 引用解析实测 · `f32e4e6`
 
 Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 交错测试](measurements/m4-model-resolution-loop-macos-arm64.json)使用同一个 52,174 B、1,024 项的私有合成目录。从启动到 RPC `get_state`、EOF 和退出，各预热 5 次、实测 50 次。字面 `--model` 配显式 `--thinking`、等级后缀、32 个精确范围引用三种方式选中同一模型，P50/P95 分别为 3.9672/4.6952、4.9576/5.2112、5.2274/5.6460 ms；另各测 5 次，峰值 physical footprint 中位数为 1,966,488 / 3,293,616 / 3,293,616 B。没有模型请求。
