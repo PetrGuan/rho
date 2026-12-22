@@ -27,9 +27,6 @@ def replay_completion(case,*args,script,pass_fds=()):
 def displayed(screen,marker):
     screen.until(READY+marker)
     if hasattr(screen,'drained'):assert screen.drained.recv(1)==b'.'
-    else:
-        # Production binary in the loopback test has no replay-only synchronization FD.
-        while screen.read(.03):pass
 
 
 class CompletionCases:
@@ -159,13 +156,22 @@ class CompletionCases:
     def test_pty_completion_paths_only_insert_text_and_quote_one_directory_at_a_time(self):
         put(self.wd/'two words'/'file.txt','do not read');put(self.wd/'two.txt','hidden body')
         put(self.wd/'sub'/'月，星.md','secret');put(self.wd/'!example','not a command')
-        with Server([stream([dict(content='done')])]*3) as peer,terminal(self,'--no-session','--base-url',peer.url,'--model','m') as t:
+        with Server([stream([dict(content='done')])]*3) as peer,terminal(self,'--no-session','--no-tools','--base-url',peer.url,'--model','m') as t:
+            def submit():
+                # Production has no drain FD. Only on this tool-free fake peer, repeat the bare
+                # key (never the text) until accepted; acceptance clears the draft synchronously.
+                count=len(peer.requests);peer.entered.clear()
+                for _ in range(30):
+                    t.send(b'\r')
+                    if peer.entered.wait(.1):break
+                else:self.fail('loopback prompt never started')
+                t.until(b'done');t.until(READY);self.assertEqual(len(peer.requests),count+1)
             t.until(READY);t.send(b'look ./tw\t');t.until(b'[1/2] "./two words/"');t.send(b'\x1b[B');t.until(b'[2/2] ./two.txt')
             t.send(b'\x1b[A');t.until(b'[1/2] "./two words/"');t.send(b'\t');displayed(t,b'look "./two words/\x1b7"\x1b8')
             t.send(b'fi\t');displayed(t,b'look "./two words/file.txt"');self.assertFalse(peer.requests)
-            t.send(b'\r');t.until(b'done');t.until(READY)
-            t.send('阅读，@sub/月\t'.encode());displayed(t,'阅读，"sub/月，星.md" '.encode());t.send(b'\r');t.until(b'done');t.until(READY)
-            t.send(b'@!ex\t');displayed(t,b'./!example ');t.send(b'\r');t.until(b'done');t.until(READY);t.send(b'\x04')
+            submit()
+            t.send('阅读，@sub/月\t'.encode());displayed(t,'阅读，"sub/月，星.md" '.encode());submit()
+            t.send(b'@!ex\t');displayed(t,b'./!example ');submit();t.send(b'\x04')
         self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in peer.requests],['look "./two words/file.txt"','阅读，"sub/月，星.md" ','./!example '])
         self.assertFalse(any('do not read' in str(r) or 'hidden body' in str(r) for r in peer.requests))
 
