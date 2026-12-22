@@ -47,6 +47,13 @@ class CompletionCases:
             t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_completion_escape_does_not_eat_the_next_fresh_enter(self):
+        done,w=socket.socketpair();self.env['RHO_TEST_COMPLETION_DRAIN_FD']=str(w.fileno())
+        with done,w,terminal(self,'--no-session',script={},pass_fds=(w.fileno(),)) as t:
+            done.settimeout(2);w.close();t.until(READY);t.send(b'/quit\t');t.until(b'[1/1] /quit');t.send(b'\x1b')
+            t.until(READY+b'/quit');self.assertEqual(done.recv(1),b'.');t.send(b'\r');self.assertEqual(t.proc.wait(1.5),0)
+        self.assertFalse(sent(t))
+
     def test_pty_completion_pending_picker_navigation_cannot_resubmit_history(self):
         put(self.wd/'alpha','a');put(self.wd/'beta','b')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
@@ -171,11 +178,13 @@ class CompletionCases:
     def test_pty_completion_stays_pending_until_a_split_key_or_paste_is_classified(self):
         put(self.wd/'alpha','body')
         for start,end,expected in ((b'\x1b[',b'D','./a!l'),(b'\x1b[200~xyz',b'\x1b[201~','./alxyz!')):
-            a,b=socket.socketpair();self.env['RHO_TEST_COMPLETION_1_FD']=str(b.fileno())
-            with a,b,terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]),pass_fds=(b.fileno(),)) as t:
-                a.settimeout(4);b.close();t.until(READY);t.send(b'./al\t'+start);self.assertEqual(a.recv(1),b'!')
+            a,b=socket.socketpair();done,w=socket.socketpair()
+            self.env.update(RHO_TEST_COMPLETION_1_FD=str(b.fileno()),RHO_TEST_COMPLETION_DRAIN_FD=str(w.fileno()))
+            with a,b,done,w,terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]),pass_fds=(b.fileno(),w.fileno())) as t:
+                a.settimeout(4);done.settimeout(4);b.close();w.close();t.until(READY);t.send(b'./al\t'+start);self.assertEqual(a.recv(1),b'!')
                 a.sendall(b'+');self.assertFalse(select.select([a],[],[],.08)[0]);t.send(end)
-                self.assertEqual(a.recv(1),b'.');t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                self.assertEqual(a.recv(1),b'.');self.assertEqual(done.recv(1),b'.')
+                t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),[expected]);self.assertNotIn(b'alpha',t.data)
 
     def test_pty_completion_disappears_on_interrupt_and_reloads_command_names(self):

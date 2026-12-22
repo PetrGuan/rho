@@ -114,6 +114,10 @@ pub const Parser = struct {
     pub fn partial(self: *const Parser) bool {
         return self.state != .normal or self.used != 0 or self.prefix != 0;
     }
+    /// After Escape expires the old paste guard is not a key waiting for its final byte.
+    pub fn pendingKey(self: *const Parser) bool {
+        return self.state != .normal or self.used != 0 or self.prefix > self.cut;
+    }
     fn trackStale(self: *Parser) void {
         self.stale = self.partial();
         if (self.state == .pasting) self.dropped = true;

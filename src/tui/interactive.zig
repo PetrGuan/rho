@@ -778,7 +778,10 @@ const Ui = struct {
                 if (self.restoring) self.parser.discardPartial();
                 self.restoring = false;
                 // Completion protects submission only. Preserve edits and pastes following Tab.
-                if (!self.parser.partial()) self.hold_enter = false;
+                if (self.hold_enter and !self.parser.pendingKey()) {
+                    self.hold_enter = false;
+                    if (@hasDecl(@import("root"), "completionDrained")) @import("root").completionDrained();
+                }
             }
             var fds = [_]c.pollfd{
                 .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 },

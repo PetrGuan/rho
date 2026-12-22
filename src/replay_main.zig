@@ -24,8 +24,14 @@ pub fn completionReady(id: u64) void {
     if (id == 2) barrier("RHO_TEST_COMPLETION_2_FD");
 }
 pub fn completionRetired(id: u64) void {
-    if (id != 1 and id != 2) return;
-    const raw = std.c.getenv(if (id == 1) "RHO_TEST_COMPLETION_1_FD" else "RHO_TEST_COMPLETION_2_FD") orelse return;
+    if (id == 1) notify("RHO_TEST_COMPLETION_1_FD");
+    if (id == 2) notify("RHO_TEST_COMPLETION_2_FD");
+}
+pub fn completionDrained() void {
+    notify("RHO_TEST_COMPLETION_DRAIN_FD");
+}
+fn notify(name: [*:0]const u8) void {
+    const raw = std.c.getenv(name) orelse return;
     const fd = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch return;
     _ = std.c.write(fd, ".", 1);
 }
