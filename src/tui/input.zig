@@ -247,14 +247,21 @@ pub const Parser = struct {
         self.last = now;
         for (input) |byte| {
             if (self.deferred_cancel and self.ambiguous_return and byte != '[' and byte != 'O' and byte != ']') {
-                const suffix = control(byte);
                 self.deferred_cancel = false;
-                if (suffix == null or byte == 0x1b or self.returned_by == null or std.meta.activeTag(suffix.?) != self.returned_by.?.key) {
-                    // Unlike an Esc that already closed the view, this one belongs to the editor.
-                    self.ambiguous_return = false;
-                    self.prefix = 0;
-                    try sink.key(.escape);
+                self.ambiguous_return = false;
+                self.prefix = 0;
+                // Home and Ctrl+A have the same editor action but only Ctrl+A can
+                // repeat as 0x01. Option+Ctrl+D can repeat as either 0x04 or 'd'.
+                const code = if (byte > 0 and byte <= 26) byte - 1 + 'a' else physical(byte);
+                if (self.returned_by) |*last| {
+                    if (last.code == code or last.code == byte) {
+                        last.encoding = null;
+                        self.check_submission = true;
+                        try sink.key(.review_restored);
+                        continue;
+                    }
                 }
+                try sink.key(.escape);
             }
             if (self.ambiguous_return) {
                 self.ambiguous_return = false;
@@ -639,14 +646,14 @@ const Probe = struct {
 test "an expired repeat of an Option chord cannot cancel or exit the restored editor" {
     var p: Parser = .{ .gpa = std.testing.allocator, .in_view = true };
     defer p.deinit();
-    var sink: Probe = .{ .wanted = &.{ .review_restored, .review_restored } };
+    var sink: Probe = .{ .wanted = &.{ .review_restored, .review_restored, .review_restored } };
     try p.feed("\x1b\x04", 0, &sink);
     p.in_view = false;
     p.discardPartial();
-    for ([_]i64{ 100, 200 }) |at| {
+    for ([_]i64{ 100, 200, 300 }, [_]Bytes{ "\x04", "d", "D" }) |at, tail| {
         try p.feed("\x1b", at, &sink);
         try p.expire(at + 50, &sink);
-        try p.feed("\x04", at + 60, &sink);
+        try p.feed(tail, at + 60, &sink);
         try std.testing.expect(p.held(.eof));
     }
     try std.testing.expectEqual(sink.wanted.len, sink.index);

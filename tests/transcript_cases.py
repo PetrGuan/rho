@@ -393,6 +393,18 @@ class TranscriptCases:
                 t.send(b'\x1b');t.read(.12);t.send(text.encode()+b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),[text])
 
+    def test_pty_transcript_deferred_escape_matches_the_key_not_the_editor_action(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'private'+F6);t.until(END);t.send(b'\x03\x1b[H');returned(t,b'private')
+            t.send(b'\x1b');t.read(.12);t.send(b'\x01next\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['next'])
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'private\x1b[200~ tail\x1b[201~'+F6);t.until(END)
+            t.send(b'\x1b\x04\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.proc.send_signal(signal.SIGINT);returned(t)
+            t.send(b'\x1b');t.read(.12);t.send(b'd\r');t.until(b'Ctrl+Y to confirm');t.until(READY+b'private tail')
+            t.until(b'\x1b[?25h');t.send(b'\x1f');t.until(READY+b'private');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_transcript_uncertain_cancel_cannot_send_old_text_with_fresh_input(self):
         for close,tail in ((b'\x03',b'\x03'),(b'\x1b',b'\x1b'),(b'\x1b[100;5u',b'\x1b')):
             with terminal(self,'--no-session',script={}) as t:
