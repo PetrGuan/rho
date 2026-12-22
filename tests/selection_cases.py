@@ -187,6 +187,30 @@ class SelectionCases:
         with self.rpc('--model','literal','--no-session',script={}) as c:
             self.assertEqual(c.call('get_available_models')['models'],[c.call('get_state')['model']]);self.assertIsNone(c.call('cycle_model'))
 
+    def test_selection_rpc_switch_does_not_transfer_cross_provider_restore_consent(self):
+        self.choices()
+        rows=[message('u',None,'user','root'),message('cloud','u','assistant','other account',stopReason='stop',provider='openai',model='other'),
+              message('here','u','assistant','here',stopReason='stop',provider='local',model='one')]
+        log=self.context_log(rows);before=log.read_bytes()
+        with self.rpc('--session','context','--model','one','--models','one,two',script={}) as c:
+            c.call('cycle_model');self.assertEqual(current(c),('local','two','off'))
+            for summarize in (False,True):
+                self.assertEqual(c.call('rho_navigate_tree',entryId='cloud',label='never',summarize=summarize,ok=False),'ExplicitModelRequired')
+                self.assertEqual(c.call('get_entries')['leafId'],'here');self.assertNotIn('other account',pack(c.call('get_messages')))
+                self.assertEqual(log.read_bytes(),before)
+            c.call('set_model',provider='local',modelId='one');c.call('rho_navigate_tree',entryId='cloud')
+            self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+            self.assertEqual(current(c),('local','one','off'))
+            c.call('rho_navigate_tree',entryId='here');c.call('cycle_model')
+            self.assertEqual(current(c),('local','two','off'))
+        self.assertFalse([e for e in c.trace if e['type']=='request'])
+
+    def test_selection_globstar_after_slash_means_descendants_not_the_bare_id(self):
+        state=self.resource_home();save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id='team'),dict(id='team/chat')]))))
+        for expr,ids in [('team/**',['team/chat']),('team,team/**',['team','team/chat'])]:
+            with self.rpc('--models',expr,script={}) as c:
+                self.assertEqual([m['id'] for m in c.call('get_available_models')['models']],ids)
+
     def test_selection_rpc_failed_cycle_preserves_model_and_exact_scope_boundaries(self):
         state=self.choices();name='z'*1024
         save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id='a'),dict(id=name)]))))

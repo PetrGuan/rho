@@ -105,7 +105,7 @@ pub const Session = struct {
     journal: ?*Journal = null,
     title: ?Bytes = null,
     pending_title: ?[]u8 = null,
-    explicit_model: bool = false,
+    explicit_route: ?struct { provider: msg.ProviderId, id: Bytes } = null,
     compaction: recovery.Policy = .{},
     compacted_answer: ?std.heap.ArenaAllocator = null,
     retry_policy: retry.Policy = .{},
@@ -181,6 +181,11 @@ pub const Session = struct {
         std.mem.swap(msg.History, &self.history, history);
         self.steering.clear(self.gpa);
         self.follow_up.clear(self.gpa);
+    }
+
+    pub fn explicitRoute(self: *const Session, id: Bytes) bool {
+        const route = self.explicit_route orelse return false;
+        return std.mem.eql(u8, @tagName(route.provider), self.model.provider) and std.mem.eql(u8, route.id, id);
     }
 
     pub fn leaf(self: *const Session) ?usize {
@@ -306,7 +311,7 @@ pub const Session = struct {
                     return;
                 },
                 .tree => |t| blk: {
-                    try s.journal.?.preview(a, t.id, &self.move, s.model, s.explicit_model, &s.cancel);
+                    try s.journal.?.preview(a, t.id, &self.move, s.model, s.explicitRoute(s.model.id), &s.cancel);
                     if (self.move.text) |text| self.reply.draft = try s.gpa.dupe(u8, text);
                     try self.reply.check(t);
                     if (t.summary == null) return;

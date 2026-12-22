@@ -36,7 +36,7 @@ rho --mode rpc --base-url http://127.0.0.1:8080/v1 --models 'team/**:high,local/
 
 [匹配器](../src/models/scope.zig)先检查完整目录 ID（包括 `name[1m]` 等），没有精确命中再把模式同时与 `id` 和 `local/id` 匹配。只包含本机已适配的聊天项。按命令行顺序展开，同一模式内按目录 ID 字节序；同一模型第一次出现时确定位置和等级。请给 Shell 参数加引号，避免文件名展开。
 
-- `*` 在一个斜杠分段内匹配零个或多个字符，`?` 匹配一个 Unicode 标量，`**` 整段跨层。支持 ASCII 字符组和范围（如 `[a-c]`、`[!4]`）。除非显式写出 `.`，通配不匹配以点开头的分段。ASCII 不区分大小写。没有 Shell、正则、扩展 glob、花括号或按名称猜测。每个通配表达式本体最多 256 B；按模式与候选长度乘积累计限制工作量，超过 64 Mi 单位则拒绝。
+- `*` 在一个斜杠分段内匹配零个或多个字符，`?` 匹配一个 Unicode 标量，`**` 整段跨层。`team/**` 要求有斜杠，匹配 `team/chat` 等后代，不含 `team` 本身；要同时选中两者用 `team,team/**`。支持 ASCII 字符组和范围（如 `[a-c]`、`[!4]`）。除非显式写出 `.`，通配不匹配以点开头的分段。ASCII 不区分大小写。没有 Shell、正则、扩展 glob、花括号或按名称猜测。每个通配表达式本体最多 256 B；按模式与候选长度乘积累计限制工作量，超过 64 Mi 单位则拒绝。
 - 任一项无匹配或超限时拒绝整个范围。展开后最多 1,024 个模型、ID 合计 1 MiB。范围不选端点、提供方或付费默认型号，不能用通配模式开启远程。`--model` 可单独指定范围外的初始型号；[RPC 切换](rpc.md#本地模型切换)只能选择允许的范围成员。
 
 对照固定 Pi 的[范围展开](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L332-L416)、[字面方括号测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L429-L475)和[顺序循环](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2806-L2851)。`python3 -B tests/compare_scope.py /path/to/pinned-pi zig-out/bin/rho` 在隔离目录比较同一批本地 ID、等级和前向循环，不发模型请求。

@@ -63,7 +63,7 @@ Rho 的可选列表是[启动时限定的范围](m4-catalog.md#本地模型范�
 
 `set_model` 逐字匹配 `provider` 和 `modelId`，不解释冒号或通配符。选择当前型号不变更等级。`cycle_model` 向前循环；当前型号在范围外时选首项，空列表或当前位置是唯一成员时返回 `data:null`。只在空闲且没有待回答问题或排队输入时切换。先校验应答预算和会话，再切换；切换不发模型请求，不改全局设置。切换后的等级按显式 `--thinking`、范围内等级、启动配置的默认值依次选择，不把上一个型号临时改过的等级带过去。`--block-images` 和工具授权不变，已排定的旧预热取消，预热权限不跟随新型号。下一次提问重新声明系统信息和工具，并按原有记录机制保存模型变更。已保存的历史和用量不重写。
 
-与 Pi 的[命令入口](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L488-L509)和[模型切换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2764-L2851)相比，Rho 不跨提供方，切换本身不立即追加日志。`new_session` 用启动默认值；磁盘分支与已存会话仍按启动时的显式型号、已存选择或原配置恢复。
+与 Pi 的[命令入口](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L488-L509)和[模型切换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2764-L2851)相比，Rho 不跨提供方，切换本身不立即追加日志。`new_session` 用启动默认值；磁盘分支与已存会话仍按启动时的显式型号、已存选择或原配置恢复。跨提供方恢复许可只属于启动时直接指定的提供方与型号。切到其他本地模型后不能沿用该许可导航到 OpenAI 分支，也不能先恢复这个分支再切到未获许可的型号。
 
 ## 命令矩阵
 

@@ -135,7 +135,7 @@ fn component(glob: Bytes, text: Bytes) bool {
     return std.mem.trimStart(u8, glob[j..], "*").len == 0;
 }
 
-// A whole '**' component can consume zero or more complete components.
+// '**' can skip components. A trailing '/**' still requires the preceding slash.
 fn match(glob: Bytes, name: Bytes) bool {
     var i: usize = 0;
     var j: usize = 0;

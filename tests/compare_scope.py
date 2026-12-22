@@ -42,7 +42,7 @@ def main(pi,app):
     pi=Path(pi).resolve();app=Path(app).resolve()
     assert sp.check_output(['git','rev-parse','HEAD'],cwd=pi,text=True).strip()==PI_SHA
     sp.run(['git','diff','--exit-code','HEAD','--','packages/coding-agent/src','packages/ai/src'],cwd=pi,check=True)
-    ids=sorted(['a1','A2','a3','a4','alpha','beta','literal[1m]','literal1','literalm','team/agent',
+    ids=sorted(['a1','A2','a3','a4','alpha','beta','literal[1m]','literal1','literalm','team','team/agent',
                 'team/chat-a','team/lab/chat-z','team/lab/next/chat-月','other/chat-b','other/beta','org/id:custom','月','.hidden'])
     patterns=['*','**','a[1-3]','a[!4]','local/*','local/team/**','team/*','team/**','**/chat-?',
               'literal[1m]','local/literal[1m]','**/beta','other/????','org/*:custom','?','TEAM/**/CHAT-*']
