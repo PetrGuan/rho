@@ -290,6 +290,15 @@ class VirtualCases:
         self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)
         self.wait_route(script(['large',dict(id='large',wait=True),'large'],[completion('before',50000,0),completion('ok')]),True)
 
+    def test_virtual_state_capacity_is_checked_before_claiming_steering_input(self):
+        fixture=script([dict(id='large',state='x'*12000)],[completion('unexpected')],history_room=8192)
+        with self.rpc(*FLAGS,'--no-tools','--no-session',script=fixture) as c:
+            c.call('steer',message='held');c.call('prompt',message='first')
+            self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
+            self.assertEqual(c.call('clear_queue')['steering'],['held'])
+            self.assertFalse(c.call('get_entries')['entries'])
+        self.assertFalse(routes(c) or requests(c))
+
     def test_virtual_router_is_cancellable_without_sending_a_request(self):
         self.wait_route(script([dict(id='small',wait=True),'large'],[completion('ok')]),False)
 

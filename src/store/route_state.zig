@@ -3,6 +3,7 @@
 const std = @import("std");
 const os = @import("../platform.zig");
 const Session = @import("../session.zig").Session;
+const msg = @import("../protocol/message.zig");
 const wire = @import("../protocol/wire.zig");
 const limits = @import("../limits.zig");
 const memory = @import("memory.zig");
@@ -45,6 +46,21 @@ pub fn latest(s: *Session, a: Allocator) !?wire.Raw {
     return null;
 }
 
+fn memoryRow(s: *const Session, value: wire.Raw) msg.Message {
+    return .{ .role = .custom, .timestamp = os.nowMs(.REALTIME), .provider = s.model.provider, .model = s.model.id, .details = value };
+}
+
+/// The router runs after input commits. Reserve one possible state, not one per input.
+pub fn reservation(s: *const Session, batch: []const msg.Message) !usize {
+    if (!s.model.virtual or s.journal != null) return 0;
+    for (batch) |m| if (m.role != .system) {
+        var sample: [maximum]u8 = @splat(' ');
+        sample[0] = '0';
+        return msg.Entry.ownedSize(s.gpa, memoryRow(s, .{ .bytes = &sample }));
+    };
+    return 0;
+}
+
 /// Only the pre-journal case defers publication, borrowing data until the assistant commits.
 pub fn update(s: *Session, a: Allocator, prior: ?wire.Raw, proposed: wire.Raw) !?wire.Raw {
     _ = wire.parseLimited(a, proposed.bytes, maximum) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRouteState;
@@ -65,7 +81,7 @@ pub fn update(s: *Session, a: Allocator, prior: ?wire.Raw, proposed: wire.Raw) !
             break :blk try j.appendRouteState(a, data, &s.cancel);
         }
         const n = s.history.entries.items.len;
-        _ = s.history.append(s.gpa, .{ .role = .custom, .timestamp = os.nowMs(.REALTIME), .provider = s.model.provider, .model = s.model.id, .details = value }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
+        _ = s.history.append(s.gpa, memoryRow(s, value)) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
         errdefer s.history.undoAppend();
         const entry = &s.history.entries.items[n];
         entry.source = n;

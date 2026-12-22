@@ -109,6 +109,7 @@ pub const State = struct {
         const custom = !std.mem.eql(u8, item.id, self.default_model);
         const system = if (custom) try instructions(self.gpa, self.current.prefix, s.model.provider, item.id, self.cwd) else self.current.default_system;
         errdefer if (custom) self.gpa.free(system);
+        if (s.history.first_openai != null and !s.explicitRoute(item.id)) return error.ExplicitModelRequired;
         if (s.journal) |j| {
             try j.check();
             // Loading a different provider's branch first must not bypass the route check either.

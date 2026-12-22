@@ -130,6 +130,7 @@ fn reason(items: []const msg.Entry) Reason {
 
 fn memorySelection(s: *const Session) !@import("../store/transcript.zig").Saved {
     const items = s.history.entries.items;
+    if (s.model.virtual and s.history.first_openai != null) return error.ExplicitModelRequired;
     if (s.history.selection) |i| {
         if (i >= items.len or (items[i].memory != .model_change and items[i].memory != .thinking_level_change)) return error.InvalidSavedModel;
         const m = items[i].message;
@@ -194,10 +195,26 @@ pub fn choose(s: *Session, a: Allocator, direct: bool, failed: ?msg.Message) !Bi
     return result;
 }
 
+fn answerBytes(gpa: Allocator, model: chat.Model) !usize {
+    return msg.Entry.ownedSize(gpa, .{ .role = .assistant, .provider = model.provider, .api = chat.api, .model = model.id, .thinkingLevel = model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
+}
+
+/// The queue must be admitted before routing. Account for the largest possible physical identity.
+pub fn reserveAnswer(s: *const Session) !usize {
+    var bytes = try answerBytes(s.gpa, s.model);
+    if (enabled and s.model.virtual) if (s.router) |router| {
+        for (router.targets) |target| {
+            if (!target.available or target.virtual) continue;
+            const longest = Binding.bind(s, target, .minimal); // longest spelling unless clamped to off
+            bytes = @max(bytes, try answerBytes(s.gpa, longest.model));
+        }
+    };
+    return bytes;
+}
+
 pub fn requireAnswer(s: *Session, model: chat.Model) !void {
     if (s.journal) |j| try j.requireRows(1);
-    const size = try msg.Entry.ownedSize(s.gpa, .{ .role = .assistant, .provider = model.provider, .api = chat.api, .model = model.id, .thinkingLevel = model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
-    try @import("../store/memory.zig").require(s.history.bytes, 0, size);
+    try @import("../store/memory.zig").require(s.history.bytes, 0, try answerBytes(s.gpa, model));
 }
 
 pub fn compactBefore(s: *Session, a: Allocator, target: Binding, trigger: ?usize, base: *usize) !bool {

@@ -299,6 +299,8 @@ pub const History = struct {
     excluded: usize = 0,
     checkpoint: ?usize = null,
     selection: ?usize = null,
+    // A fork rebuilds this from its own prefix. Hiding messages does not remove provenance.
+    first_openai: ?usize = null,
     system_floor: usize = 0,
 
     // A memory fork before a reload must not revive a superseded authority snapshot.
@@ -366,6 +368,7 @@ pub const History = struct {
         try limits.check(0, cost, limits.max.record);
         try limits.check(self.bytes, cost, limits.max.history);
         try self.entries.append(gpa, item);
+        if (self.first_openai == null and std.mem.eql(u8, m.provider orelse "", "openai")) self.first_openai = self.entries.items.len - 1;
         self.bytes += cost;
         return item.message;
     }
@@ -388,6 +391,7 @@ pub const History = struct {
 
     pub fn undoAppend(self: *History) void {
         const last = self.entries.pop().?;
+        if (self.first_openai == self.entries.items.len) self.first_openai = null;
         self.bytes -= last.pool.queryCapacity() + @sizeOf(Entry);
         last.pool.deinit();
     }

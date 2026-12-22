@@ -622,7 +622,7 @@ pub const Session = struct {
     }
 
     fn checkBatch(self: *Session, batch: []const msg.Message) !void {
-        if (self.journal) |j| try j.requireBatch(self.model, self.title, batch.len + 1);
+        if (self.journal) |j| try j.requireBatch(self.model, self.title, batch.len + 1 + @intFromBool(self.model.virtual));
         try @import("store/memory.zig").require(self.history.bytes, 0, try self.batchBytes(batch));
     }
 
@@ -789,8 +789,11 @@ pub const Session = struct {
     }
     pub fn batchBytes(self: *Session, batch: []const msg.Message) !usize {
         // Even an empty answer promotes the model identity and stop metadata.
-        var needed = try msg.Entry.ownedSize(self.gpa, .{ .role = .assistant, .provider = self.model.provider, .api = @import("providers/chat_context.zig").api, .model = self.model.id, .thinkingLevel = self.model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
-        if (routing.enabled and self.journal == null) needed +|= try @import("store/memory.zig").selectionBytes(self.gpa, &self.history, self.model);
+        var needed = try routing.reserveAnswer(self);
+        if (routing.enabled and self.journal == null) {
+            needed +|= try @import("store/memory.zig").selectionBytes(self.gpa, &self.history, self.model);
+            needed +|= try @import("store/route_state.zig").reservation(self, batch);
+        }
         for (batch) |m| needed +|= try msg.Entry.ownedSize(self.gpa, m);
         return needed;
     }

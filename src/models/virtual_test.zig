@@ -9,6 +9,7 @@ const Session = @import("../session.zig").Session;
 const prompt: msg.Message = .{ .role = .user, .content = &.{.{ .text = "question" }} };
 
 const Fake = struct {
+    routes: usize = 0,
     checks: usize = 0,
     keys: usize = 0,
     sent: usize = 0,
@@ -22,6 +23,7 @@ const Fake = struct {
         return @ptrCast(@alignCast(ctx));
     }
     fn pick(ctx: *anyopaque, _: std.mem.Allocator, q: routing.Query) !routing.Decision {
+        get(ctx).routes += 1;
         try t.expect(q.selected.virtual and q.reason == get(ctx).expect_reason);
         return .{ .id = "child", .thinking = .max, .state = .{ .bytes = "{\"version\":1}" } };
     }
@@ -142,6 +144,47 @@ test "installing a virtual memory history never turns its selected ID into a lit
     try t.expectError(error.VirtualModelUnavailable, target.appendStartup(&.{.{ .text = "note" }}));
     try t.expectError(error.VirtualModelUnavailable, routing.choose(&target, t.allocator, true, null));
     try t.expect(!sent and leaf == target.leaf());
+}
+
+test "a later local answer does not clear remote history when handed to a virtual host" {
+    var peer = Fake{};
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .model = .{ .id = "auto", .virtual = true }, .provider = .{ .ctx = &peer, .send = Fake.send } };
+    defer s.deinit();
+    var history: msg.History = .{};
+    defer history.deinit(t.allocator);
+    for ([_][]const u8{ "openai", "local" }) |provider| _ = try history.append(t.allocator, .{ .role = .assistant, .provider = provider, .model = "other", .api = "openai-completions", .stopReason = .stop });
+    try s.install(&history, null);
+    const leaf = s.leaf();
+    try t.expectError(error.ExplicitModelRequired, s.prompt(prompt));
+    try t.expectError(error.ExplicitModelRequired, routing.choose(&s, t.allocator, true, null));
+    try t.expect(peer.routes == 0 and peer.sent == 0 and s.leaf() == leaf);
+}
+
+test "capacity reserves the physical answer before consuming a queued input" {
+    const Wide = struct {
+        const body: [512]u8 = @splat('t');
+        const id = &body;
+        fn route(_: *anyopaque, _: std.mem.Allocator, _: routing.Query) !routing.Decision {
+            return .{ .id = id, .thinking = .off };
+        }
+        fn send(ctx: *anyopaque, _: request.Request, _: *chat.Decoder) !?msg.Message {
+            Fake.get(ctx).sent += 1;
+            return .{ .role = .assistant, .stopReason = .stop };
+        }
+    };
+    var peer = Fake{};
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = Wide.id, .contextWindow = 50000 }}, .route = Wide.route };
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .model = .{ .id = "auto", .virtual = true }, .provider = .{ .ctx = &peer, .send = Wide.send }, .compaction = .{ .enabled = true } };
+    defer s.deinit();
+    _ = try s.prompt(prompt);
+    const leaf = s.leaf();
+    try s.queue(.steer, prompt);
+    const short = try msg.Entry.ownedSize(s.gpa, .{ .role = .assistant, .provider = "local", .api = "openai-completions", .model = "auto", .thinkingLevel = "off", .stopReason = .stop, .rawStopReason = "stop" });
+    const state_room = try @import("../store/route_state.zig").reservation(&s, &.{ prompt, prompt });
+    s.history.bytes = @import("../limits.zig").max.history - state_room - short - 2 * try msg.Entry.ownedSize(s.gpa, prompt);
+    try t.expectError(error.HistoryLimitExceeded, s.prompt(prompt));
+    try t.expect(s.pendingCount() == 1 and s.leaf() == leaf and peer.sent == 1);
 }
 
 test "capacity includes one pending virtual level change before committing any claimed input" {

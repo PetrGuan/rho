@@ -79,7 +79,7 @@ pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize)
     const raw = if (item.memory == .omit)
         try wire.encode(a, .{ .type = .context_edit, .id = id, .parentId = parent, .timestamp = stamp, .targetId = ref, .replacement = std.json.Value.null })
     else
-        try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = parent, .timestamp = stamp, .summary = m.summary, .firstKeptEntryId = ref, .tokensBefore = m.tokensBefore, .usage = m.usage, .details = m.details });
+        try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = parent, .timestamp = stamp, .summary = m.summary, .firstKeptEntryId = ref, .tokensBefore = m.tokensBefore, .usage = m.usage, .details = m.details, .rhoOpenAIHistory = if (m.provider != null) @as(?bool, true) else null });
     return .{ .bytes = raw };
 }
 
@@ -91,7 +91,8 @@ pub fn require(used: usize, checkpoint: usize, reserve: usize) !void {
 pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, cancel: *const os.Cancel) !Journal.Checkpoint {
     const items = history.entries.items;
     if (plan.first >= items.len) return error.MissingSource;
-    _ = stage.append(gpa, .{ .role = .compactionSummary, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
+    const restricted = history.first_openai != null or std.mem.eql(u8, plan.model.provider, "openai");
+    _ = stage.append(gpa, .{ .role = .compactionSummary, .provider = if (restricted) "openai" else null, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
     const entry = &stage.entries.items[0];
     entry.source = items.len;
     entry.memory = .{ .keep = plan.first };
@@ -118,6 +119,8 @@ pub fn publish(gpa: Allocator, history: *msg.History, stage: *msg.History, cance
     try history.entries.ensureUnusedCapacity(gpa, 1);
     try cancel.check();
     history.entries.appendAssumeCapacity(stage.entries.pop().?);
+    if (stage.first_openai != null and history.first_openai == null) history.first_openai = n;
+    stage.first_openai = null;
     history.bytes += stage.bytes;
     stage.bytes = 0;
     history.applyCheckpoint(n);
