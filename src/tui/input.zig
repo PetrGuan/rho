@@ -7,6 +7,7 @@ pub const Key = union(enum) {
     text: Bytes,
     paste: Bytes,
     bad_paste,
+    ambiguous_edit: u8,
     enter,
     newline,
     backspace,
@@ -192,6 +193,8 @@ pub const Parser = struct {
                     self.add(byte);
                     continue;
                 }
+                // Legacy Option+letter looks exactly like fresh text after a timed-out Esc.
+                if (byte >= 32 or byte == 4 or byte == 11 or byte == 21) try sink.key(.{ .ambiguous_edit = byte });
             }
             if (self.state == .possible_key and try self.lateKey(byte, sink)) continue;
             if (self.prefix != 0) {
@@ -326,6 +329,7 @@ pub const Parser = struct {
             }
         }
         self.state = .normal;
+        try sink.key(.{ .ambiguous_edit = start });
         try sink.key(.{ .text = self.sequence[0..self.len] });
         return false;
     }

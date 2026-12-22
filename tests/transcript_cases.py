@@ -90,8 +90,39 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'/quit\x01'+F6);t.until(END);t.send(close)
                 returned(t,b'\x1b7/quit\x1b8')
-                t.send(first.encode()+b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                t.send(first.encode()+b'\r\r');t.until(b'[Review draft');t.until(READY+first.encode());t.until(b'\x1b[?25h')
+                self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),[first+'/quit'])
+
+    def test_pty_transcript_ambiguous_edits_of_a_local_command_need_review_before_dispatch(self):
+        for tail in (b'b',b'f',b'd',b'\x04'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(b'\x1b')
+                returned(t,b'\x1b7/tree private-id\x1b8');t.send(tail+b'\r\r\x1b[13u')
+                t.until(b'next Enter: send original text to the model');t.until(READY);t.until(b'\x1b[?25h')
+                t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'plain'+F6);t.until(END);t.send(b'\x1b');returned(t,b'plain')
+            t.send(b'b\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['plainb'])
+
+    def test_pty_transcript_new_edits_are_a_separate_undo_group_and_cannot_silently_expose_a_command(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(F6);returned(t,b'draft')
+            t.send(b'x\x1f!\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'quit\x01'+F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'/\r\r')
+            t.until(b'next Enter: built-in command');t.until(b'/quit');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+        self.assertEqual(sent(t),['draft!'])
+
+    def test_pty_transcript_ambiguous_folded_command_and_undo_keep_the_review(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'\x1b[200~/tree private-id'+b' '*1100+b'\x1b[201~\x01'+F6)
+            t.until(END);t.send(b'\x1b');returned(t);t.send(b'b\r\r')
+            t.until(b'[Paste expanded');t.until(b'send original text');t.until(b'\x1b[?25h')
+            t.send(b'\x1f\x1f\r\r');t.until(b'requires a saved session');t.until(b'\x1b[?25h')
+            t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
     def test_pty_transcript_delayed_raw_return_after_escape_never_submits_the_draft(self):
         for close,tail in ((b'\x1b',b'\r'),(b'\x1b\x1b',b'\r'),(F6+b'\x1b',b'[13u'),

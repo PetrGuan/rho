@@ -268,6 +268,16 @@ pub const Editor = struct {
     pub fn expanded(self: *const Editor) !?[]u8 {
         return self.pastes.expand(self.gpa, self.text.items);
     }
+    /// A delayed Alt shortcut must not silently turn a command into a request or vice versa.
+    pub fn guardCommand(self: *Editor, byte: u8) void {
+        if (self.review != null) return;
+        const range = Review.restored(self.text.items) orelse return;
+        const may_expose = byte == '/' or byte == 4 or byte == 21; // Insert a slash or delete a prefix.
+        if (!may_expose and (range.end == 0 or (self.text.items[range.start] != '/' and self.badge(range.start, 1) == null))) return;
+        self.review = range;
+        self.reviewed = true; // Only an actual edit invalidates the original draft.
+        self.typing = false;
+    }
     pub fn reveal(self: *Editor, text: Bytes, start: usize, len: usize) !void {
         self.version +%= 1;
         try self.replace(0, self.text.items.len, text, .plain);

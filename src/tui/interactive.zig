@@ -315,7 +315,7 @@ const Ui = struct {
             self.editor.rows.preferred = null;
             self.editor.typing = false;
             self.restoring = .draft;
-            try self.term.write("\r\n[Paste expanded · next Enter: ");
+            try self.term.write(if (expanded != null) "\r\n[Paste expanded · next Enter: " else "\r\n[Review draft · next Enter: ");
             var notice = intent.notice();
             if (target != null and intent != .unavailable) if (self.treeProblem(target.?, action == .@"tree-summary")) |err| {
                 notice = switch (err) {
@@ -452,6 +452,7 @@ const Ui = struct {
     fn leaveView(self: *Ui) !void {
         try self.term.leaveView();
         self.view.close();
+        self.editor.typing = false;
         self.editor.reviewed = false;
         self.redraw = true;
         self.restoring = .view;
@@ -619,6 +620,7 @@ const Ui = struct {
             },
             .kitty, .attributes => return self.term.negotiate(k == .kitty),
             .status => return self.reporter.negotiated(),
+            .ambiguous_edit => |byte| return self.editor.guardCommand(byte),
             .bad_paste => return self.rejectEdit(false),
             .enter => {
                 if (self.rejected) {
@@ -805,7 +807,7 @@ const Ui = struct {
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
-            try self.term.cursor(!self.view.active and self.restoring != .view and (!self.run.active() or self.dialog != null));
+            try self.term.cursor(!self.view.active and self.restoring == .none and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
@@ -819,9 +821,9 @@ const Ui = struct {
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
                 // Resolve a second bare ESC on the old side of the handoff. Otherwise the
                 // next fresh text (even "OK", an apparent SS3 key) can disappear.
-                if (self.restoring != .view or self.parser.state != .esc) {
-                    if (self.restoring != .none) self.parser.discardPartial();
-                    if (self.restoring == .view) try self.term.cursor(true);
+                if (self.restoring != .none and (self.restoring != .view or self.parser.state != .esc)) {
+                    self.parser.discardPartial();
+                    try self.term.cursor(true);
                     self.restoring = .none;
                 }
                 // Completion protects submission only. Preserve edits and pastes following Tab.
