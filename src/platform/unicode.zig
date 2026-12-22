@@ -42,7 +42,14 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
 }
 
 /// Convert system UTF-16 composed-character ranges to UTF-8 boundaries in one pass.
-pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
+pub fn markClusters(input: []const u8, offset: usize, marks: *std.bit_set.Dynamic) !void {
+    // Only the last ASCII base before a non-ASCII suffix could acquire a combining mark.
+    var start = offset;
+    while (start < input.len and input[start] < 128 and input[start] != '\r') start += 1;
+    if (start < input.len and start > offset) start -= 1;
+    marks.setRangeValue(.{ .start = offset, .end = start + 1 }, true);
+    if (start == input.len) return;
+    const text = input[start..];
     const view = try std.unicode.Utf8View.init(text);
     var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
     defer cf.close();
@@ -53,9 +60,14 @@ pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
     defer release(value);
     var units: isize = 0;
     var it = view.iterator();
-    marks.unsetAll();
-    marks.set(0);
+    marks.setRangeValue(.{ .start = start + 1, .end = input.len + 1 }, false);
     while (it.i < text.len) {
+        if (it.i + 1 < text.len and text[it.i] < 128 and text[it.i] != '\r' and text[it.i + 1] < 128) {
+            it.i += 1;
+            units += 1;
+            marks.set(start + it.i);
+            continue;
+        }
         const range = bounds(value, units);
         if (range.start != units or range.len <= 0) return error.InvalidCursor;
         const end = units + range.len;
@@ -64,7 +76,7 @@ pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
             units += if (cp > 0xffff) @as(isize, 2) else 1;
         }
         if (units != end) return error.InvalidCursor;
-        marks.set(it.i);
+        marks.set(start + it.i);
     }
 }
 

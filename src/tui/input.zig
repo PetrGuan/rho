@@ -17,6 +17,8 @@ pub const Key = union(enum) {
     end,
     up,
     down,
+    history_previous,
+    history_next,
     clear,
     kill,
     interrupt,
@@ -303,8 +305,8 @@ fn control(b: u8) ?Key {
         10 => .newline,
         11 => .kill,
         13 => .enter,
-        14 => .down,
-        16 => .up,
+        14 => .history_next,
+        16 => .history_previous,
         21 => .clear,
         26 => .pause,
         27 => .escape,
@@ -413,7 +415,7 @@ test "an ESC before the handoff still owns its suffix after an unterminated OSC"
 test "only editing controls cross an incomplete OSC, not payload, CR or LF" {
     var p: Parser = .{ .gpa = std.testing.allocator };
     defer p.deinit();
-    var q: Probe = .{ .wanted = &.{ .up, .down, .clear, .undo, .home, .eof, .backspace, .kill, .interrupt, .{ .text = "x" } } };
+    var q: Probe = .{ .wanted = &.{ .history_previous, .history_next, .clear, .undo, .home, .eof, .backspace, .kill, .interrupt, .{ .text = "x" } } };
     try p.feed("\x1b]7501;?", 0, &q);
     p.discardPartial();
     try p.feed("\x10\x0e\x15\x1f\x01\x04\x7f\x0b\x03junk\r\n\x07x", 42, &q);
