@@ -4,18 +4,45 @@ const Reports = @import("../platform/colors.zig").Reports;
 const Bytes = []const u8;
 const Decision = enum { wait, report, literal };
 
+pub fn csi(params: Bytes, final: u8) ?enum { attributes, kitty, dark, light } {
+    const fields = std.mem.cutPrefix(u8, params, "?") orelse return null;
+    if (final == 'n') {
+        if (std.mem.eql(u8, fields, "997;1")) return .dark;
+        if (std.mem.eql(u8, fields, "997;2")) return .light;
+        return null;
+    }
+    if (final != 'c' and final != 'u') return null;
+    var groups = std.mem.splitScalar(u8, fields, ';');
+    while (groups.next()) |group| {
+        if (group.len == 0) return null;
+        for (group) |b| if (!std.ascii.isDigit(b)) return null;
+        if (final == 'u') return if (groups.next() == null) .kitty else null;
+    }
+    return .attributes;
+}
+
 fn classify(p: *const Reports, text: Bytes) Decision {
     if (text[0] == '[') {
         if (text.len == 1) return .wait;
         if (text[1] != '?') return .literal;
         const last = text[text.len - 1];
-        if (last == 'n' and p.automatic and (std.mem.eql(u8, text, "[?997;1n") or std.mem.eql(u8, text, "[?997;2n"))) return .report;
-        if (p.pending != null and (last == 'u' or last == 'c')) return .report;
         if (text.len == 2 or std.ascii.isDigit(last) or last == ';') return .wait;
-        return .literal;
+        const report = csi(text[1 .. text.len - 1], last) orelse return .literal;
+        return switch (report) {
+            .dark, .light => if (p.automatic) .report else .literal,
+            .attributes, .kitty => if (p.pending != null) .report else .literal,
+        };
     }
     if (text[0] != ']' or p.pending == null) return .literal;
-    return osc(p, text);
+    // Do not suppress cancellation at the first ESC of ST: it could start an encoded Enter.
+    const last = text[text.len - 1];
+    if (text.len >= 2 and text[text.len - 2] == 27) return if (last == '\\') .report else .literal;
+    if (std.mem.startsWith(u8, text, "]7501;?")) {
+        if (text.len == "]7501;?".len or last == 27) return .wait;
+        return if (last == 7) .report else .literal;
+    }
+    const decision = osc(p, text);
+    return if (decision == .report and last == 27) .wait else decision;
 }
 
 /// Look for an actual reply, not just a common prefix like `]4;` after a cancelled edit.
@@ -53,7 +80,7 @@ pub fn probe(p: ?*const Reports, gap: i64, buffer: []u8, len: *usize, input: Byt
 
 const Parser = @import("input.zig").Parser;
 const Key = @import("input.zig").Key;
-const Probe = struct {
+pub const Probe = struct {
     index: usize = 0,
     wanted: []const Key,
     pub fn key(self: *Probe, v: Key) !void {
@@ -81,6 +108,23 @@ test "OSC colors and scheme reports are not keys at any split, and stay literal 
         try std.testing.expectEqual(sink.wanted.len, sink.index);
         try std.testing.expectEqual([3]u8{ 255, 136, 68 }, reports.current.bg.?);
         try std.testing.expect(reports.current.scheme == .light and reports.refresh);
+    }
+}
+
+test "new Escape after a stale OSC sees the same next bytes with and without a poll timeout" {
+    for ([_]bool{ false, true }) |poll| {
+        var reports: Reports = .{ .automatic = true };
+        reports.start();
+        try std.testing.expect(reports.request(0));
+        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
+        defer p.deinit();
+        var sink: Probe = .{ .wanted = &.{ .escape, .{ .text = "x" }, .enter } };
+        try p.feed("\x1b]7501;?", 0, &sink);
+        p.discardPartial();
+        try p.feed("\x1b", 50, &sink);
+        if (poll) try p.expire(90, &sink);
+        try p.feed("x\r", 90, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
     }
 }
 

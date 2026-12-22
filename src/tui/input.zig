@@ -138,6 +138,10 @@ pub const Parser = struct {
         if (self.state != .esc or self.len == 0) return;
         self.osc = self.sequence[0] == ']';
         self.state = if (self.osc) .control else .csi;
+        if (self.osc and self.sequence[self.len - 1] == 27) {
+            self.state = .control_esc;
+            self.len -= 1;
+        }
         self.len -= 1;
         std.mem.copyForwards(u8, self.sequence[0..self.len], self.sequence[1..][0..self.len]);
     }
@@ -198,7 +202,10 @@ pub const Parser = struct {
         const saved = self.sequence;
         const len = self.len;
         self.len = 0;
-        if (answer.decision == .literal) try self.cancelEscape(sink);
+        if (answer.decision == .literal) try self.cancelEscape(sink) else if (!self.in_view and saved[0] == '[') {
+            // A valid CSI suffix can also be the start of literal text after a real Escape.
+            self.check_submission = true;
+        }
         if (len != 0) {
             // A rejected prefix must not be claimed again by lateKey after cancellation.
             const palette = self.palette;
@@ -258,7 +265,6 @@ pub const Parser = struct {
 
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         var start: usize = 0;
-        if (!self.stale and self.palette != null and self.state == .esc and now - self.last >= 35) start = try self.afterGap(now, input, sink);
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
             // Editing controls can clear the draft even while an old OSC is
@@ -290,6 +296,8 @@ pub const Parser = struct {
             try self.parse(input[start..][0..1], now, Ignore{ .parser = self });
             self.trackStale();
         }
+        // A stale OSC can have handed the same read back with a new ESC pending.
+        if (!self.stale and self.palette != null and self.state == .esc and now - self.last >= 35) start += try self.afterGap(now, input[start..], sink);
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
     fn optionKey(self: *Parser, byte: u8, key: ?Key) void {
@@ -580,18 +588,14 @@ pub const Parser = struct {
         if (!self.full) if (self.palette) |reports| reports.osc(body);
     }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
-        if (final == 'c' and std.mem.startsWith(u8, params, "?")) {
-            for (params[1..]) |b| if (!std.ascii.isDigit(b) and b != ';') return;
-            if (self.palette) |reports| reports.fence();
-            return sink.key(.attributes);
-        }
-        if (final == 'n' and std.mem.startsWith(u8, params, "?997;")) {
-            const reports = self.palette orelse return;
-            if (std.mem.eql(u8, params, "?997;1")) reports.appearance(.dark);
-            if (std.mem.eql(u8, params, "?997;2")) reports.appearance(.light);
-            return;
-        }
-        if (final == 'u' and std.mem.startsWith(u8, params, "?")) return sink.key(.kitty);
+        if (std.mem.startsWith(u8, params, "?")) switch (replies.csi(params, final) orelse return) {
+            .attributes => {
+                if (self.palette) |reports| reports.fence();
+                return sink.key(.attributes);
+            },
+            .kitty => return sink.key(.kitty),
+            .dark, .light => |scheme| return if (self.palette) |reports| reports.appearance(if (scheme == .dark) .dark else .light),
+        };
         if (final == '~' and std.mem.eql(u8, params, "200")) {
             self.beginPaste(.insert);
             return;
@@ -768,15 +772,7 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     try sink.key(.{ .text = buf[0..n] });
 }
 
-const Probe = struct {
-    index: usize = 0,
-    wanted: []const Key,
-    pub fn key(self: *Probe, v: Key) !void {
-        try std.testing.expect(self.index < self.wanted.len);
-        try std.testing.expectEqualDeep(self.wanted[self.index], v);
-        self.index += 1;
-    }
-};
+const Probe = replies.Probe;
 
 test "an expired repeat of an Option chord cannot cancel or exit the restored editor" {
     var p: Parser = .{ .gpa = std.testing.allocator, .in_view = true };

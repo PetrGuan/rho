@@ -83,11 +83,36 @@ class ThemeCases:
 
     def test_pty_theme_escape_before_fresh_brackets_never_submits_old_private_text(self):
         self.env.pop('NO_COLOR')
-        for before,fresh in ((DA,b'[note]'),(DA,b'[?thing]'),(b'',b'[123]'),(b'',b']4;note'),(b'',b']11;text')):
+        for before,fresh in ((DA,b'[note]'),(DA,b'[?thing]'),(b'',b'[123]'),(b'',b']4;note'),(b'',b']11;text'),
+                             (b'',b'[?custom]'),(b'',b'[?user]'),(b'',b'[?;cats]'),(b'',b'[?1;;2c]')):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(PROMPT);t.send(before+b'private\x1b');t.until(PROMPT+b'private')
                 time.sleep(.075);t.send(fresh+b'\r');t.until('done:月'.encode(),2);t.until(PROMPT);t.send(b'\x04')
             self.assertEqual(sent(t),[fresh.decode()])
+
+    def test_pty_theme_partial_literal_followed_by_encoded_enter_is_not_a_report(self):
+        self.env.pop('NO_COLOR')
+        for prefix in (b']11;abc',b']7501;?'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(b'private\x1b');t.until(PROMPT+b'private')
+                time.sleep(.075);t.send(prefix+b'\x1b[13u');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+            self.assertEqual(sent(t),[prefix.decode()])
+
+    def test_pty_theme_printable_late_report_cannot_silently_send_the_pre_escape_draft(self):
+        self.env.pop('NO_COLOR')
+        for suffix in (b'[?1cats]',b'[?7users]',b'[?997;2next]'):
+            with terminal(self,'--no-session',script={}) as t:
+                t.until(PROMPT);t.send(b'private\x1b');t.until(PROMPT+b'private')
+                time.sleep(.075);t.send(suffix+b'\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
+    def test_pty_theme_escape_after_an_unfinished_osc_clears_the_restored_draft(self):
+        self.env.pop('NO_COLOR')
+        self.context_log([message('u',None,'user','private'),message('a','u','assistant','other',stopReason='stop')])
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'/tree u\r\x1b]7501;?');t.until(b'Draft restored');t.until(PROMPT+b'private');t.until(b'\x1b[?25h')
+            t.send(b'\x1b');time.sleep(.04);t.send(b'x\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+        self.assertEqual(sent(t),['x'])
 
     def test_pty_theme_ended_query_does_not_eat_literal_reply_like_text_after_escape(self):
         self.env.pop('NO_COLOR')
