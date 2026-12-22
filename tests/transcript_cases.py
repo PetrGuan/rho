@@ -139,7 +139,8 @@ class TranscriptCases:
     def test_pty_transcript_late_raw_interrupt_and_eof_cannot_clear_or_exit(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'keep\x1b[200~ draft\x1b[201~'+F6);t.until(END);t.send(b'\x1b');returned(t)
-            t.send(b'\x03');t.until(READY+b'keep draft');t.send(b'\x03\x1f!\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x03');t.until(READY+b'keep draft');t.send(b'\x03\x1f!\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h')
+            t.send(CONFIRM);t.until('done:月'.encode());t.until(READY)
             t.send(F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'\x04');t.until(READY)
             self.assertIn('2/2',Grid(t).frame(b'\x04'+F6)[0]);t.send(b'\x1b');returned(t);t.send(b'\x1b[100;5u')
         self.assertEqual(sent(t),['keep!'])
@@ -188,6 +189,16 @@ class TranscriptCases:
                 t.send(key);returned(t);t.send(b'\x1b[100;5:1u')
             self.assertEqual(sent(t),['hello'])
 
+    def test_pty_transcript_split_submit_and_edits_still_need_review_after_undo_before_preview(self):
+        from compaction_cases import summary
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        for leave,tail in ((F6+b'\x1b[13',b'u\x1f'),(F6+b'\x1b',b'[13u\x1f'),(b'\x1b',b'b\x1f\x1f')):
+            with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
+                t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);g=Grid(t)
+                t.send(b'/compact\x1b[200~x\x1b[201~');g.frame(F6);g.frame(UP);t.send(leave);returned(t)
+                t.send(tail+b'\r');t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
+
     def test_pty_transcript_dropped_enter_and_review_follow_the_draft_through_undo_and_recall(self):
         from compaction_cases import summary
         self.auto_settings(enabled=False,keepRecentTokens=1)
@@ -205,7 +216,7 @@ class TranscriptCases:
         with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
             t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);t.send(b'/compact'+F6);t.until(END)
             t.send(F6);returned(t);t.send(b'\r'+CONFIRM);t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h')
-            t.send(b'\r\r\x1b[13u\x1b[27;1;13~\x1b[13;1:2u\x1b[?1;2c');t.until(b'\x1b[>4;2m')
+            t.send(CONFIRM*2+b'\r\r\x1b[13u\x1b[27;1;13~\x1b[13;1:2u\x1b[?1;2c');t.until(b'\x1b[>4;2m')
             t.send(b'\x05 now'+CONFIRM);t.until(READY+b'/compact now');t.send(b'\r');t.until(b'Ctrl+Y to confirm: summary')
             t.until(b'\x1b[?25h');self.assertNotIn(b'[Compacting',t.data);t.send(b'\x03\x04')
         self.assertEqual(sent(t),['hello'])
@@ -269,7 +280,7 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'private'+F6);t.until(END);t.send(close);returned(t,b'private')
                 t.send(tail+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.send(b'!\r')
-                if close.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(CONFIRM)
+                if tail==b'\r' or close.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(CONFIRM)
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),['private!'])
 
@@ -292,6 +303,7 @@ class TranscriptCases:
                     if prefix:t.proc.send_signal(signal.SIGINT)
                     else:t.send(b'\x1b')
                     returned(t,b'/\x1b7tree private-id\x1b8');t.send(tail+b'\r')
+                    if tail==b'13~':t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(CONFIRM)
                     t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
                 self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 

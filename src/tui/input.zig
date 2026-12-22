@@ -67,8 +67,29 @@ pub const Parser = struct {
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
 
-    pub fn rememberExit(self: *Parser, k: Key) void {
-        if (self.encoding != .event) self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding };
+    review_on_submit: bool = false,
+
+    /// A discarded press may still be held after the handoff, regardless of read boundaries.
+    pub fn discardKey(self: *Parser, k: Key) void {
+        if (self.encoding == .event) return;
+        switch (k) {
+            .enter => self.review_on_submit = true,
+            .escape, .interrupt, .eof, .pause, .confirm => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
+            else => {},
+        }
+    }
+    pub fn held(self: *Parser, k: Key) bool {
+        const last = self.returned_by orelse return false;
+        switch (k) {
+            .attributes, .kitty, .status, .ambiguous_edit, .review_restored => return false,
+            else => {},
+        }
+        if (self.encoding == last.encoding and std.meta.activeTag(k) == last.key) {
+            if (k == .escape) self.dismissedEscape();
+            return true;
+        }
+        self.returned_by = null;
+        return false;
     }
 
     pub fn deinit(self: *Parser) void {
@@ -158,7 +179,7 @@ pub const Parser = struct {
     const Ignore = struct {
         parser: *Parser,
         pub fn key(self: @This(), k: Key) !void {
-            if (k == .escape or k == .eof or k == .interrupt or k == .enter) self.parser.rememberExit(k);
+            self.parser.discardKey(k);
         }
     };
 
@@ -204,7 +225,7 @@ pub const Parser = struct {
                 self.ambiguous_return = false;
                 self.prefix = 0;
                 // Legacy Option+Enter and Option+Backspace have a one-byte suffix.
-                if (byte == '\r') self.rememberExit(.enter);
+                if (byte == '\r') self.discardKey(.enter);
                 if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) continue;
                 if (byte == '[' or byte == 'O' or byte == ']') {
                     self.begin(.possible_key);
@@ -215,7 +236,7 @@ pub const Parser = struct {
                 if (control(byte)) |key| switch (key) {
                     .interrupt, .eof, .pause, .confirm => {
                         // Don't let a late Option chord clear a draft or exit a memory session.
-                        self.rememberExit(key);
+                        self.discardKey(key);
                         try sink.key(.review_restored);
                         continue;
                     },
