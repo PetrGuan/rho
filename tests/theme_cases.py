@@ -1,4 +1,5 @@
 """Real PTY color replies, no host appearance, profiles or account data."""
+import fcntl
 import signal
 import socket
 import termios
@@ -340,8 +341,37 @@ class ThemeCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(PROMPT);t.send(b'old'+prefix);t.until(PROMPT+b'old')
                 t.proc.send_signal(signal.SIGINT);t.until(PROMPT);t.send(b'/');t.send(b'tree private-id\r')
+                if b'rgb:' in prefix:
+                    t.until(b'Ctrl+Y to confirm: built-in command');t.until(b'\x1b[?25h');t.send(b'\x19')
                 t.until(b'InMemorySession',1);t.until(PROMPT);t.send(b'\x04')
             self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_theme_signal_mid_late_osc_does_not_prefix_the_next_local_command(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'\x1b');t.until(PROMPT);t.send(b']11;rgb:')
+            deadline=time.monotonic()+2
+            while fcntl.ioctl(t.slave,termios.FIONREAD,b'\0'*4)!=b'\0'*4:
+                self.assertLess(time.monotonic(),deadline);time.sleep(.001)
+            t.proc.send_signal(signal.SIGINT);t.until(PROMPT);t.send(b'f/f/f\x07'+DA+b'/tree private-id\r')
+            t.until(b'Ctrl+Y to confirm: built-in command',2);t.until(b'\x1b[?25h');t.send(b'\x19');t.until(b'InMemorySession');t.until(SUN+PROMPT);t.send(b'\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_theme_expired_post_signal_prefix_never_sends_a_mangled_command(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(DA+b'old\x1b[?997;');t.until(PROMPT+b'old')
+            t.proc.send_signal(signal.SIGINT);t.until(PROMPT);t.send(b'2');t.until(PROMPT+b'2')
+            t.send(b'n/tree private-id\r');t.until(b'Ctrl+Y to confirm',2);t.until(b'2n/tree private-id');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_theme_signal_before_paste_introducer_does_not_lose_esc_to_an_osc(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'old\x1b]11;\x1b');t.until(PROMPT+b'old')
+            t.proc.send_signal(signal.SIGINT);t.until(PROMPT);t.send(b'[200~private\r/quit\r\x1b[201~')
+            t.until(b'edit rejected',2);t.until(PROMPT);t.send(b'\x04')
+        self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')

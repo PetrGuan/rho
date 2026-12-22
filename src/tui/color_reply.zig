@@ -166,6 +166,21 @@ test "OSC colors and scheme reports are not keys at any split, and stay literal 
     }
 }
 
+test "a dismissed escape quarantines split keys and late replies without consuming new text" {
+    for ([_]Bytes{ "\r", "\n", "\x08", "\x7f", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[Z", "OP", "[1;2Q", "[I", "[O", "OM", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var sink: Probe = .{ .wanted = &.{ .escape, .{ .text = "x" } } };
+        try p.feed("\x1b", 0, &sink);
+        try p.expire(50, &sink);
+        p.dismissedEscape();
+        p.discardPartial();
+        for (suffix) |byte| try p.feed(&.{byte}, 51, &sink);
+        try p.feed("x", 60, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
+    }
+}
+
 test "an ESC before the handoff still owns its suffix after an unterminated OSC" {
     for ([_]Bytes{ "[13u", "[27;1;13~", "\r", "\\" }) |suffix| {
         var p: Parser = .{ .gpa = std.testing.allocator };

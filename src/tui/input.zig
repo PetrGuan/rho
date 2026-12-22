@@ -153,7 +153,8 @@ pub const Parser = struct {
         std.mem.copyForwards(u8, self.sequence[0..self.len], self.sequence[1..][0..self.len]);
     }
     pub fn interrupt(self: *Parser) void {
-        const again = self.state == .interrupted;
+        // A candidate that began after a dismissed Escape can be the same late reply.
+        if (self.state == .possible_key and (self.sequence[0] == ']' or std.mem.startsWith(u8, self.sequence[0..self.len], "[?"))) self.state = .esc;
         self.restorePrefix();
         if (self.state == .pasting) {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
@@ -161,7 +162,7 @@ pub const Parser = struct {
         }
         if (self.palette != null and self.state == .control_esc) self.state = .old_st;
         const osc = (self.state == .control or self.state == .old_st) and self.osc;
-        if (!again and !self.stale and !self.full and (osc or self.state == .csi)) {
+        if (!self.full and (osc or self.state == .csi)) {
             if (replies.interrupted(self.palette, &self.sequence, self.len, osc, self.state == .old_st)) |count| {
                 self.reset();
                 self.state = .interrupted;
@@ -220,9 +221,16 @@ pub const Parser = struct {
         const len = self.len;
         self.len = 0;
         const from = if (interrupted and answer.decision == .literal) self.signal_len else 0;
-        if (interrupted) self.state = if (answer.decision == .literal) .normal else .esc;
-        // Even a valid suffix can be text and Ctrl+G after a real Escape.
-        if (answer.decision == .report) try sink.key(.report_guard) else if (!interrupted) try self.cancelEscape(sink);
+        if (interrupted) {
+            self.state = if (answer.decision == .literal) .normal else .esc;
+            // A would-be ST interrupted after ESC can still start a bracketed paste.
+            if (from != 0 and saved[from - 1] == 27) {
+                self.prefix = 1;
+                self.cut = 1;
+            }
+        } else if (answer.decision == .literal) try self.cancelEscape(sink);
+        // A plausible fragment replayed as text might now prefix a local slash command.
+        if (answer.decision == .report or (len > from and (interrupted or gap >= 150 or len == saved.len))) try sink.key(.report_guard);
         if (len > from) {
             // A rejected prefix must not be claimed again by lateKey after cancellation.
             const palette = self.palette;
@@ -881,21 +889,6 @@ test "split viewport keys stay distinct from releases and from bracketed paste t
 
 test {
     _ = replies;
-}
-
-test "a dismissed escape quarantines split keys and late replies without consuming new text" {
-    for ([_]Bytes{ "\r", "\n", "\x08", "\x7f", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[Z", "OP", "[1;2Q", "[I", "[O", "OM", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
-        var p: Parser = .{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var sink: Probe = .{ .wanted = &.{ .escape, .{ .text = "x" } } };
-        try p.feed("\x1b", 0, &sink);
-        try p.expire(50, &sink);
-        p.dismissedEscape();
-        p.discardPartial();
-        for (suffix) |byte| try p.feed(&.{byte}, 51, &sink);
-        try p.feed("x", 60, &sink);
-        try std.testing.expectEqual(sink.wanted.len, sink.index);
-    }
 }
 
 test "draft handoff drops only the incomplete key across every byte boundary" {
