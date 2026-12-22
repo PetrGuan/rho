@@ -2,7 +2,6 @@
 //! until the owner has finished every listener. There is never a second queued frame.
 const std = @import("std");
 const c = std.c;
-const sys = @import("system");
 const os = @import("platform.zig");
 const Gate = @import("runtime.zig").Gate;
 const Session = @import("session.zig").Session;
@@ -61,14 +60,7 @@ pub const Run = struct {
         return self.failed;
     }
     fn initPipe(self: *Run) !void {
-        if (self.fds[0] >= 0) return;
-        var pair: [2]c_int = undefined;
-        if (c.pipe(&pair) != 0) return error.PipeFailed;
-        errdefer for (pair) |fd| {
-            _ = c.close(fd);
-        };
-        for (pair) |fd| if (fd < 3 or c.fcntl(fd, sys.F_SETFD, @as(c_int, sys.FD_CLOEXEC)) < 0) return error.PipeFailed;
-        self.fds = pair;
+        if (self.fds[0] < 0) self.fds = try os.signalPipe();
     }
     pub fn start(self: *Run, input: msg.Message) !void {
         if (self.active()) return error.Busy;

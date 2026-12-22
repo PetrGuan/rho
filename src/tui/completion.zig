@@ -21,6 +21,7 @@ const Job = struct {
     thread: ?std.Thread = null,
     cancel: os.Cancel = .{},
     done: std.atomic.Value(bool) = .init(false),
+    wake: c_int = -1,
     failure: ?anyerror = null,
 
     fn current(self: *const Job, id: u64, editor: *const Editor) bool {
@@ -28,10 +29,13 @@ const Job = struct {
     }
     fn release(self: *Job) void {
         std.debug.assert(self.thread == null);
+        if (self.wake >= 0) _ = std.c.close(self.wake);
         if (self.pool) |*pool| pool.deinit();
         self.* = .{};
     }
-    fn scan(self: *Job, cwd: Bytes, files: tree.CredentialFiles) void {
+    fn scan(self: *Job, cwd: Bytes, files: tree.CredentialFiles, notify: c_int) void {
+        // Closing the sole writer wakes poll without a blocking write or a periodic timer.
+        defer _ = std.c.close(notify);
         defer self.done.store(true, .release);
         self.items = candidates.paths(self.pool.?.allocator(), self.token, cwd, files, &self.cancel) catch |err| {
             self.failure = err;
@@ -65,6 +69,10 @@ pub const Picker = struct {
     pub fn waiting(self: *const Picker) bool {
         return self.slots[self.active orelse return false].thread != null;
     }
+    pub fn watch(self: *const Picker, i: usize, partial: bool) c_int {
+        const job = &self.slots[i];
+        return if (job.thread == null or (partial and self.active == i)) -1 else job.wake;
+    }
     pub fn choices(self: *const Picker) []const candidates.Item {
         const job = &self.slots[self.active orelse return &.{}];
         return if (job.thread == null) job.items else &.{};
@@ -76,7 +84,7 @@ pub const Picker = struct {
     }
     pub fn start(self: *Picker, editor: *Editor, catalog: ?Catalog, cwd: Bytes, files: tree.CredentialFiles) !Update {
         self.dismiss();
-        _ = try self.poll(editor);
+        _ = try self.poll(editor, false);
         const i = for (&self.slots, 0..) |*job, n| {
             if (job.thread == null and job.pool == null) break n;
         } else return .busy;
@@ -94,16 +102,22 @@ pub const Picker = struct {
             return self.publish(editor);
         }
         if (catalog == null) return self.finish(.unavailable);
-        job.thread = try std.Thread.spawn(.{}, Job.scan, .{ job, cwd, files });
+        const pair = try os.signalPipe();
+        job.wake = pair[0];
+        errdefer _ = std.c.close(pair[1]);
+        job.thread = try std.Thread.spawn(.{}, Job.scan, .{ job, cwd, files, pair[1] });
         return .waiting;
     }
-    pub fn poll(self: *Picker, editor: *Editor) !Update {
+    pub fn poll(self: *Picker, editor: *Editor, allow_publish: bool) !Update {
         var update: Update = .none;
         for (&self.slots, 0..) |*job, i| {
             const thread = job.thread orelse continue;
+            if (self.active == i and !allow_publish) continue;
             if (!job.done.load(.acquire)) continue;
             thread.join();
             job.thread = null;
+            _ = std.c.close(job.wake);
+            job.wake = -1;
             if (@hasDecl(@import("root"), "completionRetired")) @import("root").completionRetired(job.id);
             if (self.active != i) {
                 job.release();

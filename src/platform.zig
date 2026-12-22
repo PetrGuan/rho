@@ -165,6 +165,17 @@ pub fn requireWriteDirectory(fd: c_int) !c.Stat {
     return info;
 }
 
+/// Private owner/worker wakeups, never inherited by tools.
+pub fn signalPipe() ![2]c_int {
+    var pair: [2]c_int = undefined;
+    if (c.pipe(&pair) != 0) return error.PipeFailed;
+    errdefer for (pair) |fd| {
+        _ = c.close(fd);
+    };
+    for (pair) |fd| if (fd < 3 or c.fcntl(fd, sys.F_SETFD, @as(c_int, sys.FD_CLOEXEC)) < 0) return error.PipeFailed;
+    return pair;
+}
+
 pub fn read(fd: c_int, buf: []u8) !usize {
     return readWith(fd, buf, &.{});
 }

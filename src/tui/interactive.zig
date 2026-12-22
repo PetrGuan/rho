@@ -765,8 +765,13 @@ const Ui = struct {
                 self.parser.discardPartial();
                 self.restoring = false;
             }
-            var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
-            const n = c.poll(&fds, fds.len, if (self.picker.waiting() and !self.parser.partial()) 2 else 50);
+            var fds = [_]c.pollfd{
+                .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = self.picker.watch(0, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = self.picker.watch(1, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
+            };
+            const n = c.poll(&fds, fds.len, 50);
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
                 return error.TerminalLost;
@@ -782,7 +787,7 @@ const Ui = struct {
             } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
             if (fds[1].revents != 0) try self.event();
             // A split escape sequence or paste may already be moving or replacing the draft.
-            if (!self.picker.waiting() or (!self.parser.partial() and fds[0].revents == 0)) try self.updatePicker(self.picker.poll(&self.editor));
+            try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
         if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
         try self.newline();

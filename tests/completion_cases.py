@@ -1,5 +1,6 @@
 """Real terminal completion, including two scans deliberately returned in reverse order."""
 import os
+import select
 import socket
 from contract import CASES,Server,stream
 from instruction_cases import put
@@ -57,7 +58,7 @@ class CompletionCases:
         with old,a,new,b,terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]),pass_fds=(a.fileno(),b.fileno())) as t:
             old.settimeout(4);new.settimeout(4);a.close();b.close();t.until(READY)
             t.send(b'./al\t');self.assertEqual(old.recv(1),b'!');put(self.wd/'alpine','second')
-            t.send(b'\x1b[D\x1b[C\t');self.assertEqual(new.recv(1),b'!')
+            t.send(b'\x1b[D\x1b[C!\x7f\t');self.assertEqual(new.recv(1),b'!')
             new.sendall(b'+');self.assertEqual(new.recv(1),b'.');t.until(b'[1/2] ./alpha')
             old.sendall(b'+');self.assertEqual(old.recv(1),b'.');t.send(b'\x1b[B');t.until(b'[2/2] ./alpine')
             t.send(b'\r');displayed(t,b'./alpine');t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
@@ -73,6 +74,25 @@ class CompletionCases:
                 t.send(key);t.until(READY+expected.encode());a.sendall(b'+');self.assertEqual(a.recv(1),b'.')
                 t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),[expected+'!'])
+
+    def test_pty_completion_stays_pending_until_a_split_key_or_paste_is_classified(self):
+        put(self.wd/'alpha','body')
+        for start,end,expected in ((b'\x1b[',b'D','./a!l'),(b'\x1b[200~xyz',b'\x1b[201~','./alxyz!')):
+            a,b=socket.socketpair();self.env['RHO_TEST_COMPLETION_1_FD']=str(b.fileno())
+            with a,b,terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]),pass_fds=(b.fileno(),)) as t:
+                a.settimeout(4);b.close();t.until(READY);t.send(b'./al\t'+start);self.assertEqual(a.recv(1),b'!')
+                a.sendall(b'+');self.assertFalse(select.select([a],[],[],.08)[0]);t.send(end)
+                self.assertEqual(a.recv(1),b'.');t.send(b'!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            self.assertEqual(sent(t),[expected]);self.assertNotIn(b'alpha',t.data)
+
+    def test_pty_completion_disappears_on_interrupt_and_reloads_command_names(self):
+        home=self.resource_home();old=put(home/'prompts'/'sample.md','before')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/sam\t');t.until(b'[1/1] /sample');t.send(b'\x03');t.until(READY)
+            old.unlink();put(home/'prompts'/'sample-new.md','after');t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(READY)
+            t.send(b'/sam\t');t.until(b'[1/1] /sample-new');t.send(b'\r\r');displayed(t,b'/sample-new ')
+            self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['after'])
 
     def test_pty_completion_rejects_escapes_links_devices_and_unsafe_names(self):
         home=self.resource_home();put(self.wd/'outside'/'hidden','fixture');(self.wd/'link').symlink_to('outside')
