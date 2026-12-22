@@ -161,6 +161,71 @@ test "a later local answer does not clear remote history when handed to a virtua
     try t.expect(peer.routes == 0 and peer.sent == 0 and s.leaf() == leaf);
 }
 
+test "a memory fork at the remote user input retains authority before the assistant" {
+    const Remote = struct {
+        fn send(_: *anyopaque, _: request.Request, _: *chat.Decoder) !?msg.Message {
+            return .{ .role = .assistant, .model = "remote", .provider = "openai", .api = "openai-completions", .stopReason = .stop };
+        }
+    };
+    var peer = Fake{};
+    var source: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .model = .{ .id = "remote", .provider = "openai" }, .provider = .{ .ctx = &peer, .send = Remote.send } };
+    defer source.deinit();
+    _ = try source.prompt(prompt);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const out = @import("../modes.zig").Output{ .mode = .rpc, .session = &source, .id = source.memory_id, .listeners = &.{} };
+    const items = source.history.entries.items;
+    const user = items[items.len - 2];
+    try t.expectEqual(.user, user.message.role);
+    const id = try user.memoryId(arena.allocator(), out.id, items.len - 1);
+    var prefix: msg.History = .{};
+    defer prefix.deinit(t.allocator);
+    _ = try @import("../rpc_views.zig").memoryFork(arena.allocator(), &out, .{ .entryId = id, .position = .at }, &prefix);
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
+    var target: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .model = .{ .id = "auto", .virtual = true }, .provider = .{ .ctx = &peer, .send = Fake.send } };
+    defer target.deinit();
+    try target.install(&prefix, null);
+    const leaf = target.leaf();
+    try t.expectError(error.ExplicitModelRequired, target.continueRun());
+    try t.expectError(error.ExplicitModelRequired, target.prompt(prompt));
+    try t.expect(peer.routes == 0 and peer.sent == 0 and target.leaf() == leaf);
+}
+
+test "the routed checkpoint needs only the rebuilt system and physical answer after publication" {
+    const Peer = struct {
+        fn route(ctx: *anyopaque, _: std.mem.Allocator, q: routing.Query) !routing.Decision {
+            const p = Fake.get(ctx);
+            p.routes += 1;
+            return .{ .id = if (p.routes == 1 or q.reason == .direct) "large" else "small", .thinking = .off };
+        }
+        fn send(ctx: *anyopaque, _: request.Request, d: *chat.Decoder) !?msg.Message {
+            const p = Fake.get(ctx);
+            p.sent += 1;
+            const text = if (p.sent == 1) try d.arena.alloc(u8, 8000) else try d.arena.alloc(u8, 1);
+            @memset(text, 'x');
+            var reply = try msg.Message.text(d.arena, .assistant, text);
+            reply.stopReason = .stop;
+            return reply;
+        }
+    };
+    const temp = @import("../store/fixture.zig");
+    const dir = try temp.directory();
+    defer temp.cleanup(dir);
+    var j = try Journal.init(t.allocator, .{ .name = dir }, "/", "tight");
+    defer j.deinit();
+    var peer = Fake{};
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{ .{ .id = "large", .contextWindow = 50000 }, .{ .id = "small", .contextWindow = 1024 } }, .route = Peer.route };
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .journal = &j, .model = .{ .id = "auto", .virtual = true }, .provider = .{ .ctx = &peer, .send = Peer.send }, .compaction = .{ .enabled = true, .keepRecentTokens = 1, .reserveTokens = 1 } };
+    defer s.deinit();
+    _ = try s.prompt(prompt);
+    try s.queue(.steer, prompt);
+    const frame = @import("../limits.zig").max.frame;
+    j.index.id_bytes = frame - 5 * 32;
+    const answer = try s.prompt(prompt);
+    try t.expectEqualStrings("small", answer.model.?);
+    try t.expect(j.index.id_bytes == frame and peer.routes == 3 and peer.sent == 3 and s.pendingCount() == 0);
+}
+
 test "capacity reserves the physical answer before consuming a queued input" {
     const Wide = struct {
         const body: [512]u8 = @splat('t');
@@ -181,7 +246,7 @@ test "capacity reserves the physical answer before consuming a queued input" {
     const leaf = s.leaf();
     try s.queue(.steer, prompt);
     const short = try msg.Entry.ownedSize(s.gpa, .{ .role = .assistant, .provider = "local", .api = "openai-completions", .model = "auto", .thinkingLevel = "off", .stopReason = .stop, .rawStopReason = "stop" });
-    const state_room = try @import("../store/route_state.zig").reservation(&s, &.{ prompt, prompt });
+    const state_room = try @import("../store/route_state.zig").reservation(&s);
     s.history.bytes = @import("../limits.zig").max.history - state_room - short - 2 * try msg.Entry.ownedSize(s.gpa, prompt);
     try t.expectError(error.HistoryLimitExceeded, s.prompt(prompt));
     try t.expect(s.pendingCount() == 1 and s.leaf() == leaf and peer.sent == 1);
@@ -196,7 +261,7 @@ test "capacity includes one pending virtual level change before committing any c
     const leaf = s.leaf();
     try s.queue(.steer, prompt);
     const previous = s.history.bytes;
-    const room = try s.batchBytes(&.{ prompt, prompt });
+    const room = try s.batchBytes(&.{ prompt, prompt }, s.model);
     s.history.bytes = @import("../limits.zig").max.history - room;
     s.model.thinking = "max";
     try t.expectError(error.HistoryLimitExceeded, s.prompt(prompt));

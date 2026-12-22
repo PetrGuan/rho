@@ -9,6 +9,7 @@ const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
 const tools = @import("tools/runner.zig");
 const Journal = @import("store/journal.zig").Journal;
+const memory = @import("store/memory.zig");
 const limits = @import("limits.zig");
 const retry = @import("retry.zig");
 const recovery = @import("recovery.zig");
@@ -513,7 +514,7 @@ pub const Session = struct {
             self.history.selection = selection;
             self.history.excluded = excluded;
         }
-        if (routing.enabled and self.journal == null) @import("store/memory.zig").remember(self.gpa, &self.history, self.model) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
+        if (self.journal == null) memory.remember(self.gpa, &self.history, self.model) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
         const saved = self.history.append(self.gpa, m) catch |err| {
             if (err == error.LimitExceeded and m.role != .toolResult) return error.HistoryLimitExceeded;
             return err;
@@ -569,7 +570,7 @@ pub const Session = struct {
 
     const Restart = enum { none, refusal, recovery, continuation, queued, queued_turn };
     const Prepared = enum { ready, queue_empty, queue_full };
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart) !Prepared {
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart, answer: chat.Model) !Prepared {
         const queued = restart == .queued or restart == .queued_turn;
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
@@ -606,7 +607,7 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled or self.model.virtual or self.history.selection != null) self.checkBatch(batch.items) catch |err| {
+        if (self.compaction.enabled or memory.tracksSelection(&self.history, self.model)) self.checkBatch(batch.items, answer) catch |err| {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };
@@ -621,9 +622,12 @@ pub const Session = struct {
         return .ready;
     }
 
-    fn checkBatch(self: *Session, batch: []const msg.Message) !void {
-        if (self.journal) |j| try j.requireBatch(self.model, self.title, batch.len + 1 + @intFromBool(self.model.virtual));
-        try @import("store/memory.zig").require(self.history.bytes, 0, try self.batchBytes(batch));
+    fn checkBatch(self: *Session, batch: []const msg.Message, answer: chat.Model) !void {
+        if (self.journal) |j| {
+            const prefix = j.unsaved(self.history.entries.items);
+            try j.requireBatch(self.model, self.title, prefix.len + batch.len + 1 + @intFromBool(answer.virtual));
+        }
+        try memory.require(self.history.bytes, 0, try self.batchBytes(batch, answer));
     }
 
     pub fn declarations(self: *Session, arena: Allocator, binding: tools.Binding) ![]const msg.Declaration {
@@ -787,28 +791,23 @@ pub const Session = struct {
         };
         for (edits) |row| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .edit = row } });
     }
-    pub fn batchBytes(self: *Session, batch: []const msg.Message) !usize {
-        // Even an empty answer promotes the model identity and stop metadata.
-        var needed = try routing.reserveAnswer(self);
-        if (routing.enabled and self.journal == null) {
-            needed +|= try @import("store/memory.zig").selectionBytes(self.gpa, &self.history, self.model);
-            needed +|= try @import("store/route_state.zig").reservation(self, batch);
+    pub fn batchBytes(self: *Session, batch: []const msg.Message, answer: chat.Model) !usize {
+        var needed = try routing.reserveAnswer(self, answer);
+        if (self.journal == null) {
+            needed +|= try memory.selectionBytes(self.gpa, &self.history, self.model);
+            if (routing.enabled and answer.virtual) needed +|= try @import("store/route_state.zig").reservation(self);
         }
         for (batch) |m| needed +|= try msg.Entry.ownedSize(self.gpa, m);
         return needed;
-    }
-    fn requireRetryRoom(self: *Session) !void {
-        if (self.journal) |j| try j.requireRows(1);
-        limits.check(self.history.bytes, try self.batchBytes(&.{}), limits.max.history) catch return error.HistoryLimitExceeded;
     }
     test "retry admission includes mandatory deep-owned answer metadata" {
         const t = std.testing;
         var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "test" }, .provider = undefined };
         defer s.deinit();
         s.history.bytes = limits.max.history - @sizeOf(msg.Entry);
-        try t.expectError(error.HistoryLimitExceeded, s.requireRetryRoom());
+        try t.expectError(error.HistoryLimitExceeded, s.checkBatch(&.{}, s.model));
         s.history.bytes = 0;
-        try s.requireRetryRoom();
+        try s.checkBatch(&.{}, s.model);
     }
     fn finishRetry(self: *Session, attempt: *u8, reason: ?Bytes) !void {
         const n = attempt.*;
@@ -869,7 +868,7 @@ pub const Session = struct {
                     if (restart != .none) try self.cancel.check();
                     // A recovery rebuilds system/tool declarations only; new steering waits.
                     const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
-                    const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart);
+                    const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart, self.model);
                     if (prepared != .ready) {
                         if (restart == .queued_turn) try self.endAgent(base, false);
                         try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
@@ -890,7 +889,7 @@ pub const Session = struct {
                         target = routing.choose(self, a, false, failed) catch |err| break :answer try self.commit(try routing.failure(self, err));
                         if (try routing.compactBefore(self, a, target, trigger, &base)) {
                             // Rebuild system/tool declarations, without re-routing or claiming new input.
-                            _ = try self.prepare(a, null, null, runner.binding, .recovery);
+                            _ = try self.prepare(a, null, null, runner.binding, .recovery, target.model);
                         }
                         try routing.requireAnswer(self, target.model);
                     }
@@ -949,7 +948,7 @@ pub const Session = struct {
                 attempt.* += 1;
                 try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
                 try self.omitAttempt(a, first_result - 1);
-                try self.requireRetryRoom();
+                try self.checkBatch(&.{}, self.model);
                 // All borrowed events have been acknowledged. Drop request bytes before sleeping.
                 _ = pool.reset(.free_all);
                 retry.wait(self.clock, ms, &self.cancel) catch |err| {
@@ -977,7 +976,7 @@ pub const Session = struct {
         const entries = self.history.entries.items[base..];
         var filtered: std.ArrayList(msg.Entry) = .empty;
         defer filtered.deinit(self.gpa);
-        const strip = routing.enabled and self.history.selection != null;
+        const strip = self.history.selection != null;
         if (strip) for (entries) |item| {
             if (item.memory == .none and !item.hidden) try filtered.append(self.gpa, item);
         };

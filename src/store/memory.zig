@@ -16,10 +16,14 @@ pub fn message(a: Allocator, item: msg.Entry, id: Bytes, parent: std.json.Value)
 
 const Model = @import("../providers/chat.zig").Model;
 
-/// A physical response alone cannot reconstruct a virtual selection after JSONL export.
+/// A fork can stop at the user input, before any reply identifying the remote recipient.
+pub fn tracksSelection(history: *const msg.History, model: Model) bool {
+    return model.virtual or history.selection != null or std.mem.eql(u8, model.provider, "openai");
+}
+
 fn changes(history: *const msg.History, model: Model) [2]?msg.Message {
     const none = [2]?msg.Message{ null, null };
-    if (!model.virtual and history.selection == null) return none;
+    if (!tracksSelection(history, model)) return none;
     const api = if (model.virtual) @import("../models/virtual.zig").api else @import("../providers/chat_context.zig").api;
     const previous = if (history.selection) |i| history.entries.items[i].message else msg.Message{ .role = .custom };
     const changed = !std.mem.eql(u8, previous.model orelse "", model.id) or !std.mem.eql(u8, previous.provider orelse "", model.provider) or !std.mem.eql(u8, previous.api orelse "", api);
@@ -79,7 +83,7 @@ pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize)
     const raw = if (item.memory == .omit)
         try wire.encode(a, .{ .type = .context_edit, .id = id, .parentId = parent, .timestamp = stamp, .targetId = ref, .replacement = std.json.Value.null })
     else
-        try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = parent, .timestamp = stamp, .summary = m.summary, .firstKeptEntryId = ref, .tokensBefore = m.tokensBefore, .usage = m.usage, .details = m.details, .rhoOpenAIHistory = if (m.provider != null) @as(?bool, true) else null });
+        try wire.encode(a, .{ .type = .compaction, .id = id, .parentId = parent, .timestamp = stamp, .summary = m.summary, .firstKeptEntryId = ref, .tokensBefore = m.tokensBefore, .usage = m.usage, .details = m.details, .rhoOpenAIHistory = if (std.mem.eql(u8, m.provider orelse "", "openai")) @as(?bool, true) else null });
     return .{ .bytes = raw };
 }
 
@@ -87,12 +91,15 @@ pub fn require(used: usize, checkpoint: usize, reserve: usize) !void {
     limits.check(used, checkpoint +| reserve, limits.max.history) catch return error.HistoryLimitExceeded;
 }
 
+pub fn summaryProvider(history: *const msg.History, model: Model) ?Bytes {
+    return if (history.first_openai != null or std.mem.eql(u8, model.provider, "openai")) "openai" else null;
+}
+
 /// Stage just the new entry; old arenas stay owned by history even after the cut.
 pub fn preview(gpa: Allocator, a: Allocator, history: *const msg.History, session: [32]u8, plan: planning.Plan, summary: Bytes, usage: ?msg.Usage, stage: *msg.History, cancel: *const os.Cancel) !Journal.Checkpoint {
     const items = history.entries.items;
     if (plan.first >= items.len) return error.MissingSource;
-    const restricted = history.first_openai != null or std.mem.eql(u8, plan.model.provider, "openai");
-    _ = stage.append(gpa, .{ .role = .compactionSummary, .provider = if (restricted) "openai" else null, .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
+    _ = stage.append(gpa, .{ .role = .compactionSummary, .provider = summaryProvider(history, plan.model), .summary = summary, .tokensBefore = plan.tokensBefore, .timestamp = os.nowMs(.REALTIME), .usage = usage, .details = .{ .bytes = try wire.encode(a, plan.details) } }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
     const entry = &stage.entries.items[0];
     entry.source = items.len;
     entry.memory = .{ .keep = plan.first };

@@ -51,14 +51,9 @@ fn memoryRow(s: *const Session, value: wire.Raw) msg.Message {
 }
 
 /// The router runs after input commits. Reserve one possible state, not one per input.
-pub fn reservation(s: *const Session, batch: []const msg.Message) !usize {
-    if (!s.model.virtual or s.journal != null) return 0;
-    for (batch) |m| if (m.role != .system) {
-        var sample: [maximum]u8 = @splat(' ');
-        sample[0] = '0';
-        return msg.Entry.ownedSize(s.gpa, memoryRow(s, .{ .bytes = &sample }));
-    };
-    return 0;
+pub fn reservation(s: *const Session) !usize {
+    const sample: [maximum]u8 = @splat(' ');
+    return msg.Entry.ownedSize(s.gpa, memoryRow(s, .{ .bytes = &sample }));
 }
 
 /// Only the pre-journal case defers publication, borrowing data until the assistant commits.
@@ -75,7 +70,7 @@ pub fn update(s: *Session, a: Allocator, prior: ?wire.Raw, proposed: wire.Raw) !
         try s.cancel.check();
         if (s.journal) |j| {
             if (j.file == null) {
-                try j.requireBatch(s.model, s.title, s.history.entries.items.len + 2);
+                try j.requireBatch(s.model, s.title, j.unsaved(s.history.entries.items).len + 2);
                 return data;
             }
             break :blk try j.appendRouteState(a, data, &s.cancel);

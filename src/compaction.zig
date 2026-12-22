@@ -225,7 +225,7 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve
         try minimum.add(if (history == null) previous orelse "No prior history." else "x");
         if (prefix != null) try minimum.add(split_marker ++ "x");
         try minimum.files(plan.details);
-        const cost = try msg.Entry.ownedSize(s.gpa, .{ .role = .compactionSummary, .summary = minimum.bytes.items, .details = .{ .bytes = try wire.encode(a, plan.details) } });
+        const cost = try msg.Entry.ownedSize(s.gpa, .{ .role = .compactionSummary, .provider = memory.summaryProvider(&s.history, plan.model), .summary = minimum.bytes.items, .details = .{ .bytes = try wire.encode(a, plan.details) } });
         try memory.require(s.history.bytes, cost, reserve);
     }
     return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix };

@@ -122,7 +122,7 @@ pub const Reservation = struct {
     }
 };
 
-fn memoryReserve(s: *Session, a: Allocator, action: Action, point: Point) !Reservation {
+fn memoryReserve(s: *Session, a: Allocator, action: Action, point: Point, answer: chat.Model) !Reservation {
     if (s.journal != null) return .{};
     var result: Reservation = .{};
     if (point == .before) {
@@ -137,7 +137,7 @@ fn memoryReserve(s: *Session, a: Allocator, action: Action, point: Point) !Reser
     try batch.append(a, try msg.Message.text(a, .system, s.system));
     try msg.declare(a, &.{}, &batch, try s.declarations(a, binding));
     if (point == .before) try batch.append(a, point.before);
-    result.base = try s.batchBytes(batch.items);
+    result.base = try s.batchBytes(batch.items, answer);
     return result;
 }
 
@@ -153,7 +153,9 @@ pub fn compact(s: *Session, action: Action, point: Point, binding: Binding) !Out
     defer change.dispose();
     const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
     const a = change.pool.allocator();
-    change.reservation = try memoryReserve(s, a, action, point);
+    // Only a pre-request checkpoint reuses a binding. Other continuations must route again.
+    const answer = if (point == .routed) binding.model else s.model;
+    change.reservation = try memoryReserve(s, a, action, point, answer);
     const inputs = summary.prepare(s, a, "", protect, change.reservation.initialBytes(s), binding.model) catch |err| switch (err) {
         error.AlreadyCompacted, error.NothingToCompact => return .nothing,
         error.LimitExceeded, error.HistoryLimitExceeded => {
@@ -171,7 +173,7 @@ pub fn compact(s: *Session, action: Action, point: Point, binding: Binding) !Out
             defer s.gate.unlock();
             const queued = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
             try j.requireBatch(s.model, s.title, 4 + queued);
-        } else if (point == .routed or protect != null) try j.requireRows(3);
+        } else if (point == .routed or protect != null) try j.requireBatch(s.model, s.title, 3 + @as(usize, @intFromBool(answer.virtual)));
     }
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
     publish(&change, inputs, action == .recover, binding.policy.contextWindow) catch |err| {

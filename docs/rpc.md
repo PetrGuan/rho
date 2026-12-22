@@ -51,7 +51,7 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 切换会话先验证目标，预检失败不取消旧预热。取消正在准备或传输的预热时，最多保留一条已通过本地校验的前台命令；收回旧任务后才继续，不重放输入钩子或重新按前缀选择会话。期间仍可查询状态，新的竞争命令返回 `Busy`，显式 `abort` 也中止等待中的命令。落盘同步由工作线程执行；发布期间仍能读取状态和原投影，`get_entries`、新提问和切换可返回 `Busy`。`abort` 应答等待任务结束；已确认的追加即使遇到晚到的取消也会发布。
 
-使用[虚拟路由](m4-virtual.md)的 Zig 宿主会在 `get_state.model` 保留 `api:"rho-virtual"` 的用户选择，实际请求及助手消息则命名物理模型。`entry_appended` 可包含 `type:"custom"` 的分支路由状态；它不是提示或工具请求。正式 CLI 不接受注册指令。
+使用[虚拟路由](m4-virtual.md)的 Zig 宿主会在 `get_state.model` 保留 `api:"rho-virtual"` 的用户选择，实际请求及助手消息则命名物理模型。`entry_appended` 可包含 `type:"custom"` 的分支路由状态；它不是提示或工具请求。正式 CLI 不接受注册指令。`--no-session` 的 `get_entries` 和本地导出也会为虚拟选择及 OpenAI 来源保留 `model_change` 和 `thinking_level_change`，`get_messages` 不包含它们。
 
 ## 本地模型切换
 

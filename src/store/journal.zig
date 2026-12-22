@@ -743,6 +743,16 @@ pub const Journal = struct {
         try self.requireRows(rows + @intFromBool(extra.provider != null) + @intFromBool(extra.level != null) + @intFromBool(extra.title));
     }
 
+    pub fn unsaved(self: *const Journal, entries: []msg.Entry) []msg.Entry {
+        if (self.file != null) return &.{};
+        // A fork before the first user can already contain projected custom messages.
+        var pending = entries;
+        if (self.staged != null) while (pending.len != 0 and pending[0].source != null) {
+            pending = pending[1..];
+        };
+        return pending;
+    }
+
     pub const PendingState = struct { arena: Allocator, data: wire.Raw, event: wire.Raw = undefined };
     pub fn record(self: *Journal, entries: []msg.Entry, model: Model, title: ?Bytes) !void {
         return self.recordWithState(entries, model, title, null);
@@ -785,11 +795,7 @@ pub const Journal = struct {
                 try batch.add(.session_info, .{ .name = next.title });
             }
         }
-        var pending = if (initial) entries else entries[entries.len - 1 ..];
-        // A fork before the first user can already contain projected custom messages.
-        if (self.staged != null) while (pending.len != 0 and pending[0].source != null) {
-            pending = pending[1..];
-        };
+        const pending = if (initial) self.unsaved(entries) else entries[entries.len - 1 ..];
         for (pending, 0..) |entry, i| {
             if (i + 1 == pending.len) if (state) |staged| {
                 const start = batch.bytes.items.len;

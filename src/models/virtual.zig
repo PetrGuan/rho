@@ -137,7 +137,7 @@ fn memorySelection(s: *const Session) !@import("../store/transcript.zig").Saved 
         const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "") orelse return error.InvalidSavedModel;
         return .{ .model = m.model, .provider = provider, .has_openai = provider == .openai, .virtual = std.mem.eql(u8, m.api orelse "", api) };
     }
-    // Ordinary in-memory sessions have no selection records. A newly registered router must
+    // Plain local sessions have no selection records. A newly registered router must
     // not silently reinterpret an earlier literal response of the same name.
     if (s.model.virtual) {
         var cursor = std.mem.reverseIterator(items);
@@ -200,9 +200,9 @@ fn answerBytes(gpa: Allocator, model: chat.Model) !usize {
 }
 
 /// The queue must be admitted before routing. Account for the largest possible physical identity.
-pub fn reserveAnswer(s: *const Session) !usize {
-    var bytes = try answerBytes(s.gpa, s.model);
-    if (enabled and s.model.virtual) if (s.router) |router| {
+pub fn reserveAnswer(s: *const Session, answer: chat.Model) !usize {
+    var bytes = try answerBytes(s.gpa, answer);
+    if (enabled and answer.virtual) if (s.router) |router| {
         for (router.targets) |target| {
             if (!target.available or target.virtual) continue;
             const longest = Binding.bind(s, target, .minimal); // longest spelling unless clamped to off

@@ -186,6 +186,22 @@ class VirtualCases:
             self.assertIn(image['data'],pack(c.call('get_messages')))
         first,second=requests(c);self.assertNotIn(image['data'],pack(first));self.assertIn(image['data'],pack(second))
 
+    def test_virtual_import_cannot_dispatch_a_remote_memory_fork_ending_at_the_question(self):
+        from pathlib import Path
+        self.user_home()
+        with self.rpc('--model','openai/remote','--no-session',script=dict(responses=[completion('answer')])) as c:
+            ask(c,'private input');user,=c.call('get_fork_messages')['messages']
+            self.assertNotIn('model_change',pack(events(c,'agent_end')))
+            c.call('fork',position='at',entryId=user['entryId'])
+            self.assertEqual([m['role'] for m in c.call('get_messages')['messages']],['system','user'])
+            path=Path(c.call('rho_export_jsonl')['path']);rows=file_rows(path)[1:]
+            self.assertEqual(rows,c.call('get_entries')['entries']);self.assertEqual(rows[0]['provider'],'openai')
+            self.assertEqual(rows[-1]['id'],user['entryId'])
+        name=self.manage('--import-session',path).strip()
+        with self.rpc(*FLAGS,script=script([],[])) as c:
+            self.assertEqual(c.call('switch_session',sessionPath=name,ok=False),'ExplicitModelRequired')
+        self.assertFalse(routes(c) or requests(c))
+
     def test_virtual_activation_is_not_a_cross_provider_history_grant(self):
         self.saved('--model','openai/remote','--session-id','cloud')
         with self.rpc(*FLAGS,script=script([],[])) as c:
