@@ -607,7 +607,7 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled or memory.tracksSelection(&self.history, self.model)) self.checkBatch(batch.items, answer) catch |err| {
+        if (self.compaction.enabled or self.model.virtual) self.checkBatch(batch.items, answer) catch |err| {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };
@@ -973,14 +973,19 @@ pub const Session = struct {
         return self.settleAnswer(last);
     }
     fn endAgent(self: *Session, base: usize, retrying: bool) !void {
-        const entries = self.history.entries.items[base..];
+        var entries = self.history.entries.items[base..];
         var filtered: std.ArrayList(msg.Entry) = .empty;
         defer filtered.deinit(self.gpa);
-        const strip = self.history.selection != null;
-        if (strip) for (entries) |item| {
-            if (item.memory == .none and !item.hidden) try filtered.append(self.gpa, item);
-        };
-        try self.sink.emit(.{ .type = .agent_end, .messages = if (strip) filtered.items else entries, .willRetry = retrying });
+        if (self.journal == null) {
+            while (entries.len != 0 and entries[0].hidden) entries = entries[1..];
+            for (entries) |item| {
+                if (!item.hidden and item.memory == .none) continue;
+                for (entries) |row| if (row.memory == .none and !row.hidden) try filtered.append(self.gpa, row);
+                entries = filtered.items;
+                break;
+            }
+        }
+        try self.sink.emit(.{ .type = .agent_end, .messages = entries, .willRetry = retrying });
     }
     fn settleAnswer(self: *Session, last: msg.Message) !msg.Message {
         if (@hasDecl(@import("root"), "beforeSettlement")) @import("root").beforeSettlement();

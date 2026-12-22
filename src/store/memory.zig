@@ -16,14 +16,9 @@ pub fn message(a: Allocator, item: msg.Entry, id: Bytes, parent: std.json.Value)
 
 const Model = @import("../providers/chat.zig").Model;
 
-/// A fork can stop at the user input, before any reply identifying the remote recipient.
-pub fn tracksSelection(history: *const msg.History, model: Model) bool {
-    return model.virtual or history.selection != null or std.mem.eql(u8, model.provider, "openai");
-}
-
+/// A fork can stop at the user input, before any reply identifying the recipient.
 fn changes(history: *const msg.History, model: Model) [2]?msg.Message {
     const none = [2]?msg.Message{ null, null };
-    if (!tracksSelection(history, model)) return none;
     const api = if (model.virtual) @import("../models/virtual.zig").api else @import("../providers/chat_context.zig").api;
     const previous = if (history.selection) |i| history.entries.items[i].message else msg.Message{ .role = .custom };
     const changed = !std.mem.eql(u8, previous.model orelse "", model.id) or !std.mem.eql(u8, previous.provider orelse "", model.provider) or !std.mem.eql(u8, previous.api orelse "", api);

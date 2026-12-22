@@ -343,7 +343,14 @@ pub const History = struct {
         return if (self.checkpoint != null) .compactionSummary else null;
     }
     pub fn visible(self: *const History, a: Allocator) ![]const Entry {
-        if (self.excluded == 0 and self.checkpoint == null) return self.entries.items;
+        if (self.checkpoint == null) {
+            // An unchanged memory selection is just a hidden prefix, not a reason to copy every turn.
+            const items = self.entries.items;
+            for (items[0..self.excluded]) |e| {
+                if (!e.hidden) return self.snapshot(a);
+            }
+            return items[self.excluded..];
+        }
         return self.snapshot(a);
     }
     pub fn snapshot(self: *const History, a: Allocator) ![]const Entry {

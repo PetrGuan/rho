@@ -186,6 +186,20 @@ class VirtualCases:
             self.assertIn(image['data'],pack(c.call('get_messages')))
         first,second=requests(c);self.assertNotIn(image['data'],pack(first));self.assertIn(image['data'],pack(second))
 
+    def test_virtual_import_of_a_literal_local_question_requires_explicit_reselection(self):
+        from pathlib import Path
+        self.user_home()
+        with Server([completion('ok')]) as peer,self.rpc('--base-url',peer.url,'--model','auto','--no-session') as c:
+            ask(c,'original');user,=c.call('get_fork_messages')['messages']
+            c.call('fork',position='at',entryId=user['entryId'])
+            path=Path(c.call('rho_export_jsonl')['path']);rows=file_rows(path)[1:]
+            self.assertEqual(rows,c.call('get_entries')['entries']);self.assertEqual(rows[-1]['id'],user['entryId'])
+            self.assertEqual(rows[0]['modelId'],'auto');self.assertNotIn('rhoVirtual',rows[0])
+        name=self.manage('--import-session',path).strip()
+        with self.rpc(script=script([],[])) as c:
+            self.assertEqual(c.call('switch_session',sessionPath=name,ok=False),'ExplicitModelRequired')
+        self.assertFalse(routes(c) or requests(c))
+
     def test_virtual_import_cannot_dispatch_a_remote_memory_fork_ending_at_the_question(self):
         from pathlib import Path
         self.user_home()
@@ -201,6 +215,19 @@ class VirtualCases:
         with self.rpc(*FLAGS,script=script([],[])) as c:
             self.assertEqual(c.call('switch_session',sessionPath=name,ok=False),'ExplicitModelRequired')
         self.assertFalse(routes(c) or requests(c))
+
+    def test_virtual_import_checks_physical_answer_metadata_before_keeping_the_selection(self):
+        from context_cases import message
+        source=self.wd/'bad.jsonl'
+        for field,bad,reason in [('model','m'*4097,'InvalidSavedModel'),('thinkingLevel','bogus','InvalidSavedThinking')]:
+            with self.subTest(field=field):
+                row=message('answer','v','assistant','text',provider='local',model='small',stopReason='stop')
+                row['message'][field]=bad
+                rows=[dict(type='session',version=3,id='invalid',cwd=str(self.wd)),
+                      dict(type='model_change',id='v',parentId=None,provider='local',modelId='auto',rhoVirtual=True),row]
+                source.write_text('\n'.join(map(pack,rows)))
+                self.assertIn(reason,self.manage('--import-session',source,fail=True))
+                self.assertFalse(self.logs())
 
     def test_virtual_activation_is_not_a_cross_provider_history_grant(self):
         self.saved('--model','openai/remote','--session-id','cloud')

@@ -390,23 +390,29 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
         .session_info, .usage, .custom, .label, .branch_summary, .compaction, .context_edit => return null,
     };
     if (m.role != .assistant) return m;
-    if (m.provider) |name| {
-        const provider = std.meta.stringToEnum(msg.ProviderId, name);
-        if (provider == .openai) selected.has_openai = true;
-        // Only a later model_change can replace a virtual selection; replies name physical targets.
-        if (selected.virtual or std.mem.eql(u8, m.api orelse "", @import("../models/virtual.zig").api)) return m;
+    const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "");
+    if (provider == .openai) selected.has_openai = true;
+    // Only a later model_change can replace a virtual selection. Still validate the reply.
+    const preserve = selected.virtual or std.mem.eql(u8, m.api orelse "", @import("../models/virtual.zig").api);
+    if (!preserve) {
+        if (m.provider == null) return m;
         if (provider == null or provider != selected.provider) {
             selected.model = null;
             selected.thinking = null;
         }
         selected.provider = provider;
         if (provider == null) return m;
-        if (m.model) |model| {
-            if (!msg.validModel(model)) return error.InvalidSavedModel;
+    }
+    if (m.model) |model| {
+        if (!msg.validModel(model)) return error.InvalidSavedModel;
+        if (!preserve) {
             @memcpy(model_buf[0..model.len], model);
             selected.model = model_buf[0..model.len];
         }
-        if (m.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
+    }
+    if (m.thinkingLevel) |level| {
+        const thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
+        if (!preserve) selected.thinking = thinking;
     }
     return m;
 }

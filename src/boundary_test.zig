@@ -91,7 +91,9 @@ test "both preflight barriers reserve the run; rejection cannot consume queued w
         } else {
             try t.expect(race.failure == null);
             try t.expectEqual(3, race.calls);
-            for ([_]Bytes{ "initial", "steered", "followed" }, 0..) |text, i| try t.expectEqualStrings(text, s.history.entries.items[1 + 2 * i].message.content[0].text);
+            const messages = try s.history.snapshot(t.allocator);
+            defer t.allocator.free(messages);
+            for ([_]Bytes{ "initial", "steered", "followed" }, 0..) |text, i| try t.expectEqualStrings(text, messages[1 + 2 * i].message.content[0].text);
         }
         try s.reset();
         try t.expectEqual(0, s.pendingCount());
@@ -193,7 +195,9 @@ test "nested tokens are charged once, notes follow all results and explicit end 
     _ = try s.prompt(initial);
     try t.expectEqual(2, m.requests);
     try t.expectEqual(1, s.pendingCount());
-    try t.expectEqual(@import("limits.zig").max.blocks, s.history.entries.items[5].message.content.len);
+    const messages = try s.history.snapshot(t.allocator);
+    defer t.allocator.free(messages);
+    try t.expectEqual(@import("limits.zig").max.blocks, messages[5].message.content.len);
     try t.expectError(error.NotAtTurnBoundary, s.deferCustom(&.{}));
     _ = try s.continueRun();
     try t.expectEqual(4, m.requests);

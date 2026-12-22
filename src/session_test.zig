@@ -456,7 +456,7 @@ test "error before/after start, explicit result and abort have one assistant and
         };
         try t.expectEqual(expected, last.stopReason.?);
         for ([_]usize{ h.assistant_starts, h.assistant_ends, h.ends, h.settlements, h.turns }) |v| try t.expectEqual(1, v);
-        try t.expectEqual(3, s.history.entries.items.len);
+        try t.expectEqual(3, s.history.count());
         try t.expect(!s.busy());
         try t.expectEqual(1, h.calls);
         if (mode == .ok or mode == .direct) try t.expectEqualStrings(if (mode == .ok) "ok" else "final", last.content[0].text);
@@ -716,7 +716,7 @@ test "continue consumes one steer before follow-up; end leaves the remainder int
 test "new steering during next-turn preparation; queued messages own their images" {
     const plus = struct {
         fn prepare(_: ?*anyopaque, s: *Session) !void {
-            if (s.history.entries.items.len == 3) try s.queue(.steer, prompt);
+            if (s.history.count() == 3) try s.queue(.steer, prompt);
         }
     };
     var h: Harness = .{};
@@ -731,7 +731,9 @@ test "new steering during next-turn preparation; queued messages own their image
     }
     _ = try s.prompt(prompt);
     try t.expectEqual(3, h.calls);
-    for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, s.history.entries.items[5 + i].message.content[1].image.data[0]);
+    const messages = try s.history.snapshot(t.allocator);
+    defer t.allocator.free(messages);
+    for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, messages[5 + i].message.content[1].image.data[0]);
 }
 
 test "revocation in prepareNext or an earlier worker group stops later writes" {
@@ -816,8 +818,9 @@ fn twoTurn(a: Allocator) !void {
     try t.expectEqual(2, h.auth);
     try t.expectEqual(2, h.calls);
     try t.expectEqual(1, h.results);
-    try t.expectEqual(false, s.history.entries.items[3].message.isError.?);
-    try t.expectEqual(.custom, s.history.entries.items[1].message.role);
+    const messages = try s.history.visible(arena);
+    try t.expectEqual(false, messages[3].message.isError.?);
+    try t.expectEqual(.custom, messages[1].message.role);
 }
 
 test "each allocation may fail along the entire two-turn path, including tool reads and promotion" {

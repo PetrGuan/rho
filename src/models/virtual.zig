@@ -137,8 +137,7 @@ fn memorySelection(s: *const Session) !@import("../store/transcript.zig").Saved 
         const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "") orelse return error.InvalidSavedModel;
         return .{ .model = m.model, .provider = provider, .has_openai = provider == .openai, .virtual = std.mem.eql(u8, m.api orelse "", api) };
     }
-    // Plain local sessions have no selection records. A newly registered router must
-    // not silently reinterpret an earlier literal response of the same name.
+    // A host may install an older history consisting only of messages.
     if (s.model.virtual) {
         var cursor = std.mem.reverseIterator(items);
         while (cursor.next()) |entry| {

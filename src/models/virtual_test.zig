@@ -161,14 +161,19 @@ test "a later local answer does not clear remote history when handed to a virtua
     try t.expect(peer.routes == 0 and peer.sent == 0 and s.leaf() == leaf);
 }
 
-test "a memory fork at the remote user input retains authority before the assistant" {
-    const Remote = struct {
-        fn send(_: *anyopaque, _: request.Request, _: *chat.Decoder) !?msg.Message {
-            return .{ .role = .assistant, .model = "remote", .provider = "openai", .api = "openai-completions", .stopReason = .stop };
+test "a memory fork at the first input retains the literal selection before the assistant" {
+    try checkFork(.{ .id = "remote", .provider = "openai" });
+    try checkFork(.{ .id = "auto" });
+}
+
+fn checkFork(model: chat.Model) !void {
+    const Literal = struct {
+        fn send(_: *anyopaque, _: request.Request, d: *chat.Decoder) !?msg.Message {
+            return .{ .role = .assistant, .model = d.model.id, .provider = d.model.provider, .api = "openai-completions", .stopReason = .stop };
         }
     };
     var peer = Fake{};
-    var source: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .model = .{ .id = "remote", .provider = "openai" }, .provider = .{ .ctx = &peer, .send = Remote.send } };
+    var source: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .model = model, .provider = .{ .ctx = &peer, .send = Literal.send } };
     defer source.deinit();
     _ = try source.prompt(prompt);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -189,6 +194,11 @@ test "a memory fork at the remote user input retains authority before the assist
     try t.expectError(error.ExplicitModelRequired, target.continueRun());
     try t.expectError(error.ExplicitModelRequired, target.prompt(prompt));
     try t.expect(peer.routes == 0 and peer.sent == 0 and target.leaf() == leaf);
+    target.explicit_route = .{ .provider = .local, .id = "auto" };
+    if (std.mem.eql(u8, model.provider, "local")) {
+        _ = try target.continueRun();
+        try t.expect(peer.routes == 1 and peer.sent == 1);
+    } else try t.expectError(error.ExplicitModelRequired, target.continueRun());
 }
 
 test "the routed checkpoint needs only the rebuilt system and physical answer after publication" {

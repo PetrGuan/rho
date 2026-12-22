@@ -143,7 +143,7 @@ class RetryCases:
             c.call('prompt',message='test')
             self.assertEqual(c.until('agent_settled')['error'],'HistoryLimitExceeded')
             raw=c.call('get_entries')
-            self.assertEqual([r['type'] for r in raw['entries']],['message']*3)
+            self.assertEqual([r['type'] for r in raw['entries']],['model_change','thinking_level_change']+['message']*3)
             self.assertEqual(raw['entries'][-1]['message']['errorMessage'],'RateLimited')
             self.assertEqual(c.call('clone'),dict(cancelled=False))
             self.assertEqual(c.call('get_entries'),raw)
