@@ -274,6 +274,7 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
         const node = index.nodes.items[i];
         problem.* = node.line;
         if (turns.count != 0 and !turns.truncated and (i == plan.first or node.kind == .compaction or node.kind == .branch_summary)) return error.IncompleteSessionTurn;
+        if (node.openai_summary) selected.has_openai = true;
         if (node.kind == .context_edit or node.kind == .compaction) continue;
         var row = std.heap.ArenaAllocator.init(gpa);
         defer row.deinit();
@@ -298,10 +299,6 @@ pub fn restore(gpa: Allocator, owned: Allocator, index: *const records.Index, so
             continue;
         }
         if (node.kind == .branch_summary) {
-            if (wire.field(value, "rhoOpenAIHistory")) |flag| {
-                if (flag != .bool) return error.InvalidSessionRecord;
-                if (flag.bool) selected.has_openai = true;
-            }
             if (i >= plan.first) try context.summary(gpa, history, value, i, node.kind);
             continue;
         }

@@ -321,7 +321,7 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     }
     _ = try move.history.append(s.gpa, .{ .role = .branchSummary, .summary = text.bytes.items, .timestamp = time, .fromId = from });
     move.history.entries.items[move.history.entries.items.len - 1].source = index.nodes.items.len;
-    return .{ .id = id, .line = line.items, .result = raw, .branch = .{ .parent = move.leaf, .label_id = label_id } };
+    return .{ .id = id, .line = line.items, .result = raw, .openai_summary = restricted, .branch = .{ .parent = move.leaf, .label_id = label_id } };
 }
 
 test "a second summary request rejected before submission cannot erase the first bill" {

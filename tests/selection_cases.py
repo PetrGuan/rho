@@ -241,6 +241,21 @@ class SelectionCases:
             self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
             c.call('rho_navigate_tree',entryId='local');self.assertEqual(c.call('cycle_model')['model']['id'],'two')
 
+    def test_selection_compaction_generated_by_openai_keeps_route_restriction_without_a_turn(self):
+        from compaction_cases import answer,summary
+        self.choices()
+        src=self.prepare_summary([message('u',None,'user','earlier'),answer('a','u','response'),message('keep','a','user','continue')])
+        with self.rpc('--session','context','--model','openai/remote',script=dict(responses=[summary('remote summary')])) as c:
+            self.assertEqual(c.call('compact')['firstKeptEntryId'],'keep')
+        self.assertFalse(any(row['type']=='model_change' for row in file_rows(src)))
+        with self.rpc('--session','context','--model','one','--models','one,two',script={}) as c:
+            self.assertIn('remote summary',pack(c.call('get_messages')))
+            self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+            c.call('clone');self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
+            self.assertEqual(current(c),('local','one','off'))
+        self.assertFalse([e for e in c.trace if e['type']=='request'])
+        self.assertIs(file_rows(src)[-1]['rhoOpenAIHistory'],True)
+
     def test_selection_globstar_after_slash_means_descendants_not_the_bare_id(self):
         state=self.resource_home();save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id='team'),dict(id='team/chat')]))))
         for expr,ids in [('team/**',['team/chat']),('team,team/**',['team','team/chat'])]:

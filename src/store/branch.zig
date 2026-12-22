@@ -56,12 +56,12 @@ const Copy = struct {
     dest: *Journal,
     bytes: std.ArrayList(u8) = .empty,
 
-    fn append(self: *Copy, kind: records.Kind, role: ?msg.Role, id: Bytes, raw: Bytes) !void {
+    fn append(self: *Copy, kind: records.Kind, role: ?msg.Role, id: Bytes, raw: Bytes, openai_summary: bool) !void {
         const j = self.dest;
         const a = j.pool.allocator();
         const index = &j.index;
         try limits.check(0, raw.len, limits.max.record);
-        try index.add(a, .{ .id = try a.dupe(u8, id), .kind = kind, .role = role, .parent = index.leaf(), .offset = self.bytes.items.len, .len = raw.len, .line = index.lines + 1 });
+        try index.add(a, .{ .id = try a.dupe(u8, id), .kind = kind, .role = role, .openai_summary = openai_summary, .parent = index.leaf(), .offset = self.bytes.items.len, .len = raw.len, .line = index.lines + 1 });
         index.lines += 1;
         try limits.append(j.gpa, &self.bytes, raw, limits.max.history);
         try limits.append(j.gpa, &self.bytes, "\n", limits.max.history);
@@ -98,7 +98,7 @@ const Copy = struct {
             const id = try log.freshId(a);
             const index = &self.dest.index;
             const raw = try wire.encode(a, .{ .type = .label, .id = id, .parentId = index.parentValue(index.leaf()), .targetId = try records.string(value, "targetId"), .label = try records.string(value, "label"), .timestamp = try wire.str(value, "timestamp") });
-            try self.append(.label, null, id, raw);
+            try self.append(.label, null, id, raw, false);
         }
     }
 };
@@ -151,7 +151,7 @@ pub fn prepare(arena: Allocator, src: *const Journal, dest: *Journal, selection:
             if (redirects.get(boundary)) |next| raw = try change(a, raw, "firstKeptEntryId", index.parentValue(next));
         }
         if (node.parent != parent) raw = try change(a, raw, "parentId", index.parentValue(parent));
-        try copy.append(node.kind, node.role, node.id, raw);
+        try copy.append(node.kind, node.role, node.id, raw, node.openai_summary);
         parent = i;
     }
     try copy.labels(arena, src);
