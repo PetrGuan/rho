@@ -13,8 +13,13 @@ const rpc = @import("rpc.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
+const virtual = @import("models/virtual.zig");
+const Route = struct { id: Bytes, thinking: ?msg.Thinking = null, state: ?wire.Span = null, fail: bool = false, wait: bool = false };
 const Script = struct {
     responses: []const Bytes,
+    routing: ?struct { id: Bytes, targets: []const virtual.Target, decisions: []const Route } = null,
+    refused_at: ?usize = null,
+    overflow_at: ?usize = null,
     chunk: usize = 17,
     append_on_bind: bool = false,
     cancel_on_request: ?usize = null,
@@ -27,6 +32,8 @@ const Script = struct {
     full_on_retry: bool = false,
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
+    continuation_check: ?enum { wait, reject, fatal, routed_fatal, stalled } = null,
+    terminate_tools: bool = false,
     reject_input: ?Bytes = null,
     wait_input: ?Bytes = null,
     replacement_text: ?Bytes = null,
@@ -40,6 +47,7 @@ const Script = struct {
 pub const Replay = struct {
     script: Script,
     issued: usize = 0,
+    decisions: usize = 0,
     binds: usize = 0,
     bound: ?*session.Session = null,
     trace_gate: @import("runtime.zig").Gate = .{},
@@ -129,22 +137,8 @@ pub const Replay = struct {
         const wait = if (self.script.wait_input) |text| for (input.content) |part| {
             if (part == .text and std.mem.eql(u8, part.text, text)) break true;
         } else false else false;
-        // A test can change the queue while a prefix is claimed, then release preflight.
-        if (wait) if (self.hold_fd) |hold| {
-            self.hold_fd = null;
-            try os.write(hold, "!");
-            var fds = [_]std.c.pollfd{.{ .fd = hold, .events = std.c.POLL.IN, .revents = 0 }};
-            while (true) {
-                try cancel.check();
-                const n = std.c.poll(&fds, 1, 10);
-                if (n > 0) break;
-                if (n < 0 and std.c.errno(n) != .INTR) return error.Aborted;
-            }
-            var byte: [1]u8 = undefined;
-            if (try os.read(hold, &byte) != 1) return error.Aborted;
-            return cancel.check();
-        };
-        if (self.script.wait_first_preflight or wait) {
+        if (wait) return self.waitAtBarrier(cancel);
+        if (self.script.wait_first_preflight) {
             self.script.wait_first_preflight = false;
             var none: [0]std.c.pollfd = .{};
             while (!cancel.stopped()) _ = std.c.poll(&none, 0, 10);
@@ -155,11 +149,73 @@ pub const Replay = struct {
             return error.ScriptedPreflightFailure;
         }
     }
+    const tools = @import("tools/runner.zig");
+    pub fn terminate(_: ?*anyopaque, _: tools.Invocation, _: @import("runtime.zig").Result) !tools.Patch {
+        return .{ .terminate = true };
+    }
+    pub fn prepareNext(_: ?*anyopaque, s: *session.Session) !void {
+        try s.queue(.steer, .{ .role = .user, .content = &.{.{ .text = "held" }} });
+        s.commits.lock();
+        defer s.commits.unlock();
+        s.model = .{ .id = "literal" };
+    }
+    pub fn check(ctx: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
+        const self: *Replay = @ptrCast(@alignCast(ctx));
+        const mode = self.script.continuation_check.?;
+        if (!std.mem.eql(u8, model.id, if (mode == .routed_fatal or mode == .stalled) "small" else "literal")) return;
+        switch (mode) {
+            .reject => return error.NotAvailable,
+            .fatal, .routed_fatal => return error.SessionSyncFailed,
+            .stalled => return error.OutputStalled,
+            .wait => return self.waitAtBarrier(cancel),
+        }
+    }
+    // Change the queue during either model or input preflight, then release the worker.
+    fn waitAtBarrier(self: *Replay, cancel: *const os.Cancel) !void {
+        const hold = self.hold_fd orelse return self.waitForAbort(cancel);
+        self.hold_fd = null;
+        try os.write(hold, "!");
+        var fds = [_]std.c.pollfd{.{ .fd = hold, .events = std.c.POLL.IN, .revents = 0 }};
+        while (true) {
+            try cancel.check();
+            const n = std.c.poll(&fds, 1, 10);
+            if (n > 0) break;
+            if (n < 0 and std.c.errno(n) != .INTR) return error.Aborted;
+        }
+        var byte: [1]u8 = undefined;
+        if (try os.read(hold, &byte) != 1) return error.Aborted;
+        return cancel.check();
+    }
+    fn waitForAbort(self: *Replay, cancel: *const os.Cancel) !void {
+        if (self.hold_fd) |hold| {
+            self.hold_fd = null;
+            try os.write(hold, "!");
+        }
+        var none: [0]std.c.pollfd = .{};
+        while (!cancel.stopped()) _ = std.c.poll(&none, 0, 10);
+        return error.Aborted;
+    }
     pub fn finalText(p: ?*anyopaque, _: Allocator, text: Bytes) !?Bytes {
         const self: *Replay = @ptrCast(@alignCast(p.?));
         const replacement = self.script.replacement_text orelse return null;
         try self.trace(.{ .type = .finalize, .original = text, .replacement = replacement });
         return replacement;
+    }
+    pub fn router(self: *Replay) ?virtual.Router {
+        const config = self.script.routing orelse return null;
+        return .{ .id = config.id, .targets = config.targets, .ctx = self, .route = route };
+    }
+    fn route(ctx: *anyopaque, _: Allocator, query: virtual.Query) !virtual.Decision {
+        const self: *Replay = @ptrCast(@alignCast(ctx));
+        const decisions = self.script.routing.?.decisions;
+        const n = self.decisions;
+        self.decisions += 1;
+        try self.trace(.{ .type = .route, .reason = query.reason, .selection = query.selected.id, .thinking = query.selected.thinking, .state = query.state, .previous = if (query.previous) |m| m.model else null, .failed = if (query.failed) |m| m.model else null, .stop = if (query.failed) |m| m.stopReason else null, .messages = query.messages.len });
+        if (n >= decisions.len) return error.RouteExhausted;
+        const decision = decisions[n];
+        if (decision.fail) return error.FakeRouteFailure;
+        if (decision.wait) try self.waitForAbort(query.cancel);
+        return .{ .id = decision.id, .thinking = decision.thinking orelse std.meta.stringToEnum(msg.Thinking, query.selected.thinking).?, .state = if (decision.state) |v| .{ .bytes = v.bytes } else null };
     }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
         if (!self.script.rpc_hooks) return .{};
@@ -237,7 +293,8 @@ pub const Replay = struct {
         const stream = try self.claim();
         try self.trace(.{ .type = .request, .body = wire.Raw{ .bytes = req.body } });
         if (self.script.cancel_on_request == self.issued) return error.Aborted;
-        if ((self.script.full_on_retry or std.c.getenv("RHO_TEST_RETRY_SYNC") != null) and self.issued == 1) {
+        if (self.script.overflow_at == self.issued) return error.ContextLengthExceeded;
+        if (self.script.refused_at == self.issued or ((self.script.full_on_retry or std.c.getenv("RHO_TEST_RETRY_SYNC") != null) and self.issued == 1)) {
             decoder.retry_after_ms = 0;
             return error.RateLimited;
         }

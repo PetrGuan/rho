@@ -28,6 +28,8 @@ rho --provider local --models team/model:small --model team/custom:high --thinki
 
 参照固定 Pi 的[候选与前缀](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L120-L259)、[自定义回退与显式等级](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L442-L525)、[继续会话](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L544-L583)和[回归用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L478-L690)。`zig build store-probe` 后运行 `python3 -B tests/compare_resolve.py /path/to/pinned-pi zig-out/test/rho-store-test`，只用合成目录和布尔标志。
 
+Zig 宿主还可登记[虚拟模型](m4-virtual.md)。它只选择单次物理请求，不向 CLI 目录添加可执行脚本，也不能用会话记录注册路由器。
+
 ### 本地模型范围
 
 ```sh

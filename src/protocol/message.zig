@@ -253,7 +253,7 @@ pub const Entry = struct {
     memory_origin: ?[32]u8 = null,
     // Retain owned data through the session for in-flight snapshots and raw memory cursors.
     hidden: bool = false,
-    memory: union(enum) { none, omit: usize, keep: usize, cache_warm } = .none,
+    memory: union(enum) { none, omit: usize, keep: usize, cache_warm, route_state, model_change, thinking_level_change } = .none,
     detached_result: bool = false,
     pub fn memoryId(self: Entry, a: Allocator, session: [32]u8, number: usize) !Bytes {
         const origin = self.memory_origin orelse session;
@@ -298,6 +298,9 @@ pub const History = struct {
     bytes: usize = 0,
     excluded: usize = 0,
     checkpoint: ?usize = null,
+    selection: ?usize = null,
+    // A fork rebuilds this from its own prefix. Hiding messages does not remove provenance.
+    first_openai: ?usize = null,
     system_floor: usize = 0,
 
     // A memory fork before a reload must not revive a superseded authority snapshot.
@@ -340,7 +343,14 @@ pub const History = struct {
         return if (self.checkpoint != null) .compactionSummary else null;
     }
     pub fn visible(self: *const History, a: Allocator) ![]const Entry {
-        if (self.excluded == 0 and self.checkpoint == null) return self.entries.items;
+        if (self.checkpoint == null) {
+            // An unchanged memory selection is just a hidden prefix, not a reason to copy every turn.
+            const items = self.entries.items;
+            for (items[0..self.excluded]) |e| {
+                if (!e.hidden) return self.snapshot(a);
+            }
+            return items[self.excluded..];
+        }
         return self.snapshot(a);
     }
     pub fn snapshot(self: *const History, a: Allocator) ![]const Entry {
@@ -365,6 +375,7 @@ pub const History = struct {
         try limits.check(0, cost, limits.max.record);
         try limits.check(self.bytes, cost, limits.max.history);
         try self.entries.append(gpa, item);
+        if (self.first_openai == null and std.mem.eql(u8, m.provider orelse "", "openai")) self.first_openai = self.entries.items.len - 1;
         self.bytes += cost;
         return item.message;
     }
@@ -387,6 +398,7 @@ pub const History = struct {
 
     pub fn undoAppend(self: *History) void {
         const last = self.entries.pop().?;
+        if (self.first_openai == self.entries.items.len) self.first_openai = null;
         self.bytes -= last.pool.queryCapacity() + @sizeOf(Entry);
         last.pool.deinit();
     }

@@ -431,7 +431,7 @@ class RpcCases:
             messages=c.call('get_messages')['messages']
             self.assertEqual(messages[0]['content'][0]['text'],'bound')
             self.assertFalse(any(m['role']=='user' for m in messages))
-            self.assertEqual(len(c.call('get_entries')['entries']),len(messages))
+            self.assertEqual([e['message'] for e in c.call('get_entries')['entries'] if e['type']=='message'],messages)
             self.assertEqual(c.call('clear_queue'),dict(steering=['pending'],followUp=[]))
             c.call('set_steering_mode',mode='all')
             for text in ['kept','x'*32768,'tail']:

@@ -9,6 +9,7 @@ const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
 const tools = @import("tools/runner.zig");
 const Journal = @import("store/journal.zig").Journal;
+const memory = @import("store/memory.zig");
 const limits = @import("limits.zig");
 const retry = @import("retry.zig");
 const recovery = @import("recovery.zig");
@@ -32,67 +33,15 @@ pub const Hooks = struct {
     finishTurn: ?*const fn (?*anyopaque, msg.Message, []const msg.Entry) anyerror!Decision = null,
 };
 
-pub const Queue = struct {
-    const Item = struct { pool: std.heap.ArenaAllocator, message: msg.Message, cost: wire.Cost };
-    mode: enum { one, all } = .one,
-    items: std.ArrayList(Item) = .empty,
-    bytes: usize = 0,
-    cost: wire.Cost = .{},
-    claimed: usize = 0,
-
-    fn available(self: *const Queue) []const Item {
-        return self.items.items[self.claimed..];
-    }
-    fn drop(self: *Queue, item: Item) void {
-        self.cost.bytes -= item.cost.bytes;
-        self.cost.tokens -= item.cost.tokens;
-        self.bytes -= item.pool.queryCapacity() + @sizeOf(msg.Entry);
-        item.pool.deinit();
-    }
-    fn clearPending(self: *Queue) void {
-        while (self.items.items.len > self.claimed) self.drop(self.items.pop().?);
-    }
-    fn clear(self: *Queue, gpa: Allocator) void {
-        for (self.items.items) |item| item.pool.deinit();
-        self.items.deinit(gpa);
-        self.* = .{ .mode = self.mode };
-    }
-    fn checkBytes(self: *const Queue, item: *const msg.Entry) !usize {
-        const bytes = item.pool.queryCapacity() + @sizeOf(msg.Entry);
-        try limits.check(self.bytes, bytes, limits.max.queued_bytes);
-        return bytes;
-    }
-    fn add(self: *Queue, gpa: Allocator, m: msg.Message, cost: wire.Cost) !void {
-        try limits.check(self.items.items.len, 1, limits.max.events);
-        const item = try msg.Entry.init(gpa, m);
-        errdefer item.pool.deinit();
-        const bytes = try self.checkBytes(&item);
-        try self.items.append(gpa, .{ .pool = item.pool, .message = item.message, .cost = cost });
-        self.bytes += bytes;
-        self.cost.bytes += cost.bytes;
-        self.cost.tokens += cost.tokens;
-    }
-    fn text(m: msg.Message) Bytes {
-        for (m.content) |part| if (part == .text) return part.text;
-        return "";
-    }
-    fn texts(self: *const Queue, a: Allocator) ![]const Bytes {
-        const items = try a.alloc(Bytes, self.available().len);
-        for (self.available(), items) |item, *dest| dest.* = try a.dupe(u8, text(item.message));
-        return items;
-    }
-    fn select(self: *const Queue, arena: Allocator, out: *std.ArrayList(msg.Message), maximum: usize) !void {
-        const items = self.available();
-        const n = @min(items.len, if (self.mode == .all) maximum else @min(1, maximum));
-        for (items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
-    }
-};
+pub const Queue = @import("input_queue.zig").Queue;
+const routing = @import("models/virtual.zig");
 
 pub const Session = struct {
     gpa: Allocator,
     cwd: Bytes,
     system: Bytes,
     model: chat.Model,
+    router: ?*const routing.Router = null,
     provider: Provider,
     registry: []const tools.Tool = &.{tools.read},
     credential_files: tools.CredentialFiles = .{},
@@ -111,6 +60,7 @@ pub const Session = struct {
     retry_policy: retry.Policy = .{},
     warming: ?*cache.Warmer = null,
     retrying: bool = false,
+    rejected_model: ?anyerror = null,
     memory_id: [32]u8 = @splat('0'),
     steering: Queue = .{},
     follow_up: Queue = .{},
@@ -150,7 +100,7 @@ pub const Session = struct {
     /// Binding can append context before the first turn. The subscriber sees the owned copy.
     pub fn appendStartup(self: *Session, content: []const msg.Block) !void {
         if (self.busy()) return error.Busy;
-        const saved = try self.record(.{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
+        const saved = try self.record(.{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) }, null);
         try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .custom_message = saved.content } });
     }
 
@@ -317,7 +267,7 @@ pub const Session = struct {
                     if (t.summary == null) return;
                     break :blk try @import("compaction.zig").branch(s, a, t, &self.move, &self.usage) orelse return;
                 },
-                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus, null, 0)).finish(s, a, &self.move.history, &self.usage),
+                .compact => |focus| try (try @import("compaction.zig").prepare(s, a, focus, null, 0, null)).finish(s, a, &self.move.history, &self.usage),
             };
             try self.publish(cp);
         }
@@ -536,6 +486,7 @@ pub const Session = struct {
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
         self.request_uncertain = false;
+        self.rejected_model = null;
         self.cancel = .{};
         self.initial_steers = self.steering.items.items.len;
         self.active = true;
@@ -552,18 +503,27 @@ pub const Session = struct {
         self.gate.wake();
     }
 
-    fn record(self: *Session, m: msg.Message) !msg.Message {
+    fn record(self: *Session, m: msg.Message, state: ?*Journal.PendingState) !msg.Message {
         // Snapshot readers never hold this lock across a listener or a stdout write.
         self.commits.lock();
         defer self.commits.unlock();
+        if (routing.enabled) try routing.checkSelection(self);
+        const start = self.history.entries.items.len;
+        const selection = self.history.selection;
+        const excluded = self.history.excluded;
+        errdefer {
+            while (self.history.entries.items.len > start) self.history.undoAppend();
+            self.history.selection = selection;
+            self.history.excluded = excluded;
+        }
+        if (self.journal == null) memory.remember(self.gpa, &self.history, self.model) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
         const saved = self.history.append(self.gpa, m) catch |err| {
             if (err == error.LimitExceeded and m.role != .toolResult) return error.HistoryLimitExceeded;
             return err;
         };
-        errdefer self.history.undoAppend();
         if (m.role == .assistant) try self.history.checkResults(m);
         if (self.journal) |journal| {
-            try journal.record(self.history.entries.items, self.model, self.title);
+            try journal.recordWithState(self.history.entries.items, self.model, self.title, state);
         } else {
             const n = self.history.entries.items.len - 1;
             self.history.entries.items[n].source = n;
@@ -572,9 +532,9 @@ pub const Session = struct {
     }
 
     fn commit(self: *Session, m: msg.Message) !msg.Message {
-        return self.commitFrom(m, null);
+        return self.commitFrom(m, null, null);
     }
-    fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue) !msg.Message {
+    fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue, state: ?*Journal.PendingState) !msg.Message {
         var value = m;
         value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
@@ -598,7 +558,8 @@ pub const Session = struct {
             };
             if (parts) |blocks| value.content = blocks;
         };
-        const saved = try self.record(value);
+        const saved = try self.record(value, state);
+        if (state) |staged| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .route_state = staged.event } });
         if (source) |q| {
             self.gate.lock();
             defer self.gate.unlock();
@@ -611,8 +572,13 @@ pub const Session = struct {
 
     const Restart = enum { none, refusal, recovery, continuation, queued, queued_turn };
     const Prepared = enum { ready, queue_empty, queue_full };
-    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart) !Prepared {
+    fn prepare(self: *Session, arena: Allocator, initial: ?msg.Message, delivery: ?Delivery, binding: tools.Binding, restart: Restart, answer: chat.Model, recheck: bool) !Prepared {
         const queued = restart == .queued or restart == .queued_turn;
+        if (queued) {
+            if (self.pendingCount() == 0) return .queue_empty;
+            if (self.sink.beforeClaim) |wake| try wake.notify(wake.ctx);
+        }
+        if (recheck) try self.preflightNext();
         var batch: std.ArrayList(msg.Message) = .empty;
         for (self.history.entries.items) |entry| {
             if (!entry.hidden and entry.message.role == .system) break;
@@ -648,7 +614,7 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        if (self.compaction.enabled) self.checkBatch(batch.items) catch |err| {
+        if (self.journal != null or self.compaction.enabled or self.model.virtual or memory.pendingSelection(&self.history, self.model) != .none) self.checkBatch(batch.items, answer) catch |err| {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };
@@ -659,13 +625,16 @@ pub const Session = struct {
             try self.sink.emit(.{ .type = .turn_start });
             try self.cancel.check();
         }
-        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
+        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null, null);
         return .ready;
     }
 
-    fn checkBatch(self: *Session, batch: []const msg.Message) !void {
-        if (self.journal) |j| try j.requireBatch(self.model, self.title, batch.len + 1);
-        try @import("store/memory.zig").require(self.history.bytes, 0, try self.batchBytes(batch));
+    fn checkBatch(self: *Session, batch: []const msg.Message, answer: chat.Model) !void {
+        if (self.journal) |j| {
+            const prefix = j.unsaved(self.history.entries.items);
+            try j.requireBatch(self.model, self.title, prefix.len + batch.len + 1 + @intFromBool(answer.virtual));
+        }
+        try memory.require(self.history.bytes, 0, try self.batchBytes(batch, answer));
     }
 
     pub fn declarations(self: *Session, arena: Allocator, binding: tools.Binding) ![]const msg.Declaration {
@@ -679,17 +648,17 @@ pub const Session = struct {
         return decls[0..count];
     }
 
-    fn respond(self: *Session, arena: Allocator, observed: *recovery.Observed) !msg.Message {
-        var decoder = chat.Decoder.init(arena, self.gpa, self.sink, self.model);
-        decoder.check_overflow = self.compaction.enabled;
+    fn respond(self: *Session, arena: Allocator, observed: *recovery.Observed, target: routing.Binding) !msg.Message {
+        var decoder = chat.Decoder.init(arena, self.gpa, self.sink, target.model);
+        decoder.check_overflow = target.policy.enabled;
         defer decoder.deinit();
         // A later wall-clock sample can mistake this fresh stream for a cached response.
         const start: rt.Timing = .{ .wall = decoder.timestamp, .ticks = self.clock.now() };
-        var m = request.send(self, arena, &decoder, .request) catch |err| blk: {
+        var m = request.send(self, arena, &decoder, .{ .request = target.policy }) catch |err| blk: {
             // Keep this independent of history and listener success. A completed
             // response followed by an interrupted tool is not an uncertain POST.
             self.request_uncertain = decoder.request_sent and !decoder.terminated();
-            if (err == error.OutOfMemory or err == error.WriteFailed) return err;
+            if (request.fatal(err)) return err;
             const aborted = err == error.Aborted;
             if (!aborted and !decoder.request_sent and !decoder.started) switch (err) {
                 error.RateLimited, error.HttpTransport => observed.retry_after = decoder.retry_after_ms,
@@ -710,10 +679,14 @@ pub const Session = struct {
         };
         observed.input = decoder.input_known;
         observed.output = decoder.output_known;
-        m.thinkingLevel = self.model.thinking;
+        m.thinkingLevel = target.model.thinking;
         if (m.timestamp == 0) m.timestamp = start.wall;
         m.durationMs = start.elapsed(self.clock, m.timestamp, m.durationMs);
         if (!decoder.started) try self.sink.emit(.{ .type = .message_start, .message = m });
+        if (target.pending) |data| {
+            var state = Journal.PendingState{ .arena = arena, .data = data };
+            return self.commitFrom(m, null, &state);
+        }
         return self.commit(m);
     }
 
@@ -745,14 +718,25 @@ pub const Session = struct {
         if (self.trace.active()) self.trace.end(telemetry.Status.outcome(result, self.progress.settled_aborted));
         return result;
     }
+    fn preflightModel(self: *Session) !void {
+        try self.cancel.check();
+        try routing.checkSelection(self);
+        if (self.model.virtual) try self.router.?.validate() else try request.check(self, self.model);
+        try self.cancel.check();
+    }
+    fn preflightNext(self: *Session) !void {
+        self.preflightModel() catch |err| {
+            self.rejected_model = err;
+            return err;
+        };
+    }
     fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {
         const binding = tools.Binding.pin(&self.cwd, &self.writes);
         if (initial) |input| if (self.hooks.preflight) |check| {
+            try routing.checkSelection(self);
             try check(self.hooks.ctx, input, &self.cancel);
         };
-        try self.cancel.check();
-        try request.check(self);
-        try self.cancel.check();
+        try self.preflightModel();
         self.sink.progress = &self.progress;
         var runner: tools.Runner = .{
             .gpa = self.gpa,
@@ -805,7 +789,7 @@ pub const Session = struct {
             break :blk next;
         };
         for (notes.items.items) |note| {
-            const saved = try self.record(note.message);
+            const saved = try self.record(note.message, null);
             try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .custom_message = saved.content } });
         }
         return decision;
@@ -822,24 +806,23 @@ pub const Session = struct {
         };
         for (edits) |row| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .edit = row } });
     }
-    pub fn batchBytes(self: *Session, batch: []const msg.Message) !usize {
-        // Even an empty answer promotes the model identity and stop metadata.
-        var needed = try msg.Entry.ownedSize(self.gpa, .{ .role = .assistant, .provider = self.model.provider, .api = @import("providers/chat_context.zig").api, .model = self.model.id, .thinkingLevel = self.model.thinking, .stopReason = .stop, .rawStopReason = "stop" });
+    pub fn batchBytes(self: *Session, batch: []const msg.Message, answer: chat.Model) !usize {
+        var needed = try routing.reserveAnswer(self, answer);
+        if (self.journal == null) {
+            needed +|= try memory.selectionBytes(self.gpa, &self.history, self.model);
+            if (routing.enabled and answer.virtual) needed +|= try @import("store/route_state.zig").reservation(self);
+        }
         for (batch) |m| needed +|= try msg.Entry.ownedSize(self.gpa, m);
         return needed;
-    }
-    fn requireRetryRoom(self: *Session) !void {
-        if (self.journal) |j| try j.requireRows(1);
-        limits.check(self.history.bytes, try self.batchBytes(&.{}), limits.max.history) catch return error.HistoryLimitExceeded;
     }
     test "retry admission includes mandatory deep-owned answer metadata" {
         const t = std.testing;
         var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "test" }, .provider = undefined };
         defer s.deinit();
         s.history.bytes = limits.max.history - @sizeOf(msg.Entry);
-        try t.expectError(error.HistoryLimitExceeded, s.requireRetryRoom());
+        try t.expectError(error.HistoryLimitExceeded, s.checkBatch(&.{}, s.model));
         s.history.bytes = 0;
-        try s.requireRetryRoom();
+        try s.checkBatch(&.{}, s.model);
     }
     fn finishRetry(self: *Session, attempt: *u8, reason: ?Bytes) !void {
         const n = attempt.*;
@@ -859,11 +842,11 @@ pub const Session = struct {
     }
     fn drive(self: *Session, initial: ?msg.Message, runner: *tools.Runner, attempt: *u8) !msg.Message {
         try self.sink.emit(.{ .type = .agent_start });
-        if (self.compaction.enabled and initial != null and self.history.count() != 0) {
+        if (!self.model.virtual and self.compaction.enabled and initial != null and self.history.count() != 0) {
             var check = std.heap.ArenaAllocator.init(self.gpa);
             defer check.deinit();
-            if (try recovery.threshold(self, check.allocator())) {
-                const outcome = try recovery.compact(self, .threshold, .{ .before = initial.? });
+            if (try recovery.threshold(self, check.allocator(), .selected(self))) {
+                const outcome = try recovery.compact(self, .threshold, .{ .before = initial.? }, .selected(self));
                 try self.cancel.check();
                 if (outcome == .failed) return error.AutoCompactionFailed;
             }
@@ -883,38 +866,47 @@ pub const Session = struct {
             const resubmitting = restart == .recovery;
             const queued = restart == .queued or restart == .queued_turn;
             if (restart != .none and !queued) try self.sink.emit(.{ .type = .agent_start });
-            if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) {
-                if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
-            }
+            const prepare_next = if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) self.hooks.prepareNext else null;
+            if (prepare_next) |f| try f(self.hooks.ctx, self);
             if (!queued) try self.sink.emit(.{ .type = .turn_start });
+            // A refused request has already committed its inputs and previous tools.
+            if (turns < limits.max.turns and restart != .refusal) {
+                const start = self.history.entries.items.len;
+                if (restart != .none) try self.cancel.check();
+                // A recovery rebuilds system/tool declarations only; new steering waits.
+                const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
+                const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart, self.model, prepare_next != null);
+                if (prepared != .ready) {
+                    if (restart == .queued_turn) try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
+                    try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
+                    return last;
+                }
+                if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
+                    if (entry.hidden or entry.message.role == .system) continue;
+                    trigger = entry.source;
+                    break;
+                };
+            }
+            var target = routing.Binding.selected(self);
             if (turns == limits.max.turns) {
                 // Close the lifecycle without allowing a runaway model another request.
                 const failure: msg.Message = .{ .role = .assistant, .stopReason = .@"error", .errorMessage = "Turn limit reached", .timestamp = os.nowMs(.REALTIME) };
                 try self.sink.emit(.{ .type = .message_start, .message = failure });
                 last = try self.commit(failure);
             } else {
-                // A refused request has already committed its inputs and previous tools.
-                if (restart != .refusal) {
-                    const start = self.history.entries.items.len;
-                    if (restart != .none) try self.cancel.check();
-                    // A recovery rebuilds system/tool declarations only; new steering waits.
-                    const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
-                    const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart);
-                    if (prepared != .ready) {
-                        if (restart == .queued_turn) try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
-                        try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
-                        return last;
-                    }
-                    if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
-                        if (entry.message.role == .system) continue;
-                        trigger = entry.source;
-                        break;
-                    };
-                }
-                // A first publication can include startup entries in addition to this batch.
-                if (self.compaction.enabled) if (self.journal) |j| try j.requireRows(1);
                 turns += 1;
-                last = try self.respond(a, &observed);
+                last = answer: {
+                    if (routing.enabled and self.model.virtual) {
+                        const failed = if (restart == .refusal or resubmitting) last else null;
+                        target = routing.choose(self, a, false, failed) catch |err| break :answer try self.commit(try routing.failure(self, err));
+                        if (try routing.compactBefore(self, a, target, trigger, &base)) {
+                            // Rebuild system/tool declarations, without re-routing or claiming new input.
+                            _ = try self.prepare(a, null, null, runner.binding, .recovery, target.model, false);
+                        }
+                        try routing.requireAnswer(self, target.model);
+                    }
+                    break :answer try self.respond(a, &observed, target);
+                };
             }
             restart = .none;
             if (attempt.* > 0 and last.stopReason != .@"error") {
@@ -934,11 +926,11 @@ pub const Session = struct {
             const continuing = more and last.stopReason == .toolUse;
             const tool_source = if (continuing) self.history.entries.items[first_result - 1].source else null;
             if (can_continue and self.compaction.enabled) {
-                var action = self.compaction.classify(last, self.model, observed);
+                var action = target.policy.classify(last, target.model, observed);
                 const completed = last.stopReason == .stop or continuing or (last.stopReason == .length and observed.output);
-                if (action == null and completed and try recovery.threshold(self, a)) action = .threshold;
+                if (action == null and completed and try recovery.threshold(self, a, target)) action = .threshold;
                 if (action) |kind| {
-                    try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
+                    try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
                     try self.finishRetry(attempt, last.errorMessage);
                     if (kind == .recover) {
                         if (recovered) {
@@ -950,13 +942,13 @@ pub const Session = struct {
                         try self.omitAttempt(a, first_result - 1);
                     }
                     _ = pool.reset(.free_all);
-                    const outcome = try recovery.compact(self, kind, .{ .after = .{ .answer = first_result - 1, .protect = if (kind == .recover) trigger else tool_source, .forced = next == .again } });
+                    const outcome = try recovery.compact(self, kind, .{ .after = .{ .answer = first_result - 1, .protect = if (kind == .recover) trigger else tool_source, .forced = next == .again } }, target);
                     if (continuing and outcome == .failed and !self.cancel.stopped()) return error.AutoCompactionFailed;
                     const again = if (kind == .recover) outcome == .committed else continuing or (last.stopReason == .stop and (self.pendingCount() != 0 or next == .again));
                     if (!again or self.cancel.stopped() or outcome == .failed) return self.settleAnswer(last);
                     base = self.history.entries.items.len;
                     follow = kind != .recover and !continuing;
-                    trigger = tool_source;
+                    if (kind != .recover) trigger = tool_source;
                     restart = if (kind == .recover) .recovery else if (follow and next != .again) .queued else .continuation;
                     continue;
                 }
@@ -964,11 +956,11 @@ pub const Session = struct {
             if (can_continue and !resubmitting and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, observed.retry_after)) |ms| {
                 self.setRetryWait(true);
                 defer self.setRetryWait(false);
-                try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = true });
+                try self.sink.endAgent(self.gpa, self.history.entries.items[base..], true);
                 attempt.* += 1;
                 try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
                 try self.omitAttempt(a, first_result - 1);
-                try self.requireRetryRoom();
+                try self.checkBatch(&.{}, self.model);
                 // All borrowed events have been acknowledged. Drop request bytes before sleeping.
                 _ = pool.reset(.free_all);
                 retry.wait(self.clock, ms, &self.cancel) catch |err| {
@@ -983,16 +975,20 @@ pub const Session = struct {
                 continue;
             };
             if (next == .end or self.cancel.stopped() or last.stopReason == .@"error" or last.stopReason == .aborted or last.stopReason == .length) break;
-            if (!more and self.pendingCount() == 0 and next != .again) break;
+            if (!more and next != .again) {
+                // clear_queue can withdraw the sole reason for a new turn during preflight.
+                if (self.pendingCount() == 0) break;
+                if (can_continue) restart = .queued_turn;
+            }
             trigger = tool_source;
             follow = !more;
-            if (self.compaction.enabled and can_continue and last.stopReason == .stop and next != .again) restart = .queued_turn;
         }
-        try self.sink.emit(.{ .type = .agent_end, .messages = self.history.entries.items[base..], .willRetry = false });
+        try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
         try self.finishRetry(attempt, if (self.cancel.stopped()) "Retry cancelled" else last.errorMessage orelse "Retry failed");
         return self.settleAnswer(last);
     }
     fn settleAnswer(self: *Session, last: msg.Message) !msg.Message {
+        if (@hasDecl(@import("root"), "beforeSettlement")) @import("root").beforeSettlement();
         try self.sink.emit(.{ .type = .agent_settled, .aborted = last.stopReason == .aborted or self.cancel.stopped() });
         return last;
     }

@@ -116,13 +116,22 @@ pub fn malformed(err: anyerror) bool {
 pub const Saved = struct {
     // A later local turn, edit or checkpoint doesn't authorize a different local recipient.
     has_openai: bool = false,
+    virtual: bool = false,
     provider: ?msg.ProviderId = null,
     model: ?Bytes = null,
     thinking: ?msg.Thinking = null,
     title: ?Bytes = null,
 
+    pub fn checkRouting(self: Saved, target: Bytes, id: Bytes, virtual_model: bool, explicit: bool) !void {
+        if (virtual_model and self.has_openai) return error.ExplicitModelRequired;
+        if (self.provider != .local or !std.mem.eql(u8, target, "local") or !std.mem.eql(u8, self.model orelse "", id)) return;
+        if (self.virtual and !virtual_model) return error.VirtualModelUnavailable;
+        if (!self.virtual and virtual_model and !explicit) return error.ExplicitModelRequired;
+    }
+
     /// An OSC resume precondition is not a new grant to send history across providers.
     pub fn canResumeAs(self: Saved, target: Bytes, expected: Bytes) bool {
+        if (self.virtual) return false;
         const provider = self.provider orelse return false;
         const id = self.model orelse return false;
         if (!std.mem.eql(u8, @tagName(provider), target) or !std.mem.eql(u8, id, expected)) return false;
@@ -365,6 +374,9 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
             const provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            const flag = wire.field(value, "rhoVirtual") orelse Value{ .bool = false };
+            if (flag != .bool or (flag.bool and provider != .local)) return error.InvalidSavedModel;
+            selected.virtual = flag.bool;
             if (provider == .openai) selected.has_openai = true;
             if (provider != selected.provider) selected.thinking = null;
             selected.provider = provider;
@@ -378,21 +390,29 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
         .session_info, .usage, .custom, .label, .branch_summary, .compaction, .context_edit => return null,
     };
     if (m.role != .assistant) return m;
-    if (m.provider) |name| {
-        const provider = std.meta.stringToEnum(msg.ProviderId, name);
-        if (provider == .openai) selected.has_openai = true;
+    const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "");
+    if (provider == .openai) selected.has_openai = true;
+    // Only a later model_change can replace a virtual selection. Still validate the reply.
+    const preserve = selected.virtual or std.mem.eql(u8, m.api orelse "", @import("../models/virtual.zig").api);
+    if (!preserve) {
+        if (m.provider == null) return m;
         if (provider == null or provider != selected.provider) {
             selected.model = null;
             selected.thinking = null;
         }
         selected.provider = provider;
         if (provider == null) return m;
-        if (m.model) |model| {
-            if (!msg.validModel(model)) return error.InvalidSavedModel;
+    }
+    if (m.model) |model| {
+        if (!msg.validModel(model)) return error.InvalidSavedModel;
+        if (!preserve) {
             @memcpy(model_buf[0..model.len], model);
             selected.model = model_buf[0..model.len];
         }
-        if (m.thinkingLevel) |level| selected.thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
+    }
+    if (m.thinkingLevel) |level| {
+        const thinking = std.meta.stringToEnum(msg.Thinking, level) orelse return error.InvalidSavedThinking;
+        if (!preserve) selected.thinking = thinking;
     }
     return m;
 }

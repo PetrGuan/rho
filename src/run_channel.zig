@@ -10,9 +10,10 @@ const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
 
 const Question = @import("tools/approval.zig").Question;
-const Packet = union(enum) { event: events.Event, confirmation: *Question };
 
 pub const Run = struct {
+    pub const Packet = union(enum) { event: events.Event, confirmation: *Question, before_claim };
+
     session: *Session,
     thread: ?std.Thread = null,
     fds: [2]c_int = .{ -1, -1 },
@@ -29,6 +30,19 @@ pub const Run = struct {
 
     pub fn active(self: *const Run) bool {
         return self.thread != null;
+    }
+    /// Only inspect the worker's rejection after joining. Infrastructure failures stay fatal.
+    pub fn recoverable(self: *const Run, err: anyerror) bool {
+        if (self.active() or @import("providers/request.zig").fatal(err)) return false;
+        return switch (err) {
+            error.HistoryLimitExceeded, error.ToolResultsExceedHistoryBudget, error.QueuedInputRejected, error.AutoCompactionFailed, error.Aborted => true,
+            else => if (self.session.rejected_model) |failure| failure == err else false,
+        };
+    }
+    pub fn fatalChange(self: *const Run, action: Session.Action, err: anyerror) bool {
+        if (self.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return true;
+        const summary = action == .compact or (action == .tree and action.tree.summary != null);
+        return summary and @import("providers/request.zig").fatal(err);
     }
     pub fn deinit(self: *Run) ?anyerror {
         if (self.active()) {
@@ -64,7 +78,7 @@ pub const Run = struct {
         errdefer self.input.pool.deinit();
         self.previous = self.session.sink;
         self.listener[0] = .{ .ctx = self, .notify = relay };
-        self.session.sink = .{ .listeners = &self.listener };
+        self.session.sink = .{ .listeners = &self.listener, .beforeClaim = .{ .ctx = self, .notify = beforeClaim } };
         errdefer self.session.sink = self.previous;
         self.thread = try self.session.startWorker(self.input.message, self, done);
     }
@@ -125,6 +139,10 @@ pub const Run = struct {
         const self: *Run = @ptrCast(@alignCast(ptr));
         try self.post(.{ .event = event });
     }
+    fn beforeClaim(ptr: *anyopaque) !void {
+        const self: *Run = @ptrCast(@alignCast(ptr));
+        try self.post(.before_claim);
+    }
     pub fn ask(self: *Run, question: *Question) !void {
         try self.post(.{ .confirmation = question });
     }
@@ -139,15 +157,10 @@ pub const Run = struct {
         if (self.detached) {
             self.session.cancel.stop();
             if (packet == .confirmation) return error.ApprovalUnavailable;
-            if (packet.event.type == .agent_start) return error.WriteFailed;
+            if (packet == .event and packet.event.type == .agent_start) return error.WriteFailed;
         }
     }
     /// Wait even after SIGTERM: the cancelled turn must still commit its terminal results.
-    pub fn take(self: *Run) !?events.Event {
-        const packet = try self.next() orelse return null;
-        if (packet == .confirmation) return error.ApprovalUnavailable;
-        return packet.event;
-    }
     pub fn next(self: *Run) !?Packet {
         var byte: [1]u8 = undefined;
         while (true) {

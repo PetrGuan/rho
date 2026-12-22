@@ -23,10 +23,11 @@ pub const ToolView = struct {
 const Appended = union(enum) {
     custom_message: []const msg.Block,
     edit: wire.Raw,
+    route_state: wire.Raw,
     pub fn jsonStringify(self: Appended, w: *std.json.Stringify) !void {
         switch (self) {
             .custom_message => |content| try w.write(.{ .type = .custom_message, .content = content }),
-            .edit => |raw| try w.write(raw),
+            .edit, .route_state => |raw| try w.write(raw),
         }
     }
 };
@@ -108,10 +109,27 @@ pub const Progress = struct {
 pub const Sink = struct {
     listeners: []const Listener = &.{},
     progress: ?*Progress = null,
+    // An owner wakeup, never a public turn_start for an input that might be cleared.
+    beforeClaim: ?struct { ctx: *anyopaque, notify: *const fn (*anyopaque) anyerror!void } = null,
 
     pub fn emit(self: Sink, event: Event) !void {
         if (self.progress) |state| try state.apply(event);
         for (self.listeners) |listener| try listener.notify(listener.ctx, event);
+    }
+
+    /// Raw metadata can precede or interrupt a turn. Borrow the common contiguous suffix.
+    pub fn endAgent(self: Sink, gpa: std.mem.Allocator, rows: []const msg.Entry, retrying: bool) !void {
+        var entries = rows;
+        while (entries.len != 0 and (entries[0].hidden or entries[0].memory != .none)) entries = entries[1..];
+        var filtered: std.ArrayList(msg.Entry) = .empty;
+        defer filtered.deinit(gpa);
+        for (entries) |item| {
+            if (!item.hidden and item.memory == .none) continue;
+            for (entries) |row| if (row.memory == .none and !row.hidden) try filtered.append(gpa, row);
+            entries = filtered.items;
+            break;
+        }
+        try self.emit(.{ .type = .agent_end, .messages = entries, .willRetry = retrying });
     }
 
     /// Resolve the tool identity before discarding the cumulative assistant snapshot.

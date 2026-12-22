@@ -109,6 +109,7 @@ const Replacement = struct {
     next: ?Journal,
     history: msg.History,
     model: Bytes,
+    virtual: bool = false,
     thinking: Bytes,
     system: Bytes,
 
@@ -137,6 +138,8 @@ const Handoff = struct {
 const Controller = struct {
     out: *modes.Output,
     s: *Session,
+    // The transport stays fixed even while a worker replaces its model in prepareNext.
+    transport: Bytes,
     job: Run,
     options: Options,
     queued: usize = 0,
@@ -178,20 +181,20 @@ const Controller = struct {
         self.queued = q.steering.len + q.followUp.len;
         try self.out.line(q.event());
     }
-    fn take(self: *Controller) !?events.Event {
+    fn take(self: *Controller) !?Run.Packet {
         if (self.preflight) |pending| {
             self.preflight = null;
             var reply = pending;
             defer reply.release();
-            const first = self.job.take() catch |err| {
+            const first = self.job.next() catch |err| {
                 try reply.fail(@errorName(err));
-                if (self.job.active() or err == error.OutOfMemory) {
+                if (self.job.active() or @import("providers/request.zig").fatal(err)) {
                     self.fatal = true;
                     return err;
                 }
                 return null;
             };
-            if (first == null or first.?.type != .agent_start) {
+            if (first == null or first.? != .event or first.?.event.type != .agent_start) {
                 self.fatal = true;
                 return error.MissingStart;
             }
@@ -199,8 +202,8 @@ const Controller = struct {
             self.settled = false;
             return first;
         }
-        return self.job.take() catch |err| {
-            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.AutoCompactionFailed or err == error.Aborted);
+        return self.job.next() catch |err| {
+            const recoverable = !self.settled and self.job.recoverable(err);
             if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
             self.settled = true;
@@ -209,7 +212,7 @@ const Controller = struct {
             return err;
         };
     }
-    fn deliver(self: *Controller, event: events.Event) !bool {
+    fn deliver(self: *Controller, event: events.Event) !void {
         errdefer self.fatal = true;
         if ((event.type == .agent_end and event.willRetry != true) or event.type == .agent_settled) self.out.stream.?.draining = true;
         if (event.type == .compaction_start) self.auto_compacting = true;
@@ -229,15 +232,7 @@ const Controller = struct {
             }
         }
         if (event.type == .agent_settled) self.settled = true;
-        // A queued input can block in preflight before the next public start event.
-        // Inspect the queue while the worker is still pinned, before it claims its prefix.
-        const may_wait = switch (event.type) {
-            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and self.s.pendingCount() != 0,
-            else => false,
-        };
-        if (may_wait) self.out.stream.?.draining = false;
         self.job.release();
-        return may_wait;
     }
     fn startChange(self: *Controller, r: *Reply, action: Session.Action) !void {
         const pending = try r.hold();
@@ -274,7 +269,7 @@ const Controller = struct {
                 if (err == error.Aborted) return reply.success(.{ .cancelled = true, .aborted = true });
             }
             try reply.fail(@errorName(err));
-            if (self.job.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
+            if (self.job.fatalChange(action, err)) return err;
             return;
         };
         defer result.deinit(self.s.gpa);
@@ -384,10 +379,17 @@ const Controller = struct {
         if (self.refreshing()) return self.finishAbort(self.resumeAfterWarm());
         if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
-        while (self.take() catch |err| return self.finishAbort(err)) |e| {
-            const omission = e.type == .entry_appended and e.entry.? == .edit;
-            if (try self.deliver(e)) return;
-            if (omission) return; // A cancellable backoff can follow the last edit.
+        while (self.take() catch |err| return self.finishAbort(err)) |packet| {
+            if (packet == .confirmation) return self.finishAbort(error.ApprovalUnavailable);
+            if (packet == .before_claim) {
+                if (!self.s.cancel.stopped()) self.out.stream.?.draining = false;
+                self.job.release();
+                return;
+            }
+            const e = packet.event;
+            const may_wait = e.type == .entry_appended and e.entry.? != .custom_message;
+            try self.deliver(e);
+            if (may_wait) return; // An edit or route state may precede a long, cancellable wait.
             switch (e.type) {
                 .turn_end, .entry_appended, .agent_end, .agent_settled, .compaction_end => continue,
                 else => return,
@@ -522,14 +524,15 @@ const Controller = struct {
             const j = &candidate.next.?;
             const saved = j.saved;
             if (!defaults.explicit_model) {
-                candidate.model = try saved.resumeModel(self.s.model.provider, defaults.unscoped_model);
+                candidate.model = try saved.resumeModel(self.transport, defaults.unscoped_model);
                 candidate.thinking = defaults.unscoped_thinking;
             }
-            if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
+            if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.transport)) if (saved.thinking) |level| {
                 candidate.thinking = @tagName(level);
             };
-            if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, candidate.model, self.s.cwd);
+            if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.transport, candidate.model, self.s.cwd);
         }
+        candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.transport, candidate.model, if (candidate.next) |*j| j.saved else null, defaults.explicit_model);
         if (os.signalStatus() != 0) return error.Aborted;
         if (self.refreshing()) {
             std.debug.assert(selection == null);
@@ -556,6 +559,7 @@ const Controller = struct {
         if (hooks.detach) |f| f(hooks.ctx.?);
         try self.s.install(&candidate.history, if (candidate.next) |*j| j else null);
         self.s.model.id = candidate.model;
+        self.s.model.virtual = candidate.virtual;
         self.s.model.thinking = candidate.thinking;
         self.s.system = candidate.system;
         try self.queueEvent(false);
@@ -708,7 +712,7 @@ const Controller = struct {
             },
             .get_available_models => {
                 const models = try a.alloc(views.Model, self.options.models.len);
-                for (models, self.options.models) |*model, entry| model.* = .{ .provider = self.s.model.provider, .id = entry.id };
+                for (models, self.options.models) |*model, entry| model.* = .{ .provider = self.transport, .id = entry.id };
                 const data = .{ .models = models };
                 try r.checkData(data);
                 try r.success(data);
@@ -716,7 +720,7 @@ const Controller = struct {
             .set_model => {
                 const provider = try required(v, "provider");
                 const id = try required(v, "modelId");
-                if (!eq(provider, self.s.model.provider)) return error.ProviderMismatch;
+                if (!eq(provider, self.transport)) return error.ProviderMismatch;
                 for (self.options.models) |entry| {
                     if (!eq(entry.id, id)) continue;
                     const model = views.Model{ .provider = provider, .id = entry.id };
@@ -728,7 +732,7 @@ const Controller = struct {
             },
             .cycle_model => {
                 const entry = scope.next(self.options.models, self.s.model.id) orelse return r.success(@as(Value, .null));
-                const model = views.Model{ .provider = self.s.model.provider, .id = entry.id };
+                const model = views.Model{ .provider = self.transport, .id = entry.id };
                 const data = .{ .model = model, .thinkingLevel = entry.thinking, .isScoped = self.options.scoped };
                 try r.checkData(data);
                 try self.out.sources.?.switchModel(self.s, entry);
@@ -795,7 +799,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
         _ = std.c.fcntl(1, sys.F_SETFL, flags);
     };
     const s = out.session;
-    var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
+    var self: Controller = .{ .out = out, .s = s, .transport = s.model.provider, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
     defer if (self.handoff) |*pending| pending.deinit();
     defer if (self.preflight) |r| r.release();

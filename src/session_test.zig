@@ -456,7 +456,7 @@ test "error before/after start, explicit result and abort have one assistant and
         };
         try t.expectEqual(expected, last.stopReason.?);
         for ([_]usize{ h.assistant_starts, h.assistant_ends, h.ends, h.settlements, h.turns }) |v| try t.expectEqual(1, v);
-        try t.expectEqual(3, s.history.entries.items.len);
+        try t.expectEqual(3, s.history.count());
         try t.expect(!s.busy());
         try t.expectEqual(1, h.calls);
         if (mode == .ok or mode == .direct) try t.expectEqualStrings(if (mode == .ok) "ok" else "final", last.content[0].text);
@@ -716,7 +716,7 @@ test "continue consumes one steer before follow-up; end leaves the remainder int
 test "new steering during next-turn preparation; queued messages own their images" {
     const plus = struct {
         fn prepare(_: ?*anyopaque, s: *Session) !void {
-            if (s.history.entries.items.len == 3) try s.queue(.steer, prompt);
+            if (s.history.count() == 3) try s.queue(.steer, prompt);
         }
     };
     var h: Harness = .{};
@@ -731,7 +731,74 @@ test "new steering during next-turn preparation; queued messages own their image
     }
     _ = try s.prompt(prompt);
     try t.expectEqual(3, h.calls);
-    for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, s.history.entries.items[5 + i].message.content[1].image.data[0]);
+    const messages = try s.history.snapshot(t.allocator);
+    defer t.allocator.free(messages);
+    for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, messages[5 + i].message.content[1].image.data[0]);
+}
+
+test "a literal replacing a virtual selection must pass preflight before claiming steer" {
+    const routing = @import("models/virtual.zig");
+    const Peer = struct {
+        fn route(_: *anyopaque, _: Allocator, _: routing.Query) !routing.Decision {
+            return .{ .id = "permitted", .thinking = .off };
+        }
+        fn check(ctx: *anyopaque, model: chat.Model, _: *const os.Cancel) !void {
+            Harness.get(ctx).auth += 1;
+            if (!std.mem.eql(u8, model.id, "permitted")) return error.NotAvailable;
+        }
+        fn prepare(_: ?*anyopaque, s: *Session) !void {
+            s.model = .{ .id = "denied" };
+            try s.queue(.steer, prompt);
+        }
+        fn send(ctx: *anyopaque, _: Request, d: *chat.Decoder) !?msg.Message {
+            const h = Harness.get(ctx);
+            h.calls += 1;
+            try d.feed(if (h.calls == 1) read_response else text_response);
+            return null;
+        }
+    };
+    var h: Harness = .{};
+    const router: routing.Router = .{ .ctx = &h, .id = "auto", .targets = &.{.{ .id = "permitted", .contextWindow = 50000 }}, .route = Peer.route };
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.model = .{ .id = "auto", .virtual = true };
+    s.router = &router;
+    s.hooks.prepareNext = Peer.prepare;
+    s.provider = .{ .ctx = &h, .check = Peer.check, .send = Peer.send };
+    try t.expectError(error.NotAvailable, s.prompt(prompt));
+    try t.expect(h.auth == 2 and h.calls == 1 and s.pendingCount() == 1);
+    try t.expectEqual(.toolResult, s.history.lastRole().?);
+}
+
+test "a tool continuation binds the thinking level selected by prepareNext" {
+    const Peer = struct {
+        fn prepare(_: ?*anyopaque, s: *Session) !void {
+            s.model.thinking = "high";
+        }
+        fn send(ctx: *anyopaque, req: Request, d: *chat.Decoder) !?msg.Message {
+            const h = Harness.get(ctx);
+            h.calls += 1;
+            const level = try wire.str(try wire.parse(d.arena, req.body), "reasoning_effort");
+            if (h.calls == 1) {
+                try t.expect(level == null);
+                try d.feed(read_response);
+            } else {
+                h.stop = std.mem.eql(u8, level orelse "", "high");
+                try d.feed(text_response);
+            }
+            return null;
+        }
+    };
+    var h: Harness = .{};
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.model.thinking = "off";
+    s.hooks.prepareNext = Peer.prepare;
+    s.provider.send = Peer.send;
+    const answer = try s.prompt(prompt);
+    try t.expect(h.calls == 2 and h.stop);
+    try t.expectEqualStrings("high", answer.thinkingLevel.?);
+    try t.expectEqualStrings("high", s.history.entries.items[s.history.selection.?].message.thinkingLevel.?);
 }
 
 test "revocation in prepareNext or an earlier worker group stops later writes" {
@@ -816,8 +883,9 @@ fn twoTurn(a: Allocator) !void {
     try t.expectEqual(2, h.auth);
     try t.expectEqual(2, h.calls);
     try t.expectEqual(1, h.results);
-    try t.expectEqual(false, s.history.entries.items[3].message.isError.?);
-    try t.expectEqual(.custom, s.history.entries.items[1].message.role);
+    const messages = try s.history.visible(arena);
+    try t.expectEqual(false, messages[3].message.isError.?);
+    try t.expectEqual(.custom, messages[1].message.role);
 }
 
 test "each allocation may fail along the entire two-turn path, including tool reads and promotion" {

@@ -14,10 +14,12 @@ const tools = @import("tools/runner.zig");
 const events = @import("protocol/events.zig");
 const http = @import("providers/http.zig");
 const openai = @import("auth/openai.zig");
+const routing = @import("models/virtual.zig");
 const Bytes = []const u8;
 const headless = @import("features").headless;
 // Only Zig hosts can attach a recorder; the shipped CLI has no consumer.
 pub const omit_telemetry = !@import("builtin").is_test;
+pub const omit_virtual = !@import("builtin").is_test;
 comptime {
     if (@import("root") == @This() and omit_telemetry) std.debug.assert(@sizeOf(@import("telemetry.zig").Span) == 0);
 }
@@ -267,6 +269,13 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     if (mode != .interactive and mode != .rpc and !replay and ((provider_id == .local and options.base_url == null) or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
     var provider = if (replay) try @import("replay.zig").Replay.init(a) else try http.Http.init(a, provider_id, options.base_url, options.timeouts);
     defer if (replay) provider.dispose();
+    const router: ?routing.Router = if (replay) provider.router() else null;
+    const registered: ?*const routing.Router = if (router) |*r| r else null;
+    if (registered) |r| {
+        if (provider_id != .local or options.scope != null or options.warming != null) return error.InvalidRouter;
+        try r.validate();
+    }
+    const virtual = try routing.selection(registered, @tagName(provider_id), model, if (journal) |j| j.saved else null, defaults.explicit_model);
     var source: ?openai.Source = if (!replay and provider_id == .openai) try openai.Source.init(startup.user) else null;
     defer if (source) |*access| access.deinit();
     if (!replay) if (source) |*access| {
@@ -336,7 +345,8 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .retry_policy = options.retry,
         .warming = if (options.warming != null) &warming else null,
         .system = sources.current.system,
-        .model = .{ .id = model, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
+        .router = registered,
+        .model = .{ .id = model, .virtual = virtual, .provider = @tagName(provider_id), .thinking = @tagName(options.thinking), .images = if (options.block_images) .blocked else .enabled, .require_finish = if (replay) provider.script.require_finish else true },
         .provider = .{ .ctx = &provider, .send = Transport.send, .check = if (replay) null else Transport.check, .credential = if (replay) null else Transport.credential },
         .registry = registry[0..count],
         .credential_files = startup.credential_files,
@@ -356,11 +366,16 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     if (replay) {
         listeners[1] = .{ .ctx = &provider, .notify = Transport.onEvent };
         agent.hooks = .{ .ctx = &provider, .bind = Transport.bind, .preflight = Transport.preflight, .finalText = Transport.finalText };
+        if (provider.script.terminate_tools) agent.tool_hooks.after = Transport.terminate;
+        if (provider.script.continuation_check) |check| {
+            if (check != .routed_fatal and check != .stalled) agent.hooks.prepareNext = Transport.prepareNext;
+            agent.provider.check = Transport.check;
+        }
     }
     out.listeners = listeners[0..if (replay) 2 else 1];
     if (mode == .rpc) {
         const literal = [_]@import("models/scope.zig").Member{.{ .id = defaults.model, .thinking = std.meta.stringToEnum(cli.Thinking, defaults.thinking).? }};
-        const models = if (provider_id != .local or (!replay and options.base_url == null)) &.{} else if (options.scope != null or defaults.model.len == 0) options.scoped_models else &literal;
+        const models = if (registered != null or provider_id != .local or (!replay and options.base_url == null)) &.{} else if (options.scope != null or defaults.model.len == 0) options.scoped_models else &literal;
         try rpc.serve(&out, .{ .defaults = defaults, .models = models, .scoped = options.scope != null, .hooks = if (replay) provider.rpcHooks() else .{} });
         return 0;
     }
@@ -385,6 +400,7 @@ test {
     _ = openai;
     _ = @import("models/resolve.zig");
     _ = @import("models/scope.zig");
+    _ = @import("models/virtual_test.zig");
     _ = @import("auth/login.zig");
     _ = @import("auth/store_test.zig");
     _ = @import("auth/runtime_test.zig");

@@ -191,7 +191,7 @@ const Ui = struct {
                 else
                     "[Summary usage: no nonzero total reported]\r\n");
             }
-            if (self.run.active() or err == error.OutOfMemory or err == error.SessionWriteOutcomeUnknown or err == error.SessionSyncFailed) return err;
+            if (self.run.fatalChange(action, err)) return err;
             if (self.out.session.request_uncertain) {
                 try self.term.display(modes.request_warning, true);
                 self.warned = true;
@@ -561,7 +561,7 @@ const Ui = struct {
     fn event(self: *Ui) !void {
         if (self.run.change != null) return self.finishChange();
         const e = self.run.next() catch |err| blk: {
-            if (self.run.active() or (self.started and err != error.Aborted and err != error.HistoryLimitExceeded and err != error.ToolResultsExceedHistoryBudget and err != error.QueuedInputRejected and err != error.AutoCompactionFailed)) return err;
+            if (self.run.active() or (self.started and !self.run.recoverable(err))) return err;
             self.completed = false;
             try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
             try self.term.write(if (err == error.Aborted) "[Cancelled]" else @errorName(err));
@@ -570,6 +570,7 @@ const Ui = struct {
         };
         if (e) |packet| {
             if (packet == .confirmation) return self.showQuestion(packet.confirmation);
+            if (packet == .before_claim) return self.run.release();
             const item = packet.event;
             try self.render(item);
             const sink: events.Sink = .{ .listeners = self.out.listeners };

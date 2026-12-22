@@ -45,7 +45,7 @@ class CompactionCases:
             self.assertEqual(cp2['summary'],second['summary']);self.assertEqual(cp2['firstKeptEntryId'],raw['entries'][-2]['id'])
             self.assertEqual(raw['entries'][:len(initial['entries'])],initial['entries'])
             self.assertEqual([r['parentId'] for r in raw['entries'][1:]],[r['id'] for r in raw['entries'][:-1]])
-            self.assertEqual([r['type'] for r in raw['entries'] if r['type']!='message'],['compaction']*2)
+            self.assertEqual([r['type'] for r in raw['entries'] if r['type']!='message'],['model_change','thinking_level_change','compaction','compaction'])
             self.assertEqual(c.call('get_state')['messageCount'],2)
             self.assertEqual(c.call('clone'),dict(cancelled=False));self.assertEqual(c.call('get_entries'),raw)
             self.assertEqual(c.call('get_messages')['messages'][0]['summary'],second['summary'])

@@ -22,7 +22,8 @@ OpenRouter accounting, cache warming decisions, expiry margins and cache miss es
 model request observation and in-memory span lifecycle, offline model catalog
 grouping and manifest validation, shared model store reads and per-provider updates,
 public model overlays, typed configuration overrides, model reference selection,
-thinking suffixes, scope ordering and model cycling, conditional catalog
+thinking suffixes, scope ordering and model cycling, per-request virtual routing,
+branch router state and physical context selection, conditional catalog
 refresh and provider publication ordering, shared credential reload and metadata
 listing, provider credential synchronization, rotation and shutdown semantics,
 OpenAI credential selection, offline readiness checks, hidden API key input,
