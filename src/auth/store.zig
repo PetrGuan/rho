@@ -389,7 +389,7 @@ pub const Store = struct {
             defer dir.close();
             const credentials = try tree.lookup(dir.root.fd, filename);
             const marker = try tree.lookup(dir.root.fd, lock_names[@backingInt(id)].ptr);
-            if (mode == .api_key) try store.requireClear(id, marker != null and marker.?.size != 0);
+            if (mode == .api_key and marker != null and marker.?.size != 0) return store.needReview(id);
             if (!same(self.credentials, credentials) or !same(self.marker, marker)) return error.CredentialChanged;
         }
     };
@@ -402,30 +402,31 @@ pub const Store = struct {
         return self.inspect(id, .availability, cancel);
     }
     // A literal-only transport cannot reconcile a pending exchange, even if its marker disappears.
-    fn requireClear(self: *Store, id: Provider, pending_marker: bool) !void {
-        if (pending_marker) self.requireMarker(id, true);
-        if (self.needsMarker(id)) return error.RotationNeedsReview;
+    fn needReview(self: *Store, id: Provider) error{RotationNeedsReview} {
+        self.requireMarker(id, true);
+        return error.RotationNeedsReview;
     }
     const Inspection = enum { availability, api_key };
     fn inspect(self: *Store, id: Provider, comptime mode: Inspection, cancel: *const os.Cancel) !(if (mode == .api_key) ?Key else Check) {
         try cancel.check();
+        if (mode == .api_key and self.needsMarker(id)) return error.RotationNeedsReview;
         const dir = try self.reader.open(false) orelse {
             if (mode == .availability) return .{ .pending = if (self.needsMarker(id)) true else null };
-            try self.requireClear(id, false);
             try (Check{ .pending = null }).verifyFiles(self, id, mode);
             return null;
         };
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        const lane: ?Lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], .inspect, cancel) catch |err| switch (err) {
+        const lane: ?Lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], if (mode == .api_key) .api_key else .inspect, cancel) catch |err| switch (err) {
             error.FileNotFound => null,
+            error.RotationNeedsReview => return self.needReview(id),
             else => return err,
         };
         defer if (lane) |lock| lock.close();
         // Capture the marker before the potentially blocking read, not after it.
         const marker = if (lane) |lock| try tree.stat(lock.fd) else null;
-        if (mode == .api_key) try self.requireClear(id, lane != null and (lane.?.pending() or marker.?.size != 0));
+        if (mode == .api_key and marker != null and marker.?.size != 0) return self.needReview(id);
         try self.reader.verifyTarget(dir.root);
         if (mode == .availability) if (lane) |*lock| {
             _ = self.observe(lock, id);

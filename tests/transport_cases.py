@@ -272,12 +272,15 @@ class TransportCases:
         if not self.tls_probe:self.skipTest('run zig build test for the isolated TLS probe')
         cert=self.cert();state=self.resource_home();marker=state/'.auth-openai.lock'
         save(state/'auth.json',{})
-        for timing in ('before','in_place','new'):
+        for timing in ('before','in_place','new','disappears','replaced'):
             with self.subTest(timing=timing),endpoint(lambda p,i:p.reply(stream([dict(content='unexpected')])),cert) as srv:
                 marker.unlink(missing_ok=True)
-                if timing!='new':marker.write_bytes(b'\0' if timing=='before' else b'');marker.chmod(0o600)
+                if timing!='new':
+                    marker.write_bytes(b'' if timing=='in_place' else b'\0');marker.chmod(0o600)
+                lookup=timing in ('disappears','replaced')
                 parent,child=socket.socketpair()
-                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]),RHO_TEST_STORE_WAIT_FD=str(child.fileno()))
+                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+                env['RHO_TEST_MARKER_FD' if lookup else 'RHO_TEST_STORE_WAIT_FD']=str(child.fileno())
                 with parent,child,sp.Popen([self.tls_probe,'--mode','rpc','--model','openai/mock'],cwd=self.wd,env=env,
                         pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
                     c=Client(p);child.close();parent.settimeout(4)
@@ -286,13 +289,15 @@ class TransportCases:
                         else:
                             lock=os.open(state,os.O_RDONLY)
                             try:
-                                fcntl.flock(lock,fcntl.LOCK_EX)
+                                if not lookup:fcntl.flock(lock,fcntl.LOCK_EX)
                                 key=c.send('prompt',message='first');self.assertEqual(parent.recv(1),b'!')
-                                marker.write_bytes(b'\0');marker.chmod(0o600)
+                                if lookup:marker.unlink()
+                                if timing!='disappears':
+                                    marker.write_bytes(b'' if lookup else b'\0');marker.chmod(0o600)
                             finally:os.close(lock);parent.close()
                             row=c.until('response',key)
                             self.assertEqual((row['success'],row.get('error')),(False,'RotationNeedsReview'))
-                        marker.unlink()
+                        marker.unlink(missing_ok=True)
                         self.assertEqual(c.call('prompt',message='second',ok=False),'RotationNeedsReview')
                         self.assertEqual(c.call('get_messages')['messages'],[]);c.finish()
                         self.assertFalse(srv.requests or self.logs() or p.stderr.read())
