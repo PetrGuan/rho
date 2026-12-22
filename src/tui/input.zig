@@ -143,7 +143,7 @@ pub const Parser = struct {
         return self.state == .possible_key and self.sequence[self.len - 1] == 27;
     }
     fn restorePrefix(self: *Parser) void {
-        if (self.possibleTerminator()) self.begin(.esc);
+        if (self.state == .possible_key and (self.sequence[0] == ']' or std.mem.startsWith(u8, self.sequence[0..self.len], "[?"))) self.state = .esc;
         if (self.state == .expired_st or self.state == .cancelled_st) self.state = .control_esc;
         if (self.state == .interrupted) self.state = .esc;
         if (self.state != .esc or self.len == 0) return;
@@ -187,8 +187,6 @@ pub const Parser = struct {
         self.holdTerminator();
     }
     pub fn interrupt(self: *Parser) void {
-        // A candidate that began after a dismissed Escape can be the same late reply.
-        if (self.state == .possible_key and (self.sequence[0] == ']' or std.mem.startsWith(u8, self.sequence[0..self.len], "[?"))) self.state = .esc;
         self.restorePrefix();
         if (self.state == .pasting) {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
@@ -257,6 +255,10 @@ pub const Parser = struct {
         const answer = replies.probe(self.palette, gap, &self.sequence, &self.len, input);
         if (answer.decision == .wait) {
             if (interrupted and answer.taken != 0) self.last = now;
+            return answer.taken;
+        }
+        if (answer.decision == .literal and answer.taken < input.len and input[answer.taken] == 3) {
+            self.restorePrefix(); // Deliver Ctrl+C inside the frame, not between replayed pieces.
             return answer.taken;
         }
         const saved = self.sequence;
@@ -388,10 +390,10 @@ pub const Parser = struct {
         if (self.state == .interrupted) {
             start += try self.afterGap(now, input[start..], sink);
         } else if (!self.stale and now - self.last >= 35) {
-            if (self.palette != null and self.state == .control_esc and start < input.len) {
+            if (self.palette != null and self.state == .control_esc and start < input.len and input[start] != 3) {
                 if (input[start] == '\\' and self.expectsSt()) try sink.key(.report_guard) else self.begin(.esc);
             }
-            if (self.possibleTerminator() and start < input.len and input[start] != '\\') try self.replayLate(sink);
+            if (self.possibleTerminator() and start < input.len and input[start] != '\\' and input[start] != 3) try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
@@ -420,23 +422,25 @@ pub const Parser = struct {
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
+            // Raw Ctrl+C cancels the action, never turns a framed reply's tail into keys.
+            if (byte == 3 and !self.stale and self.palette != null and self.state != .normal and self.state != .pasting) {
+                self.restorePrefix();
+                if (self.state == .control_esc) self.state = .cancelled_st;
+                if ((self.state == .esc and !self.in_view and self.handoff == .none) or (self.state == .csi and !std.mem.startsWith(u8, self.sequence[0..self.len], "?"))) self.interrupt();
+                if (self.state == .normal or self.state == .control or self.state == .cancelled_st or self.state == .csi) {
+                    try sink.key(.interrupt);
+                    continue;
+                }
+            }
             if (self.state == .cancelled_st) {
-                if (byte == '\\') {
+                if (byte == '\\' and self.expectsSt()) {
+                    try sink.key(.report_guard);
                     try self.endControl(sink);
                     continue;
                 }
                 self.reset();
                 self.prefix = 1;
                 self.cut = 1;
-            }
-            if (byte == 3 and !self.stale and self.palette != null and
-                (self.state == .control or self.state == .control_esc or self.state == .csi))
-            {
-                // Raw Ctrl+C cancels the action, never turns a framed reply's tail into keys.
-                if (self.state == .control_esc) self.state = .cancelled_st;
-                if (self.state == .csi and !std.mem.startsWith(u8, self.sequence[0..self.len], "?")) self.interrupt();
-                try sink.key(.interrupt);
-                continue;
             }
             if (self.deferred_cancel and self.ambiguous_return and byte != '[' and byte != 'O' and byte != ']') {
                 self.deferred_cancel = false;
