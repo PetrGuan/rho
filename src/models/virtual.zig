@@ -181,7 +181,9 @@ pub fn compactBefore(s: *Session, a: Allocator, target: Binding, trigger: ?usize
     if (!target.policy.enabled or !try recovery.threshold(s, a, target)) return false;
     const rows = s.history.entries.items;
     const start = if (base.* < rows.len) rows[base.*].source else null;
-    switch (try recovery.compact(s, .threshold, .{ .routed = trigger }, target)) {
+    const outcome = try recovery.compact(s, .threshold, .{ .routed = trigger }, target);
+    try s.cancel.check();
+    switch (outcome) {
         .nothing => return false,
         .failed => return error.AutoCompactionFailed,
         .committed => {},
@@ -196,11 +198,10 @@ pub fn compactBefore(s: *Session, a: Allocator, target: Binding, trigger: ?usize
             }
         };
     }
-    try s.cancel.check();
     return true;
 }
 
-pub fn rejected(err: anyerror) bool {
+fn rejected(err: anyerror) bool {
     return switch (err) {
         error.InvalidRouteState, error.ModelRoutingFailed, error.VirtualModelUnavailable, error.UnknownPhysicalModel, error.RecursiveModelRoute, error.PhysicalModelUnavailable, error.InvalidCompactionSettings => true,
         else => false,

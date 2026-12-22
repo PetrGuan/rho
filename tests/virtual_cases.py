@@ -220,6 +220,37 @@ class VirtualCases:
             selected(c);ask(c,'explicit')
         self.assertEqual([r.get('rhoVirtual',False) for r in file_rows(log) if r['type']=='model_change'],[False,True])
 
+    def test_virtual_export_without_router_state_preserves_selection_on_import(self):
+        from pathlib import Path
+        self.user_home()
+        with self.rpc(*FLAGS,'--no-session',script=script(['small'],[completion('first')])) as c:
+            ask(c,'start');selected(c);raw=c.call('get_entries')['entries']
+            self.assertFalse(states(raw));path=Path(c.call('rho_export_jsonl')['path'])
+            self.assertEqual(file_rows(path)[1:],raw)
+        name=self.manage('--import-session',path).strip()
+        with self.rpc('--session',name,script=script(['large'],[completion('after')])) as c:
+            selected(c);ask(c,'second');selected(c)
+        self.assertEqual([req['model'] for req in requests(c)],['large'])
+        self.assertEqual(routes(c)[0]['previous'],'small')
+        self.assertEqual([r['modelId'] for r in raw if r['type']=='model_change' and r.get('rhoVirtual')],['auto'])
+
+    def test_virtual_abort_of_a_pre_request_summary_is_not_a_compaction_failure(self):
+        from rpc_cases import Client
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1)
+        self.script.write_text(pack(script(['large','small',dict(id='large',wait=True)],[completion('x'*8000)])))
+        a,b=socket.socketpair()
+        with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-tools','--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(4);c=Client(p)
+            try:
+                ask(c,'first');c.call('prompt',message='next');c.until('compaction_start')
+                self.assertEqual(a.recv(1),b'!');c.call('abort')
+                self.assertTrue(events(c,'compaction_end')[-1]['aborted'])
+                self.assertEqual(events(c,'agent_settled')[-1]['error'],'Aborted');c.finish()
+            finally:
+                if p.poll() is None:p.kill()
+                c.reader.join(4)
+
     def test_virtual_multiline_state_is_the_same_single_record_on_disk_and_in_memory(self):
         from rpc_cases import Client
         self.script.write_text(json.dumps(script([choice('large',1)]*2,[completion('one'),completion('two')]),indent=2))

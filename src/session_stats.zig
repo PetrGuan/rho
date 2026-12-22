@@ -140,7 +140,7 @@ const Builder = struct {
             try self.cancel.check();
             const m = item.message;
             switch (item.memory) {
-                .omit, .route_state => continue,
+                .omit, .route_state, .model_change, .thinking_level_change => continue,
                 .cache_warm => try self.add(.cache_warm, m.provider, m.model, m.usage orelse return error.InvalidUsage, m.timestamp),
                 .keep => {
                     self.misses.reset();

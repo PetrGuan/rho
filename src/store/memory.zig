@@ -14,15 +14,43 @@ pub fn message(a: Allocator, item: msg.Entry, id: Bytes, parent: std.json.Value)
     return .{ .bytes = try wire.encode(a, .{ .type = .message, .id = id, .parentId = parent, .timestamp = try os.timestampMs(&buf, item.message.timestamp), .message = item.message, .argumentText = try Journal.originals(a, item.message) }) };
 }
 
+/// A physical response alone cannot reconstruct a virtual selection after JSONL export.
+/// Called under the same rollback guard as the pending message.
+pub fn remember(gpa: Allocator, history: *msg.History, model: @import("../providers/chat.zig").Model) !void {
+    if (!model.virtual and history.selection == null) return;
+    const api = if (model.virtual) @import("../models/virtual.zig").api else @import("../providers/chat_context.zig").api;
+    const previous = if (history.selection) |i| history.entries.items[i].message else msg.Message{ .role = .custom };
+    const changed = !std.mem.eql(u8, previous.model orelse "", model.id) or !std.mem.eql(u8, previous.provider orelse "", model.provider) or !std.mem.eql(u8, previous.api orelse "", api);
+    if (!changed and std.mem.eql(u8, previous.thinkingLevel orelse "", model.thinking)) return;
+    var row = msg.Message{ .role = .custom, .model = model.id, .provider = model.provider, .api = api, .timestamp = os.nowMs(.REALTIME) };
+    const start = history.entries.items.len;
+    if (changed) _ = try history.append(gpa, row);
+    row.thinkingLevel = model.thinking;
+    _ = try history.append(gpa, row);
+    for (history.entries.items[start..], start..) |*entry, i| {
+        entry.source = i;
+        entry.memory = if (entry.message.thinkingLevel == null) .model_change else .thinking_level_change;
+        history.hide(i);
+        history.selection = i;
+    }
+}
+
 pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize) !wire.Raw {
     const item = items[i];
-    if (i == 0) return error.MissingSource;
     var buf: [32]u8 = undefined;
     const m = item.message;
     const id = try item.memoryId(a, session, i + 1);
-    const parent = try items[i - 1].memoryId(a, session, i);
     const stamp = try os.timestampMs(&buf, m.timestamp);
+    if (item.memory == .model_change or item.memory == .thinking_level_change) {
+        const parent: std.json.Value = if (i == 0) .null else .{ .string = try items[i - 1].memoryId(a, session, i) };
+        if (item.memory == .thinking_level_change) return .{ .bytes = try wire.encode(a, .{ .type = .thinking_level_change, .id = id, .parentId = parent, .timestamp = stamp, .thinkingLevel = m.thinkingLevel }) };
+        const virtual = std.mem.eql(u8, m.api.?, @import("../models/virtual.zig").api);
+        return .{ .bytes = try wire.encode(a, .{ .type = .model_change, .id = id, .parentId = parent, .timestamp = stamp, .provider = m.provider, .modelId = m.model, .rhoVirtual = if (virtual) @as(?bool, true) else null }) };
+    }
+    if (i == 0) return error.MissingSource;
+    const parent = try items[i - 1].memoryId(a, session, i);
     const target = switch (item.memory) {
+        .model_change, .thinking_level_change => unreachable,
         .omit, .keep => |at| at,
         .route_state => return .{ .bytes = try wire.encode(a, .{ .type = .custom, .id = id, .parentId = parent, .timestamp = stamp, .customType = @import("route_state.zig").tag, .data = .{ .provider = m.provider, .modelId = m.model, .state = m.details } }) },
         .cache_warm => return .{ .bytes = try wire.encode(a, .{ .type = .usage, .id = id, .parentId = parent, .timestamp = stamp, .kind = .cache_warm, .provider = m.provider, .model = m.model, .usage = m.usage }) },

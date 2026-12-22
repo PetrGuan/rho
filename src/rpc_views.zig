@@ -103,6 +103,10 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
                 history.hide(at);
             },
             .cache_warm, .route_state => history.hide(at),
+            .model_change, .thinking_level_change => {
+                history.hide(at);
+                history.selection = at;
+            },
             .keep => |first| {
                 if (first >= at) return error.MissingSource;
                 checkpoint = at;

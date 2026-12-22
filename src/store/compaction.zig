@@ -211,6 +211,8 @@ pub const Path = struct {
             .omit => .{ .kind = .context_edit, .role = null },
             .cache_warm => .{ .kind = .usage, .role = null },
             .route_state => .{ .kind = .custom, .role = null },
+            .model_change => .{ .kind = .model_change, .role = null },
+            .thinking_level_change => .{ .kind = .thinking_level_change, .role = null },
             .keep => .{ .kind = .compaction, .role = null },
         };
     }

@@ -504,11 +504,19 @@ pub const Session = struct {
         // Snapshot readers never hold this lock across a listener or a stdout write.
         self.commits.lock();
         defer self.commits.unlock();
+        const start = self.history.entries.items.len;
+        const selection = self.history.selection;
+        const excluded = self.history.excluded;
+        errdefer {
+            while (self.history.entries.items.len > start) self.history.undoAppend();
+            self.history.selection = selection;
+            self.history.excluded = excluded;
+        }
+        if (routing.enabled and self.journal == null) @import("store/memory.zig").remember(self.gpa, &self.history, self.model) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
         const saved = self.history.append(self.gpa, m) catch |err| {
             if (err == error.LimitExceeded and m.role != .toolResult) return error.HistoryLimitExceeded;
             return err;
         };
-        errdefer self.history.undoAppend();
         if (m.role == .assistant) try self.history.checkResults(m);
         if (self.journal) |journal| {
             try journal.recordWithState(self.history.entries.items, self.model, self.title, state);
@@ -863,7 +871,7 @@ pub const Session = struct {
                         return last;
                     }
                     if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
-                        if (entry.message.role == .system) continue;
+                        if (entry.hidden or entry.message.role == .system) continue;
                         trigger = entry.source;
                         break;
                     };
@@ -964,7 +972,7 @@ pub const Session = struct {
         const entries = self.history.entries.items[base..];
         var filtered: std.ArrayList(msg.Entry) = .empty;
         defer filtered.deinit(self.gpa);
-        const strip = routing.enabled and self.model.virtual and self.journal == null;
+        const strip = routing.enabled and self.history.selection != null;
         if (strip) for (entries) |item| {
             if (item.memory == .none and !item.hidden) try filtered.append(self.gpa, item);
         };
