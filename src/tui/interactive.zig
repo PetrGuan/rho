@@ -102,7 +102,7 @@ const Ui = struct {
             try t.write("\r\x1b[2K");
         } else {
             if (text.len > 0) try self.newline();
-            if (self.editor.review_end == null) {
+            if (self.editor.review == null) {
                 try t.write("> ");
                 return self.preview(0, visible(text, 4096).len, 4096, false);
             }
@@ -111,19 +111,15 @@ const Ui = struct {
         if (cols < 4) return t.write(">");
         try t.write("> ");
         const cursor = self.editor.cursor;
-        var view = try self.editor.window(cols - 3);
-        var suffix: Bytes = "";
-        if (self.editor.review_end) |end| if (view.end < end) {
-            suffix = if (cols >= 7) "..." else ">";
-            view = try self.editor.window(cols - 3 - suffix.len);
-        };
+        const view = try self.editor.window(cols - 3);
+        try t.write(view.prefix);
         if (view.before) try t.write("?");
         try self.preview(view.start, cursor, cols - 3, false);
-        if (view.end > cursor or view.after or suffix.len != 0) {
+        if (view.end > cursor or view.after or view.suffix.len != 0) {
             if (t.ansi) try t.write("\x1b7");
             try self.preview(cursor, view.end, cols - 3, false);
             if (view.after) try t.write("?");
-            try t.write(suffix);
+            try t.write(view.suffix);
             if (t.ansi) try t.write("\x1b8");
         }
     }

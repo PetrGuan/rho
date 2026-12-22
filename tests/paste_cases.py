@@ -83,6 +83,16 @@ class PasteCases:
                     self.assertEqual(review,b'/new'+(b' '*70+b'...' if hidden else b' '*73))
                     self.assertNotIn(b'New session',t.data);t.send(b'\x03\x04')
 
+    def test_pty_paste_block_review_keeps_clipping_warnings_across_motion_and_undo(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(paste('/new'+' '*73+'private-id'+' '*1000)+b'\r')
+            t.until(b'[Paste expanded');t.until(READY);t.until(b'...\x1b8')
+            while t.read(.05):pass
+            for keys in (b'\x01',b'\x1b[C\x1b[D',b'\x1b[C \x7f\x1b[D',b'x\x1f'):
+                t.send(keys);t.until(READY);t.until(b'\x1b7/new');t.until(b'...\x1b8')
+            t.send(b'\x05');t.until(READY+b'...');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_paste_block_dumb_review_cannot_scroll_the_command_away(self):
         with terminal(self,'--no-session',term='dumb',script={}) as t:
             t.until(b'> ');t.send(paste(' '*1001+'/compact'+' '*3000)+b'\r\r')

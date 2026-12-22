@@ -8,10 +8,43 @@ const Pastes = @import("pastes.zig").Pastes;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
+const Review = struct {
+    start: usize,
+    end: usize,
+
+    // Keep both omission indicators through edits without rescanning the middle of a large paste.
+    fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
+        const whitespace = @import("../cli.zig").whitespace;
+        var first = @min(from, self.start);
+        var last = from + added + (self.end -| to);
+        if (to <= self.start or from >= self.end) {
+            var insert = std.unicode.Utf8View.initUnchecked(text[from..][0..added]).iterator();
+            while (insert.nextCodepoint()) |cp| {
+                if (!whitespace(cp)) break;
+            } else {
+                if (from >= self.end) return self;
+                return .{ .start = self.start - (to - from) + added, .end = last };
+            }
+        }
+        while (first < last) {
+            const n = std.unicode.utf8ByteSequenceLength(text[first]) catch unreachable;
+            if (!whitespace(std.unicode.utf8Decode(text[first..][0..n]) catch unreachable)) break;
+            first += n;
+        }
+        while (first < last) {
+            var pos = last - 1;
+            while (text[pos] & 0xc0 == 0x80) pos -= 1;
+            if (!whitespace(std.unicode.utf8Decode(text[pos..last]) catch unreachable)) break;
+            last = pos;
+        }
+        return if (first == last) null else .{ .start = first, .end = last };
+    }
+};
+
 const Snapshot = struct {
     text: Bytes,
     cursor: usize,
-    review_end: ?usize = null,
+    review: ?Review = null,
     pastes: Pastes = .{},
 
     fn size(self: Snapshot) usize {
@@ -20,7 +53,7 @@ const Snapshot = struct {
     fn copy(self: Snapshot, gpa: Allocator) !Snapshot {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
-        return .{ .text = text, .cursor = self.cursor, .review_end = self.review_end, .pastes = try self.pastes.clone(gpa) };
+        return .{ .text = text, .cursor = self.cursor, .review = self.review, .pastes = try self.pastes.clone(gpa) };
     }
     fn free(self: Snapshot, gpa: Allocator) void {
         gpa.free(self.text);
@@ -54,7 +87,7 @@ pub const Editor = struct {
     text: std.ArrayList(u8) = .empty,
     pastes: Pastes = .{},
     cursor: usize = 0,
-    review_end: ?usize = null,
+    review: ?Review = null,
     typing: bool = false,
     undo: Archive = .{},
     history: Archive = .{},
@@ -81,16 +114,20 @@ pub const Editor = struct {
         self.indexed = 0;
         self.rows.invalidate();
         self.cursor = 0;
-        self.review_end = null;
+        self.review = null;
         self.typing = false;
         self.undo.clear(self.gpa);
     }
     pub fn remember(self: *Editor) !void {
-        if (self.text.items.len > 0) try self.history.push(self.gpa, .{ .text = self.text.items, .cursor = self.text.items.len, .pastes = self.pastes });
+        if (self.text.items.len > 0) {
+            var item = self.capture();
+            item.cursor = self.text.items.len;
+            try self.history.push(self.gpa, item);
+        }
         self.reset();
     }
     fn capture(self: *const Editor) Snapshot {
-        return .{ .text = self.text.items, .cursor = self.cursor, .review_end = self.review_end, .pastes = self.pastes };
+        return .{ .text = self.text.items, .cursor = self.cursor, .review = self.review, .pastes = self.pastes };
     }
     fn restore(self: *Editor, s: Snapshot) !void {
         try self.text.ensureTotalCapacity(self.gpa, s.text.len);
@@ -100,7 +137,7 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
-        self.review_end = s.review_end;
+        self.review = s.review;
         self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
@@ -189,7 +226,7 @@ pub const Editor = struct {
             }
         }
         self.rows.changed(from);
-        self.review_end = null;
+        if (self.review) |review| self.review = review.edited(self.text.items, from, to, bytes.len);
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
         if (self.cursor < self.text.items.len and self.cursor != 0 and (self.text.items[self.cursor] >= 128 or self.text.items[self.cursor - 1] >= 128)) {
@@ -210,7 +247,7 @@ pub const Editor = struct {
     pub fn reveal(self: *Editor, text: Bytes, start: usize, len: usize) !void {
         try self.replace(0, self.text.items.len, text, .plain);
         self.cursor = start;
-        self.review_end = start + len;
+        self.review = .{ .start = start, .end = start + len };
     }
     fn pasted(self: *Editor, data: Bytes) !void {
         if (std.mem.findScalar(u8, data, '\r') == null) return self.replace(self.cursor, self.cursor, data, .paste);
@@ -237,18 +274,36 @@ pub const Editor = struct {
         self.rows.preferred = null;
         self.cursor = edge;
     }
-    const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false };
-    /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
+    const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false, prefix: Bytes = "", suffix: Bytes = "" };
     pub fn window(self: *Editor, columns: usize) !Window {
+        const width: usize = @min(columns, 4096);
+        var view = try self.clip(width, width);
+        const review = self.review orelse return view;
+        var prefix: Bytes = "";
+        var suffix: Bytes = "";
+        // Reserving one side can cause the other side to clip as well.
+        for (0..2) |_| {
+            const reserved = prefix.len + suffix.len;
+            if (view.start > review.start) prefix = if (width >= 7) "..." else "<";
+            if (view.end < review.end) suffix = if (width >= 7) "..." else ">";
+            if (reserved == prefix.len + suffix.len) break;
+            if (prefix.len + suffix.len > width) return .{ .start = self.cursor, .end = self.cursor, .suffix = if (width == 0) "" else "*" };
+            view = try self.clip(width - prefix.len - suffix.len, width);
+        }
+        view.prefix = prefix;
+        view.suffix = suffix;
+        return view;
+    }
+    /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
+    fn clip(self: *Editor, budget: usize, width: usize) !Window {
         const text = self.text.items;
-        const width = @min(columns, 4096);
-        var room: usize = width;
-        if (self.review_end == null and self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
+        var room = budget;
+        if (self.review == null and self.pastes.extra == 0 and text.len <= room / 2) return .{ .start = 0, .end = text.len };
         var view: Window = .{ .start = self.cursor, .end = self.cursor };
         for ([_]bool{ true, false }) |left| {
-            if (left and self.review_end != null) continue;
             const edge = if (left) &view.start else &view.end;
             while (room > 0) {
+                if (left and self.review != null and edge.* <= self.review.?.start) break;
                 const next = try self.step(edge.*, left);
                 if (next == edge.*) break;
                 const g = text[@min(next, edge.*)..@max(next, edge.*)];
@@ -280,10 +335,6 @@ pub const Editor = struct {
         return cells;
     }
     pub fn edit(self: *Editor, key: Key) !void {
-        switch (key) {
-            .left, .right, .home, .end, .up, .down => self.review_end = null,
-            else => {},
-        }
         if (key != .text) self.typing = false;
         if (key != .up and key != .down) self.rows.preferred = null;
         switch (key) {
@@ -309,6 +360,46 @@ pub const Editor = struct {
         }
     }
 };
+
+test "review bounds follow trimmed text across edits to either end and the middle" {
+    const t = std.testing;
+    const trim = @import("../cli.zig").trimPipe;
+    const original = "　 /new  private-id \n　";
+    const before = try trim(original);
+    const start = std.mem.findScalar(u8, original, '/').?;
+    const range: Review = .{ .start = start, .end = start + before.len };
+    var buf: [96]u8 = undefined;
+    for (0..original.len + 1) |from| {
+        if (from < original.len and original[from] & 0xc0 == 0x80) continue;
+        for (from..original.len + 1) |to| {
+            if (to < original.len and original[to] & 0xc0 == 0x80) continue;
+            for ([_]Bytes{ "", "　 ", "🇬🇧", "\tfoo\n" }) |s| {
+                const edited = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ original[0..from], s, original[to..] });
+                const text = try trim(edited);
+                const actual = range.edited(edited, from, to, s.len);
+                if (text.len == 0) try t.expect(actual == null) else {
+                    const at = @intFromPtr(text.ptr) - @intFromPtr(edited.ptr);
+                    try t.expectEqual(at, actual.?.start);
+                    try t.expectEqual(at + text.len, actual.?.end);
+                }
+            }
+        }
+    }
+}
+
+test "review indicators and visible text together fit even when both ends are hidden" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const text = "/new                               private-id";
+    try e.reveal(text, 0, text.len);
+    for (0..22) |_| try e.edit(.right);
+    for (1..18) |width| {
+        const view = try e.window(width);
+        try t.expect(view.end - view.start + view.prefix.len + view.suffix.len <= width);
+        if (width == 1) try t.expectEqualStrings("*", view.suffix) else try t.expect(view.prefix.len > 0 and view.suffix.len > 0);
+    }
+}
 
 test "vertical movement restores the preferred display cell after short and wide targets" {
     const t = std.testing;
