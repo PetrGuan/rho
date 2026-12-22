@@ -90,7 +90,7 @@ test "a failed final termios restore cannot leave the terminal owner stuck" {
 
 pub const Size = struct { columns: usize = 80, rows: usize = 24 };
 // Kitty keyboard stacks are per screen. Pop before switching back to the main screen.
-const exit_view = "\x1b[?2026l\x1b[0m\x1b[<u\x1b[?2004l\x1b[?1049l";
+const exit_view = "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[<u\x1b[?2004l\x1b[?1049l";
 
 pub const Terminal = struct {
     fd: c_int,
@@ -218,7 +218,8 @@ pub const Terminal = struct {
         if (!self.raw or !self.ansi or self.alternate) return error.TerminalModeFailed;
         try self.cursor(false);
         self.alternate = true;
-        try self.write("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[>7u");
+        // A terminal's ambiguous or joined glyph widths need not agree with wcwidth_l.
+        try self.write("\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[>7u");
     }
     pub fn leaveView(self: *Terminal) !void {
         if (!self.alternate) return;

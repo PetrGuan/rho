@@ -56,7 +56,7 @@ const Ui = struct {
     held: bool = false,
     warned: bool = false,
     rejected: bool = false,
-    restoring: bool = false,
+    restoring: enum { none, draft, view } = .none,
     hold_enter: bool = false,
     dialog: ?Dialog = null,
 
@@ -231,7 +231,7 @@ const Ui = struct {
         const action = self.run.change.?.action;
         const compact = action == .compact;
         self.redraw = true;
-        self.restoring = action == .tree or compact;
+        self.restoring = if (action == .tree or compact) .draft else .none;
         const result = self.run.finishChange() catch |err| {
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
@@ -314,7 +314,7 @@ const Ui = struct {
             if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
             self.editor.rows.preferred = null;
             self.editor.typing = false;
-            self.restoring = true;
+            self.restoring = .draft;
             try self.term.write("\r\n[Paste expanded · next Enter: ");
             var notice = intent.notice();
             if (target != null and intent != .unavailable) if (self.treeProblem(target.?, action == .@"tree-summary")) |err| {
@@ -454,7 +454,7 @@ const Ui = struct {
         self.view.close();
         self.editor.reviewed = false;
         self.redraw = true;
-        self.restoring = true;
+        self.restoring = .view;
     }
     fn cancel(self: *Ui) !void {
         if (self.view.active) return self.leaveView();
@@ -538,7 +538,8 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
         if (self.hold_enter and k == .enter) return;
-        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring) switch (k) {
+        if (self.restoring == .view and (k == .interrupt or k == .eof or k == .escape)) return;
+        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
@@ -605,7 +606,7 @@ const Ui = struct {
                     self.stopping = true;
                     self.rest = &.{};
                     self.out.session.abort();
-                } else if (!self.restoring and !self.parser.stale) {
+                } else if (self.restoring == .none and !self.parser.stale) {
                     // An old Ctrl+D must not delete the slash of a newly revealed local command.
                     try self.editor.edit(.delete);
                     self.redraw = true;
@@ -794,15 +795,16 @@ const Ui = struct {
                 self.redraw = true;
             }
             if (tty.resized.swap(false, .acq_rel)) {
+                self.view.last = null; // A coalesced resize can clip cells and end at the old size.
                 self.editor.rows.preferred = null; // Coalesced resizes can return to the old width.
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
-            try self.term.cursor(!self.view.active and (!self.run.active() or self.dialog != null));
+            try self.term.cursor(!self.view.active and self.restoring != .view and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
-            if ((self.restoring or self.hold_enter) and !self.stopping and !self.pause) {
+            if ((self.restoring != .none or self.hold_enter) and !self.stopping and !self.pause) {
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
@@ -810,8 +812,9 @@ const Ui = struct {
                 }
                 if (got < 0 and c.errno(got) == .INTR) continue;
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
-                if (self.restoring) self.parser.discardPartial();
-                self.restoring = false;
+                if (self.restoring != .none) self.parser.discardPartial();
+                if (self.restoring == .view) try self.term.cursor(true);
+                self.restoring = .none;
                 // Completion protects submission only. Preserve edits and pastes following Tab.
                 if (self.hold_enter and !self.parser.pendingKey()) {
                     self.hold_enter = false;

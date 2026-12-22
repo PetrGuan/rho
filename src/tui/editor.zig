@@ -353,7 +353,7 @@ pub const Editor = struct {
         if (self.text.items[at] != 0) return null;
         return self.pastes.badge(at, columns);
     }
-    pub fn previewCells(g: Bytes, width: usize) usize {
+    fn previewCells(g: Bytes, width: usize) usize {
         if (g[g.len - 1] == '\n') return 2;
         if (g.len > 2 * width) return g.len;
         var cells: usize = 0;

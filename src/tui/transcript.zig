@@ -75,8 +75,9 @@ pub const View = struct {
         self.indices.clearRetainingCapacity();
         try self.indices.ensureTotalCapacity(self.scratch.gpa, history.count());
         if (history.checkpoint) |i| self.indices.appendAssumeCapacity(@intCast(i));
+        var visible: msg.History.Retained = .{};
         for (history.entries.items, 0..) |entry, i| {
-            if (entry.hidden or entry.memory != .none or entry.message.role == .system) continue;
+            if (!visible.accept(entry) or entry.memory != .none) continue;
             self.indices.appendAssumeCapacity(@intCast(i));
         }
         if (self.generation != s.generation or self.leaf != s.leaf() or self.indices.items.len != old) {
@@ -178,7 +179,7 @@ pub const View = struct {
                     used = 0;
                     continue;
                 }
-                const cells = Editor.previewCells(text[at..next], width);
+                const cells = @max(1, try self.scratch.rows.cells.width(text[at..next]));
                 if (used != 0 and used + cells > width) {
                     try self.line(from, at, used > width);
                     from = at;

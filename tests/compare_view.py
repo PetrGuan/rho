@@ -9,7 +9,7 @@ import unittest
 from contract import PI_SHA,isolated,pack
 from context_cases import message
 from terminal_cases import terminal,READY
-from transcript_cases import F6,Grid,PGUP,PGDN,MAIN
+from transcript_cases import F6,Grid,PGUP,PGDN,returned
 
 REFERENCE=r'''
 import {text} from 'node:stream/consumers';
@@ -54,7 +54,7 @@ def main(pi,app):
                 for key in keys:
                     data={'':F6,'top':b'\x1b[H','end':b'\x1b[F'}.get(key,key.encode())
                     screen=grid.frame(data);actual.append([line[3:] for line in screen[1:-1]])
-                t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+                t.send(F6);returned(t);t.send(b'\x04')
             assert log.read_bytes()==original
         assert len(actual)==len(expected)==len(keys)*len(heights)
         for i,(got,want) in enumerate(zip(actual,expected)):assert got==want,(i,got,want)

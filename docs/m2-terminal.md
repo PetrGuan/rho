@@ -18,8 +18,8 @@ zig build -Doptimize=ReleaseSmall
 在空闲的主屏按 **F6** 查看当前分支的消息，再按 F6 或 Ctrl+C 返回原来的输入框。PageUp 也可直接进入并向前翻页。↑/↓ 逐条选择，PageUp/PageDown 翻页，Home/End 到两端，Enter 查看或收起所选消息，`?` 切换按键帮助，Esc 或 `q` 逐层返回。Ctrl+D 在视图中只返回主屏。运行、补全菜单和工具确认期间不能切入，`TERM=dumb` 与 headless 不使用备用屏。
 
 - 这是只读浏览，不是 `/tree` 或第二个会话。索引来自当前消息投影，不含系统提示、已隐藏的内容、失效摘要或模型思考部分。`U` / `A` / `T` / `S` / `C` 表示用户、助手、工具结果、摘要、自定义消息。只展示工具名和结果正文，不展开调用参数、签名和原始 JSON。图片用 `[image]` 文本代替，不解释来自日志或输出的图形控制串。**可见正文不是脱敏数据**。
-- 每条在列表中占一行。详情最多显示 64 KiB，按字形裁切和重排，不改原文。屏幕范围最多 4,096 列 × 256 行，保留标题、底栏及最右一列。翻页保留四行重叠，至少移动一行。分支和会话代次没变时，重新进入保留列表焦点和滚动位置；离开时关闭详情和帮助。不会把备用屏内容重播到主屏回滚区。返回后先恢复原草稿、撤销和光标，再接收新输入，不代发积压的 Enter。
-- 进入、尺寸或视图类型改变时重画备用屏，普通选中项移动只更新变动行，关闭帮助时整行恢复下方内容。挂起先退回主屏并还原终端；继续后重新进入原视图。终端必须支持 ANSI 备用屏与光标定位。断管、模拟器故障或无法接收退出序列时不能保证显示状态恢复。
+- 每条在列表中占一行。详情最多显示 64 KiB，按字形裁切和重排，不改原文。屏幕范围最多 4,096 列 × 256 行，保留标题、底栏及最右一列。翻页保留四行重叠，至少移动一行。分支和会话代次没变时，重新进入保留列表焦点和滚动位置；离开时关闭详情和帮助。不会把备用屏内容重播到主屏回滚区。返回时先恢复原草稿和撤销，排空积压的输入后才显示主屏光标。积压的 Enter、Ctrl+C 和 Ctrl+D 不作用于刚恢复的编辑器。与补全菜单相同，超时的裸 Esc 后紧接的裸回车不会提交。
+- 进入、收到缩放通知或视图类型改变时重画备用屏，普通选中项移动只更新变动行，关闭帮助时整行恢复下方内容。详情按字形估算列宽；备用屏内禁用自动折行，离开前重新开启，避免歧义宽度覆盖下一行。挂起先退回主屏并还原终端；继续后重新进入原视图。终端必须支持 ANSI 备用屏与光标定位。断管、模拟器故障或无法接收退出序列时不能保证显示状态恢复。
 
 参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑、鼠标选择、搜索或 Kitty/iTerm2 图像放置算作已支持。
 

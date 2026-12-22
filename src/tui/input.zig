@@ -114,6 +114,8 @@ pub const Parser = struct {
         // In an unfinished OSC, an ESC already seen belongs to the old stream.
         // Its ST or key suffix must be discarded. An ESC read later starts a new key.
         if (self.state == .control_esc) self.begin(.esc);
+        // An expired Escape already closed the view. Keep its CR/paste guards, not a stale key.
+        if (self.ambiguous_return and !self.pendingKey()) return;
         self.trackStale();
     }
     pub fn partial(self: *const Parser) bool {

@@ -2,7 +2,7 @@
 import re
 import signal
 import termios
-from contract import CASES,Server,stream
+from contract import CASES,Server,batch,stream
 from context_cases import message,edit
 from terminal_cases import READY,terminal
 from paste_cases import sent
@@ -10,6 +10,11 @@ from paste_cases import sent
 F6=b'\x1b[17~';PGUP=b'\x1b[5~';PGDN=b'\x1b[6~';UP=b'\x1b[A';DOWN=b'\x1b[B'
 ALT=b'\x1b[?1049h';MAIN=b'\x1b[?1049l'
 BEGIN=b'\x1b[?2026h';END=b'\x1b[?2026l'
+
+
+def returned(t,draft=b''):
+    # The hardware cursor comes back only after the old input queue reaches EAGAIN.
+    t.until(MAIN);t.until(READY+draft);t.until(b'\x1b[?25h')
 
 
 class Grid:
@@ -49,15 +54,13 @@ class TranscriptCases:
             self.assertEqual(rows[4],'>U question-039');self.assertEqual(rows[5],' A answer-039')
             before=g.frame(PGUP);self.assertEqual(before[4],'>A answer-038');self.assertIn('78/80',before[0])
             self.assertTrue(g.frame(b'?')[0].startswith('History keys'));self.assertEqual(g.frame(b'?'),before)
-            t.send(F6+b'\rqueued\r');t.until(MAIN);t.until(READY+cursor)
-            while t.read(.05):pass
+            t.send(F6+b'\rqueued\r');returned(t,cursor)
             self.assertEqual(log.read_bytes(),original);self.assertNotIn(b'[working',t.data)
             self.assertEqual(g.frame(F6),before)
-            t.send(F6);t.until(MAIN);t.until(READY+cursor)
-            while t.read(.05):pass
+            t.send(F6);returned(t,cursor)
             t.send(b'!\r');t.until('done:月'.encode());t.until(READY)
             rows=g.frame(F6);self.assertIn('82/82',rows[0]);self.assertEqual(rows[5],'>A done:月')
-            t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+            t.send(F6);returned(t);t.send(b'\x04')
         self.assertEqual(sent(t),['草稿a!b']);self.assertTrue(log.read_bytes().startswith(original))
         main=re.sub(re.escape(ALT)+b'.*?'+re.escape(MAIN),b'',bytes(t.data),flags=re.S)
         self.assertNotIn(b'answer-039',main);self.assertNotIn(b'\x1b[2J',main);self.assertNotIn(b'\x1b[3J',t.data)
@@ -78,8 +81,53 @@ class TranscriptCases:
             detail=g.frame(b'?');self.assertTrue(all(len(line)<=8 for line in detail));self.assertFalse(g.full)
             t.size(9,8);detail=g.frame();self.assertTrue(g.full);self.assertEqual(len(detail),8)
             t.size(40,8);detail=g.frame();self.assertTrue(g.full);self.assertIn('last',detail)
-            g.frame(b'\r');t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+            g.frame(b'\r');t.send(F6);returned(t);t.send(b'\x04')
         self.assertEqual(log.read_bytes(),original);self.assertFalse(sent(t))
+
+    def test_pty_transcript_bare_escape_keeps_the_first_fresh_character(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/quit\x01'+F6);t.until(END);t.send(b'\x1b')
+            returned(t,b'\x1b7/quit\x1b8')
+            t.send(b'x\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['x/quit'])
+
+    def test_pty_transcript_delayed_raw_return_after_escape_never_submits_the_draft(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'private'+F6);t.until(END);t.send(b'\x1b');returned(t,b'private')
+            t.send(b'\r\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_transcript_close_does_not_apply_buffered_cancellation_to_the_draft(self):
+        for action in (b'\x03\x03',F6+b'\x03',F6+b'\x1b[27u',F6+b'\x04'):
+            with self.subTest(action=action):
+                with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(READY);t.send(b'draft\x1b[200~ tail\x1b[201~'+F6);t.until(END)
+                    t.send(action);returned(t,b'draft tail')
+                    t.send(b'\x1f!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                self.assertEqual(sent(t),['draft!'])
+
+    def test_pty_transcript_truncated_tool_result_matches_restored_projection(self):
+        failure=batch(('bash',dict(command='touch never')),finish='length')
+        with terminal(self,'--session-id','cut',script=dict(responses=[failure])) as t:
+            t.until(READY);t.send(b'cut\r');t.until(b'[Output truncated]');t.until(READY);now=Grid(t).frame(F6)
+            t.send(F6);returned(t);t.send(b'\x04')
+        with terminal(self,'--session','cut',script={}) as t:
+            t.until(READY);reopened=Grid(t).frame(F6);t.send(F6);returned(t);t.send(b'\x04')
+        self.assertEqual(now,reopened);self.assertIn('2/2',now[0]);self.assertFalse((self.wd/'never').exists())
+
+    def test_pty_transcript_coalesced_resize_forces_a_fresh_screen(self):
+        self.context_log(conversation(6))
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);g=Grid(t);initial=g.frame(F6);t.proc.send_signal(signal.SIGWINCH)
+            self.assertEqual(g.frame(),initial);self.assertTrue(g.full)
+            t.send(F6);returned(t);t.send(b'\x04')
+
+    def test_pty_transcript_detail_measures_a_joined_family_as_one_cluster(self):
+        family='👨‍👩‍👧‍👦';self.context_log([message('u',None,'user',family+'中文')])
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.size(10,6);t.until(READY);g=Grid(t);g.frame(F6)
+            self.assertEqual(g.frame(b'\r')[1],family+'中文')
+            t.send(F6);returned(t);t.send(b'\x04')
 
     def test_pty_transcript_suspension_and_signal_restore_both_keyboard_stacks(self):
         self.context_log(conversation(18))
@@ -93,6 +141,7 @@ class TranscriptCases:
             self.assertEqual(t.data.count(b'\x1b[>7u'),4);self.assertEqual(t.data.count(b'\x1b[<u'),4)
             for block in bytes(t.data).split(ALT)[1:]:
                 alt,main=block.split(MAIN,1);self.assertIn(b'\x1b[<u',alt);self.assertNotIn(b'\x1b[?25h',alt)
+                self.assertEqual(alt.count(b'\x1b[?7l'),1);self.assertEqual(alt.count(b'\x1b[?7h'),1)
                 self.assertIn(b'\x1b[?25h',main)
 
     def test_pty_transcript_memory_detail_paste_and_pending_keys_never_become_model_input(self):
@@ -102,7 +151,7 @@ class TranscriptCases:
             g=Grid(t);view=g.frame(F6);self.assertIn('4/4',view[0]);self.assertIn('[tool: read]',view[2])
             view=g.frame(UP+b'\r');self.assertIn('toolResult',view[0]);self.assertIn('line two',view)
             t.send(b'\x1b[200~'+F6+b'\r/quit\r\x1b[201~');view=g.frame(b'\r');self.assertIn('3/4',view[0])
-            t.send(b'\x03');t.until(MAIN);t.until(READY);t.send(b'\x04')
+            t.send(b'\x03');returned(t);t.send(b'\x04')
         self.assertEqual(sum(e['type']=='request' for e in t.trace),2);self.assertFalse(self.logs())
 
     def test_pty_transcript_placeholders_disappear_without_forwarding_graphics_or_thinking(self):
@@ -116,7 +165,7 @@ class TranscriptCases:
             first=g.frame(b'\x1b[H');self.assertIn('before[image]after',first[1]);self.assertIn('?_Gfake',first[2])
             self.assertNotIn('[image]',str(g.frame(b'\x1b[F')))
             t.size(9,5);tiny=g.frame();self.assertTrue(all(len(line)<=8 for line in tiny))
-            t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+            t.send(F6);returned(t);t.send(b'\x04')
         for forbidden in (image['data'].encode(),b'internal-only',b'\x1b_G',b'\x1b]1337;File='):self.assertNotIn(forbidden,t.data)
         self.assertFalse(sent(t))
 
@@ -127,15 +176,14 @@ class TranscriptCases:
                 t.until(READY);t.send(b'one\r');self.assertTrue(peer.entered.wait(4))
                 t.send(F6+b'two\r\x1b[?1;2c');t.until(b'\x1b[>4;2m');peer.release.set();t.until(b'[Draft kept');t.until(READY+b'two')
                 self.assertNotIn(ALT,t.data);self.assertEqual(len(peer.requests),1)
-                g=Grid(t);self.assertIn('2/2',g.frame(F6)[0]);t.send(F6);t.until(MAIN);t.until(READY+b'two')
-                while t.read(.05):pass
+                g=Grid(t);self.assertIn('2/2',g.frame(F6)[0]);t.send(F6);returned(t,b'two')
                 t.send(b'\r');t.until(b'final');t.until(READY);t.send(b'\x04')
         self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in peer.requests],['one','two'])
 
     def test_pty_transcript_empty_switch_returns_focus_without_logging(self):
         with terminal(self,'--session-id','empty',script={}) as t:
             t.until(READY);g=Grid(t);self.assertEqual(g.frame(PGUP)[1],'No conversation yet')
-            t.send(b'\x1b');t.until(MAIN);t.until(READY);t.send(b'\x04')
+            t.send(b'\x1b');returned(t);t.send(b'\x04')
         self.assertFalse(self.logs());self.assertFalse(sent(t))
 
     def test_pty_transcript_dumb_does_not_enter_alternate_screen(self):
