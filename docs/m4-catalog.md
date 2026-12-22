@@ -28,6 +28,12 @@ rho --provider local --models team/model:small --model team/custom:high --thinki
 
 参照固定 Pi 的[候选与前缀](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L120-L259)、[自定义回退与显式等级](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L442-L525)、[继续会话](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L544-L583)和[回归用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L478-L690)。`zig build store-probe` 后运行 `python3 -B tests/compare_resolve.py /path/to/pinned-pi zig-out/test/rho-store-test`，只用合成目录和布尔标志。
 
+### 引用解析实测 · `f32e4e6`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 交错测试](measurements/m4-model-resolution-loop-macos-arm64.json)使用同一个 52,174 B、1,024 项的私有合成目录。从启动到 RPC `get_state`、EOF 和退出，各预热 5 次、实测 50 次。字面 `--model` 配显式 `--thinking`、等级后缀、32 个精确范围引用三种方式选中同一模型，P50/P95 分别为 3.9672/4.6952、4.9576/5.2112、5.2274/5.6460 ms；另各测 5 次，峰值 physical footprint 中位数为 1,966,488 / 3,293,616 / 3,293,616 B。没有模型请求。
+
+[标准版](measurements/m4-model-resolution-macos-arm64.json) ReleaseSmall 1,069,008 B（相对 `484f203` 增加 16,976 B），ReleaseFast 1,691,184 B；[headless](measurements/m4-model-resolution-headless-macos-arm64.json) ReleaseSmall 995,104 B（增加 640 B）。[同机交错各 150 次](measurements/m4-model-resolution-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 3.4382/3.8540 → 3.4681/3.8248 ms，PTY 首帧 4.6085/5.1003 → 4.6380/5.0686 ms。
+
 ## 三层与有效期
 
 1. 内置 OpenAI 快照来自 `@earendil-works/pi-ai` 1.10.0 的 43 条已发布元数据。`local` 没有假定的模型名。目录键含 provider、类型和完整 ID（可含 `/`、`:`），同 ID 的聊天、图片和分类器独立。
