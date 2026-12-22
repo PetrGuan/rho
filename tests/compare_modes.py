@@ -19,7 +19,7 @@ def inspect(app,headless):
     assert symbols&tty==(set() if headless else tty)
     assert '_isatty' in symbols  # Mode selection and print sanitization are shared.
     for marker in (b'\x1b[?2004h',b'RHO_PROGRAM_STATUS',b'OSC7577_TOKEN',b'Allow once: type',
-                   b'CFStringGetRangeOfComposedCharactersAtIndex',b'u_getIntPropertyValue',b'[Selecting branch',b'[Completion unavailable]',b'\x1b[?1049h',b'\x1b[?1049l',
+                   b'CFStringGetRangeOfComposedCharactersAtIndex',b'u_getIntPropertyValue',b'u_foldCase',b'[Selecting branch',b'[Completion unavailable]',b'\x1b[?1049h',b'\x1b[?1049l',
                    b'RHO_TERMINAL_IMAGES',b'f=100,a=T',b'\x1b_Gq=2,i='):
         assert (marker in binary)!=headless,(app,marker)
     assert b'RHO_TEST_SCRIPT' not in binary and b'RHO_TEST_COMPLETION_' not in binary and b'callback-fired' not in binary

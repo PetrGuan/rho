@@ -22,7 +22,27 @@ zig build -Doptimize=ReleaseSmall
 - 返回时先恢复原草稿和撤销，排空积压的输入后才显示主屏光标。积压的 Enter、Ctrl+C 和 Ctrl+D 不作用于刚恢复的编辑器。连续按 Esc 时也等最后一个 Esc 分类后再交回光标。
 - 进入、收到缩放通知或视图类型改变时重画备用屏，普通选中项移动只更新变动行，关闭帮助时整行恢复下方内容。详情按字形估算列宽；备用屏内禁用自动折行，离开前重新开启，避免歧义宽度覆盖下一行。挂起先退回主屏并还原终端；继续后重新进入原视图。终端必须支持 ANSI 备用屏与光标定位。断管、模拟器故障或无法接收退出序列时不能保证显示状态恢复。
 
-参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑、鼠标选择或搜索算作已支持。
+参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑或鼠标选择算作已支持。
+
+### 查找历史正文
+
+F6 进入列表，再按 `/` 或支持增强键盘协议的 Ctrl+Shift+F。标题行显示结果序号、查询和 `|` 光标。Enter、↓ 或 Ctrl+G 到下一处，Shift+Enter、↑ 或 Ctrl+Shift+G 到上一处，两端循环。PageUp/PageDown 仍翻动列表。Esc 或 Ctrl+Shift+F 收起查找；在命中项按 Enter 可直接打开对应行。Ctrl+C 和 Ctrl+D 在查找时只返回列表，F6 直接返回主屏。若从查找框直接返回主屏，或查找后用 `q` 退出列表，下次提交需要[复核当前草稿](#从视图或菜单回到草稿)，避免把部分查询误发给模型。
+
+- 查询最多 256 个 UTF-8 字节，独立编辑、粘贴和撤销。超限或无效粘贴被拒绝，仍可继续浏览原结果。粘贴中的换行和制表符视为空格，不当作按键。在查找框内 `?`、`q`、斜杠命令都是查找文字。查询不进入主屏草稿、输入历史、模型请求或会话日志。
+- 按[固定 Pi 的字面匹配规则](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/alt-screen-search.ts#L103-L166)折叠连续空白，忽略 Unicode 简单大小写差异。匹配不重叠，不执行正则。选中项在命中附近显示摘录；有色终端加下划线，无色时有空间就用方括号标出。显示不切开字形。
+- Rho 搜索当前历史视图的**单条消息详情文字**（每条最多 64 KiB）。可跨原文换行，不把屏宽造成的软折行当成空格，也不跨两条消息拼接。图片只查 `[image]` 文字，不查数据和未显示的元信息。最多保留最早 4,096 处命中，计数带 `+` 时请缩小查询。不是跨会话搜索。
+- 查询以当前视口为起点，进一步输入后优先靠近上次选中的消息。查找与输入同一所有者，分批处理，查询变更时停止旧扫描；关闭后不保留可回调的后台任务。连续相同且没有按下标记的 Ctrl+Shift+F 不会反复切换焦点，可以用 Esc 收起。窄屏下标题以 `~` 表示扫描中、`-` 表示无匹配、`!` 表示输入被拒绝或功能不可用。
+
+`python3 -B tests/compare_find.py /path/to/pinned-pi zig-out/bin/rho` 对照同一消息内的命中数与逐次选中位置。参考 Pi 的[导航和焦点恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L541-L678)，另以[真实 PTY](../tests/find_cases.py)核对内容、控制串、缩放与取消。
+
+### 历史查找实测 · `e4aef23`
+
+Apple M5，macOS arm64 27.3、SDK 27.2，Zig 0.17.1 ReleaseSmall，80 × 24 PTY。每批预热 5 次，采样 50 次，共 3 批。[原始数据与输入哈希](measurements/m4-history-search-loop-macos-arm64.json)计按键到收完目标帧，含输入、布局与 PTY 读写，不含真实模拟器绘制：
+
+- 已恢复 10,000 条合成消息，正文 840,012 B。在两条查询之间切换，等完整扫描结束 P50/P95 **6.7114/8.8216 ms**；在已有结果间切换 **0.1092/0.1185 ms**。查找前、110 次操作后与退出查找后，`vmmap` 的 physical footprint 中位数均约 15.9 MiB，包含会话本身，不能据此断言零分配。
+- 同一条 65,346 B 中文消息，991 处命中。与本 PR 内逐次分割整条消息的 `37feb55` 交错测量，导航 P50/P95 从 **1.0665/1.1880** 降至 **0.0559/0.0611 ms**。只分割当前摘录需要的字形，不重复查找。普通列表移动一项的主线/候选 P95 为 0.0231/0.0197 ms。
+
+[标准版](measurements/m4-history-search-macos-arm64.json) ReleaseSmall 1,160,528 B（比 `5b041cf` 增加 672 B，0.06%），ReleaseFast 1,839,200 B；[headless](measurements/m4-history-search-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序字节不变。[与主线交错各 150 次](measurements/m4-history-search-ab-macos-arm64.json)，候选 `--version`、首次 RPC、PTY 首帧 P50/P95 分别为 3.5748/4.1340、3.4325/3.9438、4.5323/5.1169 ms。未测冷盘。
 
 ### 图片预览
 

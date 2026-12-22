@@ -23,6 +23,9 @@ pub const Key = union(enum) {
     history_previous,
     history_next,
     transcript,
+    search,
+    search_next,
+    search_previous,
     page_up,
     page_down,
     clear,
@@ -91,6 +94,9 @@ pub const Parser = struct {
             else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding, .code = self.key_code },
         }
     }
+    fn endSearchHold(self: *Parser) void {
+        if (self.returned_by != null and self.returned_by.?.key == .search) self.returned_by = null;
+    }
     pub fn held(self: *Parser, k: Key) bool {
         const last = self.returned_by orelse return false;
         switch (k) {
@@ -105,7 +111,9 @@ pub const Parser = struct {
             if (k == .escape) self.dismissedEscape();
             // A suppressed cancel could also mean the user expects an empty editor.
             if (!self.in_view and (k == .escape or k == .interrupt or k == .eof or k == .text)) self.check_submission = true;
-            return !self.in_view;
+            // Navigation may repeat in a view. Toggling Find again would route the
+            // following query to list shortcuts instead of the search editor.
+            return !self.in_view or k == .search;
         }
         self.returned_by = null;
         return false;
@@ -437,6 +445,7 @@ pub const Parser = struct {
                 },
                 .csi, .ss3 => {
                     if (byte >= 0x40 and byte <= 0x7e) {
+                        if (self.state == .ss3 and !self.stale) self.endSearchHold();
                         self.state = .normal;
                         if (self.full) self.lostPress() else try self.dispatch(self.sequence[0..self.len], byte, sink);
                     } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;
@@ -444,13 +453,18 @@ pub const Parser = struct {
                 .normal => {
                     // The first press and a later repeat may both split after the ESC.
                     defer if (after_escape) self.optionKey(byte, control(byte));
-                    if (!self.stale) self.pressed = byte;
+                    if (!self.stale) {
+                        self.pressed = byte;
+                        self.endSearchHold(); // Includes unbound control bytes, not escape replies.
+                    }
                     if (byte >= 128) {
                         self.need = std.unicode.utf8ByteSequenceLength(byte) catch continue;
                         self.utf[0] = byte;
                         self.used = 1;
                     } else if (byte >= 32 and byte != 127) {
                         try sink.key(.{ .text = &.{byte} });
+                    } else if (self.in_view and byte == 7) {
+                        try sink.key(.search_next);
                     } else if (control(byte)) |action| try sink.key(action);
                 },
                 else => unreachable,
@@ -527,6 +541,7 @@ pub const Parser = struct {
                 defer self.encoding = .legacy;
                 return modified(self, decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
+            if (!self.stale) self.endSearchHold();
             break :blk switch (decimal(first) orelse return) {
                 1, 7 => 57356,
                 3 => 57349,
@@ -538,6 +553,8 @@ pub const Parser = struct {
             };
         } else blk: {
             if (first.len != 0 and !std.mem.eql(u8, first, "1")) return self.lostPress();
+            // Include keypad center and unbound function keys, but not focus reports (I/O).
+            if (!self.stale and std.mem.findScalar(u8, "EPQRSZ", final) != null) self.endSearchHold();
             break :blk navigation(final) orelse return self.lostPress();
         };
         const attrs = groups.next() orelse "1";
@@ -621,7 +638,7 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     const key = action orelse return;
     // A held key can outlive the view, menu or confirmation that received its press.
     if (repeated) switch (key) {
-        .enter, .confirm, .tab, .escape, .transcript, .interrupt, .eof, .pause => return,
+        .enter, .confirm, .tab, .escape, .transcript, .search, .interrupt, .eof, .pause => return,
         else => {},
     };
     try sink.key(key);
@@ -635,6 +652,12 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         if (last.key == .text and last.code != parser.key_code) parser.returned_by = null;
     }
     const flags = (encoded - 1) & ~@as(u21, 192);
+    const ch = if (cp > 127) base orelse cp else cp;
+    if (parser.in_view and !parser.stale) {
+        if (flags == 5 and physical(ch) == 'f') return keyEvent(.search, repeated, sink);
+        parser.endSearchHold();
+        if ((flags == 4 or flags == 5) and physical(ch) == 'g') return sink.key(if (flags == 4) .search_next else .search_previous);
+    }
     // A released modifier can change a repeat into ordinary text or Enter, even if
     // the original chord has no binding. Classify before filtering by modifiers.
     if (parser.encoding != .event and (flags != 0 or cp == 10 or cp == 13 or cp == 57414)) parser.lostPress();
@@ -657,7 +680,6 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         return;
     }
     if (flags & 4 != 0) {
-        const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
         const code: u8 = @intCast(ch);
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
@@ -674,10 +696,10 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     if (flags > 1) return;
     if (cp < 32 or cp == 127) return keyEvent(control(@intCast(cp)), repeated, sink);
     if (cp >= 57344 and cp <= 63743) return;
-    const ch = if (flags == 1) shifted orelse cp else cp;
-    if (ch < 32 or ch == 127) return;
+    const printable = if (flags == 1) shifted orelse cp else cp;
+    if (printable < 32 or printable == 127) return;
     var buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(ch, &buf) catch return;
+    const n = std.unicode.utf8Encode(printable, &buf) catch return;
     try sink.key(.{ .text = buf[0..n] });
 }
 

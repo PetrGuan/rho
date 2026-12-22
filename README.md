@@ -28,7 +28,7 @@ zig build test
 
 ### 交互终端
 
-stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。可传初始提示；`Ctrl+C` 取消当前运行后继续，`Ctrl+D` 在空输入时退出，`/help` 查看按键，Tab [补全命令和相对路径](docs/m2-terminal.md#tab-补全)，F6 [只读浏览当前分支的消息](docs/m2-terminal.md#备用屏历史视图)（可选 [Kitty 图片预览](docs/m2-terminal.md#图片预览)），`/tree` 查看最近的日志条目，`/tree ID` 在同一会话中切换分支。`/compact` [请求模型压缩当前上下文（也支持内存会话）](docs/m2-sessions.md#手动压缩)，可能产生一到两次费用。[自动压缩与超窗恢复](docs/m2-sessions.md#自动压缩与超窗恢复)需要显式启用。未指定模型时仍可打开终端，不自动联网。支持的宿主可接收[状态和会话恢复命令](docs/m2-terminal.md#终端宿主报告)，不继承写入或 Shell 预授权。`zig build -Dheadless=true -Doptimize=ReleaseSmall` 可移除交互入口，保留 print、JSON 和 RPC。详见[终端与验证](docs/m2-terminal.md)。
+stdin 和 stdout 都连接同一终端时，不加 `-p` 即进入多轮对话。可传初始提示；`Ctrl+C` 取消当前运行后继续，`Ctrl+D` 在空输入时退出，`/help` 查看按键，Tab [补全命令和相对路径](docs/m2-terminal.md#tab-补全)，F6 [只读浏览当前分支的消息](docs/m2-terminal.md#备用屏历史视图)，在列表按 `/` [查找正文](docs/m2-terminal.md#查找历史正文)（可选 [Kitty 图片预览](docs/m2-terminal.md#图片预览)），`/tree` 查看最近的日志条目，`/tree ID` 在同一会话中切换分支。`/compact` [请求模型压缩当前上下文（也支持内存会话）](docs/m2-sessions.md#手动压缩)，可能产生一到两次费用。[自动压缩与超窗恢复](docs/m2-sessions.md#自动压缩与超窗恢复)需要显式启用。未指定模型时仍可打开终端，不自动联网。支持的宿主可接收[状态和会话恢复命令](docs/m2-terminal.md#终端宿主报告)，不继承写入或 Shell 预授权。`zig build -Dheadless=true -Doptimize=ReleaseSmall` 可移除交互入口，保留 print、JSON 和 RPC。详见[终端与验证](docs/m2-terminal.md)。
 
 ### 离线查看模型
 
