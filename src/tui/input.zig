@@ -313,11 +313,13 @@ pub const Parser = struct {
             }
             // A control swallowed inside an unfinished escape can still repeat after focus
             // changes. Paste payload has already been handled above and is never a key.
-            if ((self.handoff != .none or self.stale) and self.state != .normal) if (control(byte)) |key| switch (key) {
+            if ((self.in_view or self.handoff != .none or self.stale) and self.state != .normal) if (control(byte)) |key| switch (key) {
                 .escape => {}, // Starts a new sequence.
                 // Even if ESC would map CR to a newline, a held key can next emit a bare CR.
                 .enter => if (self.handoff == .view or (self.stale and self.stale_view)) self.discardKey(key),
-                else => self.discardKey(key),
+                else => if (self.state == .esc and byte > 0 and byte <= 26) {
+                    self.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null, .code = byte - 1 + 'a' };
+                } else self.discardKey(key),
             };
             if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
                 self.state = .normal;
@@ -403,12 +405,8 @@ pub const Parser = struct {
             const params = self.sequence[1..self.len];
             // Navigation, Shift+Tab, function keys, focus reports and keypad Enter
             // are terminal input even when there is no editor binding for them.
-            if (navigation(byte)) |key| {
-                self.discardKey(key);
-                return true;
-            }
             if (std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
-            if (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c'))) {
+            if (navigation(byte) != null or (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c')))) {
                 if (byte == '~' and std.mem.eql(u8, params, "200")) {
                     self.beginPaste(.ignore);
                 } else {
@@ -438,53 +436,42 @@ pub const Parser = struct {
             return;
         }
         if (final == 'u') return kitty(self, params, sink);
-        if (final == '~') {
+        var groups = std.mem.splitScalar(u8, params, ';');
+        const first = groups.next().?;
+        const code: u21 = if (final == '~') blk: {
             if (std.mem.cutPrefix(u8, params, "27;")) |pair| {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
                 self.encoding = .modify_other;
                 defer self.encoding = .legacy;
                 return modified(self, decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
-            var groups = std.mem.splitScalar(u8, params, ';');
-            const number = decimal(groups.next().?) orelse return;
-            const cp: ?u21 = switch (number) {
+            break :blk switch (decimal(first) orelse return) {
+                1, 7 => 57356,
+                3 => 57349,
+                4, 8 => 57357,
                 5 => 57354,
                 6 => 57355,
                 17 => 57369,
-                else => null,
+                else => return self.lostPress(),
             };
-            if (cp) |code| {
-                const attrs = groups.next() orelse "1";
-                if (groups.next() != null) return;
-                return kittyEvent(self, code, null, null, attrs, sink);
-            }
-            if (groups.next()) |attributes| {
-                // Unbound tilde chords (e.g. Shift+Delete) can repeat without the modifier.
-                if (std.mem.findScalar(u8, attributes, ':') == null) self.lostPress();
-                return;
-            }
-            return switch (number) {
-                1, 7 => sink.key(.home),
-                3 => sink.key(.delete),
-                4, 8 => sink.key(.end),
-                else => {},
-            };
-        }
-        if (params.len == 0 or std.mem.eql(u8, params, "1")) {
-            if (navigation(final)) |key| return sink.key(key);
-        }
-        self.lostPress();
+        } else blk: {
+            if (first.len != 0 and !std.mem.eql(u8, first, "1")) return self.lostPress();
+            break :blk navigation(final) orelse return self.lostPress();
+        };
+        const attrs = groups.next() orelse "1";
+        if (groups.next() != null) return;
+        return kittyEvent(self, code, null, null, attrs, sink);
     }
 };
 
-fn navigation(final: u8) ?Key {
+fn navigation(final: u8) ?u21 {
     return switch (final) {
-        'A' => .up,
-        'B' => .down,
-        'C' => .right,
-        'D' => .left,
-        'H' => .home,
-        'F' => .end,
+        'A' => 57352,
+        'B' => 57353,
+        'C' => 57351,
+        'D' => 57350,
+        'H' => 57356,
+        'F' => 57357,
         else => null,
     };
 }
@@ -565,6 +552,24 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     // A released modifier can change a repeat into ordinary text or Enter, even if
     // the original chord has no binding. Classify before filtering by modifiers.
     if (parser.encoding != .event and (flags != 0 or cp == 13 or cp == 57414)) parser.lostPress();
+    const function: ?Key = switch (cp) {
+        57349 => .delete,
+        57350 => .left,
+        57351 => .right,
+        57352 => .up,
+        57353 => .down,
+        57354 => .page_up,
+        57355 => .page_down,
+        57356 => .home,
+        57357 => .end,
+        57369 => .transcript,
+        else => null,
+    };
+    if (function) |key| {
+        if (flags == 0) return keyEvent(key, repeated, sink);
+        if (parser.in_view or parser.handoff != .none or parser.stale) parser.discardKey(key);
+        return;
+    }
     if (flags & 4 != 0) {
         const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
@@ -582,12 +587,6 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     if ((cp == 13 or cp == 57414) and flags <= 3) return keyEvent(if (flags != 0) .newline else .enter, repeated, sink);
     if (flags > 1) return;
     if (cp < 32 or cp == 127) return keyEvent(control(@intCast(cp)), repeated, sink);
-    if (flags == 0) switch (cp) {
-        57354 => return sink.key(.page_up),
-        57355 => return sink.key(.page_down),
-        57369 => return keyEvent(.transcript, repeated, sink),
-        else => {},
-    };
     if (cp >= 57344 and cp <= 63743) return;
     const ch = if (flags == 1) shifted orelse cp else cp;
     if (ch < 32 or ch == 127) return;

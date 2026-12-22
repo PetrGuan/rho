@@ -378,12 +378,21 @@ class TranscriptCases:
             self.assertEqual(sent(t),['hello'])
 
     def test_pty_transcript_signal_keeps_unbound_ctrl_chord_until_the_matching_release(self):
-        for key in (b'\x1b[100;6u',b'\x1b[27;6;68~'):
+        for key in (b'\x1b[100;6u',b'\x1b[27;6;68~',b'\x1b\x04'):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);g=Grid(t);first=g.frame(F6)
                 t.send(key+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.proc.send_signal(signal.SIGINT);returned(t)
                 self.assertEqual(g.frame(b'\x1b[57441;1:3u\x1b[100;5u'+F6),first)
                 t.send(b'\x1b[100;5u');returned(t);t.send(b'\x1b[100;5:3u\x1b[100;5u')
+            self.assertEqual(sent(t),['hello'])
+
+    def test_pty_transcript_arrow_release_reenables_only_the_matching_key_after_a_signal(self):
+        for key in (UP,b'\x1b[1;2A'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);Grid(t).frame(F6)
+                t.send(key+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.proc.send_signal(signal.SIGINT);returned(t)
+                t.send(b'\x1b[1;1:3B'+UP+b'\x1b[?7u');t.until(b'\x1b[>4;0m')
+                t.send(b'\x1b[1;1:3A'+UP);t.until(READY+b'hello');t.send(b'\x03\x04')
             self.assertEqual(sent(t),['hello'])
 
     def test_pty_transcript_discarded_modified_enter_cannot_repeat_as_submit(self):
@@ -418,7 +427,7 @@ class TranscriptCases:
                 self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
     def test_pty_transcript_held_navigation_cannot_recall_history_and_destroy_undo_after_return(self):
-        for leave,repeat in ((None,UP),(F6+UP,UP),(F6+b'\x1b[',b'A'+UP),(F6+b'\x1b',b'[A'+UP),(F6+b'\x10',b'\x10')):
+        for leave,repeat in ((None,UP),(None,b'\x1b[1;1:3B'+UP),(F6+UP,UP),(F6+b'\x1b[',b'A'+UP),(F6+b'\x1b',b'[A'+UP),(F6+b'\x10',b'\x10')):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
                 t.send(b'draft\x15');g=Grid(t);g.frame(F6);self.assertIn('1/2',g.frame(UP)[0])
