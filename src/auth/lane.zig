@@ -45,13 +45,17 @@ pub const Lane = struct {
     pub fn acquire(a: Allocator, dir: dirs.Directory, reader: anytype, name: [:0]const u8, mode: enum { create, inspect, api_key, recover, restore }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), reader.location, &.{});
-        const initial = try credentials.checkedEntry(a, dir.root, name, cancel);
-        const entry = if (mode == .api_key) initial else try tree.lookup(dir.root.fd, name.ptr);
-        if (entry) |old| {
-            try dir.validate(old);
-            // A missing or empty replacement must not erase the first observation.
-            if (mode == .api_key and old.size != 0) return error.RotationNeedsReview;
-        } else if (mode == .api_key) return error.FileNotFound;
+        if (mode != .api_key) try credentials.checkWrite(a, dir.root, name, cancel);
+        try cancel.check();
+        const entry = try tree.lookup(dir.root.fd, name.ptr);
+        if (mode == .api_key) {
+            if (@hasDecl(@import("root"), "markerObserved")) @import("root").markerObserved();
+            // Do not lose a pending marker to a later alias lookup failure or file replacement.
+            if (entry) |old| if (c.S.ISREG(old.mode) and old.size != 0) return error.RotationNeedsReview;
+            try credentials.checkLeaf(a, dir.root.fd, name, entry);
+            if (entry == null) return error.FileNotFound;
+        }
+        if (entry) |old| try dir.validate(old);
         if (mode == .restore and entry == null) {
             // Never publish a clean-looking empty inode while an earlier result is uncertain.
             const target = try Target.open(dir.root, name, true, cancel);

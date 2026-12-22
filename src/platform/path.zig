@@ -400,14 +400,12 @@ pub const CredentialFiles = struct {
     };
 
     pub fn checkWrite(self: CredentialFiles, a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !void {
-        if (self.policy != null) _ = try self.checkedEntry(a, root, name, cancel);
+        if (self.policy == null) return;
+        try self.reject(a, try Future.inTree(a, root, name, cancel));
     }
-    // Callers which also need the initial identity must not silently sample a replacement.
-    pub fn checkedEntry(self: CredentialFiles, a: Allocator, root: Root, name: Bytes, cancel: *const os.Cancel) !?c.Stat {
-        const target = try Future.inTree(a, root, name, cancel);
-        if (@hasDecl(@import("root"), "markerObserved")) @import("root").markerObserved();
-        try self.reject(a, target);
-        return if (target.tail.len == 0) target.base else null;
+    /// Use the caller's observation of a single leaf, including a future destination.
+    pub fn checkLeaf(self: CredentialFiles, a: Allocator, dir: c_int, leaf: Bytes, info: ?c.Stat) !void {
+        try self.reject(a, if (info) |entry| .{ .base = entry, .tail = "" } else try Future.missing(a, dir, leaf));
     }
     fn reject(self: CredentialFiles, arena: ?Allocator, file: Future) !void {
         const policy = self.policy orelse return;
