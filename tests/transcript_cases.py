@@ -371,7 +371,7 @@ class TranscriptCases:
     def test_pty_transcript_discarded_modified_enter_cannot_repeat_as_submit(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()
-        for key in (b'\x1b[27;2;13~',b'\x1b[13;2u',b'\x1b[57414;3u'):
+        for key in (b'\x1b[27;2;13~',b'\x1b[13;2u',b'\x1b[57414;3u',b'\x1b[27;6;13~',b'\x1b[57414;6u'):
             with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
                 t.until(READY);t.send(b'/compact');g=Grid(t);g.frame(F6);g.frame(UP);t.send(F6+key);returned(t)
                 t.send(b'\r');t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')

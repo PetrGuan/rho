@@ -89,6 +89,15 @@ class CompletionCases:
                 t.until(b'Ctrl+Y to confirm: send original text');t.until(b'/treeb');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_completion_late_modified_enter_cannot_repeat_as_a_summary_request(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        for tail in (b'[13;2u',b'[27;2;13~',b'[57414;6u'):
+            with replay_completion(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                t.until(READY);t.send(b'/compact\t');t.until(b'[1/1] /compact');t.send(b'\x1b');displayed(t,b'/compact')
+                t.send(tail+b'\r');t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_completion_pending_picker_navigation_cannot_resubmit_history(self):
         put(self.wd/'alpha','a');put(self.wd/'beta','b')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:

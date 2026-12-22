@@ -70,8 +70,8 @@ pub const Parser = struct {
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
     check_submission: bool = false,
 
-    // A lost printable press may repeat, but suppressing arbitrary fresh text is unsafe.
-    fn lostText(self: *Parser) void {
+    // A lost press may repeat, but suppressing arbitrary fresh text is unsafe.
+    fn lostPress(self: *Parser) void {
         if (self.handoff == .view or self.stale) self.check_submission = true;
     }
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
@@ -81,7 +81,7 @@ pub const Parser = struct {
         if (k == .newline and (self.handoff == .view or (self.stale and self.stale_view))) self.check_submission = true;
         switch (k) {
             .enter => self.check_submission = true,
-            .text => self.lostText(),
+            .text => self.lostPress(),
             .paste, .bad_paste, .transcript, .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
             else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
         }
@@ -354,14 +354,14 @@ pub const Parser = struct {
                         try sink.key(.newline);
                     },
                     else => {
-                        if (byte >= 32 and byte != 127) self.lostText();
+                        if (byte >= 32 and byte != 127) self.lostPress();
                         self.state = .normal;
                     },
                 },
                 .csi, .ss3 => {
                     if (byte >= 0x40 and byte <= 0x7e) {
                         self.state = .normal;
-                        if (self.full) self.lostText() else try self.dispatch(self.sequence[0..self.len], byte, sink);
+                        if (self.full) self.lostPress() else try self.dispatch(self.sequence[0..self.len], byte, sink);
                     } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;
                 },
                 .normal => {
@@ -467,7 +467,7 @@ pub const Parser = struct {
         if (params.len == 0 or std.mem.eql(u8, params, "1")) {
             if (navigation(final)) |key| return sink.key(key);
         }
-        self.lostText();
+        self.lostPress();
     }
 };
 
@@ -548,8 +548,9 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
 fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, repeated: bool, sink: anytype) !void {
     if (encoded == 0) return;
     const flags = (encoded - 1) & ~@as(u21, 192);
-    // Releasing the modifier first may repeat a printable key, even one with no binding.
-    if (flags > 1 and parser.encoding != .event and cp >= 32 and cp != 127 and (cp < 57344 or cp > 63743)) parser.lostText();
+    // A released modifier can change a repeat into ordinary text or Enter, even if
+    // the original chord has no binding. Classify before filtering by modifiers.
+    if (parser.encoding != .event and (flags != 0 or cp == 13 or cp == 57414)) parser.lostPress();
     if (flags == 4) {
         const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
