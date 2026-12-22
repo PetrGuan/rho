@@ -2,6 +2,7 @@
 // Pi tui/src/{stdin-buffer,keys}.ts. Copyright (c) 2026 Earendil Inc. (MIT).
 const std = @import("std");
 const limits = @import("../limits.zig");
+const replies = @import("color_reply.zig");
 const Bytes = []const u8;
 pub const Key = union(enum) {
     text: Bytes,
@@ -133,7 +134,15 @@ pub const Parser = struct {
         self.deferred_cancel = false;
         self.paste.clearRetainingCapacity();
     }
+    fn restorePrefix(self: *Parser) void {
+        if (self.state != .esc or self.len == 0) return;
+        self.osc = self.sequence[0] == ']';
+        self.state = if (self.osc) .control else .csi;
+        self.len -= 1;
+        std.mem.copyForwards(u8, self.sequence[0..self.len], self.sequence[1..][0..self.len]);
+    }
     pub fn interrupt(self: *Parser) void {
+        self.restorePrefix();
         if (self.state == .pasting) {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
             return;
@@ -175,37 +184,46 @@ pub const Parser = struct {
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
-        try self.expireBefore(now, sink, null);
-    }
-    fn expireBefore(self: *Parser, now: i64, sink: anytype, next: ?u8) !void {
-        const gap = now - self.last;
-        if (gap < 35) return;
-        // Only a possible asynchronous reply earns extra time, not unrelated typing.
-        if (self.state == .esc and gap < 150) if (self.palette) |p| {
-            if ((p.automatic or p.pending != null) and (next == null or next == '[')) return;
-            if (p.pending != null and next == ']') return;
-        };
+        if (now - self.last < 35) return;
         // Only an ESC received after handoff can still be in control_esc here.
         if (self.stale and self.state == .control_esc) {
             self.stale = false;
             self.begin(.esc);
         }
-        if (!self.stale and self.state == .esc) {
-            self.interrupt();
-            // A held Option/CSI key can start another ESC-prefixed repeat. Wait for its
-            // suffix without cancelling the restored draft or forgetting the held key.
-            if (self.returned_by) |last| {
-                if (!self.in_view and self.handoff == .none and (last.encoding != .legacy or last.suffix != null)) {
-                    self.deferred_cancel = true;
-                    return self.dismissedEscape();
-                }
-            }
-            try sink.key(.escape);
+        if (!self.stale and self.state == .esc) _ = try self.afterGap(now, "", sink);
+    }
+    fn afterGap(self: *Parser, now: i64, input: Bytes, sink: anytype) !usize {
+        const answer = replies.probe(self.palette, now - self.last, &self.sequence, &self.len, input);
+        if (answer.decision == .wait) return answer.taken;
+        const saved = self.sequence;
+        const len = self.len;
+        self.len = 0;
+        if (answer.decision == .literal) try self.cancelEscape(sink);
+        if (len != 0) {
+            // A rejected prefix must not be claimed again by lateKey after cancellation.
+            const palette = self.palette;
+            defer self.palette = palette;
+            if (answer.decision == .literal) self.palette = null;
+            try self.parse(saved[0..len], now, sink);
         }
+        return answer.taken;
+    }
+    fn cancelEscape(self: *Parser, sink: anytype) !void {
+        self.interrupt();
+        // A held Option/CSI key can start another ESC-prefixed repeat. Wait for its
+        // suffix without cancelling the restored draft or forgetting the held key.
+        if (self.returned_by) |last| {
+            if (!self.in_view and self.handoff == .none and (last.encoding != .legacy or last.suffix != null)) {
+                self.deferred_cancel = true;
+                return self.dismissedEscape();
+            }
+        }
+        try sink.key(.escape);
     }
     // The next read can finish an old key (ESC + CR, CSI-u, even a paste).
     // Resetting here could turn its suffix into a fresh submit.
     pub fn discardPartial(self: *Parser) void {
+        self.restorePrefix();
         self.stale_view = self.handoff == .view;
         self.pressed = null; // No held key belongs to the newly focused draft.
         // In an unfinished OSC, an ESC already seen belongs to the old stream.
@@ -239,8 +257,8 @@ pub const Parser = struct {
     };
 
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
-        if (self.palette != null and self.state == .esc and input.len != 0) try self.expireBefore(now, sink, input[0]);
         var start: usize = 0;
+        if (!self.stale and self.palette != null and self.state == .esc and now - self.last >= 35) start = try self.afterGap(now, input, sink);
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
             // Editing controls can clear the draft even while an old OSC is
@@ -503,17 +521,21 @@ pub const Parser = struct {
     fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
         const start = self.sequence[0];
         if (start == ']') {
-            // Wait for ST only after a solicited prefix. A literal "]0,1[" is ordinary text.
-            for ([_]Bytes{ status_prefix, "10;", "11;", "4;" }, 0..) |prefix, i| {
-                if (i != 0 and (self.palette == null or self.palette.?.pending == null)) break;
-                if (!std.mem.startsWith(u8, prefix, self.sequence[1..self.len]) or byte != prefix[self.len - 1]) continue;
-                self.add(byte);
-                if (self.len == 1 + prefix.len) {
-                    self.osc = i != 0;
-                    self.begin(.control);
-                    if (self.osc) for (prefix) |b| self.add(b);
+            if (self.len < self.sequence.len) {
+                self.sequence[self.len] = byte;
+                switch (replies.osc(self.palette, self.sequence[0 .. self.len + 1])) {
+                    .literal => {},
+                    .wait => {
+                        self.len += 1;
+                        return true;
+                    },
+                    .report => {
+                        self.state = .esc;
+                        self.restorePrefix();
+                        if (byte == 7) try self.endControl(sink) else if (byte == 27) self.state = .control_esc else self.osc = false;
+                        return true;
+                    },
                 }
-                return true;
             }
         } else {
             if (self.len < self.sequence.len and (std.ascii.isDigit(byte) or byte == ';' or byte == ':' or byte == '?')) {
@@ -823,24 +845,8 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
     }
 }
 
-test "OSC colors and scheme reports are not keys at any split, and stay literal inside paste" {
-    const raw = "\x1b]10;rgb:0/0/0\x07\x1b]11;#ff8844\x1b\\\x1b[?1;2c\x1b[?997;2n";
-    for (0..raw.len + 1) |cut| {
-        var reports: @import("../platform/colors.zig").Reports = .{ .automatic = true };
-        reports.start();
-        try std.testing.expect(reports.request(0));
-        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
-        defer p.deinit();
-        var sink: Probe = .{ .wanted = &.{ .{ .paste = raw }, .attributes, .{ .text = "x" } } };
-        try p.feed(paste_start ++ raw ++ paste_end, 10, &sink);
-        try std.testing.expect(reports.current.scheme == null and reports.pending.?.seen == 0);
-        try p.feed(raw[0..cut], 12, &sink);
-        try p.feed(raw[cut..], 20, &sink);
-        try p.feed("x", 21, &sink);
-        try std.testing.expectEqual(sink.wanted.len, sink.index);
-        try std.testing.expectEqual([3]u8{ 255, 136, 68 }, reports.current.bg.?);
-        try std.testing.expect(reports.current.scheme == .light and reports.refresh);
-    }
+test {
+    _ = replies;
 }
 
 test "a dismissed escape quarantines split keys and late replies without consuming new text" {

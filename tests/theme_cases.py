@@ -81,12 +81,21 @@ class ThemeCases:
             t.until(b'\x1b[>4;0m');peer.release.set();t.until('done:月'.encode());t.until(MOON+PROMPT);t.send(b'\x04')
         self.assertNotIn(b'[Cancelled]',t.data);self.assertEqual(len(peer.requests),1)
 
+    def test_pty_theme_escape_before_fresh_brackets_never_submits_old_private_text(self):
+        self.env.pop('NO_COLOR')
+        for before,fresh in ((DA,b'[note]'),(DA,b'[?thing]'),(b'',b'[123]'),(b'',b']4;note'),(b'',b']11;text')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(before+b'private\x1b');t.until(PROMPT+b'private')
+                time.sleep(.075);t.send(fresh+b'\r');t.until('done:月'.encode(),2);t.until(PROMPT);t.send(b'\x04')
+            self.assertEqual(sent(t),[fresh.decode()])
+
     def test_pty_theme_ended_query_does_not_eat_literal_reply_like_text_after_escape(self):
         self.env.pop('NO_COLOR')
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-            t.until(PROMPT);t.send(DA+b'old');t.until(PROMPT+b'old');t.send(b'\x1b');t.until(PROMPT)
-            t.send(b']4;note');t.until(PROMPT+b']4;note',1);t.send(b'\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
-        self.assertEqual(sent(t),[']4;note'])
+        for fence in (DA,b''):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(fence+b'old');t.until(PROMPT+b'old');t.send(b'\x1b');t.until(PROMPT)
+                t.send(b']4;note');t.until(PROMPT+b']4;note',1);t.send(b'\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+            self.assertEqual(sent(t),[']4;note'])
 
     def test_pty_theme_same_appearance_during_pending_query_also_refreshes(self):
         self.env.pop('NO_COLOR')
