@@ -388,6 +388,28 @@ class ThemeCases:
             t.until(b'Ctrl+Y to confirm: built-in command',2);t.until(b'\x1b[?25h');t.send(b'\x19');t.until(b'InMemorySession');t.until(SUN+PROMPT);t.send(b'\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_theme_late_st_after_a_pause_before_esc_still_belongs_to_the_osc(self):
+        self.env.pop('NO_COLOR')
+        for interrupted in (True,False):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT)
+                if interrupted:
+                    t.send(b'old\x1b]11;');t.until(PROMPT+b'old');t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
+                else:
+                    t.send(b'old\x1b');t.until(PROMPT+b'old');time.sleep(.075);t.send(b']11;')
+                t.send(b'#ffffff');time.sleep(.4);t.send(b'\x1b');time.sleep(.075);t.send(b'\\'+DA+b'/tree private-id\r')
+                t.until(b'Ctrl+Y to confirm: built-in command',2);t.until(b'\x1b[?25h');t.send(b'\x19');t.until(b'InMemorySession');t.until(SUN+PROMPT);t.send(b'\x04')
+            self.assertFalse(sent(t))
+
+    def test_pty_theme_unconfirmed_report_ending_in_escape_cannot_release_a_write(self):
+        self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
+        with Server([request,CASES['read'][1]]) as peer:
+            peer.before_body=lambda:peer.release.wait(4)
+            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b');time.sleep(.075);t.send(b']11;\x1b')
+                peer.release.set();t.until(PROMPT);t.send(b'\x04')
+        self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
+
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:

@@ -165,7 +165,14 @@ pub const Parser = struct {
     }
     fn expireTerminator(self: *Parser, now: i64, sink: anytype) !void {
         if (self.stale or now - self.last < 150 or self.len == 0) return;
-        if (self.state != .esc and self.state != .interrupted and self.state != .possible_key) return;
+        if (self.state == .esc and self.sequence[0] == ']') {
+            // The initial Escape still owes a cancel. Preserve the possible OSC for
+            // a late ST, but on mismatch replay all text typed after that Escape.
+            try self.cancelEscape(sink);
+            if (self.state == .interrupted) self.signal_len = 0;
+            return sink.key(.report_guard);
+        }
+        if (self.state != .interrupted and self.state != .possible_key) return;
         if (self.sequence[self.len - 1] != 27) return;
         try sink.key(.report_guard);
         self.state = .esc;
@@ -231,7 +238,8 @@ pub const Parser = struct {
     }
     fn afterGap(self: *Parser, now: i64, input: Bytes, sink: anytype) !usize {
         const interrupted = self.state == .interrupted;
-        const gap = if (interrupted and self.len == self.signal_len) 0 else now - self.last;
+        // Once cancelled, a possible OSC keeps its bounded prefix until BEL/ST or mismatch.
+        const gap = if (interrupted and (self.sequence[0] == ']' or self.len == self.signal_len)) 0 else now - self.last;
         const answer = replies.probe(self.palette, gap, &self.sequence, &self.len, input);
         if (answer.decision == .wait) {
             if (interrupted and answer.taken != 0) self.last = now;
