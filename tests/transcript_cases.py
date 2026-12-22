@@ -363,9 +363,18 @@ class TranscriptCases:
                     if prefix:t.proc.send_signal(signal.SIGINT)
                     else:t.send(b'\x1b')
                     returned(t,b'/\x1b7tree private-id\x1b8');t.send(tail+b'\r')
-                    if tail==b'13~':t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(CONFIRM)
+                    if prefix:t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(CONFIRM)
                     t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
                 self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_transcript_interrupt_after_enter_cannot_submit_a_held_key(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+            t.until(READY);t.send(b'/compact');g=Grid(t);g.frame(F6);self.assertIn('Message',g.frame(b'\r')[0])
+            t.proc.send_signal(signal.SIGINT);returned(t,b'/compact');t.send(b'\r')
+            t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\r\r\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
     def test_pty_transcript_close_does_not_apply_buffered_cancellation_to_the_draft(self):
         for action in (b'\x03\x03',F6+b'\x03',F6+b'\x1b[27u',F6+b'\x04'):

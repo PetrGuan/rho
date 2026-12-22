@@ -464,7 +464,11 @@ const Ui = struct {
         self.parser.handoff = .view;
     }
     fn cancel(self: *Ui) !void {
-        if (self.view.active) return self.leaveView();
+        if (self.view.active) {
+            // SIGINT can return focus while a previously handled view key is still held.
+            self.review_on_submit = true;
+            return self.leaveView();
+        }
         self.picker.dismiss();
         self.rest = &.{};
         if (self.dialog != null) {
