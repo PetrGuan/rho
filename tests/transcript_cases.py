@@ -154,6 +154,28 @@ class TranscriptCases:
                 t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
+    def test_pty_transcript_escape_tails_inside_detail_stay_in_the_view(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+            t.until(READY);t.send(b'/compact');g=Grid(t);listing=g.frame(F6);detail=g.frame(b'\r')
+            for suffix in (b'\x03',b'\x04'):
+                self.assertEqual(g.frame(b'\x1b'),listing);self.assertEqual(g.frame(suffix+b'\r'),detail)
+            self.assertNotIn(MAIN,t.data);t.send(F6);returned(t);t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_transcript_legacy_toggle_and_exit_repeats_are_not_fresh_actions(self):
+        from compaction_cases import summary
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
+            t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);g=Grid(t)
+            t.send(b'/compact');g.frame(F6);t.send(F6);returned(t);t.send(b'\r')
+            t.until(b'next Enter: summary may send history');t.until(b'\x1b[?25h')
+            g.frame(F6);t.send(b'\x03');returned(t);t.send(b'\x03\x03!');t.until(READY+b'!\x1b7/compact')
+            t.send(b'\x03');t.until(READY);g.frame(F6);t.send(b'\x04');returned(t);t.send(b'\x04\x04')
+            self.assertIn('2/2',g.frame(F6)[0]);t.send(b'\x04');returned(t);t.send(b'\x1b[100;5u')
+        self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
+
     def test_pty_transcript_repeated_back_only_leaves_one_layer(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()
@@ -342,6 +364,7 @@ class TranscriptCases:
                 t.send(F6+b'two\r\x1b[?1;2c');t.until(b'\x1b[>4;2m');peer.release.set();t.until(b'[Draft kept');t.until(READY+b'two')
                 self.assertNotIn(ALT,t.data);self.assertEqual(len(peer.requests),1)
                 g=Grid(t);self.assertIn('2/2',g.frame(F6)[0]);t.send(F6);returned(t,b'two')
+                t.send(b'\r');t.until(b'[Review draft');t.until(b'\x1b[?25h');self.assertEqual(len(peer.requests),1)
                 t.send(b'\r');t.until(b'final');t.until(READY);t.send(b'\x04')
         self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in peer.requests],['one','two'])
 

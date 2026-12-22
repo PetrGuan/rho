@@ -370,6 +370,8 @@ pub const Parser = struct {
         if (final == '~') {
             if (std.mem.cutPrefix(u8, params, "27;")) |pair| {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
+                self.tagged = true;
+                defer self.tagged = false;
                 return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
             var groups = std.mem.splitScalar(u8, params, ';');
@@ -380,7 +382,11 @@ pub const Parser = struct {
                 17 => 57369,
                 else => null,
             };
-            if (cp) |code| return kittyEvent(self, code, null, null, groups.next() orelse "1", sink);
+            if (cp) |code| {
+                const attrs = groups.next() orelse "1";
+                if (groups.next() != null) return;
+                return kittyEvent(self, code, null, null, attrs, sink);
+            }
             if (groups.next() != null) return;
             return switch (number) {
                 1, 7 => sink.key(.home),
@@ -454,7 +460,7 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
         },
         else => return,
     }
-    parser.tagged = true;
+    parser.tagged = cp != 57369 or std.mem.findScalar(u8, attributes, ':') != null;
     defer parser.tagged = false;
     try modified(cp, shifted, base, encoded, event == 2, sink);
 }

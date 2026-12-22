@@ -46,6 +46,7 @@ const Ui = struct {
     editor: Editor,
     picker: completion.Picker = .{},
     view: View,
+    returned_by: ?std.meta.Tag(input.Key) = null,
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -548,15 +549,33 @@ const Ui = struct {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
+        // Draining the queue cannot tell us when a legacy terminal's key was released.
+        if (self.returned_by) |last| switch (k) {
+            .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
+            else => {
+                if (last == .transcript) {
+                    if (k == .enter) try self.editor.edit(.review_restored);
+                } else if (!self.parser.tagged and std.meta.activeTag(k) == last) {
+                    if (k == .escape) self.parser.dismissedEscape();
+                    return;
+                }
+                self.returned_by = null;
+            },
+        };
         if (self.view.active) switch (k) {
             .pause, .attributes, .kitty, .status => {},
+            .ambiguous_edit, .review_restored => return,
             else => {
                 // In the read-only view text keys change focus, never repeat an edit.
                 if (k == .text) self.parser.pressed = null;
+                if (k == .escape) self.parser.dismissedEscape();
                 if (try self.view.input(k, self.out.session, self.term.size())) {
-                    if (k == .escape) self.parser.dismissedEscape();
-                    // A legacy terminal sends identical bytes for a held Back and two presses.
-                    const crossed = self.view.backed and !self.parser.tagged and (k == .text or k == .escape);
+                    if (!self.parser.tagged) self.returned_by = switch (k) {
+                        .escape, .interrupt, .eof => std.meta.activeTag(k),
+                        .transcript => if (self.view.previous == .opened) .transcript else null,
+                        else => null,
+                    };
+                    const crossed = self.view.previous == .back and !self.parser.tagged and (k == .text or k == .escape);
                     try self.leaveView();
                     if (crossed) try self.editor.edit(.review_restored) else if (k == .text) self.editor.guardCommand('q');
                     return;
