@@ -12,6 +12,11 @@ const Review = struct {
     start: usize,
     end: usize,
 
+    fn restored(text: Bytes) ?Review {
+        const empty: Review = .{ .start = 0, .end = 0 };
+        return empty.edited(text, 0, 0, text.len);
+    }
+
     // Keep both omission indicators through edits without rescanning the middle of a large paste.
     fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
         if (text.len == 0) return null;
@@ -46,7 +51,7 @@ const Review = struct {
 const Snapshot = struct {
     text: Bytes,
     cursor: usize,
-    review: ?Review = null,
+    needs_review: bool = false,
     pastes: Pastes = .{},
 
     fn size(self: Snapshot) usize {
@@ -55,7 +60,7 @@ const Snapshot = struct {
     fn copy(self: Snapshot, gpa: Allocator) !Snapshot {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
-        return .{ .text = text, .cursor = self.cursor, .review = self.review, .pastes = try self.pastes.clone(gpa) };
+        return .{ .text = text, .cursor = self.cursor, .needs_review = self.needs_review, .pastes = try self.pastes.clone(gpa) };
     }
     fn free(self: Snapshot, gpa: Allocator) void {
         gpa.free(self.text);
@@ -132,7 +137,7 @@ pub const Editor = struct {
         self.reset();
     }
     fn capture(self: *const Editor) Snapshot {
-        return .{ .text = self.text.items, .cursor = self.cursor, .review = self.review, .pastes = self.pastes };
+        return .{ .text = self.text.items, .cursor = self.cursor, .needs_review = self.review != null, .pastes = self.pastes };
     }
     fn restore(self: *Editor, s: Snapshot) !void {
         try self.text.ensureTotalCapacity(self.gpa, s.text.len);
@@ -142,7 +147,7 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
-        self.review = s.review;
+        self.review = if (s.needs_review) Review.restored(s.text) else null;
         self.reviewed = false;
         self.indexed_from = 0;
         self.indexed = 0;
@@ -253,6 +258,8 @@ pub const Editor = struct {
     }
     pub fn reveal(self: *Editor, text: Bytes, start: usize, len: usize) !void {
         try self.replace(0, self.text.items.len, text, .plain);
+        // Undo can cross the original paste. Never transplant expanded offsets into a folded draft.
+        for (self.undo.entries.items) |*prior| prior.needs_review = true;
         self.cursor = start;
         self.review = .{ .start = start, .end = start + len };
     }

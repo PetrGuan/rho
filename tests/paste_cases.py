@@ -98,6 +98,20 @@ class PasteCases:
             t.send(b'\x03\x04')
         self.assertEqual(len(sent(t)),0);self.assertIn(b'leading whitespace: send original text',t.data)
 
+    def test_pty_paste_block_undo_of_reveal_keeps_the_underlying_draft_guarded(self):
+        from instruction_cases import put
+        put(self.resource_home()/'prompts'/'public.md','safe')
+        for remove in (b'\x7f',b'\x1f'):
+            with self.subTest(remove=remove):
+                with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(READY);t.send(b' /public private-id\x01'+paste(' '*1001+'/tree')+b'\r')
+                    t.until(b'built-in command');t.until(READY)
+                    while t.read(.05):pass
+                    t.send(b'\x1f'+remove+b'\r');t.until(READY)
+                    while t.read(.05):pass
+                    t.send(b'\x03\x04')
+                self.assertEqual(len(sent(t)),0);self.assertIn(b'leading whitespace: send original text',t.data)
+
     def test_pty_paste_block_undo_cannot_restore_a_prior_confirmation(self):
         from instruction_cases import put
         put(self.resource_home()/'prompts'/'public.md','safe')

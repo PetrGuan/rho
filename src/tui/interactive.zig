@@ -248,11 +248,17 @@ const Ui = struct {
             const argument = text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(action.?).len ..];
             break :blk std.mem.cutPrefix(u8, argument, " ") orelse "";
         } else null;
-        if (expanded != null and command[0] == '/') try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?, command.len);
+        if (expanded != null and (command[0] == '/' or self.editor.review != null)) {
+            const first = @intFromPtr(command.ptr) - @intFromPtr(text.ptr);
+            try self.editor.reveal(text, first, command.len);
+            if (command[0] != '/') self.editor.cursor = 0;
+        }
         if (self.editor.review != null and !self.editor.reviewed) {
             const catalog = if (self.out.sources) |src| src.current.catalog else @import("../resources.zig").Catalog{};
             const intent = try commands.Intent.resolve(action, if (self.out.ready()) catalog else null, text);
             if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
+            self.editor.rows.preferred = null;
+            self.editor.typing = false;
             self.restoring = true;
             try self.term.write("\r\n[Paste expanded · next Enter: ");
             try self.term.write(intent.notice());
