@@ -22,7 +22,7 @@ pub fn enabled() bool {
         for ([_]Bytes{ "kitty", "ghostty", "wezterm" }) |name| if (std.ascii.eqlIgnoreCase(name, host)) return true;
         return false; // An inherited KITTY_WINDOW_ID does not identify the inner terminal.
     }
-    return std.mem.eql(u8, term, "xterm-kitty") or std.mem.eql(u8, term, "xterm-ghostty") or env("KITTY_WINDOW_ID").len != 0;
+    return std.mem.eql(u8, term, "xterm-kitty") or std.mem.eql(u8, term, "xterm-ghostty");
 }
 
 pub const Budget = struct {
@@ -87,14 +87,14 @@ pub const Placement = struct {
     rows: usize,
 
     fn emit(self: Placement, w: *Writer, id: u32, upload: bool) !void {
-        const action: Bytes = if (upload) "a=T,f=100" else "a=p";
-        try w.print("\x1b[{d};1H\x1b_G{s},q=2,C=1,c={d},r={d},i={d}", .{ self.row, action, self.box.columns, self.rows, id });
+        try w.print("\x1b[{d};1H\x1b_Gq=2,i={d},C=1,c={d},r={d}", .{ self.row, id, self.box.columns, self.rows });
         if (self.rows != self.box.rows) {
             const y = self.image.height * self.hidden / self.box.rows;
             const end = (self.image.height * (self.hidden + self.rows) + self.box.rows - 1) / self.box.rows;
             try w.print(",y={d},h={d}", .{ y, end - y });
         }
-        if (!upload) return w.writeAll("\x1b\\");
+        if (!upload) return w.writeAll(",a=p\x1b\\");
+        try w.writeAll(",f=100,a=T");
         var data = self.image.data;
         while (data.len > 0) {
             if (data.len != self.image.data.len) try w.writeAll("\x1b_G");
@@ -123,7 +123,8 @@ pub const Layer = struct {
         for (self.ids, 0..) |id, i| {
             if (id == 0) continue;
             const mode: u8 = if (keep != null and keep.?[i] != null) 'i' else 'I';
-            w.print("\x1b_Ga=d,d={c},i={d},q=2\x1b\\", .{ mode, id }) catch unreachable;
+            // If a short write is terminated by cleanup, a=d must already have a complete target.
+            w.print("\x1b_Gq=2,i={d},d={c},a=d\x1b\\", .{ id, mode }) catch unreachable;
         }
         return w.buffered();
     }
@@ -165,9 +166,8 @@ pub const Layer = struct {
             try p.emit(&w, self.ids[i], upload);
         }
         if (w.buffered().len == 0) return;
-        // One bounded write deadline for the whole frame, not a new one per chunk.
         self.writing = true;
-        try term.write(w.buffered());
+        try term.writePreview(w.buffered());
         self.writing = false;
     }
 };
@@ -195,6 +195,31 @@ test "Kitty validates every chunk and rejects non-PNG, control bytes and over-bu
     try t.expect(budget.pixels == 0 and budget.bytes == 0 and budget.take("image/png", tiny) == null);
 }
 
+test "short writes never complete a global deletion or target an ID prefix" {
+    const Short = struct {
+        cut: usize,
+        prefix: [512]u8 = undefined,
+        fn write(self: *@This(), data: Bytes) !void {
+            @memcpy(self.prefix[0..self.cut], data[0..self.cut]);
+            return error.TerminalLost;
+        }
+    };
+    const initial = Layer{ .ids = .{ 12345, 67890, 0, 0 }, .serial = 67890 };
+    var buf: Cleanup = undefined;
+    for (0..initial.deletions(&buf, null).len) |cut| {
+        var layer = initial;
+        var out = Short{ .cut = cut };
+        try std.testing.expectError(error.TerminalLost, layer.erase(&out, null));
+        const reset = layer.deletions(&buf, null);
+        @memcpy(out.prefix[cut..][0..reset.len], reset);
+        var packets = std.mem.splitSequence(u8, out.prefix[0 .. cut + reset.len], "\x1b\\");
+        while (packets.next()) |command| {
+            if (std.mem.find(u8, command, "a=d") == null) continue;
+            try std.testing.expect(std.mem.find(u8, command, "i=12345,d=I,a=d") != null or std.mem.find(u8, command, "i=67890,d=I,a=d") != null);
+        }
+    }
+}
+
 test "partial Kitty output can be terminated and only owned IDs are freed" {
     const t = std.testing;
     var layer: Layer = .{ .serial = 0x7ffffffe };
@@ -204,7 +229,7 @@ test "partial Kitty output can be terminated and only owned IDs are freed" {
     slots[0] = .{ .image = image, .box = image.fit(12), .row = 2, .hidden = 0, .rows = 5 };
     slots[1] = .{ .image = image, .box = image.fit(12), .row = 7, .hidden = 0, .rows = 5 };
     const Lost = struct {
-        fn write(_: @This(), _: Bytes) !void {
+        fn writePreview(_: @This(), _: Bytes) !void {
             return error.TerminalLost;
         }
     };
@@ -213,5 +238,5 @@ test "partial Kitty output can be terminated and only owned IDs are freed" {
     var buf: Cleanup = undefined;
     try t.expectEqualStrings("", layer.deletions(&buf, null));
     try t.expectError(error.TerminalLost, layer.draw(Lost{}, t.allocator, &slots));
-    try t.expectEqualStrings("\x1b\\\x1b_Ga=d,d=I,i=2147483647,q=2\x1b\\\x1b_Ga=d,d=I,i=1,q=2\x1b\\", layer.deletions(&buf, null));
+    try t.expectEqualStrings("\x1b\\\x1b_Gq=2,i=2147483647,d=I,a=d\x1b\\\x1b_Gq=2,i=1,d=I,a=d\x1b\\", layer.deletions(&buf, null));
 }

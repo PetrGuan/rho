@@ -237,14 +237,15 @@ pub const View = struct {
             if (old) |previous| {
                 const current = self.pictures.items[anchor.?.picture.?];
                 self.scroll = current.first + (self.scroll - previous.first) * current.box.rows / previous.box.rows;
-            } else if (anchor) |point| {
-                for (self.lines.items, 0..) |part, i| {
-                    if (part.from > point.from) break;
-                    self.scroll = i;
-                }
-            }
+            } else if (anchor) |point| self.locate(point.from);
         }
         self.scroll = @min(self.scroll, self.lines.items.len -| page);
+    }
+    fn locate(self: *View, byte: u32) void {
+        for (self.lines.items, 0..) |part, i| {
+            if (part.from > byte) break;
+            self.scroll = i;
+        }
     }
     fn placements(self: *const View, frame: Frame) kitty.Slots {
         var slots: kitty.Slots = @splat(null);
@@ -262,6 +263,22 @@ pub const View = struct {
         return slots;
     }
     pub fn paint(self: *View, term: *tty.Terminal, s: *const Session) !void {
+        self.paintFrame(term, s) catch |err| {
+            if (err != error.PreviewInterrupted) return err;
+            try term.graphics.erase(term, null);
+            try term.write("\x1b[?2026l");
+            // A slow upload must not own input. Keep this detail textual until reopened.
+            const anchor = self.lines.items[self.scroll].from;
+            self.pictures = .{};
+            self.wrapped = 0;
+            self.scroll = 0;
+            self.last = null;
+            try self.layout(term.size());
+            self.locate(anchor);
+            return self.paintFrame(term, s);
+        };
+    }
+    fn paintFrame(self: *View, term: *tty.Terminal, s: *const Session) !void {
         const size = term.size();
         try self.layout(size);
         const frame: Frame = .{ .size = size, .top = if (self.detail) self.scroll else self.top, .count = if (self.detail) self.lines.items.len else self.indices.items.len, .selected = self.selected, .detail = self.detail, .help = self.help };

@@ -1,6 +1,9 @@
 """Track the Kitty resources and their occupied cells from the real PTY stream."""
 import base64
+import os
 import random
+import select
+import time
 import re
 import signal
 import struct
@@ -8,7 +11,7 @@ import termios
 import zlib
 from context_cases import message
 from terminal_cases import READY,terminal
-from transcript_cases import ALT,MAIN,Grid,F6,DOWN,UP,returned
+from transcript_cases import ALT,MAIN,BEGIN,END as FRAME_END,Grid,F6,DOWN,UP,returned
 
 HOME=b'\x1b[H';END=b'\x1b[F'
 PACKET=re.compile(rb'(?:\x1b\[(\d+);1H)?\x1b_G([a-zA-Z0-9=,]+)(?:;([a-zA-Z0-9+/=]+))?\x1b\\')
@@ -72,7 +75,7 @@ class GraphicsGrid(Grid):
     def released(self,start):
         block=bytes(self.t.data[start:]).split(MAIN,1)[0]
         commands=[m[2] for m in PACKET.finditer(block)]
-        assert sorted(commands)==sorted(f'a=d,d=I,i={i},q=2'.encode() for i in self.images),commands
+        assert sorted(commands)==sorted(f'q=2,i={i},d=I,a=d'.encode() for i in self.images),commands
         assert b'\x1b[?25h' not in block
         self.placed.clear();self.images.clear()
 
@@ -158,6 +161,30 @@ class GraphicsCases:
             t.send(F6);returned(t);t.send(b'\x04')
         self.assertNotIn(b'\x1b_G',t.data);self.assertNotIn(image['data'].encode(),t.data)
 
+    def test_pty_graphics_a_slow_reader_making_progress_keeps_the_session_and_draft(self):
+        self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
+        image=png(384,384,42);self.context_log([message('u',None,'user',[image])])
+        with terminal(self,'--session','context') as t:
+            t.until(READY);t.send(b'draft');g=GraphicsGrid(t);g.frame(F6);t.send(b'\r');t.until(BEGIN);start=t.mark
+            until=time.monotonic()+1.3
+            while time.monotonic()<until:
+                if select.select([t.master],[],[],.2)[0]:t.data.extend(os.read(t.master,1024))
+                time.sleep(.02)
+            t.until(FRAME_END);g.apply(bytes(t.data[start:t.mark-len(FRAME_END)]))
+            self.assertEqual(list(g.images.values()),[image['data'].encode()])
+            start=t.mark;t.send(F6);returned(t,b'draft');g.released(start);t.send(b'\x03\x04')
+
+    def test_pty_graphics_pending_input_breaks_backpressure_and_redraws_as_text(self):
+        self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
+        image=png(384,384,42);self.context_log([message('u',None,'user',[image])])
+        with terminal(self,'--session','context') as t:
+            t.until(READY);t.send(b'draft');g=Grid(t);g.frame(F6);t.send(b'\r');t.until(BEGIN);start=t.mark
+            t.until(b'\x1b_Gq=2,i=');t.send(b'\x1b[?1;2c');t.until(FRAME_END)
+            partial=bytes(t.data[start:t.mark]);ident=re.search(rb'\x1b_Gq=2,i=(\d+),',partial)[1]
+            self.assertIn(b'\x1b_Gq=2,i='+ident+b',d=I,a=d\x1b\\',partial)
+            self.assertLess(len(partial),len(image['data']));self.assertEqual(g.frame()[1],'[image]')
+            t.until(b'\x1b[>4;2m');t.send(F6);returned(t,b'draft');t.send(b'\x03\x04')
+
     def test_pty_graphics_signal_and_suspend_release_images_on_the_correct_screen(self):
         self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='ghostty')
         self.context_log([message('u',None,'user',[png(12,8)])])
@@ -175,6 +202,7 @@ class GraphicsCases:
         for term,overrides in [('xterm-kitty',dict(RHO_TERMINAL_IMAGES='0')),('xterm-kitty',dict(TMUX='mux')),
                                ('tmux-256color',{}),('screen-256color',{}),('xterm-256color',dict(TERM_PROGRAM='iTerm.app')),
                                ('xterm-256color',dict(ITERM_SESSION_ID='fake',KITTY_WINDOW_ID='9')),
+                               ('xterm-256color',dict(TERM_PROGRAM='',KITTY_WINDOW_ID='9')),
                                ('xterm-256color',dict(TERM_PROGRAM='unknown',KITTY_WINDOW_ID='9'))]:
             self.env={**env,'RHO_TERMINAL_IMAGES':'kitty','TERM_PROGRAM':'kitty',**overrides}
             with terminal(self,'--session','context',term=term) as t:
