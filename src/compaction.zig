@@ -2,6 +2,7 @@
 // Pi core/compaction/{compaction,utils}.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const Session = @import("session.zig").Session;
+const routing = @import("models/virtual.zig");
 const os = @import("platform.zig");
 const chat = @import("providers/chat.zig");
 const msg = @import("protocol/message.zig");
@@ -101,7 +102,7 @@ const Text = struct {
     }
 };
 
-fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, previous: ?Bytes, instructions: Bytes, base: Bytes) !?Bytes {
+fn summaryRequest(s: *Session, a: Allocator, model: chat.Model, items: []const *const msg.Entry, previous: ?Bytes, instructions: Bytes, base: Bytes) !?Bytes {
     if (items.len == 0) return null;
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
@@ -112,7 +113,7 @@ fn summaryRequest(s: *Session, a: Allocator, items: []const *const msg.Entry, pr
         try contents.message(item.message);
     }
     if (contents.bytes.items.len == 0) return null;
-    return try request(s, a, try promptText(tmp, contents.bytes.items, previous, instructions, base));
+    return try request(s, a, model, try promptText(tmp, contents.bytes.items, previous, instructions, base));
 }
 
 fn promptText(tmp: Allocator, contents: Bytes, previous: ?Bytes, instructions: Bytes, base: Bytes) !Bytes {
@@ -129,7 +130,7 @@ fn promptText(tmp: Allocator, contents: Bytes, previous: ?Bytes, instructions: B
     if (instructions.len != 0) try prompt.part("Additional focus: ", instructions);
     return prompt.bytes.items;
 }
-fn request(s: *Session, a: Allocator, prompt: Bytes) !Bytes {
+fn request(s: *Session, a: Allocator, model: chat.Model, prompt: Bytes) !Bytes {
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     const tmp = scratch.allocator();
@@ -137,14 +138,14 @@ fn request(s: *Session, a: Allocator, prompt: Bytes) !Bytes {
     defer input.deinit(s.gpa);
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .system, summary_system));
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .user, prompt));
-    return try a.dupe(u8, try chat.request(tmp, s.model, input.entries.items));
+    return try a.dupe(u8, try chat.request(tmp, model, input.entries.items));
 }
 
-fn generate(s: *Session, payload: Bytes, result: *Text, usage: *?msg.Usage) !void {
+fn generate(s: *Session, model: chat.Model, payload: Bytes, result: *Text, usage: *?msg.Usage) !void {
     var pool = std.heap.ArenaAllocator.init(s.gpa);
     defer pool.deinit();
     const a = pool.allocator();
-    var decoder = chat.Decoder.init(a, s.gpa, .{}, s.model);
+    var decoder = chat.Decoder.init(a, s.gpa, .{}, model);
     defer decoder.deinit();
     try s.cancel.check();
     // Usage frames are cumulative per request, including a filtered or invalid answer.
@@ -189,11 +190,12 @@ pub fn systemContext(s: *Session, a: Allocator) !planning.System {
 }
 
 /// Prepare both inputs before the first paid call. A split is not two history summaries.
-pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve: usize) !Inputs {
+pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve: usize, physical: ?chat.Model) !Inputs {
     if (s.journal) |j| if (j.file == null) return error.NothingToCompact;
     const system = try systemContext(s, a);
     const path: planning.Path = .{ .gpa = s.gpa, .journal = s.journal, .raw = s.history.entries.items, .memory_id = s.memory_id };
-    const plan = try planning.prepare(a, path, try s.history.visible(a), s.model, system, s.compaction.keepRecentTokens, protect, &s.cancel);
+    const visible = try s.history.visible(a);
+    const plan = try planning.prepare(a, path, visible, physical orelse routing.Binding.context(s, visible).model, system, s.compaction.keepRecentTokens, protect, &s.cancel);
     if (s.journal) |j| try j.requireRows(1);
     var previous = plan.previous;
     if (previous) |value| {
@@ -201,8 +203,10 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve
         try suffix.files(plan.previous_details);
         if (suffix.bytes.items.len != 0) previous = std.mem.cutSuffix(u8, value, suffix.bytes.items) orelse value;
     }
-    const history = try summaryRequest(s, a, plan.history, previous, focus, history_focus);
-    const prefix = try summaryRequest(s, a, plan.prefix, null, focus, prefix_focus);
+    // A history/prefix pair shares one direct route, independent of the pending chat request.
+    const model = (try routing.choose(s, a, true, null)).model;
+    const history = try summaryRequest(s, a, model, plan.history, previous, focus, history_focus);
+    const prefix = try summaryRequest(s, a, model, plan.prefix, null, focus, prefix_focus);
     if (history == null and prefix == null) return error.NothingToCompact;
     if (s.journal == null) {
         // Include the file lists and fixed split marker even for one-character answers.
@@ -213,22 +217,23 @@ pub fn prepare(s: *Session, a: Allocator, focus: Bytes, protect: ?usize, reserve
         const cost = try msg.Entry.ownedSize(s.gpa, .{ .role = .compactionSummary, .summary = minimum.bytes.items, .details = .{ .bytes = try wire.encode(a, plan.details) } });
         try memory.require(s.history.bytes, cost, reserve);
     }
-    return .{ .plan = plan, .previous = previous, .history = history, .prefix = prefix };
+    return .{ .plan = plan, .model = model, .previous = previous, .history = history, .prefix = prefix };
 }
 
 pub const Inputs = struct {
     plan: planning.Plan,
+    model: chat.Model,
     previous: ?Bytes,
     history: ?Bytes,
     prefix: ?Bytes,
 
     pub fn finish(self: Inputs, s: *Session, a: Allocator, projected: *msg.History, usage: *?msg.Usage) !Journal.Checkpoint {
-        try @import("providers/request.zig").check(s);
+        try @import("providers/request.zig").check(s, self.model);
         var result: Text = .{ .a = a };
-        if (self.history) |input| try generate(s, input, &result, usage) else try result.add(self.previous orelse "No prior history.");
+        if (self.history) |input| try generate(s, self.model, input, &result, usage) else try result.add(self.previous orelse "No prior history.");
         if (self.prefix) |input| {
             try result.add(split_marker);
-            try generate(s, input, &result, usage);
+            try generate(s, self.model, input, &result, usage);
         }
         try result.files(self.plan.details);
         try s.cancel.check();
@@ -284,18 +289,19 @@ pub fn branch(s: *Session, a: Allocator, options: Session.Tree, move: *Journal.M
     }
     if (parts.items.len == 0) return null;
     std.mem.reverse(Bytes, parts.items);
-    const input = try request(s, a, try promptText(a, try std.mem.join(a, "\n\n", parts.items), null, focus, base));
+    const model = (try routing.choose(s, a, true, null)).model;
+    const input = try request(s, a, model, try promptText(a, try std.mem.join(a, "\n\n", parts.items), null, focus, base));
     const details = try planning.branchFiles(a, j, items, start, &s.cancel);
     const label = options.label != null;
     const count: usize = if (label) 2 else 1;
     try limits.check(index.nodes.items.len, count, limits.max.tokens);
     try limits.check(index.id_bytes, 32 * count, limits.max.frame);
     try limits.check(move.history.bytes, @sizeOf(msg.Entry), limits.max.history);
-    try @import("providers/request.zig").check(s);
+    try @import("providers/request.zig").check(s, model);
     try j.check();
     var text = Text{ .a = a };
     try text.add(branch_preamble);
-    try generate(s, input, &text, usage);
+    try generate(s, model, input, &text, usage);
     try text.files(details);
     try s.cancel.check();
     const id = try @import("store/journal.zig").freshId(a);
@@ -337,7 +343,7 @@ test "a second summary request rejected before submission cannot erase the first
     var usage: ?msg.Usage = .{ .totalTokens = 14, .cost = .{ .total = 6, .totalFromProvider = true } };
     var out = Text{ .a = t.allocator };
     defer out.bytes.deinit(t.allocator);
-    try t.expectError(error.RateLimited, generate(&s, "{}", &out, &usage));
+    try t.expectError(error.RateLimited, generate(&s, s.model, "{}", &out, &usage));
     try t.expect(!s.request_uncertain);
     try t.expectEqual(6, usage.?.cost.?.total);
     try t.expect(usage.?.cost.?.totalFromProvider == true);
@@ -370,7 +376,7 @@ test "late abort still observes final filtered usage only on clean transport EOF
         var usage: ?msg.Usage = .{ .totalTokens = 12 };
         var out = Text{ .a = t.allocator };
         defer out.bytes.deinit(t.allocator);
-        try t.expectError(error.Aborted, generate(&s, "{}", &out, &usage));
+        try t.expectError(error.Aborted, generate(&s, s.model, "{}", &out, &usage));
         try t.expectEqual(if (clean) @as(u64, 42) else 12, usage.?.totalTokens);
         try t.expectEqual(!clean, s.request_uncertain);
         var records: [1]trace.Record = undefined;

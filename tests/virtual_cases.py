@@ -1,0 +1,207 @@
+"""Virtual selection vs actual requests, journal branches and local-only replay."""
+import socket
+import subprocess as sp
+from contract import CASES,pack,stream,Server
+from fork_cases import ask
+from recovery_cases import completion,events
+from session_cases import file_rows
+from usage_cases import relay,byok
+
+TARGETS=[dict(id='small',contextWindow=1024,maxTokens=192,maxThinking='off',images=False),
+         dict(id='large',contextWindow=50000,maxThinking='high'),
+         dict(id='second-router',contextWindow=2048,virtual=True),
+         dict(id='unavailable',contextWindow=4096,available=False)]
+FLAGS=['--model','auto','--thinking','max']
+
+
+def script(decisions,responses,**extra):
+    choices=[dict(id=entry) if isinstance(entry,str) else entry for entry in decisions]
+    return dict(routing=dict(id='auto',targets=TARGETS,decisions=choices),responses=responses,**extra)
+
+
+def routes(c):return [event for event in c.trace if event['type']=='route']
+def requests(c):return [event['body'] for event in c.trace if event['type']=='request']
+def states(rows):return [row for row in rows if row.get('customType')=='rho.virtual-model-state']
+def choice(model,turn):return dict(id=model,state=dict(tokenCount=turn,category='router-only'))
+
+
+def selected(c):
+    row=c.call('get_state')
+    assert row['model']==dict(provider='local',id='auto',api='rho-virtual') and row['thinkingLevel']=='max'
+
+
+class VirtualCases:
+    def test_virtual_retry_and_tool_continuation_use_physical_identity_and_independent_levels(self):
+        self.retry_settings();(self.wd/'example.txt').write_text('isolated sample')
+        answers=['',CASES['read'][0].replace('"mock"','"large"'),relay(byok(),model='small')]
+        fixture=script([choice('large',1),choice('large',1),choice('small',2)],answers,refused_at=1)
+        for flags in (['--no-session'],['--session-id','routed']):
+            with self.rpc(*FLAGS,*flags,script=fixture) as c:
+                selected(c);ask(c,'inspect');selected(c)
+                messages=c.call('get_messages')['messages'];records=c.call('get_entries')['entries']
+                stats=c.call('get_session_stats');self.assertEqual(stats['contextUsage']['contextWindow'],1024)
+                self.assertEqual({item['model'] for item in stats['costBreakdown']},{'large','small'})
+                self.assertEqual([(m['model'],m['thinkingLevel']) for m in messages if m['role']=='assistant'],[('large','high'),('small','off')])
+                self.assertNotIn('router-only',pack(messages));self.assertNotIn('router-only',pack(events(c,'agent_end')))
+                published=states([e['entry'] for e in events(c,'entry_appended')])
+                self.assertEqual(states(records),published);self.assertEqual([r['data']['state']['tokenCount'] for r in published],[1,2])
+            first,retry,continuation=routes(c)
+            self.assertEqual([r['reason'] for r in routes(c)],['user','retry','continuation'])
+            self.assertEqual((retry['failed'],retry['stop'],continuation['previous']),('large','error','large'))
+            self.assertNotIn('state',first);self.assertEqual(retry['state'],continuation['state'])
+            bodies=requests(c);self.assertEqual([b['model'] for b in bodies],['large','large','small'])
+            self.assertEqual(bodies[0],bodies[1]);self.assertNotIn('router-only',pack(bodies))
+            self.assertEqual(bodies[0]['reasoning_effort'],'high');self.assertNotIn('reasoning_effort',bodies[-1]);self.assertEqual(bodies[-1]['max_tokens'],192)
+            self.assertEqual(bodies[-1]['messages'][-1]['content'],'isolated sample')
+            self.assertEqual(len(events(c,'tool_execution_start')),1)
+        log,=self.logs();change,=[r for r in file_rows(log) if r['type']=='model_change'];self.assertEqual((change['modelId'],change['rhoVirtual']),('auto',True))
+
+    def test_virtual_failure_keeps_previous_limits_and_never_reports_a_fake_request(self):
+        bad=[('unknown','UnknownPhysicalModel'),('auto','RecursiveModelRoute'),('second-router','RecursiveModelRoute'),
+             ('unavailable','PhysicalModelUnavailable'),(dict(id='small',fail=True),'ModelRoutingFailed'),
+             (dict(id='small',state='x'*16385),'InvalidRouteState')]
+        for flags in (['--no-session'],['--session-id','failed']):
+            fixture=script(['large']+[dict(id=v,state=1) if isinstance(v,str) else v for v,_ in bad],[relay(byok(),model='large')])
+            with self.rpc(*FLAGS,*flags,script=fixture) as c:
+                ask(c,'first');before=c.call('get_session_stats')
+                for _,problem in bad:
+                    ask(c,'again');selected(c);m=c.call('get_messages')['messages'][-1]
+                    self.assertEqual((m['model'],m['api'],m['stopReason'],m['errorMessage']),('auto','rho-virtual','error',problem))
+                    self.assertNotIn('usage',m);self.assertNotIn('requestOutcomeUnknown',m)
+                    updated=c.call('get_session_stats');self.assertEqual(updated['contextUsage']['contextWindow'],50000)
+                    for field in ('cost','costBreakdown','tokens'):self.assertEqual(updated[field],before[field])
+                self.assertEqual(states(c.call('get_entries')['entries']),[])
+            self.assertEqual(len(requests(c)),1)
+            self.assertTrue(all(r['previous']=='large' and 'failed' not in r for r in routes(c)[1:]))
+
+    def test_virtual_smaller_physical_window_compacts_once_without_rerouting_or_losing_input(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=1024)
+        for flags in (['--no-session'],['--session-id','threshold']):
+            fixture=script([choice('large',1),choice('small',2),choice('large',99)],
+                           [completion('x'*8000),completion('summary'),completion('final')])
+            with self.rpc(*FLAGS,*flags,'--no-tools',script=fixture) as c:
+                ask(c,'initial');self.assertFalse(events(c,'compaction_start'))
+                self.assertEqual(c.call('get_session_stats')['contextUsage']['contextWindow'],50000)
+                ask(c,'next');selected(c)
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+                self.assertEqual([r['data']['state']['tokenCount'] for r in states(c.call('get_entries')['entries'])],[1,2])
+                self.assertEqual(c.call('get_session_stats')['contextUsage']['contextWindow'],1024)
+            self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct'])
+            self.assertNotIn('state',routes(c)[2]);bodies=requests(c)
+            self.assertEqual([row['model'] for row in bodies],['large','large','small'])
+            self.assertNotIn('x'*100,pack(bodies[-1]));self.assertIn('summary',pack(bodies[-1]));self.assertIn('next',pack(bodies[-1]))
+            self.assertEqual(sum(m['role']=='system' for m in bodies[-1]['messages']),1)
+
+    def test_virtual_smaller_tool_continuation_window_keeps_the_pair(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=1024)
+        (self.wd/'example.txt').write_text('from tool')
+        for flags in (['--no-session'],['--session-id','tools']):
+            fixture=script(['large','small','large'],[CASES['read'][0].replace('"mock"','"large"'),completion('tool context'),completion('ok')])
+            with self.rpc(*FLAGS,*flags,script=fixture) as c:
+                ask(c,'x'*8000);selected(c);self.assertEqual(len(events(c,'tool_execution_start')),1)
+                self.assertEqual([e['reason'] for e in events(c,'compaction_start')],['threshold'])
+            self.assertEqual([r['reason'] for r in routes(c)],['user','continuation','direct'])
+            body=requests(c)[-1];self.assertEqual(body['model'],'small');call,result=body['messages'][-2:]
+            self.assertEqual((result['role'],result['tool_call_id'],result['content']),('tool',call['tool_calls'][0]['id'],'from tool'))
+
+    def test_virtual_compact_and_retry_delivers_the_failed_physical_response_once(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)
+        for flags in (['--no-session'],['--session-id','recovery']):
+            fixture=script([choice('large',1),choice('large',2),'large',choice('small',3)],
+                           [completion('earlier'),'',completion('handoff'),completion('final')],overflow_at=2)
+            with self.rpc(*flags,*FLAGS,'--no-tools',script=fixture) as c:
+                ask(c,'earlier question '*100);ask(c,'latest');selected(c)
+                self.assertEqual([e['willRetry'] for e in events(c,'compaction_end')],[True])
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'final')
+                self.assertEqual(len(states(c.call('get_entries')['entries'])),3)
+            self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct','retry'])
+            retry=routes(c)[-1];self.assertEqual((retry['failed'],retry['stop'],retry['state']['tokenCount']),('large','error',2))
+            self.assertEqual([r['model'] for r in requests(c)],['large','large','large','small'])
+            self.assertIn('latest',pack(requests(c)[-1]));self.assertNotIn('ContextLengthExceeded',pack(requests(c)[-1]))
+
+    def test_virtual_state_survives_split_direct_summary_and_resumes_without_changing_selection(self):
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        for flags in (['--no-session'],['--session-id','split']):
+            fixture=script([choice('small',1),choice('large',2),choice('large',99),'small'],
+                           list(map(completion,['first','second','history','prefix','third'])))
+            with self.rpc(*FLAGS,*flags,script=fixture) as c:
+                ask(c,'one');ask(c,'two');c.call('compact');ask(c,'three');selected(c)
+                self.assertEqual(len(states(c.call('get_entries')['entries'])),2)
+            self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct','user'])
+            self.assertEqual([r['model'] for r in requests(c)],['small','large','large','large','small'])
+            self.assertNotIn('state',routes(c)[2]);self.assertEqual(routes(c)[-1]['state']['tokenCount'],2)
+        with self.rpc('--session','split',script=script(['large'],[completion('again')])) as c:
+            selected(c);ask(c,'again');selected(c)
+        self.assertEqual(routes(c)[0]['state']['tokenCount'],2)
+        with Server([]) as peer:
+            self.assertIn('VirtualModelUnavailable',self.manage('--session','split','--base-url',peer.url,'-p','no',fail=True))
+            self.assertFalse(peer.requests)
+        with self.rpc() as c:
+            before=c.call('get_state');self.assertEqual(c.call('switch_session',sessionPath='split',ok=False),'VirtualModelUnavailable')
+            self.assertEqual(c.call('get_state'),before)
+        from inventory_cases import save
+        from pathlib import Path
+        save(Path(self.env['HOME'])/'.rho/agent/models.json',dict(providers=dict(local=dict(models=[dict(id='auto'),dict(id='other')]))))
+        with Server([]) as peer,self.rpc('--session','split','--model','other','--models','other,auto','--base-url',peer.url) as c:
+            self.assertEqual(c.call('cycle_model',ok=False),'VirtualModelUnavailable')
+            self.assertEqual(c.call('get_state')['model']['id'],'other');self.assertFalse(peer.requests)
+
+    def test_virtual_branch_state_follows_parent_links_and_new_session_clears_it(self):
+        for flags in (['--no-session'],['--session-id','scoped']):
+            fixture=script([choice('large',1),choice('small',2),choice('large',3),choice('small',4)],[completion('answer')]*4)
+            with self.rpc(*FLAGS,*flags,script=fixture) as c:
+                ask(c,'one');leaf=c.call('get_entries')['leafId'];ask(c,'two')
+                c.call('fork',position='at',entryId=leaf);ask(c,'fork');selected(c)
+                self.assertEqual([r['data']['state']['tokenCount'] for r in states(c.call('get_entries')['entries'])],[1,3])
+                c.call('new_session');ask(c,'fresh');selected(c)
+            self.assertEqual([r.get('state',{}).get('tokenCount') for r in routes(c)],[None,1,1,None])
+
+    def test_virtual_truncation_recovery_keeps_the_physical_failed_model_and_state(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)
+        fixture=script(['large',choice('small',1),'large','large'],[completion('old'),completion('',1014,0,'length'),completion('handoff'),completion('ok')])
+        with self.rpc(*FLAGS,'--no-session','--no-tools',script=fixture) as c:
+            ask(c,'previous '*100);ask(c,'retry this');selected(c)
+            self.assertEqual(c.call('get_last_assistant_text')['text'],'ok')
+        self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct','retry'])
+        last=routes(c)[-1];self.assertEqual((last['failed'],last['stop'],last['state']['tokenCount']),('small','length',1))
+        self.assertIn('retry this',pack(requests(c)[-1]))
+
+    def test_virtual_route_failure_during_threshold_never_sends_the_uncompacted_question(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=10000)
+        fixture=script(['large','small','unknown','large'],[completion('x'*8000),completion('later')])
+        with self.rpc(*FLAGS,'--no-session','--no-tools',script=fixture) as c:
+            ask(c,'before');c.call('prompt',message='next')
+            result=c.until('agent_settled');self.assertEqual(result['error'],'AutoCompactionFailed')
+            self.assertEqual(events(c,'compaction_end')[-1]['errorMessage'],'UnknownPhysicalModel')
+            selected(c);ask(c,'new question')
+        self.assertEqual([r['model'] for r in requests(c)],['large','large'])
+        self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct','user'])
+
+    def test_virtual_non_image_route_only_changes_the_request_projection(self):
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        with self.rpc(*FLAGS,'--no-session',script=script(['small','large'],[completion('ok')]*2)) as c:
+            c.call('prompt',message='image',images=[image]);c.until('agent_settled');ask(c,'again')
+            self.assertIn(image['data'],pack(c.call('get_messages')))
+        first,second=requests(c);self.assertNotIn(image['data'],pack(first));self.assertIn(image['data'],pack(second))
+
+    def test_virtual_activation_is_not_a_cross_provider_history_grant(self):
+        self.saved('--model','openai/remote','--session-id','cloud')
+        with self.rpc(*FLAGS,script=script([],[])) as c:
+            before=c.call('get_state');self.assertEqual(c.call('switch_session',sessionPath='cloud',ok=False),'ExplicitModelRequired')
+            self.assertEqual(c.call('get_state'),before)
+        self.assertFalse(routes(c) or requests(c))
+
+    def test_virtual_router_is_cancellable_without_sending_a_request(self):
+        from rpc_cases import Client
+        self.script.write_text(pack(script([dict(id='small',wait=True),'large'],[completion('ok')])))
+        a,b=socket.socketpair()
+        with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(4);c=Client(p)
+            try:
+                c.call('prompt',message='waiting');self.assertEqual(a.recv(1),b'!');selected(c);c.call('abort')
+                self.assertTrue(events(c,'agent_settled')[-1]['aborted']);ask(c,'again')
+                self.assertEqual(c.call('get_last_assistant_text')['text'],'ok');c.finish();self.assertFalse(p.stderr.read())
+            finally:
+                if p.poll() is None:p.kill()
+                c.reader.join(4)

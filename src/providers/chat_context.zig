@@ -23,6 +23,7 @@ pub const Model = struct {
     provider: Bytes = "local",
     thinking: Bytes = "off",
     require_finish: bool = true,
+    virtual: bool = false,
     output_limit: ?u32 = null,
     images: msg.ImageProjection = .enabled,
 
@@ -306,6 +307,7 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     return project(arena, model, history, null);
 }
 pub fn project(arena: Allocator, model: Model, history: []const msg.Entry, usage: ?*msg.Usage) !Bytes {
+    if (model.virtual) return error.UnroutedVirtualModel;
     const active = try msg.replay(arena, history);
     const tools = try arena.alloc(RequestTool, active.items.len);
     for (tools, active.items) |*t, d| t.* = .{ .function = d };

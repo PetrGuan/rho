@@ -1,0 +1,26 @@
+# 虚拟模型与实际请求 · Zig 宿主
+
+[#80](https://github.com/PetrGuan/rho/issues/80) 是[模型选择](m4-catalog.md#按引用选择模型)与提供方之间的单次决策。只在显式登记适配器的 Zig 宿主或独立离线回放中启用；标准和 headless CLI 不实现动态插件加载，没有路由脚本参数。`models.json`、模型目录、RPC 或旧会话都不能登记路由器。普通字面型号不因此变成虚拟模型。
+
+## 接入边界
+
+- [Session](../src/session.zig) 的 `model` 保存选择和思考等级。宿主将其 `virtual` 设为 `true`，并给 `router` 赋予地址稳定的 [Router](../src/models/virtual.zig)。当前仅允许同一 `local` 传输上的一份虚拟定义；与付费提供方、动态 RPC 选型和空闲预热分开。宿主用 `Router.validate()` 校验并固定不超过 128 个候选，直到所有操作和回调结束。`id` 不能与路由器重名，目标还须是可用的物理模型，不允许递归路由。
+- `route` 是可信宿主函数，取得只读的当前可见消息、用户选择、原因、可识别的最近成功回答 `previous`、被重试的失败回答 `failed`、分支状态和取消标志。只在回调期间借用，不能重入或修改会话。候选 ID 和可选 JSON 状态须借用稳定内存或用本次提供的 arena 分配。回调必须检查取消并自行限制等待；不能用回调执行不可重试的外部操作。它没有指定新地址、密钥或请求头的接口。
+- `retry` 优先于 `user` 和 `continuation`。明确拒绝后的重试和超窗压缩后的重试收到原失败回答，即使这条回答已从投影隐藏。最后一次助手回答之后有实际用户输入（包括插话或后续消息）才是 `user`；只有工具结果或宿主自定义消息是 `continuation`。摘要用独立的 `direct` 决策，不读写路由状态；历史和半轮两段共用一次决定。
+- 校验结果后，用物理条目的 ID、窗口、输出上限、图片能力和思考上限构造本次请求。已禁图时不能重新开启。提供方预检、取键和发送只见物理型号。若物理窗口要求预压缩，则先保留本次决定，压缩后重建投影及工具声明，不重新路由、重复写状态或额外取排队输入。自动压缩仍须显式启用，其保留和预留值必须适合实际窗口。
+
+## 记录与恢复
+
+- 成功选择仍显示在 `get_state.model`。持久化的 `model_change` 使用 `rhoVirtual:true` 标识虚拟选择，物理回答不把它改写成后端型号。下一条 `model_change` 可以结束该选择。没有匹配的登记时，Rho 不把已保存的虚拟 ID 直接发给服务，需明确另选实际模型；虚拟选择也不能取得跨提供方历史许可。
+- 正常响应记录物理 `model` 和实际 `thinkingLevel`。`responseModel` 仍可表示服务返回的更具体别名，费用按[原有规则](m3-usage.md)统计。上下文窗口取当前投影中最近成功回答对应的物理条目；无法确认时保留选择的初始窗口。路由失败没有真实请求，错误消息标识 `rho-virtual`，不制造用量或请求跟踪，不丢弃上次成功的物理窗口。
+- [分支状态](../src/store/route_state.zig)是 `customType:"rho.virtual-model-state"` 的 `custom` 记录，按活动父链、提供方和虚拟 ID 查找。`state` 可省略，相同 JSON 字节不重复发布；上限 16 KiB，另外受协议嵌套和记录限制。它不是模型消息，不能当作待执行工作。状态提交后通过 `entry_appended` 公开，不因后续请求失败回滚。原始记录、事件和本地导出**可见状态原文**，宿主不得写入密钥或其他秘密。
+
+## 固定行为与离线验证
+
+参照 Pi [选择与状态](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/virtual-models.ts#L35-L167)、[目标核验](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-runtime.ts#L1072-L1108)、[路由及压缩后重投影](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L903-L954)、[摘要](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L632-L663)及[多轮测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/suite/virtual-models.test.ts#L80-L290)。Rho 的作用域更窄：不跨传输、不因已存账号自动选路，物理思考能力只支持连续上限。回放脚本和探针不是发行接口。
+
+```sh
+zig build install replay unit -j2
+python3 -B tests/e2e.py zig-out/bin/rho zig-out/test/rho -k test_virtual_
+python3 -B tests/compare_virtual.py /path/to/pinned-pi zig-out/test/rho
+```

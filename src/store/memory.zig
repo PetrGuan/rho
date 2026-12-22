@@ -24,6 +24,7 @@ pub fn change(a: Allocator, items: []const msg.Entry, session: [32]u8, i: usize)
     const stamp = try os.timestampMs(&buf, m.timestamp);
     const target = switch (item.memory) {
         .omit, .keep => |at| at,
+        .route_state => return .{ .bytes = try wire.encode(a, .{ .type = .custom, .id = id, .parentId = parent, .timestamp = stamp, .customType = @import("route_state.zig").tag, .data = .{ .provider = m.provider, .modelId = m.model, .state = m.details } }) },
         .cache_warm => return .{ .bytes = try wire.encode(a, .{ .type = .usage, .id = id, .parentId = parent, .timestamp = stamp, .kind = .cache_warm, .provider = m.provider, .model = m.model, .usage = m.usage }) },
         .none => return error.MissingSource,
     };

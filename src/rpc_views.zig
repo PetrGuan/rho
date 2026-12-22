@@ -102,7 +102,7 @@ pub fn memoryFork(a: Allocator, out: *const Output, selection: branch.Selection,
                 } else history.hide(target);
                 history.hide(at);
             },
-            .cache_warm => history.hide(at),
+            .cache_warm, .route_state => history.hide(at),
             .keep => |first| {
                 if (first >= at) return error.MissingSource;
                 checkpoint = at;
@@ -216,7 +216,7 @@ test "an empty memory delta needs space only for the cursor" {
     try t.expectEqual(0, result.entries.len);
 }
 
-pub const Model = struct { id: Bytes, provider: Bytes, api: enum { @"openai-completions" } = .@"openai-completions" };
+pub const Model = struct { id: Bytes, provider: Bytes, api: enum { @"openai-completions", @"rho-virtual" } = .@"openai-completions" };
 
 pub const State = struct {
     sessionId: Bytes,
@@ -251,7 +251,7 @@ pub fn state(a: Allocator, out: *Output, active: bool, preflight: bool) !State {
         .sessionId = out.sessionId(),
         .sessionName = s.title,
         .sessionFile = if (s.journal) |j| (if (j.file != null) try j.filePath(a) else null) else null,
-        .model = if (s.model.id.len > 0) .{ .id = s.model.id, .provider = s.model.provider } else null,
+        .model = if (s.model.id.len > 0) .{ .id = s.model.id, .provider = s.model.provider, .api = if (s.model.virtual) .@"rho-virtual" else .@"openai-completions" } else null,
         .isStreaming = active and !preflight,
         .isPreflighting = if (preflight) true else null,
         .isRetrying = if (waiting) true else null,

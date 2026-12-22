@@ -443,11 +443,11 @@ pub const Journal = struct {
         start: usize,
         line: usize,
 
-        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
+        fn add(self: *Batch, kind: records.Kind, fields: struct { message: ?msg.Message = null, provider: ?Bytes = null, modelId: ?Bytes = null, rhoVirtual: ?bool = null, route_state: ?wire.Raw = null, thinkingLevel: ?Bytes = null, name: ?Bytes = null, targetId: ?Bytes = null, label: ?Bytes = null, replacement: ?wire.Raw = null }) !void {
             const parent = self.index.leaf();
             const id = try freshId(self.owned);
             var buf: [32]u8 = undefined;
-            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement });
+            const raw = try wire.encode(self.a, .{ .type = kind, .id = id, .parentId = self.index.parentValue(parent), .timestamp = try os.timestamp(&buf), .message = fields.message, .argumentText = try originals(self.a, fields.message), .provider = fields.provider, .modelId = fields.modelId, .rhoVirtual = fields.rhoVirtual, .customType = if (fields.route_state != null) @as(?Bytes, @import("route_state.zig").tag) else null, .data = fields.route_state, .thinkingLevel = fields.thinkingLevel, .name = fields.name, .targetId = fields.targetId, .label = fields.label, .replacement = fields.replacement });
             try wire.validate(self.a, raw, limits.max.record);
             self.line += 1;
             try self.index.add(self.owned, .{ .id = id, .parent = parent, .kind = kind, .role = if (fields.message) |m| m.role else null, .offset = try std.math.add(usize, self.start, self.bytes.items.len), .len = raw.len, .line = self.line });
@@ -471,6 +471,21 @@ pub const Journal = struct {
         const raw = try wire.encode(a, .{ .type = .usage, .id = id, .parentId = self.index.parentValue(self.index.leaf()), .timestamp = try os.timestamp(&buf), .kind = .cache_warm, .provider = "local", .model = model, .usage = usage });
         try wire.validate(a, raw, limits.max.record);
         return .{ .id = id, .line = try std.mem.concat(a, u8, &.{ raw, "\n" }), .result = raw, .warm = true };
+    }
+
+    pub fn appendRouteState(self: *Journal, a: Allocator, data: wire.Raw, cancel: *const os.Cancel) !wire.Raw {
+        try self.check();
+        const file = self.file orelse return error.UnsavedSession;
+        try self.requireRows(2); // Also reserve the pending answer.
+        const count = self.index.nodes.items.len;
+        errdefer self.index.rollback(count);
+        var batch: Batch = .{ .a = a, .owned = self.pool.allocator(), .index = &self.index, .line = self.index.lines, .start = @intCast(file.info.size) };
+        if (self.index.needs_lf) try batch.bytes.append(a, '\n');
+        const start = batch.bytes.items.len;
+        try batch.add(.custom, .{ .route_state = data });
+        try cancel.check();
+        try self.flush(batch);
+        return .{ .bytes = batch.bytes.items[start .. batch.bytes.items.len - 1] };
     }
 
     fn metadata(self: *Journal, target: ?Bytes, text: Bytes) !void {
@@ -531,6 +546,8 @@ pub const Journal = struct {
         view.current = move.leaf;
         var problem: usize = 0;
         move.saved = try transcript.restore(self.gpa, a, &view, self.source(), 3, &move.history, &problem, .{ .cancel = cancel, .cut = if (move.leaf) |cut| .{ .index = &self.index, .source = self.source(), .leaf = cut } else null });
+        if (model.virtual and move.saved.has_openai) return error.ExplicitModelRequired;
+        if (move.saved.virtual and !model.virtual and std.mem.eql(u8, model.id, move.saved.model.?)) return error.VirtualModelUnavailable;
         if (!explicit_model and (move.text != null or move.history.entries.items.len != 0 or move.saved.provider != null)) {
             const route = try move.saved.resumeModel(model.provider, model.id);
             if (!std.mem.eql(u8, route, model.id)) return error.ExplicitModelRequired;
@@ -554,6 +571,7 @@ pub const Journal = struct {
         self.saved.provider = move.saved.provider;
         self.saved.thinking = move.saved.thinking;
         self.saved.has_openai = move.saved.has_openai;
+        self.saved.virtual = move.saved.virtual;
     }
 
     pub const Checkpoint = struct { id: Bytes, line: Bytes, result: Bytes, estimated_after: u64 = 0, warm: bool = false, openai_summary: bool = false, branch: ?struct { parent: ?usize, label_id: ?Bytes } = null };
@@ -708,7 +726,7 @@ pub const Journal = struct {
     fn changes(self: *const Journal, model: Model, title: ?Bytes) !Changes {
         const provider = std.meta.stringToEnum(msg.ProviderId, model.provider) orelse return error.UnsupportedProvider;
         const level = std.meta.stringToEnum(msg.Thinking, model.thinking) orelse return error.InvalidSavedThinking;
-        const switched = self.saved.provider != provider;
+        const switched = self.saved.provider != provider or self.saved.virtual != model.virtual;
         return .{
             .provider = if (switched or !std.mem.eql(u8, self.saved.model orelse "", model.id)) provider else null,
             .level = if (switched or self.saved.thinking != level) level else null,
@@ -745,7 +763,8 @@ pub const Journal = struct {
                 if (provider == .openai) next.has_openai = true;
                 next.provider = provider;
                 next.model = try owned.dupe(u8, model.id);
-                try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id });
+                next.virtual = model.virtual;
+                try batch.add(.model_change, .{ .provider = model.provider, .modelId = model.id, .rhoVirtual = if (model.virtual) true else null });
             }
             if (extra.level) |level| {
                 next.thinking = level;

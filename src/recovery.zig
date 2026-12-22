@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Earendil Inc. (MIT).
 const std = @import("std");
 const Session = @import("session.zig").Session;
+const Binding = @import("models/virtual.zig").Binding;
 const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
 const chat = @import("providers/chat.zig");
@@ -54,11 +55,7 @@ pub const Observed = struct { input: bool = false, output: bool = false, refused
 pub const Action = enum { threshold, overflow, recover };
 pub const Outcome = enum { nothing, committed, failed };
 
-pub fn estimate(s: *Session, a: Allocator, items: []const msg.Entry) !u64 {
-    return (try contextEstimate(s, a, items)).tokens;
-}
-
-pub fn contextEstimate(s: *Session, a: Allocator, items: []const msg.Entry) !planning.Estimate {
+pub fn contextEstimate(s: *Session, a: Allocator, items: []const msg.Entry, model: chat.Model) !planning.Estimate {
     var change = s.leaf();
     while (change) |i| {
         if (s.journal) |j| {
@@ -73,24 +70,24 @@ pub fn contextEstimate(s: *Session, a: Allocator, items: []const msg.Entry) !pla
             change = if (i == 0) null else i - 1;
         }
     }
-    return planning.contextEstimate(a, items, s.model, try summary.systemContext(s, a), change, if (s.changing) &s.cancel else null);
+    return planning.contextEstimate(a, items, model, try summary.systemContext(s, a), change, if (s.changing) &s.cancel else null);
 }
 
-pub fn threshold(s: *Session, a: Allocator) !bool {
-    const p = s.compaction;
+pub fn threshold(s: *Session, a: Allocator, target: Binding) !bool {
     if (s.history.count() == 0) return false;
-    return try estimate(s, a, try s.history.visible(a)) > p.contextWindow - p.reserveTokens;
+    const value = try contextEstimate(s, a, try s.history.visible(a), target.model);
+    return value.tokens > target.policy.contextWindow - target.policy.reserveTokens;
 }
 
 pub fn exhausted(s: *Session) !void {
     try s.sink.emit(.{ .type = .compaction_end, .reason = .overflow, .aborted = false, .willRetry = false, .errorMessage = "Context recovery failed after one compact-and-retry attempt" });
 }
 
-fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !void {
+fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool, window: u32) !void {
     const cp = try inputs.finish(change.s, change.pool.allocator(), &change.move.history, &change.usage);
     if (recovering) {
         // Omission invalidated prior usage; both sides now use the same estimator.
-        if (cp.estimated_after >= inputs.plan.tokensBefore or cp.estimated_after >= change.s.compaction.contextWindow) return error.ContextNotReduced;
+        if (cp.estimated_after >= inputs.plan.tokensBefore or cp.estimated_after >= window) return error.ContextNotReduced;
     }
     defer change.finishWrite();
     try change.publish(cp);
@@ -98,6 +95,7 @@ fn publish(change: *Session.Change, inputs: summary.Inputs, recovering: bool) !v
 
 pub const Point = union(enum) {
     before: msg.Message,
+    routed: ?usize,
     after: struct { answer: usize, protect: ?usize, forced: bool },
 };
 
@@ -129,7 +127,7 @@ fn memoryReserve(s: *Session, a: Allocator, action: Action, point: Point) !Reser
     var result: Reservation = .{};
     if (point == .before) {
         result.mode = .initial;
-    } else if (action != .recover) {
+    } else if (point == .after and action != .recover) {
         if (point.after.protect != null) result.mode = .steer else if (s.history.entries.items[point.after.answer].message.stopReason == .stop) {
             result.mode = if (point.after.forced) .forced else .pending;
         } else return .{};
@@ -145,21 +143,25 @@ fn memoryReserve(s: *Session, a: Allocator, action: Action, point: Point) !Reser
 
 /// Run inside the prompt's reservation. The response event is also a reader fence:
 /// the RPC owner must have finished any borrowed snapshot before the old view is freed.
-pub fn compact(s: *Session, action: Action, point: Point) !Outcome {
-    const protect = if (point == .after) point.after.protect else null;
+pub fn compact(s: *Session, action: Action, point: Point, binding: Binding) !Outcome {
+    const protect = switch (point) {
+        .before => null,
+        .after => point.after.protect,
+        .routed => point.routed,
+    };
     var change: Session.Change = .{ .s = s, .pool = std.heap.ArenaAllocator.init(s.gpa), .action = .{ .compact = "" }, .previous = s.leaf(), .generation = s.generation };
     defer change.dispose();
     const reason: events.Reason = if (action == .threshold) .threshold else .overflow;
     const a = change.pool.allocator();
     change.reservation = try memoryReserve(s, a, action, point);
-    const inputs = summary.prepare(s, a, "", protect, change.reservation.initialBytes(s)) catch |err| switch (err) {
+    const inputs = summary.prepare(s, a, "", protect, change.reservation.initialBytes(s), binding.model) catch |err| switch (err) {
         error.AlreadyCompacted, error.NothingToCompact => return .nothing,
-        error.LimitExceeded, error.HistoryLimitExceeded => {
+        else => {
+            if (err != error.LimitExceeded and err != error.HistoryLimitExceeded and !@import("models/virtual.zig").rejected(err)) return err;
             try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
             try s.sink.emit(.{ .type = .compaction_end, .reason = reason, .aborted = false, .willRetry = false, .errorMessage = if (err == error.LimitExceeded) "SummaryInputTooLarge" else @errorName(err) });
             return .failed;
         },
-        else => return err,
     };
     // Checkpoint, restored system and at least one new answer for continuation.
     if (s.journal) |j| {
@@ -169,10 +171,10 @@ pub fn compact(s: *Session, action: Action, point: Point) !Outcome {
             defer s.gate.unlock();
             const queued = if (s.steering.mode == .one) @min(s.initial_steers, 1) else s.initial_steers;
             try j.requireBatch(s.model, s.title, 4 + queued);
-        } else if (protect != null) try j.requireRows(3);
+        } else if (point == .routed or protect != null) try j.requireRows(3);
     }
     try s.sink.emit(.{ .type = .compaction_start, .reason = reason });
-    publish(&change, inputs, action == .recover) catch |err| {
+    publish(&change, inputs, action == .recover, binding.policy.contextWindow) catch |err| {
         const fatal = switch (err) {
             error.OutOfMemory, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed, error.SessionChanged, error.SessionClosed => true,
             else => false,

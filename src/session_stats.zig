@@ -140,7 +140,7 @@ const Builder = struct {
             try self.cancel.check();
             const m = item.message;
             switch (item.memory) {
-                .omit => continue,
+                .omit, .route_state => continue,
                 .cache_warm => try self.add(.cache_warm, m.provider, m.model, m.usage orelse return error.InvalidUsage, m.timestamp),
                 .keep => {
                     self.misses.reset();
@@ -149,6 +149,7 @@ const Builder = struct {
                 .none => {
                     self.count(m.role);
                     if (m.role == .assistant) {
+                        if (m.usage == null and std.mem.eql(u8, m.api orelse "", @import("models/virtual.zig").api)) continue;
                         for (m.content) |part| {
                             if (part == .call) self.stats.toolCalls += 1;
                         }
@@ -187,6 +188,7 @@ const Builder = struct {
                 const stamp = if (warm) rowTime(row) else null;
                 try self.add(if (warm) .cache_warm else .other, try wire.str(row, "provider"), try wire.str(row, "model"), usage orelse return error.InvalidUsage, stamp);
             } else if (node.role == .assistant) {
+                if (usage == null and std.mem.eql(u8, try wire.str(body, "api") orelse "", @import("models/virtual.zig").api)) continue;
                 const parts = wire.field(body, "content") orelse return error.IncompleteSessionStats;
                 if (parts == .array) for (parts.array.items) |part| {
                     if (std.mem.eql(u8, try wire.str(part, "type") orelse "", "toolCall")) self.stats.toolCalls += 1;
@@ -246,8 +248,9 @@ pub fn collect(a: Allocator, s: *Session) !Stats {
     if (s.journal) |j| try b.disk(j) else try b.memory(s.history.entries.items);
     if (s.model.id.len != 0 and s.compaction.contextWindow != 0) {
         const visible = try s.history.visible(a);
-        const estimate = try @import("recovery.zig").contextEstimate(s, a, visible);
-        var context = Context{ .contextWindow = s.compaction.contextWindow };
+        const target = @import("models/virtual.zig").Binding.context(s, visible);
+        const estimate = try @import("recovery.zig").contextEstimate(s, a, visible, target.model);
+        var context = Context{ .contextWindow = target.policy.contextWindow };
         if (visible.len == 0 or visible[0].message.role != .compactionSummary or estimate.anchored) {
             context.tokens = .{ .integer = @intCast(estimate.tokens) };
             context.percent = .{ .float = @as(f64, @floatFromInt(estimate.tokens)) / @as(f64, @floatFromInt(context.contextWindow)) * 100 };

@@ -210,6 +210,7 @@ pub const Path = struct {
             .none => .{ .kind = .message, .role = item.message.role },
             .omit => .{ .kind = .context_edit, .role = null },
             .cache_warm => .{ .kind = .usage, .role = null },
+            .route_state => .{ .kind = .custom, .role = null },
             .keep => .{ .kind = .compaction, .role = null },
         };
     }

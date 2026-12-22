@@ -109,6 +109,7 @@ const Replacement = struct {
     next: ?Journal,
     history: msg.History,
     model: Bytes,
+    virtual: bool = false,
     thinking: Bytes,
     system: Bytes,
 
@@ -385,9 +386,9 @@ const Controller = struct {
         if (self.change != null) return self.finishAbort(self.finishChange());
         // Do not admit another prompt between the last continuation decision and settlement.
         while (self.take() catch |err| return self.finishAbort(err)) |e| {
-            const omission = e.type == .entry_appended and e.entry.? == .edit;
+            const may_wait = e.type == .entry_appended and e.entry.? != .custom_message;
             if (try self.deliver(e)) return;
-            if (omission) return; // A cancellable backoff can follow the last edit.
+            if (may_wait) return; // An edit or route state may precede a long, cancellable wait.
             switch (e.type) {
                 .turn_end, .entry_appended, .agent_end, .agent_settled, .compaction_end => continue,
                 else => return,
@@ -530,6 +531,7 @@ const Controller = struct {
             };
             if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, candidate.model, self.s.cwd);
         }
+        candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.s.model.provider, candidate.model, if (candidate.next) |*j| j.saved else null);
         if (os.signalStatus() != 0) return error.Aborted;
         if (self.refreshing()) {
             std.debug.assert(selection == null);
@@ -556,6 +558,7 @@ const Controller = struct {
         if (hooks.detach) |f| f(hooks.ctx.?);
         try self.s.install(&candidate.history, if (candidate.next) |*j| j else null);
         self.s.model.id = candidate.model;
+        self.s.model.virtual = candidate.virtual;
         self.s.model.thinking = candidate.thinking;
         self.s.system = candidate.system;
         try self.queueEvent(false);

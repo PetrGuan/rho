@@ -116,6 +116,7 @@ pub fn malformed(err: anyerror) bool {
 pub const Saved = struct {
     // A later local turn, edit or checkpoint doesn't authorize a different local recipient.
     has_openai: bool = false,
+    virtual: bool = false,
     provider: ?msg.ProviderId = null,
     model: ?Bytes = null,
     thinking: ?msg.Thinking = null,
@@ -123,6 +124,7 @@ pub const Saved = struct {
 
     /// An OSC resume precondition is not a new grant to send history across providers.
     pub fn canResumeAs(self: Saved, target: Bytes, expected: Bytes) bool {
+        if (self.virtual) return false;
         const provider = self.provider orelse return false;
         const id = self.model orelse return false;
         if (!std.mem.eql(u8, @tagName(provider), target) or !std.mem.eql(u8, id, expected)) return false;
@@ -365,6 +367,9 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
             const provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            const flag = wire.field(value, "rhoVirtual") orelse Value{ .bool = false };
+            if (flag != .bool or (flag.bool and provider != .local)) return error.InvalidSavedModel;
+            selected.virtual = flag.bool;
             if (provider == .openai) selected.has_openai = true;
             if (provider != selected.provider) selected.thinking = null;
             selected.provider = provider;
@@ -381,6 +386,8 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
     if (m.provider) |name| {
         const provider = std.meta.stringToEnum(msg.ProviderId, name);
         if (provider == .openai) selected.has_openai = true;
+        // Only a later model_change can replace a virtual selection; replies name physical targets.
+        if (selected.virtual or std.mem.eql(u8, m.api orelse "", @import("../models/virtual.zig").api)) return m;
         if (provider == null or provider != selected.provider) {
             selected.model = null;
             selected.thinking = null;

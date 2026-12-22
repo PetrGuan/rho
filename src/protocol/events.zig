@@ -23,10 +23,11 @@ pub const ToolView = struct {
 const Appended = union(enum) {
     custom_message: []const msg.Block,
     edit: wire.Raw,
+    route_state: wire.Raw,
     pub fn jsonStringify(self: Appended, w: *std.json.Stringify) !void {
         switch (self) {
             .custom_message => |content| try w.write(.{ .type = .custom_message, .content = content }),
-            .edit => |raw| try w.write(raw),
+            .edit, .route_state => |raw| try w.write(raw),
         }
     }
 };

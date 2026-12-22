@@ -13,8 +13,13 @@ const rpc = @import("rpc.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
+const virtual = @import("models/virtual.zig");
+const Route = struct { id: Bytes, thinking: ?msg.Thinking = null, state: ?wire.Span = null, fail: bool = false, wait: bool = false };
 const Script = struct {
     responses: []const Bytes,
+    routing: ?struct { id: Bytes, targets: []const virtual.Target, decisions: []const Route } = null,
+    refused_at: ?usize = null,
+    overflow_at: ?usize = null,
     chunk: usize = 17,
     append_on_bind: bool = false,
     cancel_on_request: ?usize = null,
@@ -40,6 +45,7 @@ const Script = struct {
 pub const Replay = struct {
     script: Script,
     issued: usize = 0,
+    decisions: usize = 0,
     binds: usize = 0,
     bound: ?*session.Session = null,
     trace_gate: @import("runtime.zig").Gate = .{},
@@ -161,6 +167,30 @@ pub const Replay = struct {
         try self.trace(.{ .type = .finalize, .original = text, .replacement = replacement });
         return replacement;
     }
+    pub fn router(self: *Replay) ?virtual.Router {
+        const config = self.script.routing orelse return null;
+        return .{ .id = config.id, .targets = config.targets, .ctx = self, .route = route };
+    }
+    fn route(ctx: *anyopaque, _: Allocator, query: virtual.Query) !virtual.Decision {
+        const self: *Replay = @ptrCast(@alignCast(ctx));
+        const decisions = self.script.routing.?.decisions;
+        const n = self.decisions;
+        self.decisions += 1;
+        try self.trace(.{ .type = .route, .reason = query.reason, .selection = query.selected.id, .thinking = query.selected.thinking, .state = query.state, .previous = if (query.previous) |m| m.model else null, .failed = if (query.failed) |m| m.model else null, .stop = if (query.failed) |m| m.stopReason else null, .messages = query.messages.len });
+        if (n >= decisions.len) return error.RouteExhausted;
+        const decision = decisions[n];
+        if (decision.fail) return error.FakeRouteFailure;
+        if (decision.wait) {
+            if (self.hold_fd) |hold| {
+                self.hold_fd = null;
+                try os.write(hold, "!");
+            }
+            var none: [0]std.c.pollfd = .{};
+            while (!query.cancel.stopped()) _ = std.c.poll(&none, 0, 10);
+            return error.Aborted;
+        }
+        return .{ .id = decision.id, .thinking = decision.thinking orelse std.meta.stringToEnum(msg.Thinking, query.selected.thinking).?, .state = if (decision.state) |v| .{ .bytes = v.bytes } else null };
+    }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
         if (!self.script.rpc_hooks) return .{};
         return .{ .ctx = self, .input = intercept, .answer = answered, .beforeSwitch = beforeSwitch, .beforeFork = beforeFork, .shutdown = shutdown, .detach = detach, .shutdown_on_bind = self.script.shutdown_on_bind, .diagnostics = diagnostics };
@@ -237,7 +267,8 @@ pub const Replay = struct {
         const stream = try self.claim();
         try self.trace(.{ .type = .request, .body = wire.Raw{ .bytes = req.body } });
         if (self.script.cancel_on_request == self.issued) return error.Aborted;
-        if ((self.script.full_on_retry or std.c.getenv("RHO_TEST_RETRY_SYNC") != null) and self.issued == 1) {
+        if (self.script.overflow_at == self.issued) return error.ContextLengthExceeded;
+        if (self.script.refused_at == self.issued or ((self.script.full_on_retry or std.c.getenv("RHO_TEST_RETRY_SYNC") != null) and self.issued == 1)) {
             decoder.retry_after_ms = 0;
             return error.RateLimited;
         }

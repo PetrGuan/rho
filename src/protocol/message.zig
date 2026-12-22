@@ -253,7 +253,7 @@ pub const Entry = struct {
     memory_origin: ?[32]u8 = null,
     // Retain owned data through the session for in-flight snapshots and raw memory cursors.
     hidden: bool = false,
-    memory: union(enum) { none, omit: usize, keep: usize, cache_warm } = .none,
+    memory: union(enum) { none, omit: usize, keep: usize, cache_warm, route_state } = .none,
     detached_result: bool = false,
     pub fn memoryId(self: Entry, a: Allocator, session: [32]u8, number: usize) !Bytes {
         const origin = self.memory_origin orelse session;
