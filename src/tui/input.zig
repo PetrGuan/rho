@@ -268,12 +268,14 @@ pub const Parser = struct {
                 }
                 try sink.key(.escape);
             }
-            if (self.ambiguous_return) {
+            const after_escape = self.ambiguous_return;
+            if (after_escape) {
                 self.ambiguous_return = false;
                 self.prefix = 0;
                 // Legacy Option+Enter and Option+Backspace have a one-byte suffix.
                 if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) {
-                    self.discardKey(control(byte).?);
+                    if (byte == '\r') self.discardKey(.enter);
+                    self.optionKey(byte, if (byte == '\r' or byte == '\n') .newline else .backspace);
                     continue;
                 }
                 if (byte == '[' or byte == 'O' or byte == ']') {
@@ -291,6 +293,7 @@ pub const Parser = struct {
                     },
                     .undo, .history_previous, .history_next => {
                         try sink.key(key);
+                        self.optionKey(byte, key);
                         try sink.key(.review_restored);
                         continue;
                     },
@@ -414,6 +417,8 @@ pub const Parser = struct {
                     } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;
                 },
                 .normal => {
+                    // The first press and a later repeat may both split after the ESC.
+                    defer if (after_escape) self.optionKey(byte, control(byte));
                     if (!self.stale) self.pressed = byte;
                     if (byte >= 128) {
                         self.need = std.unicode.utf8ByteSequenceLength(byte) catch continue;

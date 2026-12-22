@@ -405,6 +405,15 @@ class TranscriptCases:
             t.until(b'\x1b[?25h');t.send(b'\x1f');t.until(READY+b'private');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_transcript_both_initial_and_repeated_option_chords_split_after_escape(self):
+        for suffix in (b'\x7f',b'\x08',b'\r',b'\n'):
+            with terminal(self,'--no-session',script={}) as t:
+                t.until(READY);t.send(b'draft\x1b[200~ tail\x1b[201~'+F6);t.until(END);t.send(b'\x1b');returned(t,b'draft tail')
+                t.send(suffix+b'\x1b');t.read(.12);t.send(suffix+b'\r')
+                t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft tail');t.until(b'\x1b[?25h')
+                t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
     def test_pty_transcript_legacy_option_suffix_survives_a_signal_and_split_repeat(self):
         for suffix in (b'\x7f',b'\x08',b'\r',b'\n',b'b'):
             with terminal(self,'--no-session',script={}) as t:
