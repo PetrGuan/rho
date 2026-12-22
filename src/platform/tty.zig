@@ -5,6 +5,7 @@ const std = @import("std");
 const c = std.c;
 const sys = @import("system");
 const os = @import("../platform.zig");
+const kitty_graphics = @import("kitty.zig");
 const Bytes = []const u8;
 extern "c" fn atexit(handler: *const fn () callconv(.c) void) c_int;
 var active: ?*Terminal = null;
@@ -102,6 +103,7 @@ pub const Terminal = struct {
     negotiated: bool = false,
     cursor_hidden: bool = false,
     alternate: bool = false,
+    graphics: kitty_graphics.Layer = .{},
     keyboard: bool = false,
     modify_keys: bool = false,
     status_supported: bool = false,
@@ -199,14 +201,17 @@ pub const Terminal = struct {
     fn resetDisplay(self: *Terminal) void {
         if (self.negotiated) {
             self.negotiated = false;
-            var buf: [192]u8 = undefined;
-            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+            var cleanup: kitty_graphics.Cleanup = undefined;
+            var buf: [192 + @sizeOf(kitty_graphics.Cleanup)]u8 = undefined;
+            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+                if (self.alternate) self.graphics.deletions(&cleanup, null) else "",
                 if (self.alternate) @as(Bytes, exit_view ++ "\r\n") else "",
                 if (self.status_supported) @as(Bytes, "\x1b]7501;state=clear:app=rho\x1b\\") else "",
                 if (self.cursor_hidden) @as(Bytes, "\x1b[?25h") else "",
                 if (self.modify_keys) @as(Bytes, "\x1b[>4;0m") else "",
             }) catch unreachable;
             self.output(bytes, 100) catch {};
+            self.graphics = .{};
             self.alternate = false;
             self.status_supported = false;
             self.status_pending = false;
@@ -223,6 +228,7 @@ pub const Terminal = struct {
     }
     pub fn leaveView(self: *Terminal) !void {
         if (!self.alternate) return;
+        try self.graphics.erase(self, null);
         try self.write(exit_view ++ "\x1b[?2004h");
         self.alternate = false;
     }

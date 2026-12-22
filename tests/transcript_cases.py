@@ -27,7 +27,8 @@ class Grid:
     def frame(self,keys=None):
         if keys:self.t.send(keys)
         self.t.until(BEGIN);start=self.t.mark;self.t.until(END)
-        body=bytes(self.t.data[start:self.t.mark-len(END)])
+        return self.apply(bytes(self.t.data[start:self.t.mark-len(END)]))
+    def apply(self,body):
         self.full=body.startswith(b'\x1b[2J\x1b[H')
         if self.full:self.rows.clear();body=body[7:]
         self.changed=[]

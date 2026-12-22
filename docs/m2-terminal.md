@@ -10,19 +10,29 @@ zig build -Doptimize=ReleaseSmall
 - Enter 发送，Alt+Enter、支持的 Shift+Enter 或 Ctrl+J 插入换行。括号粘贴内的换行不提交，CR 和 CRLF 规范为 LF。↑/↓ 按[视觉行](#编辑器的视觉行)移动，Ctrl+P/N 直接切换本次进程输入历史。Ctrl+_ 撤销（也识别支持增强按键协议的 Ctrl+-），Ctrl+A/E 到整份草稿开头/末尾，Ctrl+U/K 清除光标前/后的输入。历史和撤销各最多 64 份、8 MiB。仅保存在内存中。
 - Ctrl+C 或 Escape 取消当前操作，空闲时清空草稿；Ctrl+D 在空行或运行中退出，其他时候删除后方字符。`/new` 换到新会话，`/quit` 退出。工作期间输的草稿保留，**等回答结束后再按 Enter 才发送**，不因误触开启下一轮。暂停会先中止活动工作，不回滚已发生的修改。
 - `/tree` 列出当前日志最近 48 个条目的 ID、类型和父节点，`*` 表示当前叶。`/tree ID` 在同一日志内选分支；命令和 ID 间只消耗一个空格，ID 的其余空白不修剪。`/tree-summary ID` 另请求[离开分支的摘要](m2-sessions.md#离开分支的摘要)，可能计费。选中 user 或自定义消息时，原文返回输入框，下一次提问从它的父节点继续。图片不进入草稿，保留原来的 CRLF。Ctrl+C 可中止导航；等待期间直到草稿显示并排空积压输入前，普通按键和提交键不生效。普通 `/tree ID` 不会发送或删除历史。`/tree-summary ID` 会把离开的可见内容发送给模型，并把成功生成的摘要写入日志。请先检查草稿，尤其是命令和后来被隐藏的文本。移动到旧节点后，宿主的自动恢复命令会暂时撤下，下一次可恢复的日志提交后再登记。完整树和标签见 [RPC](rpc.md#在当前日志内切换分支)。
-- 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。支持[显式 Tab 补全](#tab-补全)和[备用屏历史视图](#备用屏历史视图)，没有行内图片或自动弹出的建议；真机 IME 和其他系统尚未验证。
+- 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。支持[显式 Tab 补全](#tab-补全)和[备用屏历史视图](#备用屏历史视图)，主屏没有行内图片或自动弹出的建议；真机 IME 和其他系统尚未验证。
 - 单一前台所有者处理按键、控制串与事件。关闭、异常返回、libc `exit`、Ctrl+Z 或 SIGTSTP 共用幂等还原；SIGCONT 重新检查前台再进入。断开时不无限等待写入。没有进程能保证在 SIGKILL、硬件故障或不可捕获的崩溃后还原终端。`TERM=dumb` 不发送 ANSI 协商，`NO_COLOR` 关闭颜色。助手、工具与文件文本中的控制符不作为终端指令执行。
 
 ## 备用屏历史视图
 
 在空闲的主屏按 **F6** 查看当前分支的消息，再按 F6 或 Ctrl+C 返回原来的输入框。PageUp 也可直接进入并向前翻页。↑/↓ 逐条选择，PageUp/PageDown 翻页，Home/End 到两端，Enter 查看或收起所选消息，`?` 切换按键帮助，Esc 或 `q` 逐层返回。Ctrl+D 在视图中只返回主屏。运行、补全菜单和工具确认期间不能切入，`TERM=dumb` 与 headless 不使用备用屏。
 
-- 这是只读浏览，不是 `/tree` 或第二个会话。索引来自当前消息投影，不含系统提示、已隐藏的内容、失效摘要或模型思考部分。`U` / `A` / `T` / `S` / `C` 表示用户、助手、工具结果、摘要、自定义消息。只展示工具名和结果正文，不展开调用参数、签名和原始 JSON。图片用 `[image]` 文本代替，不解释来自日志或输出的图形控制串。**可见正文不是脱敏数据**。
+- 这是只读浏览，不是 `/tree` 或第二个会话。索引来自当前消息投影，不含系统提示、已隐藏的内容、失效摘要或模型思考部分。`U` / `A` / `T` / `S` / `C` 表示用户、助手、工具结果、摘要、自定义消息。只展示工具名和结果正文，不展开调用参数、签名和原始 JSON。图片默认用 `[image]` 文本代替，可在详情里[显式启用受限 PNG 预览](#图片预览)。不解释来自日志或输出的图形控制串。**可见正文不是脱敏数据**。
 - 每条在列表中占一行。详情最多显示 64 KiB，按字形裁切和重排，不改原文。屏幕范围最多 4,096 列 × 256 行，通常保留标题、底栏及最右一列；仅剩一两行时优先显示正文。翻页保留四行重叠，至少移动一行。分支和会话代次没变时，重新进入保留列表焦点和滚动位置；离开时关闭详情和帮助。不会把备用屏内容重播到主屏回滚区。
 - 返回时先恢复原草稿和撤销，排空积压的输入后才显示主屏光标。积压的 Enter、Ctrl+C 和 Ctrl+D 不作用于刚恢复的编辑器。连续按 Esc 时也等最后一个 Esc 分类后再交回光标。
 - 进入、收到缩放通知或视图类型改变时重画备用屏，普通选中项移动只更新变动行，关闭帮助时整行恢复下方内容。详情按字形估算列宽；备用屏内禁用自动折行，离开前重新开启，避免歧义宽度覆盖下一行。挂起先退回主屏并还原终端；继续后重新进入原视图。终端必须支持 ANSI 备用屏与光标定位。断管、模拟器故障或无法接收退出序列时不能保证显示状态恢复。
 
-参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑、鼠标选择、搜索或 Kitty/iTerm2 图像放置算作已支持。
+参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑、鼠标选择或搜索算作已支持。
+
+### 图片预览
+
+在支持 Kitty 图形协议的直连终端中，可以用 `RHO_TERMINAL_IMAGES=kitty rho --session ID` 启动。按 F6 选中消息，Enter 打开详情才会向终端传送图片。**只在信任终端及图片来源时启用**：终端会收到原始 PNG（可能含元数据），录屏、日志或远程宿主也可能记录。`--block-images` 只限制模型请求，不负责隐藏本地历史。取消这个环境变量即关闭预览。此选项不联网、不改原始会话、不读剪贴板。
+
+- 只认结构化图片块；字面 `[image]`、文件和模型正文里的控制串不触发传送。列表始终是文字。每条详情最多 4 张，检查的 PNG 合计不超过 256 KiB Base64，按头部尺寸合计不超过 4,194,304 像素。超限、非 PNG 和不支持的终端仍显示文字标记。输出前重查完整 Base64、PNG 签名和尺寸，不在界面线程解压像素，也不承诺终端一定能解码。
+- 仅在环境声明 Kitty、Ghostty 或 WezTerm 时使用；tmux、screen、Zellij、iTerm2 和未知宿主回退为文本。检测依赖环境提示，不探测远端或启动外部命令。与[固定 Pi 的备用屏](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L362-L370)相同，iTerm2 下不发 OSC 1337 图片。Rho 没有能注入旧图形序列的组件入口。
+- 按 [9 × 18 像素单元、最多 60 × 30 格](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/image.ts#L93-L123)估算。真实字体可能导致比例偏差。每张图单独占行，[按可见区域裁切](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/terminal-image.ts#L534-L595)，帮助层覆盖的行也排除在外。先移除旧位置，再清行和写文字，[最后放置图片](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1760-L1794)。滚动期间仍可见的图只改位置；完全不可见、全绘、切回主屏和挂起时按本次分配的 ID 释放，不发全局删除。异常退出尽力清理，已断开的设备无法保证恢复。与 Pi 不同，不保留离屏缓存，全部重画时重新上传。
+
+`python3 -B tests/compare_graphics.py /path/to/pinned-pi zig-out/bin/rho` 对照固定 Pi 的图片尺寸和可见范围；[PTY 用例](../tests/graphics_cases.py)重建上传数据、占用行和按 ID 清理的结果，不等同于真实模拟器截图。
 
 ### 历史视图实测 · `3f22275`
 
