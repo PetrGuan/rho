@@ -410,7 +410,7 @@ pub const Store = struct {
     fn inspect(self: *Store, id: Provider, comptime mode: Inspection, cancel: *const os.Cancel) !(if (mode == .api_key) ?Key else Check) {
         try cancel.check();
         if (mode == .api_key and self.needsMarker(id)) return error.RotationNeedsReview;
-        const dir = try self.reader.open(false) orelse {
+        const dir = try self.reader.observeRoot() orelse {
             if (mode == .availability) return .{ .pending = if (self.needsMarker(id)) true else null };
             try (Check{ .pending = null }).verifyFiles(self, id, mode);
             return null;

@@ -61,6 +61,21 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             var buf: [std.posix.PATH_MAX]u8 = undefined;
             return self.location.openUserFile(scratch.allocator(), try os.cwd(&buf), filename, create);
         }
+        /// A sidecar can require opening the directory before borrow() checks the file revision.
+        pub fn observeRoot(self: *Self) !?dirs.Directory {
+            self.gate.lock();
+            const generation = self.generation;
+            self.gate.unlock();
+            const observed = self.open(false);
+            if (observed catch null) |dir| return dir;
+            self.gate.lock();
+            defer self.gate.unlock();
+            if (generation == self.generation) {
+                if (retain and !std.meta.isError(observed)) self.last = null;
+                self.discard();
+            }
+            return observed;
+        }
         // A pinned inode alone does not prove private permissions or current Pi exclusions.
         pub fn verifyTarget(self: *Self, root: tree.Root) !void {
             const live = try self.open(false) orelse return error.FileChanged;

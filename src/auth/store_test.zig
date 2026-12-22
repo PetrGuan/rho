@@ -168,6 +168,32 @@ test "a failed revision check drops secret data even when no replacement can be 
     try expectKey(&store);
 }
 
+test "readKey discards cached secrets after the user directory is revoked or moved" {
+    const parent = try temp.directory();
+    defer temp.cleanup(parent);
+    const path = try t.allocator.printSentinel("{s}/agent", .{parent}, 0);
+    defer t.allocator.free(path);
+    const moved = try t.allocator.printSentinel("{s}/moved", .{parent}, 0);
+    defer t.allocator.free(moved);
+    const location = dirs.Location{ .name = path };
+    var store = try Store.init(location);
+    defer store.deinit();
+    var edit = Change{ .next = sample };
+    _ = try store.modify(.openai, edit.make(), &.{});
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    try expectKey(&store);
+    try t.expectEqual(0, std.c.fchmod(dir.root.fd, 0o755));
+    try t.expectError(error.UnsafeStateDirectory, store.readKey(.openai, &.{}));
+    const revoked = store.reader.current == null and store.lastList().?.len == 1;
+    try t.expectEqual(0, std.c.fchmod(dir.root.fd, 0o700));
+    try expectKey(&store);
+    try t.expectEqual(0, std.c.rename(path.ptr, moved.ptr));
+    try t.expect(try store.readKey(.openai, &.{}) == null);
+    try t.expect(store.reader.current == null and store.lastList() == null);
+    try t.expect(revoked);
+}
+
 test "cancellation and invalid changes return without publishing a replacement" {
     const path = try temp.directory();
     defer temp.cleanup(path);
