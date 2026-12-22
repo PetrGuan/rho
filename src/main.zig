@@ -63,7 +63,10 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.ResumeLeafChanged => "session advanced since this terminal report; explicitly choose the session, model and endpoint again",
             error.ExplicitModelRequired => "saved session and launch provider/model differ; explicitly choose --model to send this history",
             error.InvalidModelScope => "use --models with 1 to 32 comma-separated catalog references",
-            error.ModelNotFound => "scope requires exact catalog IDs; see --list-models",
+            error.ModelNotFound => "no matching model; check exact catalog IDs or local patterns with --list-models",
+            error.InvalidModelPattern => "invalid local model pattern; use *, ?, [a-z] or ** path components",
+            error.ModelScopeLimit => "model scope is too large; narrow --models",
+            error.LocalScopeRequired => "model patterns require a local provider",
             error.NotChatModel => "model is not a chat model; see --list-models",
             error.UnsupportedModelAdapter => "selected model needs an unavailable protocol adapter; see --list-models",
             error.ModelProviderRequired => "--models cannot choose a provider or paid default; specify --provider and --model",
@@ -170,7 +173,10 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     if (startup.handled) return 0;
     var configured = options;
     parsing.* = true;
-    if (!try @import("models/select.zig").apply(a, gpa, cwd, startup.user, &launch, &options)) return 1;
+    @import("models/select.zig").apply(a, gpa, cwd, startup.user, &launch, &options) catch |err| switch (err) {
+        error.AmbiguousModelReported => return 1,
+        else => return err,
+    };
     parsing.* = false;
     // Reload must compare the effective CLI override, without resolving the catalog again.
     if (options.explicit_thinking and !launch.explicit_thinking) {
@@ -353,7 +359,9 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     }
     out.listeners = listeners[0..if (replay) 2 else 1];
     if (mode == .rpc) {
-        try rpc.serve(&out, .{ .defaults = defaults, .hooks = if (replay) provider.rpcHooks() else .{} });
+        const literal = [_]@import("models/scope.zig").Member{.{ .id = defaults.model, .thinking = std.meta.stringToEnum(cli.Thinking, defaults.thinking).? }};
+        const models = if (provider_id != .local or (!replay and options.base_url == null)) &.{} else if (options.scope != null or defaults.model.len == 0) options.scoped_models else &literal;
+        try rpc.serve(&out, .{ .defaults = defaults, .models = models, .scoped = options.scope != null, .hooks = if (replay) provider.rpcHooks() else .{} });
         return 0;
     }
     const stdin = try piped(a, tty);
@@ -376,6 +384,7 @@ test {
     _ = @import("store/memory.zig");
     _ = openai;
     _ = @import("models/resolve.zig");
+    _ = @import("models/scope.zig");
     _ = @import("auth/login.zig");
     _ = @import("auth/store_test.zig");
     _ = @import("auth/runtime_test.zig");

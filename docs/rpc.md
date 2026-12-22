@@ -51,9 +51,23 @@ _ = status; // 真实 code 或 signal，不从管道 EOF 推断
 
 切换会话先验证目标，预检失败不取消旧预热。取消正在准备或传输的预热时，最多保留一条已通过本地校验的前台命令；收回旧任务后才继续，不重放输入钩子或重新按前缀选择会话。期间仍可查询状态，新的竞争命令返回 `Busy`，显式 `abort` 也中止等待中的命令。落盘同步由工作线程执行；发布期间仍能读取状态和原投影，`get_entries`、新提问和切换可返回 `Busy`。`abort` 应答等待任务结束；已确认的追加即使遇到晚到的取消也会发布。
 
+## 本地模型切换
+
+```jsonl
+{"id":"models","type":"get_available_models"}
+{"id":"choose","type":"set_model","provider":"local","modelId":"team/chat-a"}
+{"id":"next","type":"cycle_model"}
+```
+
+Rho 的可选列表是[启动时限定的范围](m4-catalog.md#本地模型范围)，不是在线账号查询。没有本地端点或使用 OpenAI 时返回空列表，不允许动态切换。绑定本地端点后，提供 `--models` 时只列出其成员；未提供时至多列启动参数或设置指定的本地默认型号。返回最小模型标识，不含地址、请求头、凭据或未经核实的能力。
+
+`set_model` 逐字匹配 `provider` 和 `modelId`，不解释冒号或通配符。选择当前型号不变更等级。`cycle_model` 向前循环；当前型号在范围外时选首项，空列表或当前位置是唯一成员时返回 `data:null`。只在空闲且没有待回答问题或排队输入时切换。先校验应答预算和会话，再切换；切换不发模型请求，不改全局设置。切换后的等级按显式 `--thinking`、范围内等级、启动配置的默认值依次选择，不把上一个型号临时改过的等级带过去。`--block-images` 和工具授权不变，已排定的旧预热取消，预热权限不跟随新型号。下一次提问重新声明系统信息和工具，并按原有记录机制保存模型变更。已保存的历史和用量不重写。
+
+与 Pi 的[命令入口](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L488-L509)和[模型切换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2764-L2851)相比，Rho 不跨提供方，切换本身不立即追加日志。`new_session` 用启动默认值；磁盘分支与已存会话仍按启动时的显式型号、已存选择或原配置恢复。
+
 ## 命令矩阵
 
-[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 28 项支持或部分支持、5 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
+[33 条命令的请求与实际输出](rpc-examples.json)来自正式程序和本机假服务。每一项 `stdin` 是一次输入，`stdout` 是按到达顺序记录的响应及事件。按命令查阅，不是可任意重排的会话脚本；重建顺序见 [rpc_matrix.py](../tests/rpc_matrix.py)。样本保留原始调用 ID、父链、工具和用量，只规范化临时路径、时间和随机会话头 ID。`invalid` 单列未知命令和语法错误。目前 31 项支持或部分支持、2 项明确拒绝；不含 Rho 扩展和反向 UI 回执。
 
 ```sh
 python3 -B tests/check_rpc.py /path/to/pinned-pi
@@ -73,9 +87,9 @@ python3 -B tests/rpc_matrix.py zig-out/bin/rho  # 输出当前样本，人工核
 | `clear_queue` | 是 | — | steering / followUp；清除未取走的文本和图片 |
 | `new_session` | 部分 | parentSession? | cancelled；先结算旧 run 再重绑，不支持 parentSession |
 | `get_state` | 是 | — | sessionId、sessionFile?、sessionName?、已选模型、等级、运行和排队状态 |
-| `set_model` | 否 | provider, modelId | — |
-| `cycle_model` | 否 | — | — |
-| `get_available_models` | 否 | — | — |
+| `set_model` | 部分 | provider, modelId | 精确选择启动范围内的本地模型，返回 id、provider、api |
+| `cycle_model` | 部分 | — | 下一个本地 model、thinkingLevel、isScoped；没有切换目标时为 null |
+| `get_available_models` | 部分 | — | models；已绑定本地端点的可选范围，不查询远程账号 |
 | `set_thinking_level` | 是 | level | 空闲时修改，随下一次提问保存 |
 | `cycle_thinking_level` | 是 | — | level；按 CLI 等级轮换 |
 | `get_available_thinking_levels` | 是 | — | levels；本地协议可传的等级，不证明后端支持 |

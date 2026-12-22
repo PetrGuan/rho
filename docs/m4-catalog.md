@@ -23,10 +23,23 @@ rho --provider local --models team/model:small --model team/custom:high --thinki
 
 - 普通 `--model ID` 沿用[原有字面路由](m2-http.md)，不读外部目录。只有直接 `--model` 末尾是有效等级，或使用 `--models`，才启用[目录解析](../src/models/select.zig)。设置和恢复记录里的模型名始终按字面使用。`--list-models` 的搜索过滤不会成为路由。
 - 先检查完整聊天 ID，再从最后一个冒号向左逐个尝试合法等级 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。保留斜杠和无效后缀；外层有效等级优先。列出的 ID 命中时，显式 `--thinking` 覆盖等级。已选提供方下未命中的直接 `--model` 允许回退成自定义 ID 并提示，只有没给显式等级时才移除末尾一个合法等级。目录解析不把已知非聊天项或未支持的协议隐式改成 Chat Completions。
-- `--models` 目前接受 1–32 个以逗号分隔的精确目录引用，可带提供方及思考等级，总长至多 8 KiB。与 Pi 统一折叠大小写不同，未限定提供方时先在全部候选中认精确拼写，再比较 ASCII 大小写；同一提供方有多个不同大小写的候选且没有精确拼写时拒绝。仅为**本地新会话**选择首项（包括 `--continue` 但没有旧日志时），显式 `--model` 优先。继续、恢复、`switch_session` 和磁盘分支复制保留已有选择，日志未给出时回到原配置，不套用首项的型号或等级。目录在启动时取一次快照，`rho_reload` 不改变选择。当前不提供模式通配和循环切换，跟踪于 [#15](https://github.com/PetrGuan/rho/issues/15)。
+- `--models` 接受 1–32 个以逗号分隔的精确目录引用或本地通配模式，可带提供方及思考等级，总长至多 8 KiB。与 Pi 统一折叠大小写不同，未限定提供方时先在全部候选中认精确拼写，再比较 ASCII 大小写；同一提供方有多个不同大小写的候选且没有精确拼写时拒绝。仅为**本地新会话**选择首项（包括 `--continue` 但没有旧日志时），显式 `--model` 优先。继续、恢复、`switch_session` 和磁盘分支复制保留已有选择，日志未给出时回到原配置，不套用首项的型号或等级。目录在启动时取一次快照，`rho_reload` 不改变选择或可切换范围。
 - 不因范围、模型名近似、缓存或已存账号自动开启付费路由。`--models` 不授权跨提供方选择；有歧义时按稳定顺序列出候选。纯 [Zig 解析器](../src/models/resolve.zig)可由宿主传入已配置提供方集合，只有多个命中时才用它消歧。宿主给出本次运行的密钥时必须标记 `inline_key`，此时完全忽略已配置集合。CLI 不接受明文密钥参数，不读取账号来猜测提供方。
 
 参照固定 Pi 的[候选与前缀](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L120-L259)、[自定义回退与显式等级](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L442-L525)、[继续会话](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L544-L583)和[回归用例](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L478-L690)。`zig build store-probe` 后运行 `python3 -B tests/compare_resolve.py /path/to/pinned-pi zig-out/test/rho-store-test`，只用合成目录和布尔标志。
+
+### 本地模型范围
+
+```sh
+rho --mode rpc --base-url http://127.0.0.1:8080/v1 --models 'team/**:high,local/chat-?,small-[1-4]:off'
+```
+
+[匹配器](../src/models/scope.zig)先检查完整目录 ID（包括 `name[1m]` 等），没有精确命中再把模式同时与 `id` 和 `local/id` 匹配。只包含本机已适配的聊天项。按命令行顺序展开，同一模式内按目录 ID 字节序；同一模型第一次出现时确定位置和等级。请给 Shell 参数加引号，避免文件名展开。
+
+- `*` 在一个斜杠分段内匹配零个或多个字符，`?` 匹配一个 Unicode 标量，`**` 整段跨层。支持 ASCII 字符组和范围（如 `[a-c]`、`[!4]`）。除非显式写出 `.`，通配不匹配以点开头的分段。ASCII 不区分大小写。没有 Shell、正则、扩展 glob、花括号或按名称猜测。每个通配表达式本体最多 256 B；按模式与候选长度乘积累计限制工作量，超过 64 Mi 单位则拒绝。
+- 任一项无匹配或超限时拒绝整个范围。展开后最多 1,024 个模型、ID 合计 1 MiB。范围不选端点、提供方或付费默认型号，不能用通配模式开启远程。`--model` 可单独指定范围外的初始型号；[RPC 切换](rpc.md#本地模型切换)只能选择允许的范围成员。
+
+对照固定 Pi 的[范围展开](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/model-resolver.ts#L332-L416)、[字面方括号测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/model-resolver.test.ts#L429-L475)和[顺序循环](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/agent-session.ts#L2806-L2851)。`python3 -B tests/compare_scope.py /path/to/pinned-pi zig-out/bin/rho` 在隔离目录比较同一批本地 ID、等级和前向循环，不发模型请求。
 
 ### 引用解析实测 · `f32e4e6`
 

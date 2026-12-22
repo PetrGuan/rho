@@ -43,11 +43,14 @@ pub const Defaults = struct {
     unscoped_model: Bytes,
     unscoped_thinking: Bytes,
 };
+const scope = @import("models/scope.zig");
 pub const Options = struct {
     defaults: Defaults,
+    models: []const scope.Member,
+    scoped: bool,
     hooks: Hooks,
 };
-const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, get_session_stats, export_html, rho_export_jsonl, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload };
+const Kind = enum { prompt, steer, follow_up, abort, clear_queue, new_session, switch_session, fork, clone, get_fork_messages, get_tree, set_session_name, rho_navigate_tree, compact, get_state, get_messages, get_entries, get_last_assistant_text, get_session_stats, export_html, rho_export_jsonl, set_steering_mode, set_follow_up_mode, set_thinking_level, cycle_thinking_level, get_available_thinking_levels, get_commands, set_auto_retry, abort_retry, set_auto_compaction, rho_reload, get_available_models, set_model, cycle_model };
 const Reply = struct {
     out: *modes.Output,
     id: ?Bytes,
@@ -573,7 +576,7 @@ const Controller = struct {
             else => return error.ResourceReloadRequired,
         };
         if (self.handoff != null) switch (kind) {
-            .abort, .get_state, .get_messages, .get_entries, .get_last_assistant_text, .get_commands, .get_available_thinking_levels => {},
+            .abort, .get_state, .get_messages, .get_entries, .get_last_assistant_text, .get_commands, .get_available_thinking_levels, .get_available_models => {},
             else => return error.Busy,
         };
         if (kind == .rho_reload) {
@@ -581,13 +584,13 @@ const Controller = struct {
             if (self.refreshing() and r.busy_generation == null and self.question == null and self.s.pendingCount() == 0) return self.interruptWarm(r, .reload);
         }
         if (self.change != null) switch (kind) {
-            .abort, .get_state, .get_commands, .get_available_thinking_levels => {},
+            .abort, .get_state, .get_commands, .get_available_thinking_levels, .get_available_models => {},
             else => return error.Busy,
         };
         // Full tree reads and branch changes must not delay a question, drop
         // accepted input or take effect from a command overtaken by cancellation.
         switch (kind) {
-            .compact, .get_tree, .get_session_stats, .export_html, .rho_export_jsonl, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
+            .compact, .get_tree, .get_session_stats, .export_html, .rho_export_jsonl, .set_session_name, .rho_navigate_tree, .rho_reload, .fork, .clone, .set_model, .cycle_model => if (self.job.active() or r.busy_generation != null or self.question != null or self.s.pendingCount() != 0) return error.Busy,
             else => {},
         }
         switch (kind) {
@@ -702,6 +705,34 @@ const Controller = struct {
                 const mode = std.meta.stringToEnum(cli.QueueMode, try required(v, "mode")) orelse return error.InvalidQueueMode;
                 self.s.setQueueMode(if (kind == .set_steering_mode) .steer else .follow_up, mode == .all);
                 try r.success(@as(?bool, null));
+            },
+            .get_available_models => {
+                const models = try a.alloc(views.Model, self.options.models.len);
+                for (models, self.options.models) |*model, entry| model.* = .{ .provider = self.s.model.provider, .id = entry.id };
+                const data = .{ .models = models };
+                try r.checkData(data);
+                try r.success(data);
+            },
+            .set_model => {
+                const provider = try required(v, "provider");
+                const id = try required(v, "modelId");
+                if (!eq(provider, self.s.model.provider)) return error.ProviderMismatch;
+                for (self.options.models) |entry| {
+                    if (!eq(entry.id, id)) continue;
+                    const model = views.Model{ .provider = provider, .id = entry.id };
+                    try r.checkData(model);
+                    try self.out.sources.?.switchModel(self.s, entry);
+                    return r.success(model);
+                }
+                return error.ModelNotFound;
+            },
+            .cycle_model => {
+                const entry = scope.next(self.options.models, self.s.model.id) orelse return r.success(@as(Value, .null));
+                const model = views.Model{ .provider = self.s.model.provider, .id = entry.id };
+                const data = .{ .model = model, .thinkingLevel = entry.thinking, .isScoped = self.options.scoped };
+                try r.checkData(data);
+                try self.out.sources.?.switchModel(self.s, entry);
+                try r.success(data);
             },
             .get_available_thinking_levels => try r.success(.{ .levels = std.enums.values(cli.Thinking) }),
             .set_thinking_level, .cycle_thinking_level => {
