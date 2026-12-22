@@ -10,6 +10,7 @@ from contract import CASES,Server,batch,pack
 from graphics_cases import png
 from paste_cases import paste,sent
 from terminal_cases import READY,terminal
+from transport_cases import endpoint
 from transcript_cases import BEGIN,END,F6,MAIN,DOWN,conversation,returned
 
 ON=b'\x1b[?2031h';OFF=b'\x1b[?2031l'
@@ -24,6 +25,14 @@ BLACK=b'\x1b]11;rgb:0/0/0\x07';WHITE=b'\x1b]11;#FFFFFFFFFFFF\x1b\\'
 def frame(t,data):
     t.send(data);t.until(BEGIN);start=t.mark;t.until(END)
     return bytes(t.data[start:t.mark-len(END)])
+
+
+def held_response(first):
+    # Cancellation may close the socket before the peer writes its first byte.
+    def respond(req,i):
+        assert req.server.release.wait(4)
+        req.reply(first if i==0 else CASES['read'][1])
+    return endpoint(respond)
 
 
 class ThemeCases:
@@ -87,8 +96,7 @@ class ThemeCases:
     def test_pty_theme_escape_gap_does_not_dispatch_remaining_cli_prompts(self):
         self.env.pop('NO_COLOR')
         for reply in (b'',WHITE[1:]+DA):
-            with Server([CASES['read'][1]]*2) as peer:
-                peer.before_body=lambda:peer.release.wait(4)
+            with held_response(CASES['read'][1]) as peer:
                 with terminal(self,'--session-id','gap'+str(len(reply)),'--base-url',peer.url,'--model','m','first','private-second') as t:
                     t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(WHITE[:1]);time.sleep(.075)
                     if reply:t.send(reply);t.until(b'\x1b[>4;2m')
@@ -100,10 +108,8 @@ class ThemeCases:
 
     def test_pty_theme_escape_gap_holds_a_returned_write_until_cancel(self):
         self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
-        with Server([request,CASES['read'][1]]) as peer:
-            peer.before_body=lambda:peer.release.wait(4)
-            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
-                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b');time.sleep(.075);peer.release.set();t.until(PROMPT);t.send(b'\x04')
+        with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b');time.sleep(.075);peer.release.set();t.until(PROMPT);t.send(b'\x04')
         self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
 
     def test_pty_theme_escape_before_fresh_brackets_never_submits_old_private_text(self):
@@ -403,11 +409,9 @@ class ThemeCases:
 
     def test_pty_theme_unconfirmed_report_ending_in_escape_cannot_release_a_write(self):
         self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
-        with Server([request,CASES['read'][1]]) as peer:
-            peer.before_body=lambda:peer.release.wait(4)
-            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
-                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b');time.sleep(.075);t.send(b']11;\x1b')
-                peer.release.set();t.until(PROMPT);t.send(b'\x04')
+        with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b');time.sleep(.075);t.send(b']11;\x1b')
+            peer.release.set();t.until(PROMPT);t.send(b'\x04')
         self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
 
     def test_pty_theme_partial_report_survives_signal_return_from_history_and_late_st(self):
@@ -422,12 +426,10 @@ class ThemeCases:
 
     def test_pty_theme_escape_after_an_empty_color_value_cancels_before_a_write(self):
         self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
-        with Server([request,CASES['read'][1]]) as peer:
-            peer.before_body=lambda:peer.release.wait(4)
-            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
-                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b]11;');time.sleep(.04);t.send(b'\x1b')
-                time.sleep(.075);peer.release.set();t.until(PROMPT)
-                self.assertFalse((self.wd/'cancelled').exists());t.send(b'\x04')
+        with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b]11;');time.sleep(.04);t.send(b'\x1b')
+            time.sleep(.075);peer.release.set();t.until(PROMPT)
+            self.assertFalse((self.wd/'cancelled').exists());t.send(b'\x04')
         self.assertEqual(len(peer.requests),1)
 
     def test_pty_theme_main_screen_split_st_never_sends_an_old_draft(self):
@@ -441,12 +443,36 @@ class ThemeCases:
 
     def test_pty_theme_valid_color_with_no_terminator_cannot_release_a_write(self):
         self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
-        with Server([request,CASES['read'][1]]) as peer:
-            peer.before_body=lambda:peer.release.wait(4)
-            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
-                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(WHITE[:-1]);time.sleep(.075);peer.release.set()
-                t.until(PROMPT);self.assertFalse((self.wd/'cancelled').exists());t.send(b'\\'+DA);t.until(SUN+PROMPT);t.send(b'\x04')
+        with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(WHITE[:-1]);time.sleep(.075);peer.release.set()
+            t.until(PROMPT);self.assertFalse((self.wd/'cancelled').exists());t.send(b'\\'+DA);t.until(SUN+PROMPT);t.send(b'\x04')
         self.assertEqual(len(peer.requests),1)
+
+    def test_pty_theme_timed_out_st_cancels_a_run_only_once_and_keeps_undo(self):
+        self.env.pop('NO_COLOR')
+        with Server(['']) as peer,terminal(self,'--no-session','--base-url',peer.url,'--model','m','go') as t:
+            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft'+paste('!')+WHITE[:-1])
+            t.until(b'[Cancelled]');t.until(PROMPT+b'draft!');peer.release.set()
+            t.send(b'x');t.until(PROMPT+b'draft!x',1);t.send(b'\x1f');t.until(PROMPT+b'draft!')
+            t.send(b'\x1f\x01');t.until(PROMPT+b'\x1b7draft\x1b8');t.send(b'\x03\x04')
+        self.assertEqual(len(peer.requests),1)
+
+    def test_pty_theme_ctrl_c_inside_a_pending_report_stops_a_write(self):
+        self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
+        for prefix,suffix in ((WHITE[:-2],b'\x07'),(b'\x1b]11;rgb:',b'f/f/f\x1b\\'),(b'\x1b[?997;',b'2n')):
+            with held_response(request) as peer:
+                with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+                    t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(prefix+b'\x03'+suffix+DA);t.until(b'\x1b[>4;2m')
+                    peer.release.set();t.until(PROMPT);self.assertFalse((self.wd/'cancelled').exists());t.send(b'x\x01');t.until(PROMPT+b'\x1b7x\x1b8');t.send(b'\x03\x04')
+            self.assertEqual(len(peer.requests),1)
+
+    def test_pty_theme_ctrl_c_does_not_turn_an_osc_body_into_editor_actions(self):
+        self.env.pop('NO_COLOR')
+        for prefix in (b'\x1b]0;',b'\x1b]11;#ff',b'\x1b]4;99;'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(b'old'+prefix+b'\x03private\r/quit\r\x07'+DA+b'hello\r')
+                t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+            self.assertEqual(sent(t),['hello'])
 
     def test_pty_theme_unrelated_osc_after_da1_does_not_own_future_escape_or_backslash(self):
         self.env.pop('NO_COLOR')

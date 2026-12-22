@@ -46,7 +46,7 @@ pub const Key = union(enum) {
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const status_prefix = "7501;?";
-const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, expired_st, old_st, interrupted, pasting };
+const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, expired_st, cancelled_st, old_st, interrupted, pasting };
 const PasteMode = enum { insert, reject, ignore };
 pub const Encoding = enum { legacy, modify_other, csi, event };
 
@@ -144,7 +144,7 @@ pub const Parser = struct {
     }
     fn restorePrefix(self: *Parser) void {
         if (self.possibleTerminator()) self.begin(.esc);
-        if (self.state == .expired_st) self.state = .control_esc;
+        if (self.state == .expired_st or self.state == .cancelled_st) self.state = .control_esc;
         if (self.state == .interrupted) self.state = .esc;
         if (self.state != .esc or self.len == 0) return;
         self.osc = self.sequence[0] == ']';
@@ -420,6 +420,24 @@ pub const Parser = struct {
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
+            if (self.state == .cancelled_st) {
+                if (byte == '\\') {
+                    try self.endControl(sink);
+                    continue;
+                }
+                self.reset();
+                self.prefix = 1;
+                self.cut = 1;
+            }
+            if (byte == 3 and !self.stale and self.palette != null and
+                (self.state == .control or self.state == .control_esc or self.state == .csi))
+            {
+                // Raw Ctrl+C cancels the action, never turns a framed reply's tail into keys.
+                if (self.state == .control_esc) self.state = .cancelled_st;
+                if (self.state == .csi and !std.mem.startsWith(u8, self.sequence[0..self.len], "?")) self.interrupt();
+                try sink.key(.interrupt);
+                continue;
+            }
             if (self.deferred_cancel and self.ambiguous_return and byte != '[' and byte != 'O' and byte != ']') {
                 self.deferred_cancel = false;
                 self.ambiguous_return = false;
@@ -883,22 +901,6 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
 }
 
 const Probe = replies.Probe;
-
-test "an expired repeat of an Option chord cannot cancel or exit the restored editor" {
-    var p: Parser = .{ .gpa = std.testing.allocator, .in_view = true };
-    defer p.deinit();
-    var sink: Probe = .{ .wanted = &.{ .review_restored, .review_restored, .review_restored } };
-    try p.feed("\x1b\x04", 0, &sink);
-    p.in_view = false;
-    p.discardPartial();
-    for ([_]i64{ 100, 200, 300 }, [_]Bytes{ "\x04", "d", "D" }) |at, tail| {
-        try p.feed("\x1b", at, &sink);
-        try p.expire(at + 50, &sink);
-        try p.feed(tail, at + 60, &sink);
-        try std.testing.expect(p.held(.eof));
-    }
-    try std.testing.expectEqual(sink.wanted.len, sink.index);
-}
 
 test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
     var p: Parser = .{ .gpa = std.testing.allocator };

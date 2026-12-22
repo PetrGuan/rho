@@ -196,6 +196,22 @@ test "draft handoff drops only the incomplete key across every byte boundary" {
     }
 }
 
+test "an expired repeat of an Option chord cannot cancel or exit the restored editor" {
+    var p: Parser = .{ .gpa = std.testing.allocator, .in_view = true };
+    defer p.deinit();
+    var sink: Probe = .{ .wanted = &.{ .review_restored, .review_restored, .review_restored } };
+    try p.feed("\x1b\x04", 0, &sink);
+    p.in_view = false;
+    p.discardPartial();
+    for ([_]i64{ 100, 200, 300 }, [_]Bytes{ "\x04", "d", "D" }) |at, tail| {
+        try p.feed("\x1b", at, &sink);
+        try p.expire(at + 50, &sink);
+        try p.feed(tail, at + 60, &sink);
+        try std.testing.expect(p.held(.eof));
+    }
+    try std.testing.expectEqual(sink.wanted.len, sink.index);
+}
+
 test "an unmatched suffix delivers a deferred editor Escape before fresh text" {
     for ([_]Bytes{ "n", "[g", "OK", "]0" }) |text| {
         var p: Parser = .{ .gpa = std.testing.allocator, .encoding = .csi };
