@@ -52,11 +52,11 @@ class FindCases:
     def test_pty_find_intervening_unbound_keys_unlatch_a_toggle_but_replies_do_not(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'draft');g=Grid(t);g.frame(F6);g.frame(b'/')
-            for key in (b'\x0c',b'\x1b[108;5u',b'\x1b[Z',b'\x1b[113;3u',b'\x1b[15~',b'\x1bOM'):
+            for key in (b'\x0c',b'\x1b[108;5u',b'\x1b[Z',b'\x1b[113;3u',b'\x1b[15~',b'\x1bOM',b'\x1b[E',b'\x1b[1;2E'):
                 self.assertIn('History',g.frame(FIND)[0])
                 self.assertIn('sq|',g.frame(key+FIND+b'\x15sq')[0]);self.assertIn('sqlite|',g.frame(b'lite\r')[0])
             g.frame(FIND);g.frame(b'\x0c'+FIND)
-            self.assertIn('sqlite|',g.frame(b'\x1b[?7u\x1b[?1;2c'+FIND+b'sqlite')[0])
+            self.assertIn('sqlite|',g.frame(b'\x1b[?7u\x1b[?1;2c\x1b[O\x1b[I'+FIND+b'sqlite')[0])
             t.send(F6);returned(t,b'draft');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 

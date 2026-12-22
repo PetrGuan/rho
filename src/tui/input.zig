@@ -553,7 +553,8 @@ pub const Parser = struct {
             };
         } else blk: {
             if (first.len != 0 and !std.mem.eql(u8, first, "1")) return self.lostPress();
-            if (!self.stale and std.mem.findScalar(u8, "PQRSZ", final) != null) self.endSearchHold();
+            // Include keypad center and unbound function keys, but not focus reports (I/O).
+            if (!self.stale and std.mem.findScalar(u8, "EPQRSZ", final) != null) self.endSearchHold();
             break :blk navigation(final) orelse return self.lostPress();
         };
         const attrs = groups.next() orelse "1";
