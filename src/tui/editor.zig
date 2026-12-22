@@ -375,6 +375,13 @@ test "a jump looks beyond a run of regional indicators without guessing its pair
     try t.expect(std.mem.endsWith(u8, e.text.items, "🇬🇧"));
 }
 
+test "the final partial search window still honors a hard break before flags" {
+    var text: [2049]u8 = @splat('x');
+    text[1000] = '\n';
+    for (0..131) |i| @memcpy(text[1001 + i * 8 ..][0..8], "🇬🇧");
+    try std.testing.expectEqual(1001, unicode.clusterStart(&text, 2048));
+}
+
 test "jump anchors are boundaries in the full composed-character index" {
     const t = std.testing;
     const fragment = "слово a\u{301}क्‍ष\u{600}ب👩‍💻🇯🇵🇬🇧1️⃣\u{1100}\u{1161}\u{11a8}한」";

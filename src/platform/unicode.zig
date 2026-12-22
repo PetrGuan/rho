@@ -45,8 +45,8 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
 pub fn clusterStart(text: []const u8, byte: usize) usize {
     var right = byte;
     var span: usize = 1024;
-    while (span < byte) : (span *= 2) {
-        var start = byte - span;
+    while (right > 0) : (span *= 2) {
+        var start = byte -| span;
         while (text[start] & 0xc0 == 0x80) start -= 1;
         if (std.mem.findScalarLast(u8, text[start..right], '\n')) |lf| return start + lf + 1;
         if (nearbyBreak(text, start, right)) |pos| return pos;
