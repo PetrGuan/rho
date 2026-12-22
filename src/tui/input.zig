@@ -70,15 +70,16 @@ pub const Parser = struct {
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
     check_submission: bool = false,
 
+    // A lost printable press may repeat, but suppressing arbitrary fresh text is unsafe.
+    fn lostText(self: *Parser) void {
+        if (self.handoff == .view or (self.stale and self.stale_view)) self.check_submission = true;
+    }
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
         if (self.encoding == .event) return;
         switch (k) {
             .enter => self.check_submission = true,
-            // A lost text press may repeat, but suppressing arbitrary fresh text is unsafe.
-            .text => if (self.handoff == .view or (self.stale and self.stale_view)) {
-                self.check_submission = true;
-            },
+            .text => self.lostText(),
             .paste, .bad_paste, .transcript, .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
             else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
         }
@@ -350,12 +351,15 @@ pub const Parser = struct {
                         self.state = .normal;
                         try sink.key(.newline);
                     },
-                    else => self.state = .normal,
+                    else => {
+                        if (byte >= 32 and byte != 127) self.lostText();
+                        self.state = .normal;
+                    },
                 },
                 .csi, .ss3 => {
                     if (byte >= 0x40 and byte <= 0x7e) {
                         self.state = .normal;
-                        if (!self.full) try self.dispatch(self.sequence[0..self.len], byte, sink);
+                        if (self.full) self.lostText() else try self.dispatch(self.sequence[0..self.len], byte, sink);
                     } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;
                 },
                 .normal => {
@@ -459,8 +463,9 @@ pub const Parser = struct {
             };
         }
         if (params.len == 0 or std.mem.eql(u8, params, "1")) {
-            if (navigation(final)) |key| try sink.key(key);
+            if (navigation(final)) |key| return sink.key(key);
         }
+        self.lostText();
     }
 };
 

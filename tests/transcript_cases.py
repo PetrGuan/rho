@@ -362,11 +362,11 @@ class TranscriptCases:
             self.assertFalse(sent(t))
 
     def test_pty_transcript_discarded_text_cannot_repeat_into_an_unreviewed_request(self):
-        for key in (b'b',b'\x1b[98u'):
+        for key,repeat in ((b'b',b'b'),(b'\x1b[98u',b'\x1b[98u'),(b'\x1bb',b'b'),(b'\x1b[b',b'b'),(b'\x1bOb',b'b')):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);g=Grid(t)
-                t.send(b'/tree private-id\x01');g.frame(F6);g.frame(UP);t.send(F6+key);returned(t)
-                t.send(key+b'\r');t.until(b'Ctrl+Y to confirm: send original text');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+                t.send(b'/tree private-id\x01');g.frame(F6);g.frame(UP);t.send(b'\x03'+key);returned(t)
+                t.send(repeat+b'\r');t.until(b'Ctrl+Y to confirm: send original text');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertEqual(sent(t),['hello'])
 
     def test_pty_transcript_escape_and_signal_keep_split_edits_on_the_old_screen(self):
