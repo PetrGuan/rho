@@ -37,6 +37,7 @@ pub const Key = union(enum) {
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, pasting };
+const PasteMode = enum { insert, reject, ignore };
 
 pub const Parser = struct {
     gpa: std.mem.Allocator,
@@ -47,7 +48,7 @@ pub const Parser = struct {
     osc: bool = false,
     paste: std.ArrayList(u8) = .empty,
     matched: usize = 0,
-    dropped: bool = false,
+    paste_mode: PasteMode = .insert,
     prefix: usize = 0,
     cut: usize = 0,
     ambiguous_return: bool = false,
@@ -70,18 +71,23 @@ pub const Parser = struct {
     }
     pub fn interrupt(self: *Parser) void {
         if (self.state == .pasting) {
-            self.dropped = true;
+            if (self.paste_mode == .insert) self.paste_mode = .reject;
             return;
         }
-        const prefix = if (self.state == .esc) @as(usize, 1) else if ((self.state == .csi or self.state == .possible_key) and std.mem.startsWith(u8, "200", self.sequence[0..self.len])) 2 + self.len else self.prefix;
+        const prefix = switch (self.state) {
+            .esc => 1,
+            .csi => if (std.mem.startsWith(u8, "200", self.sequence[0..self.len])) 2 + self.len else 0,
+            .possible_key => if (std.mem.startsWith(u8, "[200", self.sequence[0..self.len])) 1 + self.len else 0,
+            else => self.prefix,
+        };
         self.reset();
         self.prefix = prefix;
         self.cut = prefix;
     }
-    fn beginPaste(self: *Parser, drop: bool) void {
+    fn beginPaste(self: *Parser, mode: PasteMode) void {
         self.state = .pasting;
         self.matched = 0;
-        self.dropped = drop;
+        self.paste_mode = mode;
         self.paste.clearRetainingCapacity();
     }
     fn begin(self: *Parser, state: State) void {
@@ -125,14 +131,14 @@ pub const Parser = struct {
     pub fn pendingKey(self: *const Parser) bool {
         return self.state != .normal or self.used != 0 or self.prefix > self.cut;
     }
-    /// Dismissing a menu keeps the draft. A bare CR immediately after timed-out ESC
-    /// is indistinguishable from the delayed second byte of Alt+Enter.
+    /// Dismissing a menu or view keeps the draft. Save the ambiguity of a timed-out
+    /// ESC until the next bytes distinguish text from a delayed terminal sequence.
     pub fn dismissedEscape(self: *Parser) void {
         self.ambiguous_return = self.prefix == 1 and self.cut == 1;
     }
     fn trackStale(self: *Parser) void {
         self.stale = self.partial();
-        if (self.state == .pasting) self.dropped = true;
+        if (self.state == .pasting) self.paste_mode = .ignore;
     }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         const Ignore = struct {
@@ -179,33 +185,19 @@ pub const Parser = struct {
                 self.ambiguous_return = false;
                 self.prefix = 0;
                 if (byte == '\r' or byte == '\n') continue;
-                if (byte == '[') {
+                if (byte == '[' or byte == 'O' or byte == ']') {
                     self.begin(.possible_key);
-                    continue;
-                }
-            }
-            if (self.state == .possible_key) {
-                // After an expired ESC, quarantine a late numeric CSI key or paste, not
-                // arbitrary fresh text such as [go] or [123]. No suffix executes a key.
-                if (self.len < self.sequence.len and (std.ascii.isDigit(byte) or byte == ';' or byte == ':')) {
                     self.add(byte);
                     continue;
                 }
-                self.state = .normal;
-                const params = self.sequence[0..self.len];
-                if (params.len != 0 and (byte == 'u' or byte == '~')) {
-                    if (byte == '~' and std.mem.eql(u8, params, "200")) self.beginPaste(true);
-                    continue;
-                }
-                try sink.key(.{ .text = "[" });
-                if (params.len != 0) try sink.key(.{ .text = params });
             }
+            if (self.state == .possible_key and try self.lateKey(byte, sink)) continue;
             if (self.prefix != 0) {
                 if (byte == paste_start[self.prefix]) {
                     self.prefix += 1;
                     if (self.prefix == paste_start.len) {
                         self.prefix = 0;
-                        self.beginPaste(true);
+                        self.beginPaste(.reject);
                     }
                     continue;
                 }
@@ -215,12 +207,14 @@ pub const Parser = struct {
             }
             if (self.state == .pasting) {
                 // Even an over-budget paste owns its input through the closing marker.
-                if (self.paste.items.len == limits.max.frame + paste_end.len) self.dropped = true;
-                if (!self.dropped) try self.paste.append(self.gpa, byte);
+                if (self.paste_mode == .insert) {
+                    if (self.paste.items.len == limits.max.frame + paste_end.len) self.paste_mode = .reject else try self.paste.append(self.gpa, byte);
+                }
                 self.matched = if (byte == paste_end[self.matched]) self.matched + 1 else @intFromBool(byte == paste_end[0]);
                 if (self.matched == paste_end.len) {
                     self.state = .normal;
-                    if (self.dropped) {
+                    if (self.paste_mode == .ignore) continue;
+                    if (self.paste_mode == .reject) {
                         try sink.key(.bad_paste);
                     } else {
                         const data = self.paste.items[0 .. self.paste.items.len - paste_end.len];
@@ -300,6 +294,29 @@ pub const Parser = struct {
             }
         }
     }
+    // A late suffix must not turn a local slash command into model input. Replay
+    // non-keys (e.g. OK, [go] or [123]) as text, then parse the mismatching byte.
+    fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
+        const start = self.sequence[0];
+        if (start == ']' and std.ascii.isDigit(byte)) {
+            self.osc = false;
+            self.begin(.control);
+            return true;
+        }
+        if (start != ']' and self.len < self.sequence.len and (std.ascii.isDigit(byte) or byte == ';' or byte == ':' or byte == '?')) {
+            self.add(byte);
+            return true;
+        }
+        self.state = .normal;
+        const params = self.sequence[1..self.len];
+        if (start != ']' and navigation(byte) != null) return true;
+        if (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c'))) {
+            if (byte == '~' and std.mem.eql(u8, params, "200")) self.beginPaste(.ignore);
+            return true;
+        }
+        try sink.key(.{ .text = self.sequence[0..self.len] });
+        return false;
+    }
     fn endControl(self: *Parser, sink: anytype) !void {
         self.state = .normal;
         if (self.osc and std.mem.startsWith(u8, self.sequence[0..self.len], "7501;?")) try sink.key(.status);
@@ -308,7 +325,7 @@ pub const Parser = struct {
         if (final == 'c' and std.mem.startsWith(u8, params, "?")) return sink.key(.attributes);
         if (final == 'u' and std.mem.startsWith(u8, params, "?")) return sink.key(.kitty);
         if (final == '~' and std.mem.eql(u8, params, "200")) {
-            self.beginPaste(false);
+            self.beginPaste(.insert);
             return;
         }
         if (final == 'u') return kitty(params, sink);
@@ -328,18 +345,23 @@ pub const Parser = struct {
                 else => {},
             };
         }
-        if (params.len != 0 and !std.mem.eql(u8, params, "1")) return;
-        return switch (final) {
-            'A' => sink.key(.up),
-            'B' => sink.key(.down),
-            'C' => sink.key(.right),
-            'D' => sink.key(.left),
-            'H' => sink.key(.home),
-            'F' => sink.key(.end),
-            else => {},
-        };
+        if (params.len == 0 or std.mem.eql(u8, params, "1")) {
+            if (navigation(final)) |key| try sink.key(key);
+        }
     }
 };
+
+fn navigation(final: u8) ?Key {
+    return switch (final) {
+        'A' => .up,
+        'B' => .down,
+        'C' => .right,
+        'D' => .left,
+        'H' => .home,
+        'F' => .end,
+        else => null,
+    };
+}
 
 fn control(b: u8) ?Key {
     return switch (b) {
@@ -447,11 +469,11 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
     }
 }
 
-test "a dismissed escape quarantines split numeric key suffixes without consuming new text" {
-    for ([_]Bytes{ "\r", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~" }, 0..) |suffix, i| {
+test "a dismissed escape quarantines split keys and late replies without consuming new text" {
+    for ([_]Bytes{ "\r", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
         var p: Parser = .{ .gpa = std.testing.allocator };
         defer p.deinit();
-        var sink: Probe = .{ .wanted = if (i == 4) &.{ .escape, .bad_paste, .{ .text = "x" } } else &.{ .escape, .{ .text = "x" } } };
+        var sink: Probe = .{ .wanted = &.{ .escape, .{ .text = "x" } } };
         try p.feed("\x1b", 0, &sink);
         try p.expire(50, &sink);
         p.dismissedEscape();

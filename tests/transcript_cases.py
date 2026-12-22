@@ -102,6 +102,16 @@ class TranscriptCases:
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),['private!'])
 
+    def test_pty_transcript_late_controls_cannot_turn_a_local_action_into_model_input(self):
+        for tail in (b'[A',b'[1D',b'OF',b'[?7u',b'[?1;2c',b']7501;?\x1b\\',b'[200~oops\r\x1b[201~'):
+            with self.subTest(tail=tail):
+                with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(b'\x1b')
+                    returned(t,b'\x1b7/tree private-id\x1b8');t.send(tail+b'\x1b[13u')
+                    t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
+                self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+                self.assertNotIn(b'edit rejected',t.data)
+
     def test_pty_transcript_close_does_not_apply_buffered_cancellation_to_the_draft(self):
         for action in (b'\x03\x03',F6+b'\x03',F6+b'\x1b[27u',F6+b'\x04'):
             with self.subTest(action=action):
