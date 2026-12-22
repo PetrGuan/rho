@@ -279,7 +279,8 @@ pub const Parser = struct {
                 // repeat as 0x01. Option+Ctrl+D can repeat as either 0x04 or 'd'.
                 const code = if (byte > 0 and byte <= 26) byte - 1 + 'a' else physical(byte);
                 if (self.returned_by) |*last| {
-                    if (last.suffix == byte or last.code == code or last.code == byte) {
+                    const option = last.key != .text or last.suffix != null;
+                    if (option and (last.suffix == byte or last.code == code or last.code == byte)) {
                         if (last.key != .text) last.encoding = null;
                         self.check_submission = true;
                         try sink.key(.review_restored);
@@ -629,6 +630,10 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     if (encoded == 0) return;
     parser.key_code = physical(cp);
     defer parser.key_code = null;
+    // Even an unbound chord can end a run of identical closing characters.
+    if (parser.returned_by) |last| {
+        if (last.key == .text and last.code != parser.key_code) parser.returned_by = null;
+    }
     const flags = (encoded - 1) & ~@as(u21, 192);
     // A released modifier can change a repeat into ordinary text or Enter, even if
     // the original chord has no binding. Classify before filtering by modifiers.

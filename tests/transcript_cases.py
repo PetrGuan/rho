@@ -434,11 +434,17 @@ class TranscriptCases:
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'q');returned(t,b'draft')
             t.send(b'qqxq');t.until(READY+b'draftxq')
-            for other in (b'x',b'\r',b'\x1b[113u',b'\x1b[120;1:1u'):
+            for other in (b'x',b'\r',b'\x1b[113u',b'\x1b[120;1:1u',b'\x1b[98;3u',b'\x1b[27;3;98~'):
                 t.send(b'\x03draft'+F6);t.until(END);t.send(b'q'+other);returned(t,b'draft')
                 t.send(b'q!');t.until(READY+b'draftq!')
             t.send(b'\x03\x04')
         self.assertFalse(sent(t))
+
+    def test_pty_transcript_encoded_q_does_not_claim_raw_text_after_a_new_escape(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'\x1b[113u');returned(t,b'draft')
+            t.send(b'\x1b');t.read(.12);t.send(b'question\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['question'])
 
     def test_pty_transcript_inner_escape_keeps_the_closing_q_repeat_guard(self):
         self.context_log(conversation(1))
