@@ -128,6 +128,25 @@ class TranscriptCases:
             t.until(b'next Enter: built-in command');t.until(b'/quit');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
         self.assertEqual(sent(t),['draft!'])
 
+    def test_pty_transcript_ambiguous_slash_on_empty_draft_never_sends_history_without_confirmation(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+            t.until(READY);t.send(F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'/compact\r\r')
+            t.until(b'next Enter: summary may send history');t.until(b'/compact');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_transcript_repeated_keys_cannot_cross_the_focus_boundary(self):
+        self.context_log(conversation(40))
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.send(b'/tree private-id\x01');g=Grid(t)
+            self.assertIn('62/80',g.frame(b'\x1b[57354;1:1u')[0]);self.assertIn('44/80',g.frame(b'\x1b[57354;1:2u')[0])
+            t.send(F6);returned(t);t.send(b'\x1b[57354;1:2u\x1b[?1;2c');t.until(b'\x1b[>4;2m')
+            self.assertEqual(t.data.count(ALT),1);g.frame(F6);t.send(b'\x1b[113;1:1u');returned(t)
+            t.send(b'\x1b[113;1:2u\x1b[113;1:3u\r');t.until(b'[Tree: EntryNotFound]');t.until(READY);t.until(b'\x1b[?25h')
+            t.send(b'\x1b[113;1:1u\x1b[113;1:2u');t.until(READY+b'qq');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_transcript_ambiguous_folded_command_and_undo_keep_the_review(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'\x1b[200~/tree private-id'+b' '*1100+b'\x1b[201~\x01'+F6)

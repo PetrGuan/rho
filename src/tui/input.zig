@@ -59,11 +59,13 @@ pub const Parser = struct {
     need: usize = 0,
     last: i64 = 0,
     stale: bool = false,
+    pressed: ?u21 = null,
 
     pub fn deinit(self: *Parser) void {
         self.paste.deinit(self.gpa);
     }
     pub fn reset(self: *Parser) void {
+        self.pressed = null;
         self.stale = false;
         self.state = .normal;
         self.used = 0;
@@ -119,6 +121,7 @@ pub const Parser = struct {
     // The next read can finish an old key (ESC + CR, CSI-u, even a paste).
     // Resetting here could turn its suffix into a fresh submit.
     pub fn discardPartial(self: *Parser) void {
+        self.pressed = null; // No held key belongs to the newly focused draft.
         // In an unfinished OSC, an ESC already seen belongs to the old stream.
         // Its ST or key suffix must be discarded. An ESC read later starts a new key.
         if (self.state == .control_esc) self.begin(.esc);
@@ -236,7 +239,9 @@ pub const Parser = struct {
                     if (self.used == self.need) {
                         const bytes = self.utf[0..self.used];
                         self.used = 0;
-                        if (std.unicode.utf8ValidateSlice(bytes)) try sink.key(.{ .text = bytes });
+                        const cp = std.unicode.utf8Decode(bytes) catch continue;
+                        if (!self.stale) self.pressed = cp;
+                        try sink.key(.{ .text = bytes });
                     }
                     continue;
                 }
@@ -287,6 +292,7 @@ pub const Parser = struct {
                     } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;
                 },
                 .normal => {
+                    if (!self.stale) self.pressed = byte;
                     if (byte >= 128) {
                         self.need = std.unicode.utf8ByteSequenceLength(byte) catch continue;
                         self.utf[0] = byte;
@@ -344,13 +350,14 @@ pub const Parser = struct {
             self.beginPaste(.insert);
             return;
         }
-        if (final == 'u') return kitty(params, sink);
+        if (final == 'u') return kitty(self, params, sink);
         if (final == '~') {
             if (std.mem.cutPrefix(u8, params, "27;")) |pair| {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
                 return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
             const number = decimal(params) orelse return;
+            if (!self.stale and (number == 5 or number == 6)) self.pressed = if (number == 5) 57354 else 57355;
             return switch (number) {
                 1, 7 => sink.key(.home),
                 3 => sink.key(.delete),
@@ -404,7 +411,8 @@ fn decimal(s: Bytes) ?u21 {
     for (s) |b| if (!std.ascii.isDigit(b)) return null;
     return std.fmt.parseInt(u21, s, 10) catch null;
 }
-fn kitty(params: Bytes, sink: anytype) !void {
+fn kitty(parser: *Parser, params: Bytes, sink: anytype) !void {
+    if (parser.stale) return;
     var groups = std.mem.splitScalar(u8, params, ';');
     var codes = std.mem.splitScalar(u8, groups.next().?, ':');
     const cp = decimal(codes.next().?) orelse return;
@@ -413,7 +421,15 @@ fn kitty(params: Bytes, sink: anytype) !void {
     var mods = std.mem.splitScalar(u8, groups.next() orelse "1", ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
-    if (event != 1 and event != 2) return;
+    switch (event) {
+        1 => parser.pressed = cp,
+        2 => if (parser.pressed != cp) return,
+        3 => {
+            if (parser.pressed == cp) parser.pressed = null;
+            return;
+        },
+        else => return,
+    }
     try modified(cp, shifted, base, encoded, event == 2, sink);
 }
 fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
@@ -465,9 +481,9 @@ const Probe = struct {
 test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
     var p: Parser = .{ .gpa = std.testing.allocator };
     defer p.deinit();
-    var sink: Probe = .{ .wanted = &.{ .{ .text = "x" }, .page_up, .enter } };
-    try p.feed("\x1b[13;1:2u\x1b[57414;1:2u\x1b[109;5:2u\x1b[9;1:2u\x1b[57369;1:2u\x1b[27;1:2u", 0, &sink);
-    try p.feed("\x1b[120;1:2u\x1b[57354;1:2u\x1b[13;1:3u\x1b[13;1:1u", 1, &sink);
+    var sink: Probe = .{ .wanted = &.{ .enter, .{ .text = "x" }, .{ .text = "x" }, .page_up, .page_up, .enter } };
+    try p.feed("\x1b[13;1:1u\x1b[13;1:2u\x1b[13;1:3u\x1b[57414;1:2u\x1b[109;5:2u\x1b[9;1:2u\x1b[57369;1:2u\x1b[27;1:2u", 0, &sink);
+    try p.feed("x\x1b[120;1:2u\x1b[120;1:3u\x1b[120;1:2u\x1b[5~\x1b[57354;1:2u\x1b[13;1:1u", 1, &sink);
     try std.testing.expectEqual(sink.wanted.len, sink.index);
 }
 

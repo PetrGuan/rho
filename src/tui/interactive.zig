@@ -553,14 +553,19 @@ const Ui = struct {
             else => {
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (k == .escape) self.parser.dismissedEscape();
-                    return self.leaveView();
+                    try self.leaveView();
+                    // Untagged terminals cannot distinguish a held q from a new edit.
+                    if (k == .text) self.editor.guardCommand('q');
+                    return;
                 }
                 self.redraw = true;
                 return;
             },
         } else if (k == .transcript or k == .page_up or k == .page_down) {
-            if (self.picker.active != null or self.run.active() or !self.term.ansi or self.hold_enter or self.parser.stale) return;
-            if (k == .page_down) return;
+            if (self.picker.active != null or self.run.active() or !self.term.ansi or self.hold_enter or self.parser.stale or k == .page_down) {
+                self.parser.pressed = null;
+                return;
+            }
             try self.view.open(self.out.session);
             if (k == .page_up) _ = try self.view.input(k, self.out.session, self.term.size());
             try self.term.enterView();
