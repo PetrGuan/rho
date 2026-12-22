@@ -49,6 +49,24 @@ class FindCases:
                 self.assertIn('History',g.frame(toggle)[0]);t.send(F6);returned(t,b'private');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_find_intervening_unbound_keys_unlatch_a_toggle_but_replies_do_not(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'draft');g=Grid(t);g.frame(F6);g.frame(b'/')
+            for key in (b'\x0c',b'\x1b[108;5u',b'\x1b[Z',b'\x1b[113;3u',b'\x1b[15~'):
+                self.assertIn('History',g.frame(FIND)[0])
+                self.assertIn('sq|',g.frame(key+FIND+b'\x15sq')[0]);self.assertIn('sqlite|',g.frame(b'lite\r')[0])
+            g.frame(FIND);g.frame(b'\x0c'+FIND)
+            self.assertIn('sqlite|',g.frame(b'\x1b[?7u\x1b[?1;2c'+FIND+b'sqlite')[0])
+            t.send(F6);returned(t,b'draft');t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_find_q_after_dismissal_never_turns_remaining_query_text_into_a_request(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);g=Grid(t);g.frame(F6);g.frame(b'/');g.frame(ESC)
+            t.send(b'\x15sq');returned(t);t.send(b'lite\r\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h')
+            t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_find_cursor_and_rejected_edits_do_not_reposition_the_viewport(self):
         self.context_log(messages([f'row{i} '+('abc' if i in (0,29) else '-') for i in range(30)]))
         with terminal(self,'--session','context',script={}) as t:

@@ -74,6 +74,7 @@ pub const View = struct {
     lines: std.ArrayList(Line) = .empty,
     pictures: Pictures = .{},
     finder: ?*search.Find = null,
+    searched: bool = false,
     hit: ?search.Hit = null,
     detail: bool = false,
     help: bool = false,
@@ -115,6 +116,7 @@ pub const View = struct {
     }
     pub fn close(self: *View) void {
         self.endFind();
+        self.searched = false;
         self.hit = null;
         self.detail = false;
         self.help = false;
@@ -199,6 +201,7 @@ pub const View = struct {
         if (!self.help and !self.detail and (k == .search or (k == .text and std.mem.eql(u8, k.text, "/")))) {
             try self.layout(size);
             self.finder = try search.Find.create(self.scratch.gpa, self.top);
+            self.searched = true;
             self.hit = null;
             self.previous = .other;
             self.last = null;

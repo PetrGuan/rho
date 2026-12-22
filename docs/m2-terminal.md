@@ -26,7 +26,7 @@ zig build -Doptimize=ReleaseSmall
 
 ### 查找历史正文
 
-F6 进入列表，再按 `/` 或支持增强键盘协议的 Ctrl+Shift+F。标题行显示结果序号、查询和 `|` 光标。Enter、↓ 或 Ctrl+G 到下一处，Shift+Enter、↑ 或 Ctrl+Shift+G 到上一处，两端循环。PageUp/PageDown 仍翻动列表。Esc 或 Ctrl+Shift+F 收起查找；在命中项按 Enter 可直接打开对应行。Ctrl+C 和 Ctrl+D 在查找时只返回列表，F6 直接返回主屏。
+F6 进入列表，再按 `/` 或支持增强键盘协议的 Ctrl+Shift+F。标题行显示结果序号、查询和 `|` 光标。Enter、↓ 或 Ctrl+G 到下一处，Shift+Enter、↑ 或 Ctrl+Shift+G 到上一处，两端循环。PageUp/PageDown 仍翻动列表。Esc 或 Ctrl+Shift+F 收起查找；在命中项按 Enter 可直接打开对应行。Ctrl+C 和 Ctrl+D 在查找时只返回列表，F6 直接返回主屏。若从查找框直接返回主屏，或查找后用 `q` 退出列表，下次提交需要[复核当前草稿](#从视图或菜单回到草稿)，避免把部分查询误发给模型。
 
 - 查询最多 256 个 UTF-8 字节，独立编辑、粘贴和撤销。超限或无效粘贴被拒绝，仍可继续浏览原结果。粘贴中的换行和制表符视为空格，不当作按键。在查找框内 `?`、`q`、斜杠命令都是查找文字。查询不进入主屏草稿、输入历史、模型请求或会话日志。
 - 按[固定 Pi 的字面匹配规则](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/alt-screen-search.ts#L103-L166)折叠连续空白，忽略 Unicode 简单大小写差异。匹配不重叠，不执行正则。选中项在命中附近显示摘录；有色终端加下划线，无色时有空间就用方括号标出。显示不切开字形。

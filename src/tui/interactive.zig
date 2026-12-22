@@ -582,9 +582,11 @@ const Ui = struct {
                 // A signal can return focus without the next key releasing a held navigation key.
                 if (k != .enter) self.parser.discardKey(k);
                 if (try self.view.input(k, self.out.session, self.term.size())) {
+                    // A q after closing Find can be part of a query, not an intended exit.
+                    if (self.view.finder != null or (self.view.searched and k == .text)) self.review_on_submit = true;
                     if (self.parser.encoding != .event) {
                         if (k == .text) self.parser.returned_by = .{ .key = .text, .encoding = self.parser.encoding, .code = 'q' };
-                        if (self.view.finder != null or (self.view.previous == .opened and k == .transcript) or
+                        if ((self.view.previous == .opened and k == .transcript) or
                             (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
                     }
                     return self.leaveView();
