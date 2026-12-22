@@ -33,6 +33,7 @@ const Script = struct {
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
     continuation_check: ?enum { wait, reject, fatal, routed_fatal, stalled } = null,
+    terminate_tools: bool = false,
     reject_input: ?Bytes = null,
     wait_input: ?Bytes = null,
     replacement_text: ?Bytes = null,
@@ -147,6 +148,10 @@ pub const Replay = struct {
             self.script.fail_first_preflight = false;
             return error.ScriptedPreflightFailure;
         }
+    }
+    const tools = @import("tools/runner.zig");
+    pub fn terminate(_: ?*anyopaque, _: tools.Invocation, _: @import("runtime.zig").Result) !tools.Patch {
+        return .{ .terminate = true };
     }
     pub fn prepareNext(_: ?*anyopaque, s: *session.Session) !void {
         try s.queue(.steer, .{ .role = .user, .content = &.{.{ .text = "held" }} });

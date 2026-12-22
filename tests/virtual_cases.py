@@ -331,15 +331,17 @@ class VirtualCases:
         self.assertEqual(len(requests(c)),1)
 
     def test_virtual_queued_continuation_can_clear_input_before_model_preflight_finishes(self):
+        (self.wd/'example.txt').write_text('synthetic')
         for enabled in (False,True):
-            with self.subTest(enabled=enabled):
-                self.auto_settings(enabled=enabled,reserveTokens=1,keepRecentTokens=1)
-                self.clear_before_model_check()
+            self.auto_settings(enabled=enabled,reserveTokens=1,keepRecentTokens=1)
+            for terminated in (False,True):
+                with self.subTest(enabled=enabled,terminated=terminated):self.clear_before_model_check(terminated)
 
-    def clear_before_model_check(self):
+    def clear_before_model_check(self,terminated):
         from rpc_cases import Client
         from tempfile import TemporaryFile
-        self.script.write_text(pack(script(['large'],[completion('first'),completion('extra')],continuation_check='wait')))
+        first=CASES['read'][0] if terminated else completion('first')
+        self.script.write_text(pack(script(['large'],[first,completion('extra')],continuation_check='wait',terminate_tools=terminated)))
         a,b=socket.socketpair()
         with a,b,TemporaryFile() as log,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
                 env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno()),RHO_TEST_TRACE_FD=str(log.fileno())),
@@ -349,10 +351,12 @@ class VirtualCases:
                 c.call('follow_up',message='later');c.call('prompt',message='first');self.assertEqual(a.recv(1),b'!')
                 self.assertEqual(c.call('clear_queue'),dict(steering=['held'],followUp=['later']))
                 a.sendall(b'+');self.assertFalse(c.until('agent_settled')['aborted'])
-                last=c.call('get_last_assistant_text')['text'];c.finish();self.assertFalse(p.stderr.read())
+                last=c.call('get_messages')['messages'][-1];c.finish();self.assertFalse(p.stderr.read())
                 log.seek(0);c.trace=[json.loads(line) for line in log]
                 self.assertEqual([r['model'] for r in requests(c)],['large'])
-                self.assertEqual(last,'first');self.assertEqual(len(events(c,'turn_start')),1)
+                self.assertEqual(last['role'],'toolResult' if terminated else 'assistant')
+                self.assertEqual(last['content'][0]['text'],'synthetic' if terminated else 'first')
+                self.assertEqual(len(events(c,'turn_start')),1)
             finally:
                 if p.poll() is None:p.kill()
                 c.reader.join(4)
