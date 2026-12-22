@@ -90,6 +90,9 @@ pub const Redirect = struct {
                 return error.WaitFailed;
             }
             if (n == 0) continue;
+            if (@hasDecl(@import("root"), "loginPeerReady") and term != null and fds[0].revents == 0 and fds[1].revents == 0) {
+                try @import("root").loginPeerReady(self.ctx);
+            }
             _ = try window.remaining();
             if (term) |t| {
                 // poll can report just the socket before a suspended owner resumes.

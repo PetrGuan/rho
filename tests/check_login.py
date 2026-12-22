@@ -149,7 +149,7 @@ def check(probe,app,home):
     work=home/'project';work.mkdir(mode=0o700);env=isolated(home)
     def login(*args,**opts):return attempt(probe,work,env,*args,**opts)
     binary=app.read_bytes()
-    assert all(mark not in binary for mark in (b'RHO_TEST_LOGIN_FD',b'fixture+browser',b'Paste the full redirect URL',b'Callback route not found.'))
+    assert all(mark not in binary for mark in (b'RHO_TEST_LOGIN_FD',b'fixture+browser',b'callback-ready',b'Paste the full redirect URL',b'Callback route not found.'))
     with sp.Popen([app,'--no-session','--mode','rpc'],cwd=work,env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
         try:
             proc.stdin.write(b'{"type":"get_state"}\n');proc.stdin.flush()
@@ -219,26 +219,29 @@ def check(probe,app,home):
         with p.connect() as incomplete:
             incomplete.sendall(b'GET /callback?code=partial');p.submit(p.manual())
             p.finish(writes=1,exchanges=1,received='manual');disconnected(incomplete);closed(p.port)
-    for how in ('together','late','partial','cancel','invalid'):
-        with login('either',tty=True) as p:
+    for how in ('together','late','partial','cancel','invalid','bad_byte'):
+        together=how=='together'
+        with login('either',tty=True,hold_peer=not together) as p:
             p.ready(True)
             with p.connect() as browser:
-                browser.sendall(b'GET ');assert p.get(path='/other')==404
-                p.proc.send_signal(signal.SIGSTOP);Screen(p.master,p.slave,p.proc).stopped()
-                browser.sendall(f'/callback?state={p.nonce}&code={BROWSER} HTTP/1.1\r\nHost: {HOST}:{p.port}\r\n\r\n'.encode())
-                # Darwin can finish a poll with only socket readiness while the owner is stopped.
-                if how!='together':time.sleep(.075)
+                if together:
+                    browser.sendall(b'GET ');assert p.get(path='/other')==404
+                    p.proc.send_signal(signal.SIGSTOP);Screen(p.master,p.slave,p.proc).stopped()
+                request=f'/callback?state={p.nonce}&code={BROWSER} HTTP/1.1\r\nHost: {HOST}:{p.port}\r\n\r\n'.encode()
+                browser.sendall(request if together else b'GET '+request)
+                if not together:assert p.line()==b'callback-ready'
                 line=p.manual()[:-1]+'&extra='+'a'*650
-                line+=dict(partial='',cancel='\x03',invalid='&code=duplicate\r').get(how,'\r')
+                line+=dict(partial='',cancel='\x03',invalid='&code=duplicate\r',bad_byte=' ').get(how,'\r')
                 p.submit(line)
                 queued=fcntl.ioctl(p.slave,termios.FIONREAD,b'\0'*4)
                 assert int.from_bytes(queued,sys.byteorder)==len(line)
-                p.proc.send_signal(signal.SIGCONT)
+                if together:p.proc.send_signal(signal.SIGCONT)
+                else:p.control.sendall(b'!')
                 if how=='partial':
                     assert p.response(browser)==200
                     p.finish(writes=1,exchanges=1,received='browser')
                 else:
-                    if how in ('cancel','invalid'):p.finish('Aborted' if how=='cancel' else 'InvalidRedirect')
+                    if how in ('cancel','invalid','bad_byte'):p.finish('Aborted' if how=='cancel' else 'InvalidRedirect')
                     else:p.finish(writes=1,exchanges=1,received='manual')
                     disconnected(browser)
                 closed(p.port)

@@ -15,6 +15,7 @@ const Script = struct {
     twice: bool = false,
     fail_load: bool = false,
     fail_notify: bool = false,
+    hold_peer: bool = false,
     hold_notify: enum { off, wait, remaining } = .off,
     exchange: enum { ok, failure, wait } = .ok,
     port: u16 = 0,
@@ -148,6 +149,14 @@ const Host = struct {
         return "ok";
     }
 };
+// Let the parent queue a manual line after poll has already selected a client alone.
+pub fn loginPeerReady(ctx: *anyopaque) !void {
+    const host = Host.from(ctx);
+    if (!host.script.hold_peer) return;
+    host.script.hold_peer = false;
+    try os.write(host.fd, "callback-ready\n");
+    try ack(host.fd);
+}
 fn ready(fd: c_int, ms: c_int) !bool {
     var fds = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     const n = c.poll(&fds, 1, ms);
