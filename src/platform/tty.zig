@@ -129,11 +129,9 @@ pub const Terminal = struct {
     cursor_hidden: bool = false,
     alternate: bool = false,
     graphics: kitty_graphics.Layer = .{},
-    keyboard: bool = false,
     modify_keys: bool = false,
     status_supported: bool = false,
     status_pending: bool = false,
-    pending_attributes: bool = false,
 
     pub fn open() !Terminal {
         if (!sameDevice(0, 1)) return error.TerminalMismatch;
@@ -201,9 +199,7 @@ pub const Terminal = struct {
         };
         if (self.ansi) {
             self.negotiated = true;
-            self.keyboard = false;
             self.modify_keys = false;
-            self.pending_attributes = true;
             try self.cursor(false);
             const override = if (c.getenv("RHO_PROGRAM_STATUS")) |raw| std.mem.span(raw) else "";
             self.status_supported = std.mem.eql(u8, override, "1");
@@ -213,7 +209,10 @@ pub const Terminal = struct {
                 self.palette.start();
                 if (self.palette.automatic) try self.write(colors.enable);
                 if (self.palette.request(os.nowMs(.MONOTONIC))) try self.write(colors.query);
-            } else try self.write("\x1b[c");
+            } else {
+                self.palette.keyboard_pending = true;
+                try self.write("\x1b[c");
+            }
         }
     }
     pub fn watchColors(self: *Terminal, automatic: bool) !void {
@@ -272,7 +271,6 @@ pub const Terminal = struct {
             self.status_supported = false;
             self.status_pending = false;
             self.cursor_hidden = false;
-            self.pending_attributes = false;
         }
     }
     pub fn enterView(self: *Terminal) !void {
@@ -314,19 +312,16 @@ pub const Terminal = struct {
         return self.size().columns;
     }
     pub fn negotiate(self: *Terminal, kitty: bool) !void {
-        if (!self.ansi) return;
+        if (!self.ansi or (!kitty and !self.palette.keyboard_pending)) return;
+        self.palette.keyboard_pending = false;
         if (kitty) {
-            self.keyboard = true;
             if (self.modify_keys) {
                 try self.write("\x1b[>4;0m");
                 self.modify_keys = false;
             }
-        } else if (self.pending_attributes) {
-            self.pending_attributes = false;
-            if (!self.keyboard) {
-                self.modify_keys = true;
-                try self.write("\x1b[>4;2m");
-            }
+        } else {
+            self.modify_keys = true;
+            try self.write("\x1b[>4;2m");
         }
     }
     pub fn write(self: *const Terminal, bytes: Bytes) !void {

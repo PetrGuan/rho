@@ -90,6 +90,7 @@ const Batch = struct {
 
 pub const Reports = struct {
     live: bool = false,
+    keyboard_pending: bool = false,
     automatic: bool = false,
     refresh: bool = false,
     older: bool = false,
@@ -98,7 +99,7 @@ pub const Reports = struct {
     changed: bool = false,
 
     pub fn start(self: *Reports) void {
-        self.* = .{ .live = true, .automatic = self.automatic, .refresh = true, .changed = true };
+        self.* = .{ .live = true, .keyboard_pending = true, .automatic = self.automatic, .refresh = true, .changed = true };
     }
     pub fn stop(self: *Reports) void {
         self.* = .{ .automatic = self.automatic };

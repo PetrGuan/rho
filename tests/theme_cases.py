@@ -133,6 +133,24 @@ class ThemeCases:
                 self.assertEqual(t.drained.recv(1),b'.');t.send(reply+b'\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
+    def test_pty_theme_empty_draft_with_undo_still_requires_review_after_ambiguous_csi(self):
+        self.env.pop('NO_COLOR');log=self.context_log(conversation(1));before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'private');t.until(PROMPT+b'private');t.send(b'\x15\x1b');t.until(PROMPT)
+            time.sleep(.075);t.send(b'[?1c\x1f\r');t.until(b'Ctrl+Y to confirm',2);t.until(b'private');t.until(b'\x1b[?25h')
+            t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_theme_requery_does_not_reopen_keyboard_negotiation(self):
+        self.env.pop('NO_COLOR')
+        with replay_completion(self,'--no-session',script={}) as t:
+            t.until(PROMPT);t.send(DA);t.until(b'\x1b[>4;2m');t.send(DARK);t.until(QUERY)
+            t.send(b'/quit\t');t.until(b'[1/1] /quit');t.send(b'\x1b');t.until(PROMPT+b'/quit')
+            self.assertEqual(t.drained.recv(1),b'.');t.send(b'[?7users]\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h')
+            self.assertNotIn(b'\x1b[>4;0m',t.data);self.assertIn(b'/quit[?7users]',t.data)
+            t.send(DA+b'\x03\x04')
+        self.assertEqual(t.data.count(b'\x1b[>4;0m'),1);self.assertFalse(sent(t))
+
     def test_pty_theme_da1_after_escape_expiry_still_negotiates_the_keyboard(self):
         self.env.pop('NO_COLOR')
         with terminal(self,'--no-session','--use-theme','light') as t:

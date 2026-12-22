@@ -577,10 +577,9 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (k == .report_guard) {
             if (self.dialog) |*d| d.invalid = true;
-            if (self.editor.text.items.len != 0) {
-                self.review_on_submit = true;
-                self.editor.reviewed = .pending;
-            }
+            // Even an empty line can recover an old command through undo or recall.
+            self.review_on_submit = true;
+            self.editor.reviewed = .pending;
             return;
         }
         if (self.dialog != null) return self.answer(k);

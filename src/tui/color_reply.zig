@@ -32,7 +32,8 @@ pub fn classify(p: ?*const Reports, text: Bytes) Decision {
         const report = csi(text[1 .. text.len - 1], last) orelse return .literal;
         return switch (report) {
             .dark, .light => if (p != null and p.?.automatic) .report else .literal,
-            .attributes, .kitty => if (p == null or p.?.pending != null) .report else .literal,
+            .attributes => if (p == null or p.?.pending != null) .report else .literal,
+            .kitty => if (p == null or p.?.keyboard_pending) .report else .literal,
         };
     }
     if (text[0] != ']') return .literal;
