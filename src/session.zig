@@ -849,38 +849,42 @@ pub const Session = struct {
             defer pool.deinit();
             const a = pool.allocator();
             var observed: recovery.Observed = .{};
-            var target = routing.Binding.selected(self);
             const resubmitting = restart == .recovery;
             const queued = restart == .queued or restart == .queued_turn;
             if (restart != .none and !queued) try self.sink.emit(.{ .type = .agent_start });
             if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) {
-                if (self.hooks.prepareNext) |f| try f(self.hooks.ctx, self);
+                if (self.hooks.prepareNext) |f| {
+                    try f(self.hooks.ctx, self);
+                    try routing.checkSelection(self);
+                    if (self.model.virtual) try self.router.?.validate();
+                }
             }
             if (!queued) try self.sink.emit(.{ .type = .turn_start });
+            // A refused request has already committed its inputs and previous tools.
+            if (turns < limits.max.turns and restart != .refusal) {
+                const start = self.history.entries.items.len;
+                if (restart != .none) try self.cancel.check();
+                // A recovery rebuilds system/tool declarations only; new steering waits.
+                const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
+                const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart, self.model);
+                if (prepared != .ready) {
+                    if (restart == .queued_turn) try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
+                    try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
+                    return last;
+                }
+                if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
+                    if (entry.hidden or entry.message.role == .system) continue;
+                    trigger = entry.source;
+                    break;
+                };
+            }
+            var target = routing.Binding.selected(self);
             if (turns == limits.max.turns) {
                 // Close the lifecycle without allowing a runaway model another request.
                 const failure: msg.Message = .{ .role = .assistant, .stopReason = .@"error", .errorMessage = "Turn limit reached", .timestamp = os.nowMs(.REALTIME) };
                 try self.sink.emit(.{ .type = .message_start, .message = failure });
                 last = try self.commit(failure);
             } else {
-                // A refused request has already committed its inputs and previous tools.
-                if (restart != .refusal) {
-                    const start = self.history.entries.items.len;
-                    if (restart != .none) try self.cancel.check();
-                    // A recovery rebuilds system/tool declarations only; new steering waits.
-                    const delivery: ?Delivery = if (resubmitting) null else if (follow) .follow_up else .steer;
-                    const prepared = try self.prepare(a, if (turns == 0) initial else null, delivery, runner.binding, restart, self.model);
-                    if (prepared != .ready) {
-                        if (restart == .queued_turn) try self.endAgent(base, false);
-                        try self.sink.emit(.{ .type = .agent_settled, .aborted = self.cancel.stopped(), .errorMessage = if (prepared == .queue_full) "Queued input retained: HistoryLimitExceeded" else null });
-                        return last;
-                    }
-                    if (self.compaction.enabled and trigger == null) for (self.history.entries.items[start..]) |entry| {
-                        if (entry.hidden or entry.message.role == .system) continue;
-                        trigger = entry.source;
-                        break;
-                    };
-                }
                 // A first publication can include startup entries in addition to this batch.
                 if (self.compaction.enabled) if (self.journal) |j| try j.requireRows(1);
                 turns += 1;
@@ -919,7 +923,7 @@ pub const Session = struct {
                 const completed = last.stopReason == .stop or continuing or (last.stopReason == .length and observed.output);
                 if (action == null and completed and try recovery.threshold(self, a, target)) action = .threshold;
                 if (action) |kind| {
-                    try self.endAgent(base, false);
+                    try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
                     try self.finishRetry(attempt, last.errorMessage);
                     if (kind == .recover) {
                         if (recovered) {
@@ -945,7 +949,7 @@ pub const Session = struct {
             if (can_continue and !resubmitting and last.stopReason == .@"error") if (self.retry_policy.delay(attempt.*, observed.retry_after)) |ms| {
                 self.setRetryWait(true);
                 defer self.setRetryWait(false);
-                try self.endAgent(base, true);
+                try self.sink.endAgent(self.gpa, self.history.entries.items[base..], true);
                 attempt.* += 1;
                 try self.sink.emit(.{ .type = .auto_retry_start, .attempt = attempt.*, .maxAttempts = self.retry_policy.maxRetries, .delayMs = ms, .errorMessage = last.errorMessage });
                 try self.omitAttempt(a, first_result - 1);
@@ -969,24 +973,9 @@ pub const Session = struct {
             follow = !more;
             if (self.compaction.enabled and can_continue and last.stopReason == .stop and next != .again) restart = .queued_turn;
         }
-        try self.endAgent(base, false);
+        try self.sink.endAgent(self.gpa, self.history.entries.items[base..], false);
         try self.finishRetry(attempt, if (self.cancel.stopped()) "Retry cancelled" else last.errorMessage orelse "Retry failed");
         return self.settleAnswer(last);
-    }
-    fn endAgent(self: *Session, base: usize, retrying: bool) !void {
-        var entries = self.history.entries.items[base..];
-        var filtered: std.ArrayList(msg.Entry) = .empty;
-        defer filtered.deinit(self.gpa);
-        if (self.journal == null) {
-            while (entries.len != 0 and entries[0].hidden) entries = entries[1..];
-            for (entries) |item| {
-                if (!item.hidden and item.memory == .none) continue;
-                for (entries) |row| if (row.memory == .none and !row.hidden) try filtered.append(self.gpa, row);
-                entries = filtered.items;
-                break;
-            }
-        }
-        try self.sink.emit(.{ .type = .agent_end, .messages = entries, .willRetry = retrying });
     }
     fn settleAnswer(self: *Session, last: msg.Message) !msg.Message {
         if (@hasDecl(@import("root"), "beforeSettlement")) @import("root").beforeSettlement();

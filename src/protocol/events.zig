@@ -115,6 +115,21 @@ pub const Sink = struct {
         for (self.listeners) |listener| try listener.notify(listener.ctx, event);
     }
 
+    /// Raw metadata can precede or interrupt a turn. Borrow the common contiguous suffix.
+    pub fn endAgent(self: Sink, gpa: std.mem.Allocator, rows: []const msg.Entry, retrying: bool) !void {
+        var entries = rows;
+        while (entries.len != 0 and (entries[0].hidden or entries[0].memory != .none)) entries = entries[1..];
+        var filtered: std.ArrayList(msg.Entry) = .empty;
+        defer filtered.deinit(gpa);
+        for (entries) |item| {
+            if (!item.hidden and item.memory == .none) continue;
+            for (entries) |row| if (row.memory == .none and !row.hidden) try filtered.append(gpa, row);
+            entries = filtered.items;
+            break;
+        }
+        try self.emit(.{ .type = .agent_end, .messages = entries, .willRetry = retrying });
+    }
+
     /// Resolve the tool identity before discarding the cumulative assistant snapshot.
     pub fn update(self: Sink, usage: msg.Usage, delta: Delta, blocks: []const msg.Block) !void {
         if (delta.contentIndex >= blocks.len) return error.InvalidContentIndex;

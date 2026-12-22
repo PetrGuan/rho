@@ -736,6 +736,37 @@ test "new steering during next-turn preparation; queued messages own their image
     for ([_]u8{ 'A', 'B' }, 0..) |ch, i| try t.expectEqual(ch, messages[5 + i].message.content[1].image.data[0]);
 }
 
+test "a tool continuation binds the thinking level selected by prepareNext" {
+    const Peer = struct {
+        fn prepare(_: ?*anyopaque, s: *Session) !void {
+            s.model.thinking = "high";
+        }
+        fn send(ctx: *anyopaque, req: Request, d: *chat.Decoder) !?msg.Message {
+            const h = Harness.get(ctx);
+            h.calls += 1;
+            const level = try wire.str(try wire.parse(d.arena, req.body), "reasoning_effort");
+            if (h.calls == 1) {
+                try t.expect(level == null);
+                try d.feed(read_response);
+            } else {
+                h.stop = std.mem.eql(u8, level orelse "", "high");
+                try d.feed(text_response);
+            }
+            return null;
+        }
+    };
+    var h: Harness = .{};
+    var s = h.make(t.allocator);
+    defer s.deinit();
+    s.model.thinking = "off";
+    s.hooks.prepareNext = Peer.prepare;
+    s.provider.send = Peer.send;
+    const answer = try s.prompt(prompt);
+    try t.expect(h.calls == 2 and h.stop);
+    try t.expectEqualStrings("high", answer.thinkingLevel.?);
+    try t.expectEqualStrings("high", s.history.entries.items[s.history.selection.?].message.thinkingLevel.?);
+}
+
 test "revocation in prepareNext or an earlier worker group stops later writes" {
     const Revoke = struct {
         const later =
