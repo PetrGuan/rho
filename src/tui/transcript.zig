@@ -232,7 +232,7 @@ pub const View = struct {
                 }
                 used += cells;
             }
-            if (from < at or self.lines.items.len == 0 or self.lines.items[self.lines.items.len - 1].picture == null) try self.line(from, at, used > width);
+            if (from < at or at == 0 or text[at - 1] == '\n') try self.line(from, at, used > width);
             self.wrapped = width;
             if (old) |previous| {
                 const current = self.pictures.items[anchor.?.picture.?];

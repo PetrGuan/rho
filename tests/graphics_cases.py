@@ -139,6 +139,16 @@ class GraphicsCases:
             g.frame(b'\r'+UP+b'\r');self.assertTrue(g.full);self.assertEqual(g.deleted,[(second,'I')])
             self.assertEqual(list(g.images.values()),[c['data'].encode()]);start=t.mark;t.send(F6);returned(t);g.released(start);t.send(b'\x04')
 
+    def test_pty_graphics_trailing_line_breaks_have_their_own_last_row(self):
+        self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
+        for i,(tail,count) in enumerate((('',2),('\n',3),('\r\n',3),('\n\n',4))):
+            name=f'lines{i}';blocks=[png(20,2)]+([text(tail)] if tail else [])
+            self.context_log([message('u',None,'user',blocks)],name=name)
+            with terminal(self,'--session',name) as t:
+                t.until(READY);t.size(42,3);t.until(READY);g=GraphicsGrid(t);g.frame(F6)
+                self.assertIn(f'1/{count}',g.frame(b'\r')[0]);self.assertIn(f'{count}/{count}',g.frame(END)[0])
+                self.assertEqual(bool(g.placed),not tail);t.send(F6);returned(t);t.send(b'\x04')
+
     def test_pty_graphics_boundaries_preserve_fallback_and_only_show_whole_markers(self):
         self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='wezterm')
         huge=png(2048,2049);large=png(501,501,17);small=png(4,4)
