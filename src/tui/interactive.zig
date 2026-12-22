@@ -779,8 +779,9 @@ const Ui = struct {
         }
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
-            if (tty.interrupted.swap(false, .acq_rel)) {
-                self.parser.interrupt();
+            if (tty.interrupted.swap(false, .acq_rel) and self.restoring != .view) {
+                // On view exit the handoff still needs the old key prefix to discard its tail.
+                if (!self.view.active) self.parser.interrupt();
                 try self.cancel();
             }
             if (tty.pause_requested.swap(false, .acq_rel)) try self.key(.pause);

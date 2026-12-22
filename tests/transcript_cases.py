@@ -112,6 +112,18 @@ class TranscriptCases:
                 self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
                 self.assertNotIn(b'edit rejected',t.data)
 
+    def test_pty_transcript_escape_and_signal_keep_split_edits_on_the_old_screen(self):
+        for prefix,tail in ((b'',b'\x7f'),(b'',b'\x08'),(b'\x1b[1',b'7~'),(b'\x1b[27;1;',b'13~'),
+                            (b'\x1b]7501;',b'?\x1b\\'),(b'\x1b[200~',b'old\r\x1b[201~')):
+            with self.subTest(prefix=prefix,tail=tail):
+                with terminal(self,'--no-session',script={}) as t:
+                    t.until(READY);t.send(b'/tree private-id\x01\x1b[C'+F6+prefix);t.until(END)
+                    if prefix:t.proc.send_signal(signal.SIGINT)
+                    else:t.send(b'\x1b')
+                    returned(t,b'/\x1b7tree private-id\x1b8');t.send(tail+b'\r')
+                    t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
+                self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
     def test_pty_transcript_close_does_not_apply_buffered_cancellation_to_the_draft(self):
         for action in (b'\x03\x03',F6+b'\x03',F6+b'\x1b[27u',F6+b'\x04'):
             with self.subTest(action=action):

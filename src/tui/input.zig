@@ -185,7 +185,8 @@ pub const Parser = struct {
             if (self.ambiguous_return) {
                 self.ambiguous_return = false;
                 self.prefix = 0;
-                if (byte == '\r' or byte == '\n') continue;
+                // Legacy Option+Enter and Option+Backspace have a one-byte suffix.
+                if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) continue;
                 if (byte == '[' or byte == 'O' or byte == ']') {
                     self.begin(.possible_key);
                     self.add(byte);
@@ -481,7 +482,7 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
 }
 
 test "a dismissed escape quarantines split keys and late replies without consuming new text" {
-    for ([_]Bytes{ "\r", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[Z", "OP", "[1;2Q", "[I", "[O", "OM", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
+    for ([_]Bytes{ "\r", "\n", "\x08", "\x7f", "[13u", "[13;1:1u", "[27;1;13~", "[200~old\r\x1b[201~", "[A", "[1D", "[1;2C", "OF", "O1D", "[Z", "OP", "[1;2Q", "[I", "[O", "OM", "[?7u", "[?1;2c", "]7501;?\x1b\\" }) |suffix| {
         var p: Parser = .{ .gpa = std.testing.allocator };
         defer p.deinit();
         var sink: Probe = .{ .wanted = &.{ .escape, .{ .text = "x" } } };
