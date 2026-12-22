@@ -270,6 +270,7 @@ pub const View = struct {
             // A slow upload must not own input. Keep this detail textual until reopened.
             const anchor = self.lines.items[self.scroll].from;
             self.pictures = .{};
+            try self.scratch.indexAll(); // Remove the boundaries forced around graphic rows.
             self.wrapped = 0;
             self.scroll = 0;
             self.last = null;

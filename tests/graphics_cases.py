@@ -187,13 +187,13 @@ class GraphicsCases:
 
     def test_pty_graphics_pending_input_breaks_backpressure_and_redraws_as_text(self):
         self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
-        image=png(384,384,42);self.context_log([message('u',None,'user',[image])])
+        image=png(384,384,42);self.context_log([message('u',None,'user',[image,text('\u0301more')])])
         with terminal(self,'--session','context') as t:
-            t.until(READY);t.send(b'draft');g=Grid(t);g.frame(F6);t.send(b'\r');t.until(BEGIN);start=t.mark
+            t.until(READY);t.size(8,8);t.until(READY);t.send(b'draft');g=Grid(t);g.frame(F6);t.send(b'\r');t.until(BEGIN);start=t.mark
             t.until(b'\x1b_Gq=2,i=');t.send(b'\x1b[?1;2c');t.until(FRAME_END)
             partial=bytes(t.data[start:t.mark]);ident=re.search(rb'\x1b_Gq=2,i=(\d+),',partial)[1]
             self.assertIn(b'\x1b_Gq=2,i='+ident+b',d=I,a=d\x1b\\',partial)
-            self.assertLess(len(partial),len(image['data']));self.assertEqual(g.frame()[1],'[image]')
+            self.assertLess(len(partial),len(image['data']));self.assertEqual(g.frame()[1:3],['[image]\u0301','more'])
             t.until(b'\x1b[>4;2m');t.send(F6);returned(t,b'draft');t.send(b'\x03\x04')
 
     def test_pty_graphics_signal_and_suspend_release_images_on_the_correct_screen(self):
