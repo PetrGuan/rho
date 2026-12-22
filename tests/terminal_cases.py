@@ -819,12 +819,13 @@ class TerminalCases:
         self.assertEqual(request['messages'][-1]['content'][0]['text'],text)
 
     def test_pty_editor_width_round_trip_clears_clamped_column(self):
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-            t.until(READY);t.send(b'\x1b[200~abcdef\nx\n123456\x1b[201~\x1b[A');t.until(b'x\x1b7')
-            t.size(9);t.until(READY);t.size(80);t.until(READY)
-            t.send(b'\x1b[A!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
-        request,=[e['body'] for e in t.trace if e['type']=='request']
-        self.assertEqual(request['messages'][-1]['content'][0]['text'],'a!bcdef\nx\n123456')
+        for widths in ((9,80),(80,)):  # Coalesced SIGWINCH can report the original width.
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'\x1b[200~abcdef\nx\n123456\x1b[201~\x1b[A');t.until(b'x\x1b7')
+                for width in widths:t.size(width);t.until(READY)
+                t.send(b'\x1b[A!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            request,=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual(request['messages'][-1]['content'][0]['text'],'a!bcdef\nx\n123456')
 
     def test_pty_editor_soft_wrap_reflows_on_resize(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:

@@ -43,11 +43,16 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
 
 /// Find a break independent of earlier context (UAX #29). Otherwise start at the hard line.
 pub fn clusterStart(text: []const u8, byte: usize) usize {
-    var start = byte -| 1024;
-    if (start == 0) return 0;
-    while (text[start] & 0xc0 == 0x80) start -= 1;
-    if (std.mem.findScalar(u8, text[start..byte], '\n')) |lf| return start + lf + 1;
-    return nearbyBreak(text, start, byte) orelse if (std.mem.findScalarLast(u8, text[0..start], '\n')) |lf| lf + 1 else 0;
+    var right = byte;
+    var span: usize = 1024;
+    while (span < byte) : (span *= 2) {
+        var start = byte - span;
+        while (text[start] & 0xc0 == 0x80) start -= 1;
+        if (std.mem.findScalarLast(u8, text[start..right], '\n')) |lf| return start + lf + 1;
+        if (nearbyBreak(text, start, right)) |pos| return pos;
+        right = start;
+    }
+    return 0;
 }
 
 fn nearbyBreak(text: []const u8, start: usize, byte: usize) ?usize {
@@ -65,6 +70,7 @@ fn nearbyBreak(text: []const u8, start: usize, byte: usize) ?usize {
         if (prev != sys.U_GCB_PREPEND and prev != sys.U_GCB_ZWJ) switch (current) {
             sys.U_GCB_OTHER => if (prev == sys.U_GCB_OTHER or property(cp, sys.UCHAR_INDIC_CONJUNCT_BREAK) != sys.U_INCB_CONSONANT) return pos,
             sys.U_GCB_LV, sys.U_GCB_LVT => if (prev != sys.U_GCB_L) return pos,
+            sys.U_GCB_REGIONAL_INDICATOR => if (prev != sys.U_GCB_REGIONAL_INDICATOR) return pos,
             else => {},
         };
         prev = current;

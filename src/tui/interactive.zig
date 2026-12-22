@@ -609,6 +609,7 @@ const Ui = struct {
                 self.redraw = true;
             }
             if (tty.resized.swap(false, .acq_rel)) {
+                self.editor.rows.preferred = null; // Coalesced resizes can return to the old width.
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }

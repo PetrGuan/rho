@@ -357,6 +357,24 @@ test "a jump to the end of non-ASCII prose does not segment the skipped prefix" 
     }
 }
 
+test "a jump looks beyond a run of regional indicators without guessing its pairing" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for (0..4096) |_| try e.edit(.{ .text = "слово " });
+    const before = e.cursor;
+    for (0..200) |_| try e.edit(.{ .text = "🇬🇧" });
+    try e.edit(.home);
+    try e.edit(.{ .text = "x" });
+    try e.edit(.end);
+    _ = try e.window(77);
+    try t.expect(e.indexed_from > before - 2048 and e.indexed_from <= before + 1);
+    const end = e.cursor;
+    try e.edit(.backspace);
+    try t.expectEqual(end - "🇬🇧".len, e.cursor);
+    try t.expect(std.mem.endsWith(u8, e.text.items, "🇬🇧"));
+}
+
 test "jump anchors are boundaries in the full composed-character index" {
     const t = std.testing;
     const fragment = "слово a\u{301}क्‍ष\u{600}ب👩‍💻🇯🇵🇬🇧1️⃣\u{1100}\u{1161}\u{11a8}한」";
