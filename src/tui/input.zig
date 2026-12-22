@@ -61,6 +61,7 @@ pub const Parser = struct {
     last: i64 = 0,
     stale: bool = false,
     pressed: ?u21 = null,
+    tagged: bool = false,
 
     pub fn deinit(self: *Parser) void {
         self.paste.deinit(self.gpa);
@@ -199,6 +200,11 @@ pub const Parser = struct {
                 }
                 // A recall replaces the entire draft, so guard its result, not the outgoing copy.
                 if (control(byte)) |key| switch (key) {
+                    .interrupt, .eof, .pause => {
+                        // Don't let a late Option chord clear a draft or exit a memory session.
+                        try sink.key(.review_restored);
+                        continue;
+                    },
                     .undo, .history_previous, .history_next => {
                         try sink.key(key);
                         try sink.key(.review_restored);
@@ -366,15 +372,20 @@ pub const Parser = struct {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
                 return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
-            const number = decimal(params) orelse return;
-            if (!self.stale and (number == 5 or number == 6)) self.pressed = if (number == 5) 57354 else 57355;
+            var groups = std.mem.splitScalar(u8, params, ';');
+            const number = decimal(groups.next().?) orelse return;
+            const cp: ?u21 = switch (number) {
+                5 => 57354,
+                6 => 57355,
+                17 => 57369,
+                else => null,
+            };
+            if (cp) |code| return kittyEvent(self, code, null, null, groups.next() orelse "1", sink);
+            if (groups.next() != null) return;
             return switch (number) {
                 1, 7 => sink.key(.home),
                 3 => sink.key(.delete),
                 4, 8 => sink.key(.end),
-                5 => sink.key(.page_up),
-                6 => sink.key(.page_down),
-                17 => sink.key(.transcript),
                 else => {},
             };
         }
@@ -422,13 +433,16 @@ fn decimal(s: Bytes) ?u21 {
     return std.fmt.parseInt(u21, s, 10) catch null;
 }
 fn kitty(parser: *Parser, params: Bytes, sink: anytype) !void {
-    if (parser.stale) return;
     var groups = std.mem.splitScalar(u8, params, ';');
     var codes = std.mem.splitScalar(u8, groups.next().?, ':');
     const cp = decimal(codes.next().?) orelse return;
     const shifted = decimal(codes.next() orelse "");
     const base = decimal(codes.next() orelse "");
-    var mods = std.mem.splitScalar(u8, groups.next() orelse "1", ':');
+    return kittyEvent(parser, cp, shifted, base, groups.next() orelse "1", sink);
+}
+fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: Bytes, sink: anytype) !void {
+    if (parser.stale) return;
+    var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
     switch (event) {
@@ -440,6 +454,8 @@ fn kitty(parser: *Parser, params: Bytes, sink: anytype) !void {
         },
         else => return,
     }
+    parser.tagged = true;
+    defer parser.tagged = false;
     try modified(cp, shifted, base, encoded, event == 2, sink);
 }
 fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {

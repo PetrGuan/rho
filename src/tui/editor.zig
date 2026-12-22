@@ -272,7 +272,7 @@ pub const Editor = struct {
     pub fn guardCommand(self: *Editor, byte: u8) void {
         if (self.review != null) return;
         const range = Review.restored(self.text.items) orelse if (byte == '/') Review{ .start = 0, .end = 0 } else return;
-        const may_expose = byte == '/' or byte == 4 or byte == 21; // Insert a slash or delete a prefix.
+        const may_expose = byte == '/' or byte == 21; // Insert a slash or delete a prefix.
         if (!may_expose and (range.end == 0 or (self.text.items[range.start] != '/' and self.badge(range.start, 1) == null))) return;
         self.review = range;
         self.reviewed = true; // Only an actual edit invalidates the original draft.

@@ -555,9 +555,10 @@ const Ui = struct {
                 if (k == .text) self.parser.pressed = null;
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (k == .escape) self.parser.dismissedEscape();
+                    // A legacy terminal sends identical bytes for a held Back and two presses.
+                    const crossed = self.view.backed and !self.parser.tagged and (k == .text or k == .escape);
                     try self.leaveView();
-                    // Untagged terminals cannot distinguish a held q from a new edit.
-                    if (k == .text) self.editor.guardCommand('q');
+                    if (crossed) try self.editor.edit(.review_restored) else if (k == .text) self.editor.guardCommand('q');
                     return;
                 }
                 self.redraw = true;

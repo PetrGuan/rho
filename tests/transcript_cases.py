@@ -95,7 +95,7 @@ class TranscriptCases:
             self.assertEqual(sent(t),[first+'/quit'])
 
     def test_pty_transcript_ambiguous_edits_of_a_local_command_need_review_before_dispatch(self):
-        for tail in (b'b',b'f',b'd',b'\x04'):
+        for tail in (b'b',b'f',b'd'):
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(b'\x1b')
                 returned(t,b'\x1b7/tree private-id\x1b8');t.send(tail+b'\r\r\x1b[13u')
@@ -136,6 +136,24 @@ class TranscriptCases:
             t.until(b'next Enter: summary may send history');t.until(b'/compact');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
         self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
+    def test_pty_transcript_late_raw_interrupt_and_eof_cannot_clear_or_exit(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'keep\x1b[200~ draft\x1b[201~'+F6);t.until(END);t.send(b'\x1b');returned(t)
+            t.send(b'\x03');t.until(READY+b'keep draft');t.send(b'\x1f!\r');t.until('done:月'.encode());t.until(READY)
+            t.send(F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'\x04');t.until(READY)
+            self.assertIn('2/2',Grid(t).frame(F6)[0]);t.send(b'\x1b');returned(t);t.send(b'\x1b[100;5u')
+        self.assertEqual(sent(t),['keep!'])
+
+    def test_pty_transcript_untagged_back_crossing_layers_requires_review_even_without_an_edit(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        for back in (b'qq',b'\x1b\x1b'):
+            with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                t.until(READY);t.send(b'/compact');g=Grid(t);g.frame(F6);g.frame(b'\r')
+                t.send(back);returned(t);t.send(b'\x1b[13u\x1b[13u');t.until(b'next Enter: summary may send history')
+                t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
     def test_pty_transcript_repeated_back_only_leaves_one_layer(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()
@@ -163,7 +181,10 @@ class TranscriptCases:
             t.until(READY);t.send(b'/tree private-id\x01');g=Grid(t)
             self.assertIn('62/80',g.frame(b'\x1b[57354;1:1u')[0]);self.assertIn('44/80',g.frame(b'\x1b[57354;1:2u')[0])
             t.send(F6);returned(t);t.send(b'\x1b[57354;1:2u\x1b[?1;2c');t.until(b'\x1b[>4;2m')
-            self.assertEqual(t.data.count(ALT),1);g.frame(F6);t.send(b'\x1b[113;1:1u');returned(t)
+            self.assertEqual(t.data.count(ALT),1);self.assertIn('26/80',g.frame(PGUP)[0])
+            self.assertIn('8/80',g.frame(b'\x1b[5;1:2~')[0]);t.send(F6);returned(t)
+            t.send(b'\x1b[5;1:2~\x1b[5;1:3~');g.frame(F6);self.assertEqual(t.data.count(ALT),3)
+            t.send(b'\x1b[113;1:1u');returned(t)
             t.send(b'\x1b[113;1:2u\x1b[113;1:3u\r');t.until(b'[Tree: EntryNotFound]');t.until(READY);t.until(b'\x1b[?25h')
             t.send(b'\x1b[113;1:1u\x1b[113;1:2u');t.until(READY+b'qq');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
@@ -327,7 +348,7 @@ class TranscriptCases:
     def test_pty_transcript_empty_switch_returns_focus_without_logging(self):
         with terminal(self,'--session-id','empty',script={}) as t:
             t.until(READY);g=Grid(t);self.assertEqual(g.frame(PGUP)[1],'No conversation yet')
-            t.send(b'\x1b');returned(t);t.send(b'\x04')
+            t.send(b'\x1b');returned(t);t.send(b'\x1b[100;5u')
         self.assertFalse(self.logs());self.assertFalse(sent(t))
 
     def test_pty_transcript_dumb_does_not_enter_alternate_screen(self):

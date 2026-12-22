@@ -54,6 +54,7 @@ pub const View = struct {
     active: bool = false,
     detail: bool = false,
     help: bool = false,
+    backed: bool = false,
     clipped: bool = false,
     generation: u64 = 0,
     leaf: ?usize = null,
@@ -93,6 +94,7 @@ pub const View = struct {
         self.active = false;
         self.detail = false;
         self.help = false;
+        self.backed = false;
         self.scratch.reset();
         self.lines.clearRetainingCapacity();
         self.last = null;
@@ -123,16 +125,17 @@ pub const View = struct {
     /// true returns focus to the original editor; no key is forwarded or submitted.
     pub fn input(self: *View, k: Key, s: *const Session, size: tty.Size) !bool {
         if (k == .transcript or k == .eof or k == .interrupt) return true;
+        const back = k == .escape or (k == .text and std.mem.eql(u8, k.text, "q"));
+        if (back and !self.help and !self.detail) return true;
+        self.backed = back;
         if (k == .text and std.mem.eql(u8, k.text, "?")) {
             self.help = !self.help;
             return false;
         }
-        const back = k == .escape or (k == .text and std.mem.eql(u8, k.text, "q"));
         if (self.help) {
             if (back or k == .enter) self.help = false;
             return false;
         }
-        if (back and !self.detail) return true;
         if (back or k == .enter) {
             if (self.indices.items.len == 0) return false;
             self.detail = !self.detail;
