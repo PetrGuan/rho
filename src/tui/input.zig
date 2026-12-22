@@ -445,6 +445,7 @@ pub const Parser = struct {
                 },
                 .csi, .ss3 => {
                     if (byte >= 0x40 and byte <= 0x7e) {
+                        if (self.state == .ss3 and !self.stale) self.endSearchHold();
                         self.state = .normal;
                         if (self.full) self.lostPress() else try self.dispatch(self.sequence[0..self.len], byte, sink);
                     } else if (byte >= 0x20 and byte <= 0x3f) self.add(byte) else self.state = .normal;

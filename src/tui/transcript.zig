@@ -209,7 +209,6 @@ pub const View = struct {
         }
         const back = k == .escape or (k == .text and std.mem.eql(u8, k.text, "q"));
         if (back and !self.help and !self.detail) return true;
-        if (k == .text and !back and !std.mem.eql(u8, k.text, "?")) return false;
         self.previous = if (back) .back else .other;
         if (k == .text and std.mem.eql(u8, k.text, "?")) {
             self.help = !self.help;

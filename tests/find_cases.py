@@ -52,13 +52,19 @@ class FindCases:
     def test_pty_find_intervening_unbound_keys_unlatch_a_toggle_but_replies_do_not(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'draft');g=Grid(t);g.frame(F6);g.frame(b'/')
-            for key in (b'\x0c',b'\x1b[108;5u',b'\x1b[Z',b'\x1b[113;3u',b'\x1b[15~'):
+            for key in (b'\x0c',b'\x1b[108;5u',b'\x1b[Z',b'\x1b[113;3u',b'\x1b[15~',b'\x1bOM'):
                 self.assertIn('History',g.frame(FIND)[0])
                 self.assertIn('sq|',g.frame(key+FIND+b'\x15sq')[0]);self.assertIn('sqlite|',g.frame(b'lite\r')[0])
             g.frame(FIND);g.frame(b'\x0c'+FIND)
             self.assertIn('sqlite|',g.frame(b'\x1b[?7u\x1b[?1;2c'+FIND+b'sqlite')[0])
             t.send(F6);returned(t,b'draft');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
+
+    def test_pty_find_unrelated_list_text_still_separates_legacy_view_toggles(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'x'+F6);returned(t,b'draft')
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['draft'])
 
     def test_pty_find_q_after_dismissal_never_turns_remaining_query_text_into_a_request(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
