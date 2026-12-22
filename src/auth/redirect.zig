@@ -67,9 +67,11 @@ pub const Redirect = struct {
         const listener = if (self.mode == .manual) -1 else reserved;
         const uri = try std.fmt.bufPrint(address, "http://127.0.0.1:{d}" ++ route, .{port});
         const host = uri["http://".len .. uri.len - route.len];
-        _ = try window.remaining();
-        try self.notify(self.ctx, uri, state, window);
-        _ = try window.remaining();
+        var notice = window;
+        notice.notifying = true;
+        _ = try notice.remaining();
+        try self.notify(self.ctx, uri, state, notice);
+        _ = try notice.remaining();
         if (term) |t| try t.write("Paste the full redirect URL (hidden), or Ctrl+C to cancel: ");
         var line: Line = .{};
         defer std.crypto.secureZero(u8, &line.data);

@@ -15,7 +15,7 @@ const Script = struct {
     twice: bool = false,
     fail_load: bool = false,
     fail_notify: bool = false,
-    hold_notify: bool = false,
+    hold_notify: enum { off, wait, remaining } = .off,
     exchange: enum { ok, failure, wait } = .ok,
     port: u16 = 0,
     expires_ms: u32 = 5000,
@@ -76,7 +76,14 @@ const Host = struct {
         try os.write(self.fd, nonce);
         try os.write(self.fd, "\n");
         if (self.script.fail_notify) return error.FakeLaunchFailure;
-        if (self.script.hold_notify) while (true) try window.wait(20);
+        switch (self.script.hold_notify) {
+            .off => {},
+            .wait => while (true) try window.wait(20),
+            .remaining => while (true) {
+                _ = try window.remaining();
+                _ = try ready(self.fd, 20);
+            },
+        }
     }
     fn complete(ctx: *anyopaque, _: Bytes, code: Bytes, window: login.Window) !auth.Credential {
         const self = from(ctx);

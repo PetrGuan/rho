@@ -67,10 +67,14 @@ pub fn canAsk() bool {
 }
 
 pub fn connected(fd: c_int) bool {
+    return promptReady(fd, false);
+}
+
+pub fn promptReady(fd: c_int, require_idle: bool) bool {
     if (!os.terminal_owned.load(.seq_cst) or os.signalStatus() != 0 or interrupted.load(.acquire) or pause_requested.load(.acquire)) return false;
     var poll = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     if (c.poll(&poll, 1, 0) < 0 or poll[0].revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) return false;
-    return sys.tcgetpgrp(fd) == sys.getpgrp();
+    return (!require_idle or poll[0].revents & c.POLL.IN == 0) and sys.tcgetpgrp(fd) == sys.getpgrp();
 }
 
 test "a failed final termios restore cannot leave the terminal owner stuck" {

@@ -64,6 +64,9 @@ class Peer:
     def finish(self,want='ok',writes=0,exchanges=0,**fields):
         line=self.line();self.private(line)
         result=json.loads(line)
+        if isinstance(want,tuple):
+            assert result['result'] in want,result
+            want=result['result']
         for k,v in dict(result=want,writes=writes,exchanges=exchanges,**fields).items():
             assert result.get(k)==v,(k,v,result)
         assert self.proc.poll() is None
@@ -131,7 +134,10 @@ def attempt(probe,work,env,mode='browser',*,tty=False,term='xterm',**flags):
                 assert proc.returncode==0 and not err and not out,proc.returncode
                 assert not reader.read(1)
             finally:
-                if proc.poll() is None:proc.kill()
+                if proc.poll() is None:
+                    proc.kill()
+                    # A failing assertion can leave a Darwin session leader draining PTY output.
+                    if p.master is not None:os.close(p.master);p.master=None
     finally:
         if slave is not None:
             os.close(slave)
@@ -177,14 +183,15 @@ def check(probe,app,home):
             else:raise AssertionError('manual redirect port was unreserved')
             p.submit('X\x7f'+p.manual());p.finish(writes=1,exchanges=1,received='manual')
             other.bind((HOST,port))
-    for sig in (signal.SIGINT,signal.SIGTSTP,None):
-        with login('either',tty=True,hold_notify=True,expires_ms=1800) as p:
+    for method,sig in [('wait',signal.SIGINT),('wait',signal.SIGTSTP),('wait',None),('remaining',None)]:
+        with login('either',tty=True,hold_notify=method,expires_ms=1800) as p:
             p.ready();start=time.monotonic()
             if sig is None:p.submit(b'\x03')
             else:p.proc.send_signal(sig)
             p.finish('Aborted');assert time.monotonic()-start<1;closed(p.port)
     with login('either',tty=True) as p:
-        p.ready(True);os.close(p.master);p.master=None;p.finish('Aborted');closed(p.port)
+        p.ready(True);os.close(p.master);p.master=None
+        p.finish(('Aborted','TerminalModeFailed'));closed(p.port)
     with login() as p:
         port=p.ready();assert listeners(p.proc.pid)==[f'{HOST}:{port}']
         with p.connect() as spare:

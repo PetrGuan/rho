@@ -44,6 +44,7 @@ pub const Window = struct {
     cancel: *const os.Cancel,
     deadline: i64,
     terminal: ?c_int = null,
+    notifying: bool = false,
 
     pub fn start(clock: Clock, cancel: *const os.Cancel, lifetime_ms: u32) !Window {
         try cancel.check();
@@ -52,7 +53,8 @@ pub const Window = struct {
     }
     pub fn remaining(self: Window) !u32 {
         try self.cancel.check();
-        if (self.terminal) |fd| if (!tty.connected(fd)) return error.Aborted;
+        // During notification even raw Ctrl+C is input, not a signal.
+        if (self.terminal) |fd| if (!tty.promptReady(fd, self.notifying)) return error.Aborted;
         const left = self.deadline -| self.clock.now();
         if (left <= 0) return error.LoginTimeout;
         return @intCast(@min(left, std.math.maxInt(u32)));
@@ -63,14 +65,7 @@ pub const Window = struct {
             const left = try self.remaining();
             const delay = until -| self.clock.now();
             if (delay <= 0) return;
-            const slice: u32 = @intCast(@min(delay, left, 50));
-            if (self.terminal) |fd| {
-                // Before the prompt opens, input (including raw Ctrl+C) can only cancel.
-                var fds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-                const n = std.c.poll(&fds, 1, @intCast(slice));
-                if (n > 0) return error.Aborted;
-                if (n < 0 and std.c.errno(n) != .INTR) return error.WaitFailed;
-            } else try self.clock.sleep(self.clock.ctx, slice);
+            try self.clock.sleep(self.clock.ctx, @intCast(@min(delay, left, 50)));
         }
     }
 };
