@@ -282,6 +282,7 @@ const Ui = struct {
         try self.reporter.set(.idle);
         if (result.data != null) try self.term.write("[Branch summary saved]\r\n");
         if (result.draft) |text| try self.editor.loadDraft(text);
+        if (@hasDecl(@import("root"), "barrier") and self.parser.state == .esc) @import("root").barrier("RHO_TEST_DRAFT_FD");
         try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
@@ -899,6 +900,8 @@ const Ui = struct {
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
             if ((self.parser.handoff != .none or self.hold_enter) and !self.stopping and !self.pause) {
+                // An old Alt+Enter may already finish in the first drain read, before EAGAIN.
+                if (self.parser.handoff == .draft and self.parser.partial()) self.parser.discardPartial();
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);

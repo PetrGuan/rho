@@ -1,5 +1,6 @@
 """Real PTY color replies, no host appearance, profiles or account data."""
 import signal
+import socket
 import termios
 import time
 from completion_cases import replay_completion
@@ -134,6 +135,15 @@ class ThemeCases:
         with terminal(self,'--session','context',script={}) as t:
             t.until(PROMPT);t.send(b'/tree u\r\x1b');t.until(b'Draft restored');t.until(PROMPT+b'private');t.until(b'\x1b[?25h')
             t.send(b'\r!');t.until(PROMPT+b'private!');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_theme_tree_alt_enter_queued_before_first_drain_keeps_the_restored_text(self):
+        self.env.pop('NO_COLOR');log=self.context_log([message('u',None,'user','private')]);before=log.read_bytes()
+        ready,child=socket.socketpair();self.env['RHO_TEST_DRAFT_FD']=str(child.fileno())
+        with ready,child,terminal(self,'--session','context',script={},pass_fds=(child.fileno(),)) as t:
+            ready.settimeout(3);child.close();t.until(PROMPT);t.send(b'/tree u\r\x1b');self.assertEqual(ready.recv(1),b'!')
+            time.sleep(.075);t.send(b'\r');ready.sendall(b'.');t.until(b'Draft restored');t.until(PROMPT+b'private');t.until(b'\x1b[?25h')
+            t.send(b'!');t.until(PROMPT+b'private!',1);t.send(b'\x03\x04')
         self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
     def test_pty_theme_escape_after_an_unfinished_osc_clears_the_restored_draft(self):
