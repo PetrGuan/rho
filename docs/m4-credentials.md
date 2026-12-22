@@ -41,7 +41,7 @@ python3 -B tests/compare_openai_auth.py /path/to/pinned-pi zig-out/bin/rho
 ## Zig 宿主
 
 - 在同一个解析后的 `Location.agent` 上共享一份 [Store](../src/auth/store.zig)。它和模型缓存使用[同一个修订读取器](../src/store/reader.zig)，不共享文件、缓冲区或读取代次。同一修订只需要一项在途加载，每个调用者可以撤销自己的等待。最后一个读者退出时才撤销仍在运行的共享读取，并等线程收回。
-- `reload` 强制重读。换代时释放旧解析内存，只按值保留 `lastList()` 所需的**元数据**用于重载失败或取消后的提示；`list`、`readKey` 不会以旧成功结果冒充当前值。`readKey` 返回的独立副本必须 `deinit()`，不能打印或保存在会话。保持 Store 与路径地址有效，收回所有调用者后销毁。
+- `reload` 强制重读。换代时释放旧解析内存，只按值保留 `lastList()` 所需的**元数据**用于重载失败或取消后的提示；`list`、`readKey` 不会以旧成功结果冒充当前值。`readKey` 在借用修订前后核对提供方标记。发现待核对状态时拒绝借出；没有其他读者就立即淘汰旧秘密，否则等最后一个读者归还，不打断其他提供方。`readKey` 返回的独立副本必须 `deinit()`，不能打印或保存在会话。保持 Store 与路径地址有效，收回所有调用者后销毁。
 - `modify` 在目录锁内重新解析完整内容再调用一次同步回调；回调不得保留借用、重入同一目录的锁或发起不可撤销的轮换。返回 `null` 或同类型同内容即保留，不是删除，也不中断同版读取。`delete` 是独立操作。锁定需要时可创建私有目录；无变化不创建或替换 `auth.json`。拒绝覆盖损坏的数据。在暂存同步和最终交换之间再次确认目录权限、身份和 Pi 排除；不确定的结果不得自动重试。
 
 参照固定 Pi 的[共享重载](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/auth-storage.ts#L378-L440)、[修改与枚举](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/auth-storage.ts#L443-L495)、[运行时覆盖层](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/runtime-credentials.ts#L24-L62)、[损坏文件测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/auth-storage.test.ts#L667-L672)。不照搬环境/命令执行、凭据输出或跟随符号链接。
@@ -74,11 +74,11 @@ python3 -B tests/check_model_store.py zig-out/test/rho-store-test
 python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
 ```
 
-## OpenAI 离线检查实测 · `75caf68`
+## OpenAI 离线检查实测 · `a040951`
 
-Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 的 `auth check --provider openai --json`](measurements/m4-openai-auth-loop-macos-arm64.json) 从进程启动到退出并读完输出：临时私有目录下只有环境键时 P50/P95 为 3.9192/4.0464 ms；另有已存键时为 4.2027/4.3792 ms。各预热 5 次、测量 50 次，另用 `/usr/bin/time -lp` 各测 5 次，峰值 physical footprint 中位数为 1,802,648 和 1,819,032 B。未访问服务端。
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 的 `auth check --provider openai --json`](measurements/m4-openai-auth-loop-macos-arm64.json) 从进程启动到退出并读完输出：临时私有目录下只有环境键时 P50/P95 为 3.9314/4.1303 ms；另有已存键时为 4.2277/4.3846 ms。各预热 5 次、测量 50 次，另用 `/usr/bin/time -lp` 各测 5 次，峰值 physical footprint 中位数为 1,835,416 和 1,851,800 B。未访问服务端。
 
-[标准版](measurements/m4-openai-auth-macos-arm64.json) ReleaseSmall 1,034,416 B（相对 `f7613db` 增加 17,680 B），ReleaseFast 1,641,936 B；[headless](measurements/m4-openai-auth-headless-macos-arm64.json) ReleaseSmall 977,696 B（增加 17,936 B）。只读传输只需确认轮换标记为空，不解析轮换回执。[交错各 150 次](measurements/m4-openai-auth-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.3076/3.5024 → 3.3488/3.5369 ms，PTY 首帧 4.3716/4.6801 → 4.4195/4.6719 ms。
+[标准版](measurements/m4-openai-auth-macos-arm64.json) ReleaseSmall 1,034,416 B（相对 `f7613db` 增加 17,680 B），ReleaseFast 1,641,936 B；[headless](measurements/m4-openai-auth-headless-macos-arm64.json) ReleaseSmall 977,696 B（增加 17,936 B）。只读传输只需确认轮换标记为空，不解析轮换回执。[交错各 150 次](measurements/m4-openai-auth-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.2946/3.5848 → 3.3175/3.6073 ms，PTY 首帧 4.3392/4.6218 → 4.3422/4.8219 ms。
 
 ## 凭据同步实测 · `45d3447`
 
