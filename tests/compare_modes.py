@@ -15,11 +15,11 @@ from rpc_matrix import canonical,capture,comparable,SAMPLES
 def inspect(app,headless):
     binary=app.read_bytes()
     symbols=set(sp.check_output(['nm','-u',app],text=True,timeout=10).split())
-    tty={'_cfmakeraw','_tcflush','_tcgetattr','_tcgetpgrp','_tcsetattr','_ttyname_r'}
+    tty={'_cfmakeraw','_tcflush','_tcgetattr','_tcgetpgrp','_tcsetattr','_ttyname_r','_newlocale','_freelocale','_wcwidth_l'}
     assert symbols&tty==(set() if headless else tty)
     assert '_isatty' in symbols  # Mode selection and print sanitization are shared.
     for marker in (b'\x1b[?2004h',b'RHO_PROGRAM_STATUS',b'OSC7577_TOKEN',b'Allow once: type',
-                   b'CFStringGetRangeOfComposedCharactersAtIndex',b'[Selecting branch'):
+                   b'CFStringGetRangeOfComposedCharactersAtIndex',b'u_getIntPropertyValue',b'[Selecting branch'):
         assert (marker in binary)!=headless,(app,marker)
     assert b'RHO_TEST_SCRIPT' not in binary and b'callback-fired' not in binary
     # Only inspect stripped distributions: build paths in debug information can contain these names.

@@ -35,7 +35,8 @@ adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command, client and session replacement contracts, fork paths, tree navigation,
 label resolution, output modes, crash classification, bug-report diagnostic
 collection and interactive
-terminal keyboard negotiation, input framing, history, program status and
+terminal keyboard negotiation, input framing, history, editor word wrapping,
+visual navigation, undo snapshots, program status and
 resume reporting, and terminal lifecycle. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
 indexes the upstream repository; an index entry does not imply redistribution.

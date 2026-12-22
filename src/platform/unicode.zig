@@ -41,8 +41,52 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
     return out;
 }
 
+/// Find a break independent of earlier context (UAX #29). Otherwise start at the hard line.
+pub fn clusterStart(text: []const u8, byte: usize) usize {
+    var right = byte;
+    var span: usize = 1024;
+    while (right > 0) : (span *= 2) {
+        var start = byte -| span;
+        while (text[start] & 0xc0 == 0x80) start -= 1;
+        if (std.mem.findScalarLast(u8, text[start..right], '\n')) |lf| return start + lf + 1;
+        if (nearbyBreak(text, start, right)) |pos| return pos;
+        right = start;
+    }
+    return 0;
+}
+
+fn nearbyBreak(text: []const u8, start: usize, byte: usize) ?usize {
+    const sys = @import("system");
+    var icu = std.DynLib.openZ("/usr/lib/libicucore.A.dylib") catch return null;
+    defer icu.close();
+    const property = icu.lookup(@TypeOf(&sys.u_getIntPropertyValue), "u_getIntPropertyValue") orelse return null;
+    var it = std.unicode.Utf8View.initUnchecked(text[start..]).iterator();
+    var prev = property(it.nextCodepoint().?, sys.UCHAR_GRAPHEME_CLUSTER_BREAK);
+    while (start + it.i <= byte) {
+        const pos = start + it.i;
+        const cp = it.nextCodepoint().?;
+        const current = property(cp, sys.UCHAR_GRAPHEME_CLUSTER_BREAK);
+        // Do not guess across prepends, joiners, Indic linkers or regional-indicator pairs.
+        if (prev != sys.U_GCB_PREPEND and prev != sys.U_GCB_ZWJ) switch (current) {
+            sys.U_GCB_OTHER => if (prev == sys.U_GCB_OTHER or property(cp, sys.UCHAR_INDIC_CONJUNCT_BREAK) != sys.U_INCB_CONSONANT) return pos,
+            sys.U_GCB_LV, sys.U_GCB_LVT => if (prev != sys.U_GCB_L) return pos,
+            sys.U_GCB_REGIONAL_INDICATOR => if (prev != sys.U_GCB_REGIONAL_INDICATOR) return pos,
+            else => {},
+        };
+        prev = current;
+    }
+    return null;
+}
+
 /// Convert system UTF-16 composed-character ranges to UTF-8 boundaries in one pass.
-pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
+pub fn markClusters(input: []const u8, offset: usize, marks: *std.bit_set.Dynamic) !void {
+    // Only the last ASCII base before a non-ASCII suffix could acquire a combining mark.
+    var start = offset;
+    while (start < input.len and input[start] < 128 and input[start] != '\r') start += 1;
+    if (start < input.len and start > offset) start -= 1;
+    marks.setRangeValue(.{ .start = offset, .end = start + 1 }, true);
+    if (start == input.len) return;
+    const text = input[start..];
     const view = try std.unicode.Utf8View.init(text);
     var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
     defer cf.close();
@@ -53,9 +97,14 @@ pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
     defer release(value);
     var units: isize = 0;
     var it = view.iterator();
-    marks.unsetAll();
-    marks.set(0);
+    marks.setRangeValue(.{ .start = start + 1, .end = input.len + 1 }, false);
     while (it.i < text.len) {
+        if (it.i + 1 < text.len and text[it.i] < 128 and text[it.i] != '\r' and text[it.i + 1] < 128) {
+            it.i += 1;
+            units += 1;
+            marks.set(start + it.i);
+            continue;
+        }
         const range = bounds(value, units);
         if (range.start != units or range.len <= 0) return error.InvalidCursor;
         const end = units + range.len;
@@ -64,7 +113,7 @@ pub fn markClusters(text: []const u8, marks: *std.bit_set.Dynamic) !void {
             units += if (cp > 0xffff) @as(isize, 2) else 1;
         }
         if (units != end) return error.InvalidCursor;
-        marks.set(it.i);
+        marks.set(start + it.i);
     }
 }
 

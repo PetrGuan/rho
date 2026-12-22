@@ -16,7 +16,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn commandTail(command: Bytes, verb: Bytes) !?Bytes {
     const tail = std.mem.cutPrefix(u8, command, verb) orelse return null;
@@ -96,30 +96,13 @@ const Ui = struct {
         if (cols < 4) return t.write(">");
         try t.write("> ");
         const cursor = self.editor.cursor;
-        // Bound the viewport conservatively; DEC save/restore lets the terminal
-        // position the cursor at the actual display width of the left half.
-        var room = cols - 3;
-        var start = cursor;
-        while (start > 0) {
-            var i = start - 1;
-            while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
-            const cells: usize = if (text[i] < 128 and text[i] != '\n') 1 else 2;
-            if (cells > room) break;
-            start = if (i > 0 and text[i] == '\n' and text[i - 1] == '\r') i - 1 else i;
-            room -= cells;
-        }
-        try t.draft(text[start..cursor], false);
-        if (cursor < text.len and room > 0) {
-            var end = cursor;
-            while (end < text.len) {
-                const pair = std.mem.startsWith(u8, text[end..], "\r\n");
-                const cells: usize = if (!pair and text[end] < 128 and text[end] != '\n') 1 else 2;
-                if (cells > room) break;
-                room -= cells;
-                end += if (pair) @as(usize, 2) else try std.unicode.utf8ByteSequenceLength(text[end]);
-            }
+        const view = try self.editor.window(cols - 3);
+        if (view.before) try t.write("?");
+        try t.draft(text[view.start..cursor], false);
+        if (view.end > cursor or view.after) {
             try t.write("\x1b7");
-            try t.draft(text[cursor..end], false);
+            try t.draft(text[cursor..view.end], false);
+            if (view.after) try t.write("?");
             try t.write("\x1b8");
         }
     }
@@ -465,6 +448,7 @@ const Ui = struct {
             },
             else => {},
         }
+        if (k == .up or k == .down) self.editor.rows.resize(self.term.columns() -| 3);
         self.editor.edit(k) catch |err| switch (err) {
             error.LimitExceeded => return self.rejectEdit(),
             else => return err,
@@ -624,7 +608,11 @@ const Ui = struct {
                 try self.reporter.refresh();
                 self.redraw = true;
             }
-            if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
+            if (tty.resized.swap(false, .acq_rel)) {
+                self.editor.rows.preferred = null; // Coalesced resizes can return to the old width.
+                self.editor.rows.resize(self.term.columns() -| 3);
+                self.redraw = true;
+            }
             try self.term.cursor(!self.run.active() or self.dialog != null);
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially

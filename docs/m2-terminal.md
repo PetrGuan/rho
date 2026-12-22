@@ -7,11 +7,27 @@ zig build -Doptimize=ReleaseSmall
 ./zig-out/bin/rho --model ID --base-url http://127.0.0.1:8080/v1
 ```
 
-- Enter 发送，Alt+Enter、支持的 Shift+Enter 或 Ctrl+J 插入换行。括号粘贴内的换行不提交，CR 和 CRLF 规范为 LF。↑/↓ 或 Ctrl+P/N 切换本次进程输入历史，Ctrl+_ 撤销，Ctrl+A/E 到开头/末尾，Ctrl+U/K 清除光标前/后的输入。历史和撤销各最多 64 份、8 MiB。仅保存在内存中。
+- Enter 发送，Alt+Enter、支持的 Shift+Enter 或 Ctrl+J 插入换行。括号粘贴内的换行不提交，CR 和 CRLF 规范为 LF。↑/↓ 按[视觉行](#编辑器的视觉行)移动，Ctrl+P/N 直接切换本次进程输入历史。Ctrl+_ 撤销，Ctrl+A/E 到整份草稿开头/末尾，Ctrl+U/K 清除光标前/后的输入。历史和撤销各最多 64 份、8 MiB。仅保存在内存中。
 - Ctrl+C 或 Escape 取消当前操作，空闲时清空草稿；Ctrl+D 在空行或运行中退出，其他时候删除后方字符。`/new` 换到新会话，`/quit` 退出。工作期间输的草稿保留，**等回答结束后再按 Enter 才发送**，不因误触开启下一轮。暂停会先中止活动工作，不回滚已发生的修改。
 - `/tree` 列出当前日志最近 48 个条目的 ID、类型和父节点，`*` 表示当前叶。`/tree ID` 在同一日志内选分支；命令和 ID 间只消耗一个空格，ID 的其余空白不修剪。`/tree-summary ID` 另请求[离开分支的摘要](m2-sessions.md#离开分支的摘要)，可能计费。选中 user 或自定义消息时，原文返回输入框，下一次提问从它的父节点继续。图片不进入草稿，保留原来的 CRLF。Ctrl+C 可中止导航；等待期间直到草稿显示并排空积压输入前，普通按键和提交键不生效。普通 `/tree ID` 不会发送或删除历史。`/tree-summary ID` 会把离开的可见内容发送给模型，并把成功生成的摘要写入日志。请先检查草稿，尤其是命令和后来被隐藏的文本。移动到旧节点后，宿主的自动恢复命令会暂时撤下，下一次可恢复的日志提交后再登记。完整树和标签见 [RPC](rpc.md#在当前日志内切换分支)。
-- 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。没有备用屏、覆盖层、行内图片、完整自动补全或可视列跨行导航；真机 IME 和其他系统尚未验证。
+- 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。没有备用屏、覆盖层、行内图片或完整自动补全；真机 IME 和其他系统尚未验证。
 - 单一前台所有者处理按键、控制串与事件。关闭、异常返回、libc `exit`、Ctrl+Z 或 SIGTSTP 共用幂等还原；SIGCONT 重新检查前台再进入。断开时不无限等待写入。没有进程能保证在 SIGKILL、硬件故障或不可捕获的崩溃后还原终端。`TERM=dumb` 不发送 ANSI 协商，`NO_COLOR` 关闭颜色。助手、工具与文件文本中的控制符不作为终端指令执行。
+
+## 编辑器的视觉行
+
+↑/↓ 按硬换行和当前可用列宽软换行。遇到空行、短行或跨越目标列的宽字形，光标停在可以到达的边界；下一行足够长时回到原目标列。左右移动、编辑、恢复草稿或列宽改变会重新确定目标。到首行再按 ↑ 先回到草稿开头，在开头按 ↑ 取历史；末行按 ↓ 先到末尾，在末尾再按 ↓ 取下一项或还原草稿。Ctrl+P/N 不经过这些步骤。与 Pi 不同，Rho 保留原有的历史末尾落点，退回草稿时恢复进入历史前的光标。历史与撤销副本不会被后续编辑改写。
+
+主屏还是单行横向视窗，`↵` 是换行的预览，不占下一行的目标列。导航使用终端宽度减去 `> ` 和一列光标余量，至少一列。软换行只影响定位，不写入发送内容。参考 Pi 的[软换行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L120-L211)、[列恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1433-L1563)、[历史快捷键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/test/editor-history-keybindings.test.ts#L14-L43)和[撤销快照](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/undo-stack.ts#L1-L29)。Rho 用显示单元而非 UTF-16 列号：系统 `wcwidth_l` 只用独立 UTF-8 locale，常见旗帜、带肤色或 ZWJ 的 emoji 按两列，制表符按预览的一格算。终端字体、歧义宽度、未知组合及 CJK 分词可能不同。因此绘制仍按每个非 ASCII 标量最多两列保守裁切，不在字形中间截断；单个字形放不下时用 `?` 预览，提交时保留原文。
+
+[行布局](../src/tui/rows.zig)按需延伸到光标和目标行，编辑后保留不受本次换行影响的前缀。远距离跳转时只从换行或[系统 Unicode 属性](../src/platform/unicode.zig)确认的分隔点重新分段。不能确认时退回硬行开头，不猜测长组合或旗帜序列的边界；首次定位超长单行的软行号仍需测量前缀。
+
+`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置，128 组 ASCII 换行、编辑和移动一致。宽字形、历史、SIGWINCH 和极长字素另做本机用例，不以 ASCII 差分代替。
+
+### 视觉行实测 · `c130166`
+
+Apple M5，macOS arm64 27.3，Zig 0.17.1。[ReleaseSmall 交错测量](measurements/m4-editor-rows-loop-macos-arm64.json)比较本次开发中已支持跨行、但仍需全稿索引的 `16dac1a` 和当前实现。80 × 24 PTY，1,482,760 B 多行中文草稿。每个动作各 3 批，预热 5 次、采样 50 次。先在稿首插入一字节并等预览更新，再计时按键到 PTY 收到目标位置：Ctrl+E 跳至末尾 P50/P95 为 25.0574/27.1127 → 0.0232/0.0291 ms，↓ 到第二行 38.7139/39.9475 → 0.0173/0.0213 ms。差别来自跳过未访问的正文。不含粘贴、编辑复制或终端模拟器绘制时间，也不是与未实现跨行的旧主线比较。
+
+[标准版](measurements/m4-editor-rows-macos-arm64.json) ReleaseSmall 1,105,904 B（相对 `51bab79` 增加 624 B），ReleaseFast 1,740,704 B；[headless](measurements/m4-editor-rows-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，程序哈希不变。[与主线交错各 150 次](measurements/m4-editor-rows-ab-macos-arm64.json)，PTY 首帧 P50/P95 4.4508/4.8671 → 4.4729/4.8975 ms，首次 RPC `get_state` 3.3695/3.7380 → 3.4003/3.7250 ms。
 
 ## 逐次确认
 

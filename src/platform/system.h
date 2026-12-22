@@ -9,3 +9,7 @@
 #include <unistd.h>
 #include <termios.h>
 #include <sys/ioctl.h>
+#include <locale.h>
+#include <wchar.h>
+#include <xlocale.h>
+#include <unicode/uchar.h>

@@ -794,6 +794,47 @@ class TerminalCases:
         self.assertEqual(next(m for m in requests[-1]['messages'] if m['role']=='tool')['content'],'sample-123\n')
         self.assertFalse(self.logs())
 
+    def test_pty_editor_vertical_moves_keep_cells_and_do_not_browse_history(self):
+        cases=[('0123456789\nx\nabcde',b'\x1b[A\x1b[A','01234!56789\nx\nabcde'),
+               ('0123456789\n\n中e\u0301👩‍💻',b'\x1b[A\x1b[A','01234!56789\n\n中e\u0301👩‍💻'),
+               ('ab中c\n123',b'\x1b[A','ab!中c\n123'),
+               ('draft\nnext',b'\x1b[D\x10\x0e','draft\nnex!t'),
+               ('abcdef\nx\n1234',b'\x1b[A\x1b[D\x1b[A','!abcdef\nx\n1234')]
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*len(cases))) as t:
+            t.until(READY)
+            for text,keys,_ in cases:
+                t.send(b'\x1b[200~'+text.encode()+b'\x1b[201~'+keys+b'!\r')
+                t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x04')
+        sent=[e['body']['messages'][-1]['content'][0]['text'] for e in t.trace if e['type']=='request']
+        self.assertEqual(sent,[expected for _,_,expected in cases])
+
+    def test_pty_editor_marks_oversized_clusters_without_altering_submission(self):
+        text='a'+'\u0301'*8192
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'\x1b[200~'+text.encode()+b'\x1b[201~');t.until(READY+b'?')
+            t.send(b'\x01');t.until(READY+b'\x1b7?\x1b8')
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],text)
+
+    def test_pty_editor_width_round_trip_clears_clamped_column(self):
+        for widths in ((9,80),(80,)):  # Coalesced SIGWINCH can report the original width.
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'\x1b[200~abcdef\nx\n123456\x1b[201~\x1b[A');t.until(b'x\x1b7')
+                for width in widths:t.size(width);t.until(READY)
+                t.send(b'\x1b[A!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+            request,=[e['body'] for e in t.trace if e['type']=='request']
+            self.assertEqual(request['messages'][-1]['content'][0]['text'],'a!bcdef\nx\n123456')
+
+    def test_pty_editor_soft_wrap_reflows_on_resize(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.size(11);t.until(READY)
+            t.send(b'abcdefghijklmn\x1b[A');t.until(b'abcdef\x1b7')
+            t.size(8);t.until(READY);t.send(b'\x1b[B!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],'abcdefghijk!lmn')
+
     def test_pty_paste_shift_enter_cjk_history_undo_and_resize(self):
         with terminal(self,script=dict(responses=[CASES['read'][1]]*2)) as t:
             t.until(READY)

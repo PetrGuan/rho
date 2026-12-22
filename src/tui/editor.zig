@@ -39,19 +39,24 @@ pub const Editor = struct {
     draft: ?Snapshot = null,
     position: usize = 0,
     boundaries: std.bit_set.Dynamic = .{},
-    indexed: bool = false,
+    indexed_from: usize = 0,
+    indexed: usize = 0,
+    rows: @import("rows.zig").Rows = .{},
 
     pub fn deinit(self: *Editor) void {
         self.reset();
         self.text.deinit(self.gpa);
         self.boundaries.deinit(self.gpa);
+        self.rows.deinit(self.gpa);
         self.history.clear(self.gpa);
     }
     pub fn reset(self: *Editor) void {
         if (self.draft) |old| self.gpa.free(old.text);
         self.draft = null;
         self.text.clearRetainingCapacity();
-        self.indexed = false;
+        self.indexed_from = 0;
+        self.indexed = 0;
+        self.rows.invalidate();
         self.cursor = 0;
         self.typing = false;
         self.undo.clear(self.gpa);
@@ -68,12 +73,14 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
-        self.indexed = false;
+        self.indexed_from = 0;
+        self.indexed = 0;
+        self.rows.invalidate();
         self.typing = false;
     }
     fn recall(self: *Editor, previous: bool) !void {
         const total = self.history.entries.items.len;
-        if (total == 0 or (!previous and self.draft == null)) return;
+        if (total == 0 or (!previous and self.draft == null) or (previous and self.draft != null and self.position == 0)) return;
         if (self.draft == null) {
             self.draft = .{ .text = try self.gpa.dupe(u8, self.text.items), .cursor = self.cursor };
             self.position = total;
@@ -85,21 +92,37 @@ pub const Editor = struct {
         self.gpa.free(self.draft.?.text);
         self.draft = null;
     }
-    fn index(self: *Editor) !void {
-        if (self.indexed) return;
-        try self.boundaries.resize(self.gpa, self.text.items.len + 1, false);
-        try unicode.markClusters(self.text.items, &self.boundaries);
-        self.indexed = true;
-    }
-    fn shift(self: *Editor, left: bool) !usize {
+    fn indexThrough(self: *Editor, byte: usize) !void {
+        if (byte >= self.indexed_from and byte < self.indexed) return;
         const text = self.text.items;
-        if (left and self.cursor == 0) return 0;
-        if (!left and self.cursor == text.len) return text.len;
-        const pos = if (left) self.cursor - 1 else self.cursor;
+        if (byte < self.indexed_from or byte > self.indexed + 1024) {
+            self.indexed_from = unicode.clusterStart(text, byte);
+            self.indexed = self.indexed_from;
+        }
+        const capacity = self.boundaries.capacity();
+        if (capacity <= text.len) try self.boundaries.resize(self.gpa, @min(limits.max.frame + 1, @max(text.len + 1, capacity * 2)), false);
+        var span: usize = 1024;
+        while (self.indexed <= byte) : (span *= 2) {
+            var end = @min(text.len, byte + span);
+            if (std.mem.findScalar(u8, text[byte..end], '\n')) |i| end = byte + i + 1;
+            while (end < text.len and text[end] & 0xc0 == 0x80) end += 1;
+            try unicode.markClusters(text[0..end], self.indexed, &self.boundaries);
+            self.indexed = end;
+            if (end == text.len or text[end - 1] == '\n') return;
+            // A partial final cluster can still grow. Extend geometrically if it spans the cursor.
+            self.indexed -= 1;
+            while (!self.boundaries.isSet(self.indexed)) self.indexed -= 1;
+        }
+    }
+    pub fn step(self: *Editor, cursor: usize, left: bool) !usize {
+        const text = self.text.items;
+        if (left and cursor == 0) return 0;
+        if (!left and cursor == text.len) return text.len;
+        const pos = if (left) cursor - 1 else cursor;
         if (left and pos != 0 and text[pos] == '\n' and text[pos - 1] == '\r') return pos - 1;
         if (!left and std.mem.startsWith(u8, text[pos..], "\r\n")) return pos + 2;
-        if (text[pos] < 128 and (pos + 1 == text.len or text[pos + 1] < 128)) return if (left) pos else pos + 1;
-        try self.index();
+        if (text[pos] < 128 and (pos == 0 or text[pos - 1] < 128) and (pos + 1 == text.len or text[pos + 1] < 128)) return if (left) pos else pos + 1;
+        try self.indexThrough(pos);
         var at = if (left) pos else pos + 1;
         while (!self.boundaries.isSet(at)) {
             if (left) at -= 1 else at += 1;
@@ -112,11 +135,22 @@ pub const Editor = struct {
         if (!typing or !self.typing) try self.undo.push(self.gpa, self.capture());
         const suffix_delete = to == self.text.items.len and bytes.len == 0;
         try self.text.replaceRange(self.gpa, from, to - from, bytes);
-        if (!suffix_delete) self.indexed = false;
+        // Editing can join the preceding cluster with new text; earlier boundaries remain valid.
+        if (from <= self.indexed_from) {
+            self.indexed_from = 0;
+            self.indexed = 0;
+        } else if (from <= self.indexed) {
+            self.indexed = from;
+            if (!suffix_delete and from > 0) {
+                self.indexed -= 1;
+                while (!self.boundaries.isSet(self.indexed)) self.indexed -= 1;
+            }
+        }
+        self.rows.changed(from);
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
-        if (self.cursor < self.text.items.len and self.cursor != 0 and self.text.items[self.cursor] >= 128) {
-            try self.index();
+        if (self.cursor < self.text.items.len and self.cursor != 0 and (self.text.items[self.cursor] >= 128 or self.text.items[self.cursor - 1] >= 128)) {
+            try self.indexThrough(self.cursor);
             while (!self.boundaries.isSet(self.cursor)) self.cursor += 1;
         }
         self.typing = typing;
@@ -138,21 +172,73 @@ pub const Editor = struct {
         }
         try self.replace(self.cursor, self.cursor, text[0..n], false);
     }
+    fn vertical(self: *Editor, up: bool) !void {
+        const edge = if (up) 0 else self.text.items.len;
+        if (self.cursor == edge) {
+            self.rows.preferred = null;
+            return self.recall(up);
+        }
+        if (try self.rows.move(self, up)) |at| {
+            self.cursor = at;
+            return;
+        }
+        self.rows.preferred = null;
+        self.cursor = edge;
+    }
+    const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false };
+    /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
+    pub fn window(self: *Editor, columns: usize) !Window {
+        const text = self.text.items;
+        const width = @min(columns, 4096);
+        var room: usize = width;
+        if (text.len <= room / 2) return .{ .start = 0, .end = text.len };
+        var view: Window = .{ .start = self.cursor, .end = self.cursor };
+        for ([_]bool{ true, false }) |left| {
+            const edge = if (left) &view.start else &view.end;
+            while (room > 0) {
+                const next = try self.step(edge.*, left);
+                if (next == edge.*) break;
+                const g = text[@min(next, edge.*)..@max(next, edge.*)];
+                const cells = previewCells(g, width);
+                if (cells > room) {
+                    if (edge.* == self.cursor and cells > width) {
+                        if (left) view.before = true else view.after = true;
+                        room -= 1;
+                    }
+                    break;
+                }
+                room -= cells;
+                edge.* = next;
+            }
+        }
+        return view;
+    }
+    fn previewCells(g: Bytes, width: usize) usize {
+        if (g[g.len - 1] == '\n') return 2;
+        if (g.len > 2 * width) return g.len;
+        var cells: usize = 0;
+        for (g) |byte| {
+            if (byte < 128) cells += 1 else if (byte >= 0xc0) cells += 2;
+        }
+        return cells;
+    }
     pub fn edit(self: *Editor, key: Key) !void {
         if (key != .text) self.typing = false;
+        if (key != .up and key != .down) self.rows.preferred = null;
         switch (key) {
             .text => |s| try self.replace(self.cursor, self.cursor, s, true),
             .paste => |s| try self.pasted(s),
             .newline => try self.replace(self.cursor, self.cursor, "\n", false),
-            .backspace => try self.replace(try self.shift(true), self.cursor, "", false),
-            .delete => try self.replace(self.cursor, try self.shift(false), "", false),
-            .left => self.cursor = try self.shift(true),
-            .right => self.cursor = try self.shift(false),
+            .backspace => try self.replace(try self.step(self.cursor, true), self.cursor, "", false),
+            .delete => try self.replace(self.cursor, try self.step(self.cursor, false), "", false),
+            .left => self.cursor = try self.step(self.cursor, true),
+            .right => self.cursor = try self.step(self.cursor, false),
             .home => self.cursor = 0,
             .end => self.cursor = self.text.items.len,
             .kill => try self.replace(self.cursor, self.text.items.len, "", false),
             .clear => try self.replace(0, self.cursor, "", false),
-            .up, .down => try self.recall(key == .up),
+            .up, .down => try self.vertical(key == .up),
+            .history_previous, .history_next => try self.recall(key == .history_previous),
             .undo => if (self.undo.entries.pop()) |s| {
                 defer self.gpa.free(s.text);
                 self.undo.bytes -= s.text.len;
@@ -162,6 +248,255 @@ pub const Editor = struct {
         }
     }
 };
+
+test "vertical movement restores the preferred display cell after short and wide targets" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    try e.loadDraft("abcdef\r\nx\n\n中👩‍💻\ne\u{301}🇯🇵");
+    const end = e.cursor;
+    try e.edit(.up);
+    try t.expectEqual("abcdef\r\nx\n\n中".len, e.cursor);
+    try e.edit(.up);
+    try t.expectEqual("abcdef\r\nx\n".len, e.cursor);
+    try e.edit(.up);
+    try t.expectEqual("abcdef\r\nx".len, e.cursor);
+    try e.edit(.up);
+    try t.expectEqual(3, e.cursor);
+    for (0..4) |_| try e.edit(.down);
+    try t.expectEqual(end, e.cursor);
+    try e.edit(.up);
+    try e.edit(.left);
+    try e.edit(.up);
+    try e.edit(.up);
+    try e.edit(.up);
+    try t.expectEqual(0, e.cursor);
+}
+
+test "the draft window never cuts a grapheme and the updated index matches a fresh draft" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    var clean: Editor = .{ .gpa = t.allocator };
+    defer clean.deinit();
+    for ([_]Bytes{ "ab", "e", "\u{301}", "👩", "‍", "💻", "🇬", "🇧", "🇺", "🇸", "\r", "\n", "中" }) |part| {
+        try e.edit(.{ .text = part });
+        try e.indexThrough(e.cursor - 1);
+        try clean.loadDraft(e.text.items);
+        try clean.indexThrough(clean.cursor - 1);
+        for (0..e.cursor + 1) |i| try t.expectEqual(clean.boundaries.isSet(i), e.boundaries.isSet(i));
+    }
+    try e.loadDraft("e\u{301}👩‍💻");
+    const left = try e.window(6);
+    try t.expectEqualStrings("👩‍💻", e.text.items[left.start..left.end]);
+    try e.edit(.home);
+    const right = try e.window(3);
+    try t.expectEqualStrings("e\u{301}", e.text.items[right.start..right.end]);
+}
+
+test "dedicated history bypasses rows and undo snapshots cannot alias recalled edits" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    try e.loadDraft("old\nentry");
+    try e.remember();
+    try e.loadDraft("pending\nxyz");
+    try e.edit(.left);
+    try e.edit(.history_previous);
+    try t.expectEqualStrings("old\nentry", e.text.items);
+    try e.edit(.backspace);
+    try e.edit(.backspace);
+    try e.edit(.undo);
+    try e.edit(.{ .text = "!" });
+    try e.edit(.undo);
+    try t.expectEqualStrings("old\nentr", e.text.items);
+    try e.edit(.undo);
+    try t.expectEqualStrings("old\nentry", e.text.items);
+    try e.edit(.up);
+    try e.edit(.history_next);
+    try t.expectEqualStrings("pending\nxyz", e.text.items);
+    try t.expectEqual("pending\nxy".len, e.cursor);
+}
+
+test "jumps index the visible suffix and moving in the first two rows ignores later lines" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    var body: [16384 * 3]u8 = undefined;
+    for (0..16384) |i| @memcpy(body[i * 3 ..][0..3], "中");
+    const text = try std.mem.concat(t.allocator, u8, &.{ "a\nb\n", &body, "\n末" });
+    defer t.allocator.free(text);
+    try e.loadDraft(text);
+    try e.edit(.home);
+    try e.edit(.{ .text = "补" });
+    try e.edit(.down);
+    try t.expectEqual("补a\nb".len, e.cursor);
+    try t.expect(e.rows.after <= "补a\nb\n".len and e.indexed < 1024);
+    try e.edit(.end);
+    const view = try e.window(77);
+    try t.expect(std.mem.endsWith(u8, e.text.items[view.start..view.end], "末"));
+    try t.expect(e.indexed_from > body.len - 2048);
+    try e.edit(.home);
+    try e.edit(.right);
+    try t.expectEqual("补".len, e.cursor);
+    try t.expect(e.indexed_from == 0 and e.indexed < 1024);
+}
+
+test "a jump to the end of non-ASCII prose does not segment the skipped prefix" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for ([_]Bytes{ "слово ", "Ελληνικά", "é", "e\u{301}", "한국어", "👩‍💻" }) |token| {
+        e.reset();
+        for (0..2048) |_| try e.edit(.{ .text = token });
+        try e.edit(.home);
+        try e.edit(.{ .text = "x" });
+        try e.edit(.end);
+        const view = try e.window(77);
+        try t.expect(e.indexed_from > e.cursor - 2048);
+        if (std.mem.eql(u8, token, "👩‍💻")) try t.expectEqual(0, (view.start - 1) % token.len);
+    }
+}
+
+test "a jump looks beyond a run of regional indicators without guessing its pairing" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for (0..4096) |_| try e.edit(.{ .text = "слово " });
+    const before = e.cursor;
+    for (0..200) |_| try e.edit(.{ .text = "🇬🇧" });
+    try e.edit(.home);
+    try e.edit(.{ .text = "x" });
+    try e.edit(.end);
+    _ = try e.window(77);
+    try t.expect(e.indexed_from > before - 2048 and e.indexed_from <= before + 1);
+    const end = e.cursor;
+    try e.edit(.backspace);
+    try t.expectEqual(end - "🇬🇧".len, e.cursor);
+    try t.expect(std.mem.endsWith(u8, e.text.items, "🇬🇧"));
+}
+
+test "the final partial search window still honors a hard break before flags" {
+    var text: [2049]u8 = @splat('x');
+    text[1000] = '\n';
+    for (0..131) |i| @memcpy(text[1001 + i * 8 ..][0..8], "🇬🇧");
+    try std.testing.expectEqual(1001, unicode.clusterStart(&text, 2048));
+    try std.testing.expectEqual(1001, unicode.clusterStart(&text, 2047));
+}
+
+test "jump anchors are boundaries in the full composed-character index" {
+    const t = std.testing;
+    const fragment = "слово a\u{301}क्‍ष\u{600}ب👩‍💻🇯🇵🇬🇧1️⃣\u{1100}\u{1161}\u{11a8}한」";
+    var text: [40 * fragment.len]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * fragment.len ..][0..fragment.len], fragment);
+    var marks: std.bit_set.Dynamic = .{};
+    defer marks.deinit(t.allocator);
+    try marks.resize(t.allocator, text.len + 1, false);
+    try unicode.markClusters(&text, 0, &marks);
+    for (1025..1025 + fragment.len) |byte| {
+        const start = unicode.clusterStart(&text, byte);
+        try t.expect(start <= byte and marks.isSet(start));
+    }
+}
+
+test "vertical keys at the two outer edges need no layout or cluster index" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const text: [32768]u8 = @splat('x');
+    try e.loadDraft(&text);
+    try e.edit(.down);
+    try t.expectEqual(text.len, e.cursor);
+    try e.edit(.home);
+    try e.edit(.up);
+    try t.expectEqual(0, e.cursor);
+    try t.expect(e.rows.starts.capacity() == 0 and e.boundaries.capacity() == 0);
+}
+
+test "tail edits keep only the unaffected prefix of a long wrapped line" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const text: [8192]u8 = @splat('a');
+    e.rows.resize(10);
+    try e.loadDraft(&text);
+    try e.edit(.up);
+    try t.expectEqual(8182, e.cursor);
+    try e.edit(.{ .text = "Z" });
+    try t.expect(e.rows.after >= 8150 and e.rows.after <= 8180);
+    try e.edit(.up);
+    try t.expectEqual(8173, e.cursor);
+    try e.edit(.down);
+    try t.expectEqual(8183, e.cursor);
+}
+
+test "repair near the start is local and partial index pages never split a combining run" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const tail: [16384]u8 = @splat('z');
+    try e.loadDraft("x\n中" ++ &tail);
+    try e.edit(.home);
+    try e.edit(.{ .text = "字" });
+    try t.expect(e.indexed <= "字x\n".len);
+    try e.loadDraft("x" ++ &tail);
+    try e.edit(.home);
+    try e.edit(.{ .text = "字" });
+    try t.expect(e.indexed < 2048);
+    var run: [4096]u8 = undefined;
+    for (0..run.len / 2) |i| @memcpy(run[i * 2 ..][0..2], "\u{301}");
+    const text = try std.mem.concat(t.allocator, u8, &.{ "a", &run, "b" });
+    defer t.allocator.free(text);
+    try e.loadDraft(text);
+    try e.edit(.home);
+    try e.edit(.right);
+    try t.expectEqual(1 + run.len, e.cursor);
+    try e.edit(.backspace);
+    try t.expectEqualStrings("b", e.text.items);
+}
+
+test "editing recalled text then moving to the edge does not discard the edit" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for ([_]Bytes{ "old", "recent" }) |text| {
+        try e.loadDraft(text);
+        try e.remember();
+    }
+    try e.edit(.history_previous);
+    try e.edit(.{ .text = "!" });
+    try e.edit(.up);
+    try t.expectEqual(0, e.cursor);
+    try e.edit(.down);
+    try t.expectEqualStrings("recent!", e.text.items);
+    try t.expectEqual(7, e.cursor);
+    try e.edit(.undo);
+    try t.expectEqualStrings("recent", e.text.items);
+}
+
+test "the preview clips a wide cluster in the last cell without calling it oversized" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for ([_]Bytes{ "ab中", "ab😀" }) |text| {
+        try e.loadDraft(text);
+        try e.edit(.left);
+        const view = try e.window(3);
+        try t.expect(!view.after and view.end == 2);
+        try e.edit(.right);
+        const tail = try e.window(3);
+        try t.expect(!tail.before and tail.start == 1 and tail.end == text.len);
+    }
+}
+
+test "the preview allows two cells per ambiguous non-ASCII scalar" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for (0..60) |_| try e.edit(.{ .text = "α" });
+    const window = try e.window(77);
+    try t.expectEqual(38 * "α".len, window.end - window.start);
+}
 
 test "restored CRLF is a single editable boundary, including after a join" {
     const t = std.testing;
@@ -202,11 +537,11 @@ test "grapheme edits, paste undo and draft/history snapshots are independent" {
     try e.remember();
     try e.edit(.{ .text = "abc" });
     try e.edit(.left);
-    try e.edit(.up);
+    try e.edit(.history_previous);
     try e.edit(.backspace);
-    try e.edit(.down);
+    try e.edit(.history_next);
     try t.expectEqualStrings("abc", e.text.items);
     try t.expectEqual(2, e.cursor);
-    try e.edit(.up);
+    try e.edit(.history_previous);
     try t.expect(std.mem.endsWith(u8, e.text.items, "👩‍💻"));
 }
