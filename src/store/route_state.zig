@@ -45,8 +45,11 @@ pub fn latest(s: *Session, a: Allocator) !?wire.Raw {
     return null;
 }
 
-pub fn append(s: *Session, a: Allocator, value: wire.Raw) !void {
-    _ = wire.parseLimited(a, value.bytes, maximum) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRouteState;
+/// Only the pre-journal case defers publication, borrowing data until the assistant commits.
+pub fn update(s: *Session, a: Allocator, prior: ?wire.Raw, proposed: wire.Raw) !?wire.Raw {
+    _ = wire.parseLimited(a, proposed.bytes, maximum) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRouteState;
+    const value = wire.Raw{ .bytes = std.mem.trim(u8, try wire.encode(a, proposed), &std.ascii.whitespace) };
+    if (prior != null and std.mem.eql(u8, prior.?.bytes, value.bytes)) return null;
     const data = wire.Raw{ .bytes = try wire.encode(a, .{ .provider = s.model.provider, .modelId = s.model.id, .state = value }) };
     // Reserve nesting for the custom entry and its protocol envelope before the first mutation.
     wire.validate(a, try wire.encode(a, .{ .entry = .{ .data = data } }), limits.max.frame) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRouteState;
@@ -54,7 +57,13 @@ pub fn append(s: *Session, a: Allocator, value: wire.Raw) !void {
         s.commits.lock();
         defer s.commits.unlock();
         try s.cancel.check();
-        if (s.journal) |j| break :blk try j.appendRouteState(a, data, &s.cancel);
+        if (s.journal) |j| {
+            if (j.file == null) {
+                try j.requireBatch(s.model, s.title, s.history.entries.items.len + 2);
+                return data;
+            }
+            break :blk try j.appendRouteState(a, data, &s.cancel);
+        }
         const n = s.history.entries.items.len;
         _ = s.history.append(s.gpa, .{ .role = .custom, .timestamp = os.nowMs(.REALTIME), .provider = s.model.provider, .model = s.model.id, .details = value }) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
         errdefer s.history.undoAppend();
@@ -67,4 +76,5 @@ pub fn append(s: *Session, a: Allocator, value: wire.Raw) !void {
         break :blk raw;
     };
     try s.sink.emit(.{ .type = .entry_appended, .entry = .{ .route_state = saved } });
+    return null;
 }

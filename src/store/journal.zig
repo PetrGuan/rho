@@ -178,6 +178,7 @@ pub const Journal = struct {
     parent_session: ?Bytes = null,
     staged: ?[]u8 = null,
     title_buffer: ?*[4096]u8 = null,
+    route_buffer: ?*[4096]u8 = null,
     saved: transcript.Saved = .{},
     file: ?File = null,
     index: records.Index = .{},
@@ -517,6 +518,10 @@ pub const Journal = struct {
         return dest;
     }
 
+    pub fn reserveRoute(self: *Journal) !void {
+        if (self.route_buffer == null) self.route_buffer = try self.pool.allocator().create([4096]u8);
+    }
+
     pub const Move = struct {
         history: msg.History = .{},
         saved: transcript.Saved = .{},
@@ -546,8 +551,7 @@ pub const Journal = struct {
         view.current = move.leaf;
         var problem: usize = 0;
         move.saved = try transcript.restore(self.gpa, a, &view, self.source(), 3, &move.history, &problem, .{ .cancel = cancel, .cut = if (move.leaf) |cut| .{ .index = &self.index, .source = self.source(), .leaf = cut } else null });
-        if (model.virtual and move.saved.has_openai) return error.ExplicitModelRequired;
-        if (move.saved.virtual and !model.virtual and std.mem.eql(u8, model.id, move.saved.model.?)) return error.VirtualModelUnavailable;
+        try move.saved.checkRouting(model.provider, model.id, model.virtual, explicit_model);
         if (!explicit_model and (move.text != null or move.history.entries.items.len != 0 or move.saved.provider != null)) {
             const route = try move.saved.resumeModel(model.provider, model.id);
             if (!std.mem.eql(u8, route, model.id)) return error.ExplicitModelRequired;
@@ -566,8 +570,12 @@ pub const Journal = struct {
         std.mem.swap(msg.History, history, &move.history);
     }
     pub fn installRoute(self: *Journal, move: *const Move) void {
-        // Do not borrow the worker arena. A changed route is recorded on the next prompt.
-        if (!std.mem.eql(u8, move.saved.model orelse "", self.saved.model orelse "")) self.saved.model = null;
+        // The worker's arena ends after installation. Keep the ID and kind together.
+        self.saved.model = if (move.saved.model) |id| blk: {
+            const dest = self.route_buffer.?[0..id.len];
+            @memcpy(dest, id);
+            break :blk dest;
+        } else null;
         self.saved.provider = move.saved.provider;
         self.saved.thinking = move.saved.thinking;
         self.saved.has_openai = move.saved.has_openai;
@@ -738,9 +746,14 @@ pub const Journal = struct {
         try self.requireRows(rows + @intFromBool(extra.provider != null) + @intFromBool(extra.level != null) + @intFromBool(extra.title));
     }
 
+    pub const PendingState = struct { arena: Allocator, data: wire.Raw, event: wire.Raw = undefined };
     pub fn record(self: *Journal, entries: []msg.Entry, model: Model, title: ?Bytes) !void {
+        return self.recordWithState(entries, model, title, null);
+    }
+    pub fn recordWithState(self: *Journal, entries: []msg.Entry, model: Model, title: ?Bytes, state: ?*PendingState) !void {
         if (self.closed) return error.SessionClosed;
         const last = entries[entries.len - 1].message;
+        if (state != null and (self.file != null or last.role != .assistant)) return error.InvalidRouteState;
         if (self.file == null and last.role != .user and last.role != .assistant) return;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -780,7 +793,14 @@ pub const Journal = struct {
         if (self.staged != null) while (pending.len != 0 and pending[0].source != null) {
             pending = pending[1..];
         };
-        for (pending) |entry| try batch.add(.message, .{ .message = entry.message });
+        for (pending, 0..) |entry, i| {
+            if (i + 1 == pending.len) if (state) |staged| {
+                const start = batch.bytes.items.len;
+                try batch.add(.custom, .{ .route_state = staged.data });
+                staged.event = .{ .bytes = try staged.arena.dupe(u8, batch.bytes.items[start .. batch.bytes.items.len - 1]) };
+            };
+            try batch.add(.message, .{ .message = entry.message });
+        }
         if (last.role == .assistant and (last.stopReason == .toolUse or last.stopReason == .length)) {
             // Every accepted call commits one result with a new 32-byte entry ID.
             var results: usize = 0;
@@ -794,7 +814,8 @@ pub const Journal = struct {
         try self.flush(batch);
         self.releaseStaged();
         self.saved = next;
-        for (pending, self.index.nodes.items.len - pending.len..) |*entry, i| entry.source = i;
+        const start = self.index.nodes.items.len - pending.len - @intFromBool(state != null);
+        for (pending, 0..) |*entry, i| entry.source = start + i + @as(usize, @intFromBool(state != null and i + 1 == pending.len));
     }
 };
 

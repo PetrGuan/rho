@@ -113,7 +113,7 @@ pub const State = struct {
             try j.check();
             // Loading a different provider's branch first must not bypass the route check either.
             if (j.saved.has_openai and !s.explicitRoute(item.id)) return error.ExplicitModelRequired;
-            _ = try @import("models/virtual.zig").selection(null, s.model.provider, item.id, j.saved);
+            try j.saved.checkRouting(s.model.provider, item.id, false, false);
         }
         if (os.signalStatus() != 0) return error.Aborted;
         self.clearSwitched();

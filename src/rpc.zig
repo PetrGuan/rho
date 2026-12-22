@@ -230,10 +230,10 @@ const Controller = struct {
             }
         }
         if (event.type == .agent_settled) self.settled = true;
-        // A queued input can block in preflight before the next public start event.
+        // A queued preflight or a direct summary route can wait before the next event.
         // Inspect the queue while the worker is still pinned, before it claims its prefix.
         const may_wait = switch (event.type) {
-            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and self.s.pendingCount() != 0,
+            .turn_end, .entry_appended, .agent_end, .compaction_end => self.s.compaction.enabled and !self.s.cancel.stopped() and (self.s.pendingCount() != 0 or (self.s.model.virtual and event.type == .agent_end)),
             else => false,
         };
         if (may_wait) self.out.stream.?.draining = false;
@@ -531,7 +531,7 @@ const Controller = struct {
             };
             if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, candidate.model, self.s.cwd);
         }
-        candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.s.model.provider, candidate.model, if (candidate.next) |*j| j.saved else null);
+        candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.s.model.provider, candidate.model, if (candidate.next) |*j| j.saved else null, defaults.explicit_model);
         if (os.signalStatus() != 0) return error.Aborted;
         if (self.refreshing()) {
             std.debug.assert(selection == null);

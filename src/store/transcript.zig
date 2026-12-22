@@ -122,6 +122,13 @@ pub const Saved = struct {
     thinking: ?msg.Thinking = null,
     title: ?Bytes = null,
 
+    pub fn checkRouting(self: Saved, target: Bytes, id: Bytes, virtual_model: bool, explicit: bool) !void {
+        if (virtual_model and self.has_openai) return error.ExplicitModelRequired;
+        if (self.provider != .local or !std.mem.eql(u8, target, "local") or !std.mem.eql(u8, self.model orelse "", id)) return;
+        if (self.virtual and !virtual_model) return error.VirtualModelUnavailable;
+        if (!self.virtual and virtual_model and !explicit) return error.ExplicitModelRequired;
+    }
+
     /// An OSC resume precondition is not a new grant to send history across providers.
     pub fn canResumeAs(self: Saved, target: Bytes, expected: Bytes) bool {
         if (self.virtual) return false;

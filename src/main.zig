@@ -275,7 +275,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         if (provider_id != .local or options.scope != null or options.warming != null) return error.InvalidRouter;
         try r.validate();
     }
-    const virtual = try routing.selection(registered, @tagName(provider_id), model, if (journal) |j| j.saved else null);
+    const virtual = try routing.selection(registered, @tagName(provider_id), model, if (journal) |j| j.saved else null, defaults.explicit_model);
     var source: ?openai.Source = if (!replay and provider_id == .openai) try openai.Source.init(startup.user) else null;
     defer if (source) |*access| access.deinit();
     if (!replay) if (source) |*access| {

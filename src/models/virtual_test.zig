@@ -13,12 +13,16 @@ const Fake = struct {
     keys: usize = 0,
     sent: usize = 0,
     deny: bool = false,
+    expect_reason: routing.Reason = .user,
+    limit: ?u64 = null,
+    journal: ?*Journal = null,
+    events: usize = 0,
 
     fn get(ctx: *anyopaque) *Fake {
         return @ptrCast(@alignCast(ctx));
     }
-    fn pick(_: *anyopaque, _: std.mem.Allocator, q: routing.Query) !routing.Decision {
-        try t.expect(q.selected.virtual and q.reason == .user);
+    fn pick(ctx: *anyopaque, _: std.mem.Allocator, q: routing.Query) !routing.Decision {
+        try t.expect(q.selected.virtual and q.reason == get(ctx).expect_reason);
         return .{ .id = "child", .thinking = .max, .state = .{ .bytes = "{\"version\":1}" } };
     }
     fn physical(model: chat.Model) !void {
@@ -41,11 +45,51 @@ const Fake = struct {
         try physical(d.model);
         const self = get(ctx);
         self.sent += 1;
+        if (self.journal) |j| try t.expect(j.file == null);
+        const wire = @import("../protocol/wire.zig");
+        self.limit = try wire.number(try wire.parse(d.arena, r.body), "max_tokens");
         try t.expect(std.mem.find(u8, r.body, "\"model\":\"child\"") != null);
         try t.expect(std.mem.find(u8, r.body, "version") == null);
         return .{ .role = .assistant, .model = "service-alias", .stopReason = .stop };
     }
+    fn observe(ctx: *anyopaque, event: @import("../protocol/events.zig").Event) !void {
+        if (event.type != .entry_appended) return;
+        const self = get(ctx);
+        try t.expect(self.journal.?.file != null);
+        self.events += 1;
+    }
 };
+
+const Journal = @import("../store/journal.zig").Journal;
+
+test "a custom first prompt stages router state until the assistant creates the journal" {
+    const temp = @import("../store/fixture.zig");
+    const dir = try temp.directory();
+    defer temp.cleanup(dir);
+    var j = try Journal.init(t.allocator, .{ .name = dir }, "/", "custom");
+    defer j.deinit();
+    var peer = Fake{ .expect_reason = .continuation, .journal = &j };
+    const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false }}, .route = Fake.pick };
+    var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .journal = &j, .model = .{ .id = "auto", .virtual = true }, .provider = .{ .ctx = &peer, .send = Fake.send } };
+    defer s.deinit();
+    try s.bind(.{ .listeners = &.{.{ .ctx = &peer, .notify = Fake.observe }} });
+    const answer = try s.prompt(.{ .role = .custom, .content = &.{.{ .text = "start" }} });
+    try t.expect(answer.stopReason == .stop and peer.sent == 1 and peer.events == 1);
+    const rows = j.index.nodes.items;
+    try t.expect(rows[rows.len - 2].kind == .custom and rows[rows.len - 1].role == .assistant);
+    for (s.history.entries.items) |entry| try t.expect(rows[entry.source.?].role == entry.message.role);
+}
+
+test "a physical target cannot relax an explicit output limit" {
+    for ([_]bool{ false, true }) |enabled| for ([_]?u32{ 192, null, 32 }) |limit| {
+        var peer = Fake{};
+        const router: routing.Router = .{ .ctx = &peer, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000, .maxThinking = .low, .images = false, .maxTokens = limit }}, .route = Fake.pick };
+        var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "instructions", .registry = &.{}, .router = &router, .model = .{ .id = "auto", .virtual = true, .output_limit = 64 }, .provider = .{ .ctx = &peer, .send = Fake.send }, .compaction = .{ .enabled = enabled, .maxTokens = 1000, .keepRecentTokens = 1, .reserveTokens = 1 } };
+        defer s.deinit();
+        _ = try s.prompt(prompt);
+        try t.expectEqual(@as(?u64, @min(limit orelse 64, 64)), peer.limit);
+    };
+}
 
 test "only the physical target reaches preflight, key resolution and direct provider replies" {
     var peer = Fake{};

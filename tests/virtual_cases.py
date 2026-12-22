@@ -1,5 +1,7 @@
 """Virtual selection vs actual requests, journal branches and local-only replay."""
+import json
 import socket
+import time
 import subprocess as sp
 from contract import CASES,pack,stream,Server
 from fork_cases import ask
@@ -191,16 +193,66 @@ class VirtualCases:
             self.assertEqual(c.call('get_state'),before)
         self.assertFalse(routes(c) or requests(c))
 
-    def test_virtual_router_is_cancellable_without_sending_a_request(self):
+    def test_virtual_navigation_keeps_the_saved_virtual_id_until_the_next_commit(self):
+        from context_cases import message
+        from inventory_cases import save
+        state=self.resource_home();save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id='auto'),dict(id='other')]))))
+        log=self.context_log([dict(type='model_change',id='v',parentId=None,provider='local',modelId='auto',rhoVirtual=True),
+                 message('routed','v','assistant','one',stopReason='stop',provider='local',model='large'),
+                 message('latest',None,'assistant','two',stopReason='stop',provider='local',model='other')])
+        with Server([]) as peer,self.rpc('--session','context','--model','other','--models','other,auto','--base-url',peer.url) as c:
+            before=log.read_bytes();c.call('rho_navigate_tree',entryId='routed')
+            self.assertEqual(c.call('cycle_model',ok=False),'VirtualModelUnavailable')
+            self.assertEqual(c.call('get_state')['model']['id'],'other');self.assertFalse(peer.requests)
+            self.assertEqual(log.read_bytes(),before)
+
+    def test_virtual_restoring_a_literal_of_the_same_name_requires_explicit_reselection(self):
+        self.saved('--session-id','old','--model','auto');log,=self.logs();before=log.read_bytes()
+        fixture=script(['large'],[completion('ok')]);self.script.write_text(pack(fixture))
+        expected=['--provider','local','--expect-model','auto','--expect-leaf',file_rows(log)[-1]['id']]
+        for flags in ([],expected):
+            p=sp.run([self.replay_app,'--session','old','--mode','rpc',*flags],env=self.env,cwd=self.wd,input=b'',capture_output=True,timeout=5)
+            self.assertEqual((p.returncode,p.stdout),(1,b''));self.assertIn(b'explicitly choose',p.stderr)
+        with self.rpc(script=fixture) as c:
+            self.assertEqual(c.call('switch_session',sessionPath='old',ok=False),'ExplicitModelRequired')
+        self.assertEqual(log.read_bytes(),before)
+        with self.rpc('--session','old',*FLAGS,script=fixture) as c:
+            selected(c);ask(c,'explicit')
+        self.assertEqual([r.get('rhoVirtual',False) for r in file_rows(log) if r['type']=='model_change'],[False,True])
+
+    def test_virtual_multiline_state_is_the_same_single_record_on_disk_and_in_memory(self):
         from rpc_cases import Client
-        self.script.write_text(pack(script([dict(id='small',wait=True),'large'],[completion('ok')])))
+        self.script.write_text(json.dumps(script([choice('large',1)]*2,[completion('one'),completion('two')]),indent=2))
+        for flags in (['--no-session'],['--session-id','format']):
+            with sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,*flags],cwd=self.wd,env=self.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                c=Client(p)
+                try:
+                    ask(c,'one');ask(c,'two');rows=states(c.call('get_entries')['entries'])
+                    self.assertEqual(len(rows),1);self.assertEqual(len(events(c,'entry_appended')),1)
+                    c.finish();self.assertFalse(p.stderr.read())
+                finally:
+                    if p.poll() is None:p.kill()
+                    c.reader.join(4)
+
+    def test_virtual_direct_route_after_agent_end_is_cancellable(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)
+        self.wait_route(script(['large',dict(id='large',wait=True),'large'],[completion('before',50000,0),completion('ok')]),True)
+
+    def test_virtual_router_is_cancellable_without_sending_a_request(self):
+        self.wait_route(script([dict(id='small',wait=True),'large'],[completion('ok')]),False)
+
+    def wait_route(self,fixture,direct):
+        from rpc_cases import Client
+        self.script.write_text(pack(fixture))
         a,b=socket.socketpair()
         with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
                 env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
             b.close();a.settimeout(4);c=Client(p)
             try:
-                c.call('prompt',message='waiting');self.assertEqual(a.recv(1),b'!');selected(c);c.call('abort')
-                self.assertTrue(events(c,'agent_settled')[-1]['aborted']);ask(c,'again')
+                c.call('prompt',message='waiting');self.assertEqual(a.recv(1),b'!');start=time.monotonic();selected(c);c.call('abort')
+                self.assertLess(time.monotonic()-start,2);self.assertTrue(events(c,'agent_settled')[-1]['aborted'])
+                if direct:c.call('set_auto_compaction',enabled=False)
+                ask(c,'again')
                 self.assertEqual(c.call('get_last_assistant_text')['text'],'ok');c.finish();self.assertFalse(p.stderr.read())
             finally:
                 if p.poll() is None:p.kill()

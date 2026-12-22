@@ -77,6 +77,7 @@ pub const Router = struct {
 pub const Binding = struct {
     model: chat.Model,
     policy: Policy,
+    pending: ?wire.Raw = null,
 
     pub fn selected(s: *const Session) Binding {
         return .{ .model = s.model, .policy = s.compaction };
@@ -84,14 +85,15 @@ pub const Binding = struct {
     fn bind(s: *const Session, target: Target, level: msg.Thinking) Binding {
         var policy = s.compaction;
         policy.contextWindow = target.contextWindow;
-        if (target.maxTokens) |max| policy.maxTokens = @min(policy.maxTokens orelse max, max);
+        const limit = if (s.model.output_limit) |n| @min(n, target.maxTokens orelse n) else target.maxTokens;
+        if (limit) |max| policy.maxTokens = @min(policy.maxTokens orelse max, max);
         return .{ .model = .{
             .id = target.id,
             .provider = "local",
             .thinking = @tagName(if (@backingInt(level) <= @backingInt(target.maxThinking)) level else target.maxThinking),
             .require_finish = s.model.require_finish,
             .images = if (target.images) s.model.images else .blocked,
-            .output_limit = target.maxTokens,
+            .output_limit = limit,
         }, .policy = policy };
     }
     /// Querying usage never invokes the router. Errors do not replace the last physical window.
@@ -110,12 +112,9 @@ pub fn registered(router: ?*const Router, provider: Bytes, id: Bytes) bool {
     return enabled and router != null and std.mem.eql(u8, provider, "local") and std.mem.eql(u8, router.?.id, id);
 }
 
-pub fn selection(router: ?*const Router, provider: Bytes, id: Bytes, saved: ?@import("../store/transcript.zig").Saved) !bool {
+pub fn selection(router: ?*const Router, provider: Bytes, id: Bytes, saved: ?@import("../store/transcript.zig").Saved, explicit: bool) !bool {
     const active = registered(router, provider, id);
-    if (saved) |branch| {
-        if (active and branch.has_openai) return error.ExplicitModelRequired;
-        if (!active and branch.virtual and std.mem.eql(u8, provider, "local") and std.mem.eql(u8, branch.model orelse "", id)) return error.VirtualModelUnavailable;
-    }
+    if (saved) |branch| try branch.checkRouting(provider, id, active, explicit);
     return active;
 }
 
@@ -154,7 +153,7 @@ pub fn choose(s: *Session, a: Allocator, direct: bool, failed: ?msg.Message) !Bi
     try s.cancel.check();
     const target = try router.physical(route.id);
     if (!target.available) return error.PhysicalModelUnavailable;
-    const result = Binding.bind(s, target, route.thinking);
+    var result = Binding.bind(s, target, route.thinking);
     if (!direct and result.policy.enabled) try result.policy.validate();
     if (!direct) request.check(s, result.model) catch |err| return switch (err) {
         error.OutOfMemory, error.Aborted => err,
@@ -162,7 +161,7 @@ pub fn choose(s: *Session, a: Allocator, direct: bool, failed: ?msg.Message) !Bi
     };
     try s.cancel.check();
     if (!direct) if (route.state) |next| {
-        if (prior == null or !std.mem.eql(u8, prior.?.bytes, next.bytes)) try state.append(s, a, next);
+        result.pending = try state.update(s, a, prior, next);
     };
     return result;
 }

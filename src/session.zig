@@ -98,7 +98,7 @@ pub const Session = struct {
     /// Binding can append context before the first turn. The subscriber sees the owned copy.
     pub fn appendStartup(self: *Session, content: []const msg.Block) !void {
         if (self.busy()) return error.Busy;
-        const saved = try self.record(.{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) });
+        const saved = try self.record(.{ .role = .custom, .content = content, .timestamp = os.nowMs(.REALTIME) }, null);
         try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .custom_message = saved.content } });
     }
 
@@ -204,7 +204,10 @@ pub const Session = struct {
             s.gate.lock();
             defer s.gate.unlock();
             if (s.active or s.steering.items.items.len != 0 or s.follow_up.items.items.len != 0) return error.Busy;
-            if (s.journal == null and action == .tree) return error.InMemorySession;
+            if (action == .tree) {
+                if (s.journal == null) return error.InMemorySession;
+                try s.journal.?.reserveRoute();
+            }
             var pool = std.heap.ArenaAllocator.init(s.gpa);
             errdefer pool.deinit();
             const a = pool.allocator();
@@ -500,7 +503,7 @@ pub const Session = struct {
         self.gate.wake();
     }
 
-    fn record(self: *Session, m: msg.Message) !msg.Message {
+    fn record(self: *Session, m: msg.Message, state: ?*Journal.PendingState) !msg.Message {
         // Snapshot readers never hold this lock across a listener or a stdout write.
         self.commits.lock();
         defer self.commits.unlock();
@@ -511,7 +514,7 @@ pub const Session = struct {
         errdefer self.history.undoAppend();
         if (m.role == .assistant) try self.history.checkResults(m);
         if (self.journal) |journal| {
-            try journal.record(self.history.entries.items, self.model, self.title);
+            try journal.recordWithState(self.history.entries.items, self.model, self.title, state);
         } else {
             const n = self.history.entries.items.len - 1;
             self.history.entries.items[n].source = n;
@@ -520,9 +523,9 @@ pub const Session = struct {
     }
 
     fn commit(self: *Session, m: msg.Message) !msg.Message {
-        return self.commitFrom(m, null);
+        return self.commitFrom(m, null, null);
     }
-    fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue) !msg.Message {
+    fn commitFrom(self: *Session, m: msg.Message, source: ?*Queue, state: ?*Journal.PendingState) !msg.Message {
         var value = m;
         value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
@@ -546,7 +549,8 @@ pub const Session = struct {
             };
             if (parts) |blocks| value.content = blocks;
         };
-        const saved = try self.record(value);
+        const saved = try self.record(value, state);
+        if (state) |staged| try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .route_state = staged.event } });
         if (source) |q| {
             self.gate.lock();
             defer self.gate.unlock();
@@ -607,7 +611,7 @@ pub const Session = struct {
             try self.sink.emit(.{ .type = .turn_start });
             try self.cancel.check();
         }
-        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null);
+        for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null, null);
         return .ready;
     }
 
@@ -662,6 +666,10 @@ pub const Session = struct {
         if (m.timestamp == 0) m.timestamp = start.wall;
         m.durationMs = start.elapsed(self.clock, m.timestamp, m.durationMs);
         if (!decoder.started) try self.sink.emit(.{ .type = .message_start, .message = m });
+        if (target.pending) |data| {
+            var state = Journal.PendingState{ .arena = arena, .data = data };
+            return self.commitFrom(m, null, &state);
+        }
         return self.commit(m);
     }
 
@@ -702,6 +710,7 @@ pub const Session = struct {
         if (self.model.virtual) {
             if (!routing.registered(self.router, self.model.provider, self.model.id) or self.warming != null) return error.VirtualModelUnavailable;
             try self.router.?.validate();
+            if (self.journal) |j| try j.saved.checkRouting(self.model.provider, self.model.id, true, self.explicitRoute(self.model.id));
         } else try request.check(self, self.model);
         try self.cancel.check();
         self.sink.progress = &self.progress;
@@ -756,7 +765,7 @@ pub const Session = struct {
             break :blk next;
         };
         for (notes.items.items) |note| {
-            const saved = try self.record(note.message);
+            const saved = try self.record(note.message, null);
             try self.sink.emit(.{ .type = .entry_appended, .entry = .{ .custom_message = saved.content } });
         }
         return decision;
