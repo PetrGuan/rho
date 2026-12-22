@@ -367,6 +367,17 @@ class TranscriptCases:
                     t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
                 self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_transcript_signal_preserves_undo_after_inner_escape_or_empty_enter(self):
+        self.context_log(conversation(2))
+        for suffix,key,undo in ((b'\x1b[200~ tail\x1b[201~',b'\x1b',b'\x1f'),(b'\x15',b'\r',b'\x1f'),
+                                (b'\x15\x1b[200~  \x1b[201~',b'\r',b'\x1f\x1f')):
+            with terminal(self,'--session','context',script={}) as t:
+                t.until(READY);t.send(b'draft'+suffix);g=Grid(t);listing=g.frame(F6);g.frame(b'\r')
+                if key==b'\x1b':self.assertEqual(g.frame(key),listing)
+                t.proc.send_signal(signal.SIGINT);returned(t);t.send(key+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m')
+                t.send(undo);t.until(READY+b'draft');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
     def test_pty_transcript_interrupt_after_enter_cannot_submit_a_held_key(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()

@@ -296,6 +296,7 @@ const Ui = struct {
         const command = try cli.trimPipe(text);
         self.redraw = true;
         if (command.len == 0) {
+            if (self.review_on_submit) return; // An empty draft may still have undo history.
             self.editor.reset();
             return self.newline();
         }
@@ -573,7 +574,10 @@ const Ui = struct {
             else => {
                 // In the read-only view text keys change focus, never repeat an edit.
                 if (k == .text) self.parser.pressed = null;
-                if (k == .escape) self.parser.dismissedEscape();
+                if (k == .escape) {
+                    self.parser.dismissedEscape();
+                    self.parser.discardKey(k); // A signal can return focus after an inner Back.
+                }
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (self.parser.encoding != .event) {
                         self.parser.discardKey(k);
