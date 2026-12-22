@@ -88,6 +88,12 @@ python3 -B tests/check_model_store.py zig-out/test/rho-store-test
 python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
 ```
 
+## OpenAI 密钥命令实测 · `08a20f0`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[标准版 ReleaseSmall](measurements/m4-key-commands-loop-macos-arm64.json) 在真实临时控制终端就绪后，从送入合成密钥到收到成功提示，P50/P95 为 1.7437/1.9147 ms。另起进程注销，从启动到退出并读完输出为 6.7559/7.3858 ms。两项各预热 5 次、测量 50 次，包含本地提交和复查，不含用户输入等待或网络。
+
+[标准版](measurements/m4-key-commands-macos-arm64.json) ReleaseSmall 1,052,032 B（相对 `d66755f` 增加 17,616 B），ReleaseFast 1,658,352 B；[headless](measurements/m4-key-commands-headless-macos-arm64.json) ReleaseSmall 994,464 B（增加 16,768 B）。[交错各 150 次](measurements/m4-key-commands-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.4073/3.7492 → 3.4362/3.7348 ms，PTY 首帧 4.5428/5.0321 → 4.5505/5.0269 ms。
+
 ## OpenAI 离线检查实测 · `a040951`
 
 Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 的 `auth check --provider openai --json`](measurements/m4-openai-auth-loop-macos-arm64.json) 从进程启动到退出并读完输出：临时私有目录下只有环境键时 P50/P95 为 3.9314/4.1303 ms；另有已存键时为 4.2277/4.3846 ms。各预热 5 次、测量 50 次，另用 `/usr/bin/time -lp` 各测 5 次，峰值 physical footprint 中位数为 1,835,416 和 1,851,800 B。未访问服务端。
