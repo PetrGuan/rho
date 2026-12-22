@@ -353,7 +353,10 @@ pub const Store = struct {
         return self.reader.last;
     }
     pub fn readKey(self: *Store, id: Provider, cancel: *const os.Cancel) !?Key {
-        return self.inspect(id, .api_key, cancel);
+        return self.inspect(id, .api_key, cancel) catch |err| {
+            if (err != error.Aborted) self.reader.forgetSecrets();
+            return err;
+        };
     }
     pub fn modify(self: *Store, id: Provider, change: Modify, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .modify = change }, cancel);

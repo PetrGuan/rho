@@ -31,8 +31,7 @@ pub const Source = struct {
     }
     pub fn acquire(ctx: *anyopaque, cancel: *const os.Cancel) !Grant {
         const self: *Source = @ptrCast(@alignCast(ctx));
-        // A failed authority check can happen before the revision reader itself gets to run.
-        errdefer if (self.store) |*store| store.reader.invalidate();
+        errdefer if (self.store) |*store| store.reader.forgetSecrets();
         try cancel.check();
         const grant = try self.select(cancel);
         errdefer grant.deinit();

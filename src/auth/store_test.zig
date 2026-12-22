@@ -168,6 +168,33 @@ test "a failed revision check drops secret data even when no replacement can be 
     try expectKey(&store);
 }
 
+test "a rotation marker retires cached secrets without interrupting another reader" {
+    for ([_]bool{ false, true }) |shared| {
+        const path = try temp.directory();
+        defer temp.cleanup(path);
+        const location = dirs.Location{ .name = path };
+        var store = try Store.init(location);
+        defer store.deinit();
+        var edit = Change{ .next = sample };
+        _ = try store.modify(.openai, edit.make(), &.{});
+        try expectKey(&store);
+        const dir = (try location.open(false)).?;
+        defer dir.close();
+        {
+            const lease = if (shared) try store.reader.borrow(&.{}, false) else null;
+            defer if (lease) |v| v.close();
+            const marker = try std.posix.openat(dir.root.fd, ".auth-openai.lock", .{ .ACCMODE = .WRONLY }, 0);
+            defer _ = std.c.close(marker);
+            try os.write(marker, "\x00");
+            try t.expectEqual(0, std.c.unlinkat(dir.root.fd, file, 0));
+            try t.expectError(error.RotationNeedsReview, store.readKey(.openai, &.{}));
+            if (lease) |v| try v.check(&.{});
+        }
+        try t.expect(store.reader.current == null);
+        try t.expectEqual(1, store.lastList().?.len);
+    }
+}
+
 test "readKey discards cached secrets after the user directory is revoked or moved" {
     const parent = try temp.directory();
     defer temp.cleanup(parent);
