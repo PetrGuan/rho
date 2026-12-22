@@ -38,6 +38,22 @@ class CompletionCases:
             t.send(b'\t');displayed(t,b'/tree\x1b7 id');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_completion_empty_menu_does_not_turn_confirmation_into_submission(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/ne private-id\x01'+b'\x1b[C'*3+b'\t'+paste('X')+b'\r\r')
+            t.until(b'No completions');t.until(READY)
+            while t.read(.05):pass
+            self.assertNotIn(b'[working',t.data);self.assertIn(b'/neX\x1b7 private-id',t.data)
+            t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_completion_builtin_suffix_respects_the_command_whitespace_policy(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send('/exp　report'.encode()+b'\x01'+b'\x1b[C'*4+b'\t');t.until(b'[1/1] /export')
+            t.send(b'\t');displayed(t,b'/export\x1b7'+'　report'.encode());t.send(b'\x03');t.until(READY)
+            t.send('/tre　id'.encode()+b'\x01'+b'\x1b[C'*4+b'\t');t.until(b'No completions');t.until(READY);t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_completion_keeps_buffered_edits_and_paste_but_not_a_submit(self):
         put(self.resource_home()/'prompts'/'public.md','chosen $1')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
@@ -64,6 +80,22 @@ class CompletionCases:
                 if stop=='quit':t.send(b'\x03/quit\r')
                 else:t.proc.send_signal(signal.SIGTERM)
                 self.assertEqual(t.proc.wait(1.5),code)
+
+    def test_pty_completion_timeout_diagnostic_cannot_block_shutdown_on_full_stderr(self):
+        put(self.wd/'alpha','body');read,write=os.pipe()
+        try:
+            os.set_blocking(write,False)
+            with self.assertRaises(BlockingIOError):
+                while True:os.write(write,b'!'*512)
+            os.set_blocking(write,True)
+            for stop in ('quit','term'):
+                a,b=socket.socketpair();self.env['RHO_TEST_COMPLETION_1_FD']=str(b.fileno());code=1 if stop=='quit' else 143
+                with self.subTest(stop=stop),a,b,terminal(self,'--no-session',script={},pass_fds=(b.fileno(),),status=code,stderr_fd=write) as t:
+                    a.settimeout(4);b.close();t.until(READY);t.send(b'./al\t');self.assertEqual(a.recv(1),b'!')
+                    if stop=='quit':t.send(b'\x03/quit\r')
+                    else:t.proc.send_signal(signal.SIGTERM)
+                    self.assertEqual(t.proc.wait(1.5),code);self.assertTrue(os.get_blocking(write))
+        finally:os.close(read);os.close(write)
 
     def test_pty_completion_paths_only_insert_text_and_quote_one_directory_at_a_time(self):
         put(self.wd/'two words'/'file.txt','do not read');put(self.wd/'two.txt','hidden body')

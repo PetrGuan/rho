@@ -18,6 +18,10 @@ fn separator(cp: u21) bool {
         else => false,
     };
 }
+fn startsSpace(text: Bytes) bool {
+    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+    return cli.whitespace(it.nextCodepoint() orelse return false);
+}
 fn safe(name: Bytes) bool {
     var it = (std.unicode.Utf8View.init(name) catch return false).iterator();
     while (it.nextCodepoint()) |cp| switch (cp) {
@@ -62,7 +66,7 @@ pub const Token = struct {
         const after = text[cursor..];
         if (start == 0 and std.mem.startsWith(u8, prefix, "/")) {
             if (prefix.len > 257 or std.mem.findScalar(u8, prefix[1..], '/') != null or !safe(prefix)) return null;
-            if (after.len != 0 and !std.ascii.isWhitespace(after[0])) return null;
+            if (after.len != 0 and !startsSpace(after)) return null;
             const rest = cli.trimPipe(after) catch return null;
             return .{ .start = 0, .end = cursor, .command = true, .raw = prefix[1..], .space = after.len == 0, .delimiter = if (after.len == 0) null else after[0], .arguments = rest.len != 0 };
         }
@@ -76,7 +80,7 @@ pub const Token = struct {
         const raw = if (quoted) std.mem.cutPrefix(u8, path, "\"") orelse return null else path;
         if (raw.len >= std.posix.PATH_MAX or !safe(raw) or std.mem.startsWith(u8, raw, "/") or std.mem.startsWith(u8, raw, "~")) return null;
         const end = cursor + @intFromBool(quoted and std.mem.startsWith(u8, after, "\""));
-        return .{ .start = start, .end = end, .raw = raw, .mention = mention, .quoted = quoted, .space = mention and (end == text.len or !std.ascii.isWhitespace(text[end])) };
+        return .{ .start = start, .end = end, .raw = raw, .mention = mention, .quoted = quoted, .space = mention and !startsSpace(text[end..]) };
     }
 };
 

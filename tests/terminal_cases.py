@@ -76,7 +76,7 @@ def owner(argv):
 
 
 @contextlib.contextmanager
-def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None,controlling=False,pass_fds=()):
+def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None,controlling=False,pass_fds=(),stderr_fd=None):
     master,slave=pty.openpty()
     try:
         fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',24,80,0,0))
@@ -89,7 +89,7 @@ def terminal(case,*args,script=None,status=0,term='xterm-256color',error=None,co
                 exe=case.replay_app
                 env['RHO_TEST_TRACE_FD']=str(trace.fileno())
             argv=[exe,*args]
-            with sp.Popen(owner(argv) if controlling else argv,stdin=slave,stdout=slave,stderr=err,env=env,cwd=case.wd,
+            with sp.Popen(owner(argv) if controlling else argv,stdin=slave,stdout=slave,stderr=err if stderr_fd is None else stderr_fd,env=env,cwd=case.wd,
                           pass_fds=(trace.fileno(),*pass_fds)) as proc:
                 screen=Screen(master,slave,proc)
                 screen.original=before

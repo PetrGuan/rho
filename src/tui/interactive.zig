@@ -55,7 +55,7 @@ const Ui = struct {
     warned: bool = false,
     rejected: bool = false,
     restoring: bool = false,
-    filled: bool = false,
+    hold_enter: bool = false,
     dialog: ?Dialog = null,
 
     fn banner(self: *Ui) !void {
@@ -151,8 +151,9 @@ const Ui = struct {
         };
         if (update == .none or update == .waiting) return;
         self.redraw = true;
+        // Even a failed lookup can have an Enter queued for the expected menu.
+        if (update != .menu) self.hold_enter = true;
         switch (update) {
-            .applied => self.filled = true,
             .empty => try self.term.write("\r\n[No completions]\r\n"),
             .busy => try self.term.write("\r\n[Completion busy]\r\n"),
             .too_many => try self.term.write("\r\n[Too many completions · type a longer prefix]\r\n"),
@@ -521,13 +522,14 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        if (self.filled and k == .enter) return;
+        if (self.hold_enter and k == .enter) return;
         if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
         if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
             if (k == .escape or (k == .enter and self.picker.waiting())) {
+                self.hold_enter = true;
                 self.picker.dismiss();
                 self.redraw = true;
                 return;
@@ -757,7 +759,7 @@ const Ui = struct {
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
-            if ((self.restoring or self.filled) and !self.stopping and !self.pause) {
+            if ((self.restoring or self.hold_enter) and !self.stopping and !self.pause) {
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
@@ -768,7 +770,7 @@ const Ui = struct {
                 if (self.restoring) self.parser.discardPartial();
                 self.restoring = false;
                 // Completion protects submission only. Preserve edits and pastes following Tab.
-                if (!self.parser.partial()) self.filled = false;
+                if (!self.parser.partial()) self.hold_enter = false;
             }
             var fds = [_]c.pollfd{
                 .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 },
