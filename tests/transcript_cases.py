@@ -243,6 +243,21 @@ class TranscriptCases:
             t.send(b'\x03\x04')
         self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
 
+    def test_pty_transcript_control_inside_an_escape_cannot_repeat_across_handoff(self):
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);t.send(b'draft');t.until(READY+b'draft');t.send(b'\x1b\x03\x03')
+            t.until(READY);t.send(b'\x1b\x04\x04')  # no handoff: an independent key still works
+        from compaction_cases import summary
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        for prefix in (b'\x1b',b'\x1b[1',b'\x1bO'):
+            with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
+                t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);g=Grid(t)
+                first=g.frame(F6);t.send(F6+prefix+b'\x04');returned(t)
+                self.assertEqual(g.frame(b'\x04'+F6),first);t.send(F6);returned(t);t.send(b'/compact\r'+prefix+CONFIRM)
+                t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(CONFIRM+b'\x05!')
+                t.until(READY+b'/compact!');t.send(b'\x03\x04')
+            self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
+
     def test_pty_transcript_focus_review_is_not_confirmed_by_held_enter_or_old_keys(self):
         from compaction_cases import summary
         self.auto_settings(enabled=False,keepRecentTokens=1)

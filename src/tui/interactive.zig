@@ -57,7 +57,6 @@ const Ui = struct {
     held: bool = false,
     warned: bool = false,
     rejected: bool = false,
-    restoring: enum { none, draft, view } = .none,
     hold_enter: bool = false,
     dialog: ?Dialog = null,
 
@@ -232,7 +231,7 @@ const Ui = struct {
         const action = self.run.change.?.action;
         const compact = action == .compact;
         self.redraw = true;
-        self.restoring = if (action == .tree or compact) .draft else .none;
+        self.parser.handoff = if (action == .tree or compact) .draft else .none;
         const result = self.run.finishChange() catch |err| {
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
@@ -317,7 +316,7 @@ const Ui = struct {
             if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
             self.editor.rows.preferred = null;
             self.editor.typing = false;
-            self.restoring = .draft;
+            self.parser.handoff = .draft;
             try self.term.write(if (expanded != null) "\r\n[Paste expanded" else "\r\n[Review draft");
             try self.term.write(if (self.editor.review.?.reason == .focus) " · Ctrl+Y to confirm: " else " · next Enter: ");
             var notice = intent.notice();
@@ -462,7 +461,7 @@ const Ui = struct {
         self.editor.typing = false;
         self.editor.reviewed = .pending;
         self.redraw = true;
-        self.restoring = .view;
+        self.parser.handoff = .view;
     }
     fn cancel(self: *Ui) !void {
         if (self.view.active) return self.leaveView();
@@ -553,13 +552,13 @@ const Ui = struct {
             (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
         self.parser.discarded_enter = false;
         if (self.hold_enter and k == .enter) return;
-        if (k == .confirm and (self.restoring != .none or self.hold_enter or self.view.active or self.picker.active != null)) return self.parser.discardKey(k);
-        if (self.restoring == .view and (k == .escape or k == .eof or k == .interrupt or k == .enter)) {
+        if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.view.active or self.picker.active != null)) return self.parser.discardKey(k);
+        if (self.parser.handoff == .view and (k == .escape or k == .eof or k == .interrupt or k == .enter)) {
             self.parser.discardKey(k);
             if (k == .escape) self.parser.dismissedEscape();
             return;
         }
-        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring != .none) switch (k) {
+        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.parser.handoff != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
@@ -650,7 +649,7 @@ const Ui = struct {
                     self.stopping = true;
                     self.rest = &.{};
                     self.out.session.abort();
-                } else if (self.restoring == .none and !self.parser.stale) {
+                } else if (self.parser.handoff == .none and !self.parser.stale) {
                     // An old Ctrl+D must not delete the slash of a newly revealed local command.
                     try self.editor.edit(.delete);
                     self.redraw = true;
@@ -820,7 +819,7 @@ const Ui = struct {
         }
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
-            if (tty.interrupted.swap(false, .acq_rel) and self.restoring != .view) {
+            if (tty.interrupted.swap(false, .acq_rel) and self.parser.handoff != .view) {
                 // On view exit the handoff still needs the old key prefix to discard its tail.
                 if (!self.view.active) self.parser.interrupt();
                 try self.cancel();
@@ -850,11 +849,11 @@ const Ui = struct {
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
-            try self.term.cursor(!self.view.active and self.restoring == .none and (!self.run.active() or self.dialog != null));
+            try self.term.cursor(!self.view.active and self.parser.handoff == .none and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
-            if ((self.restoring != .none or self.hold_enter) and !self.stopping and !self.pause) {
+            if ((self.parser.handoff != .none or self.hold_enter) and !self.stopping and !self.pause) {
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
@@ -864,10 +863,10 @@ const Ui = struct {
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
                 // Resolve a second bare ESC on the old side of the handoff. Otherwise the
                 // next fresh text (even "OK", an apparent SS3 key) can disappear.
-                if (self.restoring != .none and (self.restoring != .view or self.parser.state != .esc)) {
+                if (self.parser.handoff != .none and (self.parser.handoff != .view or self.parser.state != .esc)) {
                     self.parser.discardPartial();
                     try self.term.cursor(true);
-                    self.restoring = .none;
+                    self.parser.handoff = .none;
                 }
                 // Completion protects submission only. Preserve edits and pastes following Tab.
                 if (self.hold_enter and !self.parser.pendingKey()) {

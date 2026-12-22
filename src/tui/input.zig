@@ -64,6 +64,7 @@ pub const Parser = struct {
     stale: bool = false,
     pressed: ?u21 = null,
     encoding: Encoding = .legacy,
+    handoff: enum { none, draft, view } = .none,
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
 
@@ -298,6 +299,12 @@ pub const Parser = struct {
                 }
                 self.used = 0;
             }
+            // A control swallowed inside an unfinished escape can still repeat after focus
+            // changes. Paste payload has already been handled above and is never a key.
+            if ((self.handoff != .none or self.stale) and self.state != .normal) if (control(byte)) |key| switch (key) {
+                .interrupt, .eof, .pause, .confirm => self.discardKey(key),
+                else => {},
+            };
             if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
                 self.state = .normal;
                 continue;
