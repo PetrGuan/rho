@@ -1,6 +1,5 @@
 """Model identity, not credentials or metadata, selects an explicitly authorized route."""
 import json
-import os
 import socket
 import subprocess as sp
 from contract import Server,pack,stream
@@ -64,6 +63,37 @@ class SelectionCases:
         with self.rpc('--model','one:low:high') as c:self.assertEqual(current(c),('local','one','high'))
         with self.rpc('--model','one:off','--thinking','minimal') as c:self.assertEqual(current(c),('local','one','minimal'))
         self.assertIn('InvalidModel',self.manage('--model',':high','--mode','rpc',fail=True))
+
+    def test_selection_continue_without_log_uses_fresh_scope_before_configured_default(self):
+        self.choices();self.manage('--set-settings',pack(dict(defaultModel='fallback',defaultThinkingLevel='low')))
+        with Server([stream([dict(content='ok')])]) as srv:
+            self.assertEqual(self.manage('--continue','--models','one:high','--base-url',srv.url,'-p','fresh'),'ok\n')
+        request,=srv.requests;self.assertEqual((request['model'],request['reasoning_effort']),('one','high'))
+
+    def test_selection_reload_keeps_the_explicit_suffix_without_a_second_catalog_read(self):
+        state=self.choices();self.manage('--set-settings',pack(dict(defaultThinkingLevel='low')))
+        with self.rpc('--model','one:high',script=dict(responses=[stream([dict(content='ok')])])) as c:
+            self.manage('--set-settings',pack(dict(defaultThinkingLevel='off')))
+            (state/'models.json').write_text('{bad');c.call('rho_reload')
+            self.assertEqual(current(c),('local','one','high'));ask(c,'after reload')
+        req,=[e['body'] for e in c.trace if e['type']=='request']
+        self.assertEqual((req['model'],req['reasoning_effort']),('one','high'))
+
+    def test_selection_exact_spelling_beats_folded_candidates_before_provider_ties(self):
+        state=self.resource_home();models=state/'models.json'
+        save(models,dict(providers=dict(local=dict(models=[dict(id='agent')]),openai=dict(models=[dict(id='AGENT')]))))
+        with self.rpc('--models','agent') as c:self.assertEqual(current(c),('local','agent','off'))
+        self.assertIn('local/agent, openai/AGENT',self.manage('--models','Agent','--mode','rpc',fail=True))
+        save(models,dict(providers=dict(local=dict(models=[dict(id=m) for m in ['AGENT','Agent','agent']]))))
+        with self.rpc('--model','agent:low') as c:self.assertEqual(current(c),('local','agent','low'))
+        self.assertIn('AmbiguousModelCase',self.manage('--model','AgEnT:low','--mode','rpc',fail=True))
+
+    def test_selection_session_management_ignores_irrelevant_model_suffix(self):
+        state=self.resource_home();(state/'models.json').write_text('{bad');(state/'models.json').chmod(0o600)
+        self.assertEqual(self.manage('--list-sessions','--model','unused:low'),'')
+        source=self.wd/'fixture.jsonl'
+        source.write_text(pack(dict(type='session',version=3,id='imported',cwd=str(self.wd)))+'\n')
+        self.assertEqual(self.manage('--import-session',source,'--model','unused:low'),'imported\n')
 
     def test_selection_restores_branch_without_forcing_scope_or_inheriting_its_thinking(self):
         self.choices();self.manage('--set-settings',pack(dict(defaultModel='fallback',defaultThinkingLevel='low')))

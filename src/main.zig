@@ -164,14 +164,20 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     const edit_input = if (options.context_edit != null) try piped(a, tty) else "";
     if (options.context_edit != null and edit_input.len == 0) return error.ExpectedContextEditJson;
     const explicit_model = options.model != null;
-    const launch = options;
+    var launch = options;
     var startup = try config.start(a, gpa, cwd, &options, null);
     defer startup.close();
     if (startup.handled) return 0;
-    const configured = options;
+    var configured = options;
     parsing.* = true;
     if (!try @import("models/select.zig").apply(a, gpa, cwd, startup.user, &launch, &options)) return 1;
     parsing.* = false;
+    // Reload must compare the effective CLI override, without resolving the catalog again.
+    if (options.explicit_thinking and !launch.explicit_thinking) {
+        launch.explicit_thinking = true;
+        launch.thinking = options.thinking;
+        configured.thinking = options.thinking;
+    }
     const defaults: rpc.Defaults = .{
         .model = options.model orelse if (replay) "mock" else "",
         .thinking = @tagName(options.thinking),
@@ -180,10 +186,6 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
         .unscoped_model = configured.model orelse if (replay) "mock" else "",
         .unscoped_thinking = @tagName(configured.thinking),
     };
-    if (!explicit_model and options.session != null and (options.session.? == .open or options.session.? == .recent)) {
-        options.model = configured.model;
-        options.thinking = configured.thinking;
-    }
     var history: msg.History = .{};
     defer history.deinit(gpa);
     var journal: ?store.Journal = null;
@@ -231,6 +233,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
                 } else if (!explicit_model and book.file != null) {
                     const name = try prior.resumeModel(@tagName(options.provider.?), defaults.unscoped_model);
                     options.model = try a.dupe(u8, name);
+                    options.thinking = configured.thinking;
                 }
                 if (!options.explicit_thinking and prior.provider == options.provider) if (prior.thinking) |level| {
                     options.thinking = level;

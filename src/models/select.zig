@@ -27,6 +27,7 @@ fn pick(a: Allocator, catalog: inventory.Snapshot, query: resolve.Query) !?resol
 /// Keep the literal --model path independent of external metadata unless syntax requires a lookup.
 /// Returns false only after reporting an ambiguity with the verified catalog's candidates.
 pub fn apply(owned: Allocator, gpa: Allocator, cwd: Bytes, user: ?dirs.Location, launch: *const cli.Options, options: *cli.Options) !bool {
+    if (launch.session) |choice| if (choice == .list or choice == .import) return true;
     if (launch.scope == null and (launch.model == null or resolve.suffix(launch.model.?) == null)) return true;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();

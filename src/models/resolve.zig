@@ -86,6 +86,7 @@ fn exact(a: Allocator, rows: []const Model, q: Query, split: ?Prefix, text: Byte
     var found: [count]Hit = @splat(.{});
     var named: ?Provider = null;
     var wrong_kind = false;
+    var literal_case = false;
     for (rows) |*row| {
         if (q.provider != null and row.provider != q.provider.?) continue;
         const direct = split != null and row.provider == split.?.provider and std.ascii.eqlIgnoreCase(row.id, id);
@@ -96,6 +97,7 @@ fn exact(a: Allocator, rows: []const Model, q: Query, split: ?Prefix, text: Byte
         }
         const slot = &found[@backingInt(row.provider)];
         const same_case = std.mem.eql(u8, row.id, if (direct) id else text);
+        if (split == null and same_case) literal_case = true;
         const priority: u8 = (if (direct) @as(u8, 3) else 1) + @as(u8, @intFromBool(same_case));
         if (priority > slot.priority) {
             slot.* = .{ .priority = priority, .row = row };
@@ -107,6 +109,7 @@ fn exact(a: Allocator, rows: []const Model, q: Query, split: ?Prefix, text: Byte
     var usable: usize = 0;
     var chosen: usize = 0;
     for (found) |entry| if (entry.row) |row| {
+        if (literal_case and entry.priority == 1) continue;
         if (entry.tied) return error.AmbiguousModelCase;
         matches[n] = .{ .provider = row.provider, .id = row.id, .thinking = level, .custom = false, .adapter = row.adapter };
         if (q.usable(row.provider)) {
