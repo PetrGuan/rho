@@ -126,6 +126,9 @@ pub const Reports = struct {
         }
         self.refresh = true; // Same appearance, possibly a new palette.
     }
+    pub fn expectsOsc(self: *const Reports, body: Bytes) bool {
+        return (self.status_pending and std.mem.eql(u8, body, "7501;?")) or (self.pending != null and parse(body) != null);
+    }
     pub fn osc(self: *Reports, body: Bytes) void {
         if (self.pending == null or self.older or self.refresh) return;
         const batch = &self.pending.?;

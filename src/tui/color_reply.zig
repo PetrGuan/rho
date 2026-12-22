@@ -58,8 +58,8 @@ pub fn classify(p: ?*const Reports, text: Bytes) Decision {
     if (st and last != '\\') return .literal;
     if (st or last == 7) {
         const body = text[1 .. text.len - 1 - @intFromBool(st)];
-        if (std.mem.eql(u8, body, "7501;?")) return if (p == null or p.?.status_pending) .report else .literal;
-        return if (p != null and p.?.pending != null and colors.parse(body) != null) .report else .literal;
+        const expected = if (p) |session| session.expectsOsc(body) else std.mem.eql(u8, body, "7501;?");
+        return if (expected) .report else .literal;
     }
     return if (possibleOsc(p, text[1..])) .wait else .literal;
 }
@@ -191,6 +191,36 @@ test "draft handoff drops only the incomplete key across every byte boundary" {
             try p.expire(200, &q);
             try p.feed(sequence[cut..], 201, &q);
             try p.feed("x\r", 202, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
+    }
+}
+
+test "an unmatched suffix delivers a deferred editor Escape before fresh text" {
+    for ([_]Bytes{ "n", "[g", "OK", "]0" }) |text| {
+        var p: Parser = .{ .gpa = std.testing.allocator, .encoding = .csi };
+        defer p.deinit();
+        p.discardKey(.eof);
+        p.encoding = .legacy;
+        var sink: Probe = .{ .wanted = if (text.len == 1) &.{ .escape, .{ .text = text } } else &.{ .escape, .{ .text = text[0..1] }, .{ .text = text[1..] } } };
+        try p.feed("\x1b", 10, &sink);
+        try p.expire(60, &sink);
+        try p.feed(text, 70, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
+    }
+}
+
+test "a new clear is not the terminator of a stale key" {
+    for ([_]Bytes{ "\x1b", "\x1b[117;", "\x1bO", "\xe6\x9c", "\x1b]7501;?" }) |prefix| {
+        for ([_]Bytes{ "\x1b[117;5u", "\x1b[27;5;117~", "\x15" }) |clear| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = &.{ .clear, .enter } };
+            try p.feed(prefix, 0, &q);
+            p.discardPartial();
+            for (clear) |byte| try p.feed(&.{byte}, 100, &q);
+            if (std.mem.startsWith(u8, prefix, "\x1b]") and clear.len == 1) try p.feed("old payload\r\x07", 100, &q);
+            try p.feed("\r", 101, &q);
             try std.testing.expectEqual(q.wanted.len, q.index);
         }
     }

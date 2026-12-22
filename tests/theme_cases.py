@@ -420,6 +420,24 @@ class ThemeCases:
                 t.send(b'/tree private-id\r');t.until(b'Ctrl+Y to confirm');t.until(b'private/tree private-id');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t))
 
+    def test_pty_theme_escape_after_an_empty_color_value_cancels_before_a_write(self):
+        self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
+        with Server([request,CASES['read'][1]]) as peer:
+            peer.before_body=lambda:peer.release.wait(4)
+            with terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'\x1b]11;');time.sleep(.04);t.send(b'\x1b')
+                time.sleep(.075);peer.release.set();t.until(PROMPT)
+                self.assertFalse((self.wd/'cancelled').exists());t.send(b'\x04')
+        self.assertEqual(len(peer.requests),1)
+
+    def test_pty_theme_unrelated_osc_after_da1_does_not_own_future_escape_or_backslash(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(DA+b'private');t.until(PROMPT+b'private');frame(t,F6+b'\x1b]0;')
+            t.proc.send_signal(signal.SIGINT);returned(t);t.send(b'\x1b');t.until(PROMPT,1)
+            t.send(b'\\alpha\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+        self.assertEqual(sent(t),[r'\alpha'])
+
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:

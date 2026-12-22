@@ -225,12 +225,19 @@ pub const Parser = struct {
             self.len += 1;
         } else self.full = true;
     }
+    fn expectsSt(self: *const Parser) bool {
+        const p = self.palette orelse return false;
+        return self.osc and !self.full and p.expectsOsc(self.sequence[0..self.len]);
+    }
+    pub fn waitingForEscape(self: *const Parser) bool {
+        return !self.stale and (self.state == .esc or (self.state == .control_esc and self.palette != null and !self.expectsSt()));
+    }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
         if (now - self.last < 35) return;
         try self.expireTerminator(now, sink);
         // A palette reply can outlive focus. Wait for ST or classify a non-ST suffix in feed.
-        if (self.stale and self.state == .control_esc and !(self.osc and self.palette != null)) {
+        if (self.state == .control_esc and (self.stale or self.palette != null) and !self.expectsSt()) {
             self.stale = false;
             self.begin(.esc);
         }
@@ -345,7 +352,7 @@ pub const Parser = struct {
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
             if (self.state == .control_esc) {
-                if (byte == '\\' and self.osc and self.palette != null and now - self.last >= 35) try sink.key(.report_guard);
+                if (byte == '\\' and self.expectsSt() and now - self.last >= 35) try sink.key(.report_guard);
                 try self.expire(now, sink);
                 if (!self.stale) break;
             }
@@ -373,6 +380,7 @@ pub const Parser = struct {
         if (self.state == .interrupted) {
             start += try self.afterGap(now, input[start..], sink);
         } else if (!self.stale and now - self.last >= 35) {
+            if (self.palette != null and self.state == .control_esc and (!self.expectsSt() or (start < input.len and input[start] != '\\'))) self.begin(.esc);
             if (self.possibleTerminator() and start < input.len and input[start] != '\\') try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
         }
@@ -466,6 +474,7 @@ pub const Parser = struct {
                 continue;
             }
             if (self.prefix != 0) {
+                if (self.prefix == 1 and byte == '\\' and self.palette != null and self.palette.?.pending != null) try sink.key(.report_guard);
                 // A timed-out bare ESC can be the first byte of an asynchronous reply.
                 if (self.palette != null and ((self.prefix == 1 and byte == ']' and self.palette.?.pending != null) or (self.prefix == 2 and byte == '?'))) {
                     self.prefix = 0;
@@ -881,20 +890,6 @@ test "an expired repeat of an Option chord cannot cancel or exit the restored ed
     try std.testing.expectEqual(sink.wanted.len, sink.index);
 }
 
-test "an unmatched suffix delivers a deferred editor Escape before fresh text" {
-    for ([_]Bytes{ "n", "[g", "OK", "]0" }) |text| {
-        var p: Parser = .{ .gpa = std.testing.allocator, .encoding = .csi };
-        defer p.deinit();
-        p.discardKey(.eof);
-        p.encoding = .legacy;
-        var sink: Probe = .{ .wanted = if (text.len == 1) &.{ .escape, .{ .text = text } } else &.{ .escape, .{ .text = text[0..1] }, .{ .text = text[1..] } } };
-        try p.feed("\x1b", 10, &sink);
-        try p.expire(60, &sink);
-        try p.feed(text, 70, &sink);
-        try std.testing.expectEqual(sink.wanted.len, sink.index);
-    }
-}
-
 test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
     var p: Parser = .{ .gpa = std.testing.allocator };
     defer p.deinit();
@@ -918,22 +913,6 @@ test "split viewport keys stay distinct from releases and from bracketed paste t
 
 test {
     _ = replies;
-}
-
-test "a new clear is not the terminator of a stale key" {
-    for ([_]Bytes{ "\x1b", "\x1b[117;", "\x1bO", "\xe6\x9c", "\x1b]7501;?" }) |prefix| {
-        for ([_]Bytes{ "\x1b[117;5u", "\x1b[27;5;117~", "\x15" }) |clear| {
-            var p: Parser = .{ .gpa = std.testing.allocator };
-            defer p.deinit();
-            var q: Probe = .{ .wanted = &.{ .clear, .enter } };
-            try p.feed(prefix, 0, &q);
-            p.discardPartial();
-            for (clear) |byte| try p.feed(&.{byte}, 100, &q);
-            if (std.mem.startsWith(u8, prefix, "\x1b]") and clear.len == 1) try p.feed("old payload\r\x07", 100, &q);
-            try p.feed("\r", 101, &q);
-            try std.testing.expectEqual(q.wanted.len, q.index);
-        }
-    }
 }
 
 test "modifyOtherKeys and CSI-u agree on cancellation, EOF and Alt+Enter" {
