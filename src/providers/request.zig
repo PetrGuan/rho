@@ -21,6 +21,7 @@ pub const Dispatch = struct {
     }
 };
 
+pub const Grant = @import("../auth/key.zig").Grant;
 pub const Request = struct { body: Bytes, credential: ?Bytes, cancel: *const os.Cancel, dispatch: ?Dispatch = null };
 pub const Provider = struct {
     ctx: *anyopaque,
@@ -28,7 +29,7 @@ pub const Provider = struct {
     send: *const fn (*anyopaque, Request, *chat.Decoder) anyerror!?msg.Message,
     /// Verify availability without issuing a request; resolve request credentials later.
     check: ?*const fn (*anyopaque, chat.Model, *const os.Cancel) anyerror!void = null,
-    credential: ?*const fn (*anyopaque, Allocator, chat.Model) anyerror!?Bytes = null,
+    credential: ?*const fn (*anyopaque, chat.Model, *const os.Cancel) anyerror!?Grant = null,
 };
 
 pub fn check(s: *Session) !void {
@@ -54,8 +55,8 @@ pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Sourc
     var direct: ?Receipt = null;
     const delivered = switch (source) {
         .request => turn(s, arena, decoder, &direct),
-        .summary => |body| deliver(s, arena, decoder, body, null, &direct),
-        .warm => |w| deliver(s, arena, decoder, w.body, w.window, &direct),
+        .summary => |body| deliver(s, decoder, body, null, &direct),
+        .warm => |w| deliver(s, decoder, w.body, w.window, &direct),
     };
     // Resolve cancellation once for both the caller and the span. A failed refresh always
     // reports the transport error; a turn also preserves a broken output stream.
@@ -84,15 +85,17 @@ fn turn(s: *Session, arena: Allocator, decoder: *chat.Decoder, receipt: *?Receip
     if (s.compaction.enabled and s.compaction.maxTokens != null) model.output_limit = s.compaction.limit(try @import("../recovery.zig").estimate(s, arena, transformed));
     const body = try @import("chat_context.zig").project(arena, model, transformed, if (s.compaction.enabled) &decoder.usage else null);
     const start = if (s.warming != null) s.clock.now() else 0;
-    const answer = try deliver(s, arena, decoder, body, null, receipt);
+    const answer = try deliver(s, decoder, body, null, receipt);
     try s.cancel.check();
     if (s.warming) |w| if (decoder.input_known) w.remember(s, start, model, history, body, answer);
     return answer;
 }
 
-fn deliver(s: *Session, arena: Allocator, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch, receipt: *?Receipt) !msg.Message {
+fn deliver(s: *Session, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch, receipt: *?Receipt) !msg.Message {
     try s.cancel.check();
-    const credential = if (s.provider.credential) |get| try get(s.provider.ctx, arena, s.model) else null;
+    const grant = if (s.provider.credential) |get| try get(s.provider.ctx, s.model, &s.cancel) else null;
+    defer if (grant) |key| key.deinit();
+    const credential = if (grant) |key| key.value() else null;
     // A backoff or slow projection can outlive the original session file identity.
     if (s.journal) |j| try j.check();
     try s.cancel.check();

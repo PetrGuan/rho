@@ -14,6 +14,7 @@ from contract import CASES, batch, pack, stream
 from session_cases import file_rows
 
 FAKE='fixture-bearer-123'
+STORED='synthetic-stored-openai-key'
 
 
 class Exchange(http.server.BaseHTTPRequestHandler):
@@ -212,6 +213,158 @@ class TransportCases:
             self.assertEqual(p.returncode,1)
             self.assertIn(b'CertificateVerificationFailed',p.stderr)
             self.assertEqual(srv.requests,[])
+
+    def test_transport_tls_stored_key_precedence_and_account_binding_across_tool_continuations(self):
+        from inventory_cases import save
+        cert=self.cert();state=self.resource_home();path=state/'auth.json'
+        (self.wd/'example.txt').write_text('sample-123\n')
+        self.assertNotIn(STORED.encode(),self.app.read_bytes())
+        for change in ('none','logout','replace','command','corrupt'):
+            save(path,dict(openai=dict(type='api_key',key=STORED)))
+            def respond(peer,i):
+                if i==0 and change!='none':
+                    if change=='logout':path.unlink()
+                    elif change=='corrupt':path.write_text('{'+STORED)
+                    else:save(path,dict(openai=dict(type='api_key',key='!touch executed' if change=='command' else STORED+'-replacement')))
+                peer.reply(CASES['read'][i])
+            with endpoint(respond,cert) as srv:
+                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+                p=self.transport('--provider','openai','--model','mock','--mode','json','-p','inspect',probe=True,env=env)
+                self.assertEqual((p.returncode,p.stderr),(0,b''));self.assertNotIn(STORED.encode(),p.stdout+p.stderr)
+                self.assertNotIn(STORED,pack(srv.requests));self.assertNotIn(FAKE,pack(srv.requests))
+                self.assertEqual(len(srv.requests),2 if change=='none' else 1)
+                self.assertTrue(all(headers==['Bearer '+STORED] for headers in srv.auth))
+                answer=[e['message'] for e in map(json.loads,p.stdout.splitlines()) if e['type']=='message_end'][-1]
+                if change=='none':self.assertEqual(answer['stopReason'],'stop')
+                else:
+                    err={'command':'UnsupportedCredentialSource','corrupt':'InvalidCredentialStore'}.get(change,'CredentialChanged')
+                    self.assertEqual((answer['stopReason'],answer['errorMessage']),('error',err))
+                    self.assertFalse(answer.get('requestOutcomeUnknown'))
+        self.assertFalse((self.wd/'executed').exists())
+        for file in self.logs():self.assertNotIn(STORED.encode(),file.read_bytes())
+
+    def test_transport_tls_logout_blocks_retry_and_second_summary_request(self):
+        from inventory_cases import save
+        from retry_cases import reject
+        from rpc_cases import Client
+        if not self.tls_probe:self.skipTest('run zig build test for the isolated TLS probe')
+        cert=self.cert();state=self.resource_home();path=state/'auth.json'
+        save(state/'settings.json',dict(retry=dict(enabled=True,baseDelayMs=1),compaction=dict(enabled=False,keepRecentTokens=1)))
+        for retry in (True,False):
+            save(path,dict(openai=dict(type='api_key',key=STORED)))
+            def respond(peer,i):
+                if i==(0 if retry else 2):path.unlink()
+                if retry:reject(peer)
+                else:peer.reply(stream([dict(content='synthetic text')]))
+            with endpoint(respond,cert) as srv:
+                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+                with sp.Popen([self.tls_probe,'--mode','rpc','--model','openai/mock','--no-session'],cwd=self.wd,
+                              env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                    c=Client(p)
+                    try:
+                        c.call('prompt',message='first question');c.until('agent_settled')
+                        if retry:
+                            end,=[e for e in c.seen if e['type']=='auto_retry_end']
+                            self.assertEqual((end['success'],end['finalError']),(False,'CredentialChanged'))
+                        else:
+                            c.call('prompt',message='second question');c.until('agent_settled');before=c.call('get_entries')
+                            self.assertEqual(c.call('compact',ok=False),'CredentialChanged')
+                            self.assertEqual(c.call('get_entries'),before)
+                        c.finish();self.assertFalse(p.stderr.read());self.assertEqual(len(srv.requests),1 if retry else 3)
+                        self.assertTrue(all(headers==['Bearer '+STORED] for headers in srv.auth))
+                        for key in (STORED,FAKE):self.assertNotIn(key,pack(c.seen)+pack(srv.requests))
+                    finally:
+                        if p.poll() is None:p.kill()
+                        c.reader.join(4)
+
+    def test_transport_unusable_stored_credentials_block_fallback_and_never_affect_local(self):
+        from inventory_cases import save
+        cert=self.cert();state=self.resource_home();path=state/'auth.json'
+        with endpoint(lambda p,i:p.reply('unexpected'),cert) as srv:
+            env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+            for item in (dict(type='api_key',key='!touch never'),dict(type='api_key',key='$RHO_TEST_TLS_KEY'),
+                         dict(type='oauth',access=STORED,refresh=STORED,expires=0),dict(type='api_key',key='space '+STORED),
+                         dict(type='api_key',key='different-fixture')):
+                save(path,dict(openai=item))
+                p=self.transport('--model','openai/mock','-p','inspect',probe=True,env=env)
+                self.assertEqual((p.returncode,p.stdout),(1,b''));self.assertNotIn(STORED.encode(),p.stderr)
+            save(path,dict(openai=dict(type='api_key',key=STORED)));path.chmod(0o644)
+            p=self.transport('--model','openai/mock','-p','inspect',probe=True,env=env)
+            self.assertEqual(p.returncode,1);self.assertIn(b'UnsafeStateFile',p.stderr)
+            path.chmod(0o600);path.write_text('{'+STORED)
+            p=self.transport('--model','openai/mock','-p','inspect',probe=True,env=env)
+            self.assertEqual(p.returncode,1);self.assertIn(b'InvalidCredentialStore',p.stderr)
+            self.assertFalse(srv.requests or self.logs() or (self.wd/'never').exists())
+        with endpoint(lambda p,i:p.reply(stream([dict(content='local')]))) as srv:
+            p=self.transport('--no-session','--model','local/openai/mock','--base-url',srv.url,'-p','inspect',env=dict(self.env,OPENAI_API_KEY=FAKE))
+            self.assertEqual((p.returncode,p.stdout,srv.auth),(0,b'local\n',[[]]))
+
+    def test_transport_rpc_missing_marker_cannot_clear_an_already_observed_review(self):
+        import fcntl,socket
+        from inventory_cases import save
+        from rpc_cases import Client
+        if not self.tls_probe:self.skipTest('run zig build test for the isolated TLS probe')
+        cert=self.cert();default=self.resource_home();state=Path(self.env['HOME'])/'private'
+        state.mkdir(mode=0o700);marker=state/'.auth-openai.lock';save(state/'auth.json',{})
+        for timing in ('before','in_place','new','disappears','replaced','inaccessible'):
+            with self.subTest(timing=timing),endpoint(lambda p,i:p.reply(stream([dict(content='unexpected')])),cert) as srv:
+                marker.unlink(missing_ok=True)
+                if timing!='new':
+                    marker.write_bytes(b'' if timing=='in_place' else b'\0');marker.chmod(0o600)
+                lookup=timing in ('disappears','replaced','inaccessible')
+                parent,child=socket.socketpair()
+                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+                env['RHO_TEST_MARKER_FD' if lookup else 'RHO_TEST_STORE_WAIT_FD']=str(child.fileno())
+                with parent,child,sp.Popen([self.tls_probe,'--mode','rpc','--model','openai/mock','--agent-dir',state],cwd=self.wd,env=env,
+                        pass_fds=(child.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                    c=Client(p);child.close();parent.settimeout(4)
+                    try:
+                        if timing=='before':self.assertEqual(c.call('prompt',message='first',ok=False),'RotationNeedsReview')
+                        else:
+                            lock=os.open(state,os.O_RDONLY)
+                            try:
+                                if not lookup:fcntl.flock(lock,fcntl.LOCK_EX)
+                                key=c.send('prompt',message='first');self.assertEqual(parent.recv(1),b'!')
+                                if timing=='inaccessible':default.chmod(0)
+                                elif lookup:
+                                    marker.unlink()
+                                    if timing=='replaced':marker.touch(mode=0o600)
+                                else:marker.write_bytes(b'\0');marker.chmod(0o600)
+                            finally:os.close(lock);parent.close()
+                            row=c.until('response',key);default.chmod(0o700)
+                        marker.unlink(missing_ok=True)
+                        self.assertEqual(c.call('prompt',message='second',ok=False),'RotationNeedsReview')
+                        if timing!='before':self.assertEqual((row['success'],row.get('error')),(False,'RotationNeedsReview'))
+                        self.assertEqual(c.call('get_messages')['messages'],[]);c.finish()
+                        self.assertFalse(srv.requests or list(state.glob('sessions/*/*.jsonl')) or p.stderr.read())
+                    finally:
+                        default.chmod(0o700)
+                        if p.poll() is None:p.kill()
+                        c.reader.join(4)
+
+    def test_transport_rpc_cancels_a_locked_stored_key_before_sending_or_logging(self):
+        import fcntl,socket
+        from inventory_cases import save
+        from rpc_cases import Client
+        if not self.tls_probe:self.skipTest('run zig build test for the isolated TLS probe')
+        cert=self.cert();state=self.resource_home();save(state/'auth.json',dict(openai=dict(type='api_key',key=STORED)))
+        lock=os.open(state,os.O_RDONLY);parent,child=socket.socketpair()
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            with parent,child,endpoint(lambda p,i:p.reply('unexpected'),cert) as srv:
+                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]),RHO_TEST_STORE_WAIT_FD=str(child.fileno()))
+                with sp.Popen([self.tls_probe,'--mode','rpc','--model','openai/mock'],cwd=self.wd,env=env,pass_fds=(child.fileno(),),
+                              stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                    child.close();parent.settimeout(4);c=Client(p)
+                    try:
+                        key=c.send('prompt',message='inspect');self.assertEqual(parent.recv(1),b'!');parent.close()
+                        self.assertTrue(c.call('get_state')['isPreflighting']);c.call('abort')
+                        row,=[r for r in c.seen if r.get('id')==key];self.assertEqual(row['error'],'Aborted')
+                        self.assertEqual(c.call('get_messages')['messages'],[]);c.finish();self.assertFalse(p.stderr.read())
+                        self.assertNotIn(STORED,pack(c.seen));self.assertFalse(srv.requests or self.logs())
+                    finally:
+                        if p.poll() is None:p.kill()
+        finally:os.close(lock)
 
     def test_transport_tls_refuses_redirect_and_error_body_without_forwarding_or_retry(self):
         cert=self.cert()

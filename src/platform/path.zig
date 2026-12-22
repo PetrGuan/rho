@@ -403,6 +403,10 @@ pub const CredentialFiles = struct {
         if (self.policy == null) return;
         try self.reject(a, try Future.inTree(a, root, name, cancel));
     }
+    /// Use the caller's observation of a single leaf, including a future destination.
+    pub fn checkLeaf(self: CredentialFiles, a: Allocator, dir: c_int, leaf: Bytes, info: ?c.Stat) !void {
+        try self.reject(a, if (info) |entry| .{ .base = entry, .tail = "" } else try Future.missing(a, dir, leaf));
+    }
     fn reject(self: CredentialFiles, arena: ?Allocator, file: Future) !void {
         const policy = self.policy orelse return;
         for (policy.roots) |entry| {

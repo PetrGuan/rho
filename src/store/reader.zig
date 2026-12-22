@@ -20,6 +20,7 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             thread: ?std.Thread = null,
             readers: usize = 1,
             done: bool = false,
+            forget: bool = false,
             result: anyerror!Snapshot = undefined,
         };
         pub const Lease = struct {
@@ -60,6 +61,21 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             defer scratch.deinit();
             var buf: [std.posix.PATH_MAX]u8 = undefined;
             return self.location.openUserFile(scratch.allocator(), try os.cwd(&buf), filename, create);
+        }
+        /// A sidecar can require opening the directory before borrow() checks the file revision.
+        pub fn observeRoot(self: *Self) !?dirs.Directory {
+            self.gate.lock();
+            const generation = self.generation;
+            self.gate.unlock();
+            const observed = self.open(false);
+            if (observed catch null) |dir| return dir;
+            self.gate.lock();
+            defer self.gate.unlock();
+            if (generation == self.generation) {
+                if (retain and !std.meta.isError(observed)) self.last = null;
+                self.discard();
+            }
+            return observed;
         }
         // A pinned inode alone does not prove private permissions or current Pi exclusions.
         pub fn verifyTarget(self: *Self, root: tree.Root) !void {
@@ -107,6 +123,13 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
                     self.current = null;
                 } else if (retain) job.cancel.stop();
             }
+        }
+        // A provider-specific failure doesn't revoke other readers of the same file.
+        pub fn forgetSecrets(self: *Self) void {
+            self.gate.lock();
+            defer self.gate.unlock();
+            const job = if (self.current) |*v| v else return;
+            if (job.readers == 0) self.discard() else job.forget = true;
         }
         pub fn invalidate(self: *Self) void {
             self.gate.lock();
@@ -172,7 +195,7 @@ pub fn Reader(comptime Snapshot: type, comptime filename: [:0]const u8, comptime
             }
             job.readers -= 1;
             if (job.readers != 0) return;
-            if (job.cancel.stopped() or std.meta.isError(job.result)) {
+            if ((retain and job.forget) or job.cancel.stopped() or std.meta.isError(job.result)) {
                 job.pool.deinit();
                 self.current = null;
             }

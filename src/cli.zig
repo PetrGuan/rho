@@ -8,10 +8,12 @@ pub const version = @import("identity.zig").version;
 pub const help =
     \\rho — native coding agent (read-only by default)
     \\Usage: rho -p [@file ...] [prompt ...] --model ID --base-url http://127.0.0.1:PORT/v1
-    \\       rho -p prompt --model openai/ID    (HTTPS; uses OPENAI_API_KEY)
+    \\       rho -p prompt --model openai/ID    (HTTPS; stored OpenAI key before OPENAI_API_KEY)
     \\       rho --mode json --model ID --base-url URL prompt
     \\       rho --mode rpc       JSONL commands, responses and live session events
     \\       rho auth list [--agent-dir DIR]   Stored provider IDs and types only (JSON)
+    \\       rho auth check --provider openai [--json] [--no-refresh] [--agent-dir DIR]
+    \\                         Offline readiness: 0 ready, 1 not_ready, 2 invalid. No secrets.
     \\       rho --refresh-models --base-url URL [--agent-dir DIR]
     \\                         Fetch one typed public local catalog; update the private cache
     \\       rho --bug-report [--submit PORT [--confirm DIGEST]] < events.jsonl
@@ -102,7 +104,7 @@ pub const Options = struct {
     model: ?Bytes = null,
     list_models: ?Bytes = null,
     refresh_models: bool = false,
-    list_credentials: bool = false,
+    auth: ?enum { list, check } = null,
     provider: ?@import("protocol/message.zig").ProviderId = null,
     openai_shorthand: bool = false,
     expected_model: ?Bytes = null,
@@ -217,12 +219,34 @@ pub fn toolList(list: Bytes, exclude: bool, base: Tools) !Tools {
     return result;
 }
 
+fn authCommand(argv: []const Bytes) !Options {
+    if (argv.len < 2) return error.InvalidAuthCommand;
+    var o: Options = .{};
+    o.auth = if (eql(argv[1], "list")) .list else if (eql(argv[1], "check")) .check else return error.InvalidAuthCommand;
+    var offline = false;
+    var i: usize = 2;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (eql(arg, "--agent-dir") and o.agent_dir == null) {
+            const path = take(argv, &i) catch return error.InvalidAuthCommand;
+            if (path.len == 0 or starts(path, "-")) return error.InvalidAuthCommand;
+            o.agent_dir = path;
+        } else if (o.auth != .check) return error.InvalidAuthCommand else if (eql(arg, "--provider") and o.provider == null) {
+            if (!eql(take(argv, &i) catch return error.InvalidAuthCommand, "openai")) return error.InvalidAuthCommand;
+            o.provider = .openai;
+        } else if (eql(arg, "--json") and o.selected == null) {
+            o.selected = .json;
+        } else if (eql(arg, "--no-refresh") and !offline) {
+            offline = true;
+        } else return error.InvalidAuthCommand;
+    }
+    if (o.auth == .check and o.provider == null) return error.InvalidAuthCommand;
+    return o;
+}
+
 /// Lists live in arena, individual arguments borrow argv.
 pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
-    if (argv.len != 0 and eql(argv[0], "auth")) {
-        if ((argv.len != 2 and argv.len != 4) or !eql(argv[1], "list") or (argv.len == 4 and (!eql(argv[2], "--agent-dir") or argv[3].len == 0))) return error.InvalidAuthCommand;
-        return .{ .list_credentials = true, .agent_dir = if (argv.len == 4) argv[3] else null };
-    }
+    if (argv.len != 0 and eql(argv[0], "auth")) return authCommand(argv);
     // A metadata GET and cache publication require this complete direct invocation.
     if (argv.len != 0 and eql(argv[0], "--refresh-models")) {
         if ((argv.len != 3 and argv.len != 5) or !eql(argv[1], "--base-url") or argv[2].len == 0 or (argv.len == 5 and (!eql(argv[3], "--agent-dir") or argv[4].len == 0))) return error.InvalidCatalogCommand;

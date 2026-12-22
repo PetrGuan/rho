@@ -12,7 +12,9 @@ const Bytes = []const u8;
 const fixture = @hasDecl(@import("root"), "rho_tls_fixture");
 pub const openai_base = "https://api.openai.com/v1";
 const official = openai_base ++ "/chat/completions";
-const max_key = 4096;
+const keys = @import("../auth/key.zig");
+const max_key = keys.max_key;
+const validateKey = keys.validateOpenAI;
 
 pub const Timeouts = struct {
     connect: u32 = 5000,
@@ -43,14 +45,9 @@ pub fn localUrl(a: Allocator, supplied: Bytes, purpose: enum { chat, catalog }) 
     return a.printSentinel("{s}127.0.0.1:{d}{s}{s}{s}", .{ scheme, port, slash, path, route }, 0);
 }
 
-fn validateKey(key: Bytes) !void {
-    if (key.len == 0) return error.MissingOpenAIKey;
-    if (key.len > max_key) return error.InvalidOpenAIKey;
-    for (key) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "-._~+/=", byte) == null) return error.InvalidOpenAIKey;
-}
-
 pub const Http = struct {
     provider: msg.ProviderId,
+    resolver: ?struct { ctx: *anyopaque, acquire: *const fn (*anyopaque, *const os.Cancel) anyerror!keys.Grant } = null,
     local_url: ?[:0]const u8 = null,
     timeouts: Timeouts = .{},
 
@@ -68,31 +65,42 @@ pub const Http = struct {
         }
         return official;
     }
-    pub fn credential(p: *anyopaque, _: Allocator, model: chat.Model) !?Bytes {
+    pub fn credential(p: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !?keys.Grant {
         const self: *const Http = @ptrCast(@alignCast(p));
         if (!std.mem.eql(u8, @tagName(self.provider), model.provider)) return error.ProviderMismatch;
         if (self.provider == .local) return null;
-        const name = if (fixture) "RHO_TEST_TLS_KEY" else "OPENAI_API_KEY";
-        const key = std.mem.span(std.c.getenv(name) orelse return error.MissingOpenAIKey);
-        try validateKey(key);
-        return key;
+        const resolver = self.resolver orelse return error.MissingOpenAIKey;
+        const grant = try resolver.acquire(resolver.ctx, cancel);
+        errdefer grant.deinit();
+        try validateKey(grant.value());
+        // The test-only loopback transport must never forward an arbitrary stored secret.
+        if (fixture and grant == .stored and !std.mem.eql(u8, grant.value(), @import("root").stored_fixture_key)) return error.UnexpectedTestKey;
+        return grant;
     }
     pub fn check(p: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
         const self: *const Http = @ptrCast(@alignCast(p));
         try cancel.check();
         if (model.id.len == 0 or (self.provider == .local and self.local_url == null)) return error.ExpectedModelAndLoopbackBaseUrl;
-        _ = try credential(p, std.heap.c_allocator, model);
+        if (try credential(p, model, cancel)) |grant| grant.deinit();
     }
     pub fn send(p: *anyopaque, request: Request, decoder: *chat.Decoder) !?msg.Message {
         const self: *const Http = @ptrCast(@alignCast(p));
         if (!std.mem.eql(u8, @tagName(self.provider), decoder.model.provider) or (self.provider == .openai) != (request.credential != null)) return error.ProviderMismatch;
         const url = try self.endpoint(decoder.arena);
         try request.cancel.check();
+        var headers: [*c]c.struct_curl_slist = null;
+        defer {
+            // curl_slist_append copies the authorization header. Wipe after the handle is gone.
+            if (request.credential != null) {
+                var item = headers;
+                while (item != null) : (item = item.*.next) std.crypto.secureZero(u8, std.mem.span(item.*.data));
+            }
+            c.curl_slist_free_all(headers);
+        }
         const handle = c.curl_easy_init() orelse return error.HttpSetup;
         defer c.curl_easy_cleanup(handle);
-        const headers = c.curl_slist_append(null, "Content-Type: application/json");
+        headers = c.curl_slist_append(null, "Content-Type: application/json");
         if (headers == null) return error.OutOfMemory;
-        defer c.curl_slist_free_all(headers);
         if (c.curl_slist_append(headers, "Accept: text/event-stream") == null) return error.OutOfMemory;
         // Never let a 417 trigger an implicit resubmission of a large POST.
         if (c.curl_slist_append(headers, "Expect:") == null) return error.OutOfMemory;
@@ -412,8 +420,8 @@ test "local transport never accepts a public authority or a credential" {
     const remote = try Http.init(a, .openai, null, .{});
     try t.expectEqualStrings(official, try remote.endpoint(a));
     var local = try Http.init(a, .local, "http://localhost:8080/v1", .{});
-    try t.expectError(error.ProviderMismatch, Http.credential(&local, a, .{ .provider = "openai", .id = "m" }));
-    try t.expect(try Http.credential(&local, a, .{ .id = "m" }) == null);
+    try t.expectError(error.ProviderMismatch, Http.credential(&local, .{ .provider = "openai", .id = "m" }, &.{}));
+    try t.expect(try Http.credential(&local, .{ .id = "m" }, &.{}) == null);
     try t.expectError(error.InvalidOpenAIKey, validateKey("bad\r\nheader"));
 }
 

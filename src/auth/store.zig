@@ -11,17 +11,8 @@ const filename = "auth.json";
 const Target = @import("../platform/replace.zig").Target;
 const tree = @import("../platform/path.zig");
 
-// All parse and serialization arenas use this child. Resizing or moving a region
-// behind the allocator would bypass wiping the old bytes on release.
-const backing = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
-const private: Allocator = .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .free = free, .resize = Allocator.noResize, .remap = Allocator.noRemap } };
-fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-    return backing.rawAlloc(n, alignment, ra);
-}
-fn free(_: *anyopaque, region: []u8, alignment: std.mem.Alignment, ra: usize) void {
-    std.crypto.secureZero(u8, region);
-    backing.rawFree(region, alignment, ra);
-}
+const private = @import("key.zig").private;
+pub const Key = @import("key.zig").Key;
 
 // Metadata is a closed vocabulary. A file key or a source string is never echoed as a label.
 pub const Provider = enum { openai, anthropic, google, @"github-copilot", openrouter };
@@ -63,22 +54,12 @@ pub const List = struct {
     }
 };
 
-pub const Key = struct {
-    bytes: []u8,
-    pub fn deinit(self: Key) void {
-        private.free(self.bytes);
-    }
-    pub fn jsonStringify(_: Key, _: *std.json.Stringify) !void {
-        @compileError("API keys are not output values");
-    }
-};
-
 fn bounded(bytes: Bytes, max: usize) !void {
     if (bytes.len == 0 or bytes.len > max or !std.unicode.utf8ValidateSlice(bytes) or std.mem.findAny(u8, bytes, "\x00\r\n") != null) return error.InvalidCredentialStore;
 }
 fn validate(value: Credential) !void {
     switch (value) {
-        .api_key => |key| try bounded(key, 4096),
+        .api_key => |key| try bounded(key, @import("key.zig").max_key),
         .oauth => |oauth| {
             try bounded(oauth.access, 16384);
             try bounded(oauth.refresh, 16384);
@@ -372,14 +353,10 @@ pub const Store = struct {
         return self.reader.last;
     }
     pub fn readKey(self: *Store, id: Provider, cancel: *const os.Cancel) !?Key {
-        const lease = try self.reader.borrow(cancel, false) orelse return null;
-        defer lease.close();
-        const value = lease.data.values[@backingInt(id)] orelse return null;
-        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
-        const bytes = try private.dupe(u8, value.api_key);
-        errdefer private.free(bytes);
-        try lease.check(cancel);
-        return .{ .bytes = bytes };
+        return self.inspect(id, .api_key, cancel) catch |err| {
+            if (err != error.Aborted) self.reader.forgetSecrets();
+            return err;
+        };
     }
     pub fn modify(self: *Store, id: Provider, change: Modify, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .modify = change }, cancel);
@@ -405,13 +382,18 @@ pub const Store = struct {
             try cancel.check();
             if (inspected == .oauth and store.oauthSealed(id)) return error.RotationNeedsReview;
             if (inspected != self.kind) return error.CredentialChanged;
+            try self.verifyFiles(store, id, .availability);
+        }
+        fn verifyFiles(self: Check, store: *Store, id: Provider, comptime mode: Inspection) !void {
             const dir = try store.reader.open(false) orelse {
                 if (self.credentials != null or self.marker != null) return error.CredentialChanged;
                 return;
             };
             defer dir.close();
-            if (!same(self.credentials, try tree.lookup(dir.root.fd, filename)) or
-                !same(self.marker, try tree.lookup(dir.root.fd, lock_names[@backingInt(id)].ptr))) return error.CredentialChanged;
+            const credentials = try tree.lookup(dir.root.fd, filename);
+            const marker = try tree.lookup(dir.root.fd, lock_names[@backingInt(id)].ptr);
+            if (mode == .api_key and marker != null and marker.?.size != 0) return store.needReview(id);
+            if (!same(self.credentials, credentials) or !same(self.marker, marker)) return error.CredentialChanged;
         }
     };
 
@@ -420,28 +402,56 @@ pub const Store = struct {
         return (try self.check(id, cancel)).pending;
     }
     pub fn check(self: *Store, id: Provider, cancel: *const os.Cancel) !Check {
+        return self.inspect(id, .availability, cancel);
+    }
+    // A literal-only transport cannot reconcile a pending exchange, even if its marker disappears.
+    fn needReview(self: *Store, id: Provider) error{RotationNeedsReview} {
+        self.requireMarker(id, true);
+        return error.RotationNeedsReview;
+    }
+    const Inspection = enum { availability, api_key };
+    fn inspect(self: *Store, id: Provider, comptime mode: Inspection, cancel: *const os.Cancel) !(if (mode == .api_key) ?Key else Check) {
         try cancel.check();
-        const dir = try self.reader.open(false) orelse return .{ .pending = if (self.needsMarker(id)) true else null };
+        if (mode == .api_key and self.needsMarker(id)) return error.RotationNeedsReview;
+        const dir = try self.reader.observeRoot() orelse {
+            if (mode == .availability) return .{ .pending = if (self.needsMarker(id)) true else null };
+            try (Check{ .pending = null }).verifyFiles(self, id, mode);
+            return null;
+        };
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
         defer pool.deinit();
-        const lane: ?Lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], .inspect, cancel) catch |err| switch (err) {
+        const lane: ?Lane = Lane.acquire(pool.allocator(), dir, &self.reader, lock_names[@backingInt(id)], if (mode == .api_key) .api_key else .inspect, cancel) catch |err| switch (err) {
             error.FileNotFound => null,
+            error.RotationNeedsReview => return self.needReview(id),
             else => return err,
         };
         defer if (lane) |lock| lock.close();
+        // Capture the marker before the potentially blocking read, not after it.
+        const marker = if (lane) |lock| try tree.stat(lock.fd) else null;
+        if (mode == .api_key and marker != null and marker.?.size != 0) return self.needReview(id);
         try self.reader.verifyTarget(dir.root);
-        if (lane) |*lock| _ = self.observe(lock, id);
+        if (mode == .availability) if (lane) |*lock| {
+            _ = self.observe(lock, id);
+        };
         const lease = try self.reader.borrow(cancel, false);
         defer if (lease) |v| v.close();
         if (lease) |v| try v.check(cancel);
         const current = if (lease) |v| v.data.values[@backingInt(id)] else null;
-        return .{
-            .pending = if (lane) |*lock| self.blocked(lock, id, current) else if (self.needsMarker(id) or self.suspect(id, current, false)) true else null,
+        const state = Check{
+            .pending = if (mode == .api_key) false else if (lane) |*lock| self.blocked(lock, id, current) else if (self.needsMarker(id) or self.suspect(id, current, false)) true else null,
             .kind = if (current) |v| std.meta.activeTag(v) else null,
             .credentials = if (lease) |v| v.version() else null,
-            .marker = if (lane) |lock| try tree.stat(lock.fd) else null,
+            .marker = marker,
         };
+        if (mode == .availability) return state;
+        try state.verifyFiles(self, id, mode);
+        const value = current orelse return null;
+        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
+        const bytes = try private.dupe(u8, value.api_key);
+        errdefer private.free(bytes);
+        try lease.?.check(cancel);
+        return .{ .bytes = bytes };
     }
     pub fn rotate(self: *Store, id: Provider, rotation: Rotation, cancel: *const os.Cancel) !Outcome {
         return self.write(id, .{ .rotate = rotation }, cancel);

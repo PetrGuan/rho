@@ -13,6 +13,7 @@ const msg = @import("protocol/message.zig");
 const tools = @import("tools/runner.zig");
 const events = @import("protocol/events.zig");
 const http = @import("providers/http.zig");
+const openai = @import("auth/openai.zig");
 const Bytes = []const u8;
 const headless = @import("features").headless;
 // Only Zig hosts can attach a recorder; the shipped CLI has no consumer.
@@ -51,7 +52,10 @@ pub fn start(init: std.process.Init.Minimal, comptime replay: bool) u8 {
             error.InvalidTrustStore => "cannot read, validate or update user trust.json",
             error.NoUserState, error.AgentDirInProject => "choose a private --agent-dir outside the project and Pi directories",
             error.ExpectedModelAndLoopbackBaseUrl => "pass --model ID and a loopback --base-url, or explicitly select --model openai/ID (see --help)",
-            error.MissingOpenAIKey => "set OPENAI_API_KEY for explicitly selected OpenAI requests",
+            error.MissingOpenAIKey => "provide a stored OpenAI API key or set OPENAI_API_KEY",
+            error.CredentialChanged => "credentials changed; check the account and restart before sending more history",
+            error.UnsupportedCredentialSource => "stored credential unavailable; not falling back to the environment",
+            error.RotationNeedsReview => "credential state needs review; not falling back to the environment",
             error.InvalidOpenAIKey => "invalid OpenAI bearer key format",
             error.AmbiguousProvider => "cannot rule out a local endpoint; use --provider local --model openai/ID or --provider openai --model ID",
             error.ProviderEndpointConflict => "--base-url is only for local models; OpenAI uses its fixed HTTPS endpoint",
@@ -121,10 +125,16 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
     options.confirm_effects = !headless and mode == .interactive and @import("platform/tty.zig").canAsk();
+    if (options.auth == .check) {
+        const status = openai.Status.check(gpa, options.agent_dir);
+        const text = if (options.selected == .json) try @import("protocol/wire.zig").encode(a, status) else @tagName(status.status);
+        try @import("platform/listing.zig").send(1, &.{ text, "\n" }, 5000);
+        return @backingInt(status.status);
+    }
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
     const cwd = try os.cwd(&cwd_buf);
     if (!std.unicode.utf8ValidateSlice(cwd)) return error.InvalidUtf8;
-    if (options.list_credentials) {
+    if (options.auth == .list) {
         const user = try @import("store/directory.zig").Location.agent(a, cwd, options.agent_dir) orelse return error.NoUserState;
         var auth = try @import("auth/store.zig").Store.init(user);
         defer auth.deinit();
@@ -226,6 +236,11 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
     if (mode != .interactive and mode != .rpc and !replay and ((provider_id == .local and options.base_url == null) or model.len == 0)) return error.ExpectedModelAndLoopbackBaseUrl;
     var provider = if (replay) try @import("replay.zig").Replay.init(a) else try http.Http.init(a, provider_id, options.base_url, options.timeouts);
     defer if (replay) provider.dispose();
+    var source: ?openai.Source = if (!replay and provider_id == .openai) try openai.Source.init(startup.user) else null;
+    defer if (source) |*access| access.deinit();
+    if (!replay) if (source) |*access| {
+        provider.resolver = .{ .ctx = access, .acquire = openai.Source.acquire };
+    };
     const Transport = @TypeOf(provider);
     var registry: [7]tools.Tool = undefined;
     var count: usize = 0;
@@ -334,6 +349,7 @@ test {
     _ = store;
     _ = @import("store/compaction.zig");
     _ = @import("store/memory.zig");
+    _ = openai;
     _ = @import("auth/store_test.zig");
     _ = @import("auth/runtime_test.zig");
     _ = @import("auth/rotation_test.zig");

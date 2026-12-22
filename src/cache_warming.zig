@@ -238,7 +238,7 @@ test "a late timer, decision or credential, changed prefix and cancelled respons
             }
             return self.mode != .declined;
         }
-        fn credential(p: *anyopaque, _: Allocator, _: chat.Model) !?Bytes {
+        fn credential(p: *anyopaque, _: chat.Model, _: *const os.Cancel) !?request.Grant {
             const self: *@This() = @ptrCast(@alignCast(p));
             if (self.mode == .late_credential) self.now = 285001;
             return null;

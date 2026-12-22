@@ -5,11 +5,32 @@
 ```sh
 rho auth list
 rho auth list --agent-dir /path/to/private-rho-directory
+rho auth check --provider openai
+rho auth check --json --provider openai --no-refresh --agent-dir /path/to/private-rho-directory
 ```
 
 `auth` 必须是第一个参数。`list` 只读 Rho 用户根下的 `auth.json`，不存在时输出 `[]`，不建文件。输出是 JSON 数组，每项只有 `providerId` 和 `type`，例如 `[{"providerId":"openai","type":"api_key"}]`。不把环境配置、模型目录、登录状态或已过期时间推断为权限。不给 `print-api-key`、`print-bearer-token` 或 `--credentials` 提供出口。`-p`、`--` 后面的文字和 RPC 提示仍是普通输入，不要把秘密交给模型。
 
-目前仅识别 `openai`、`anthropic`、`google`、`github-copilot`、`openrouter` 五个存储标识。这个闭集防止意外把任意 JSON 键当成可输出的名称，不代表已经实现对应的供应商。`api_key` 项只有 `type`、`key`；`oauth` 项只有 `type`、`access`、`refresh` 和非负整数 `expires`。拒绝未知字段、重复键和非对象。`!` 命令或 `$` 引用可枚举类型，不能作为字面密钥使用，不会启动命令或展开环境。**当前版本的模型传输仍仅使用环境变量**，本次未把持久化记录接入请求。
+目前仅识别 `openai`、`anthropic`、`google`、`github-copilot`、`openrouter` 五个存储标识。这个闭集防止意外把任意 JSON 键当成可输出的名称，不代表已经实现对应的供应商。`api_key` 项只有 `type`、`key`；`oauth` 项只有 `type`、`access`、`refresh` 和非负整数 `expires`。拒绝未知字段、重复键和非对象。`!` 命令或 `$` 引用可枚举类型，不能作为字面密钥使用，不会启动命令或展开环境。目前实际模型请求只支持 OpenAI 字面 API key；本地服务不附加凭据。
+
+## OpenAI 离线检查与请求
+
+`auth check` 只接受明确的 `--provider openai`、可选 `--agent-dir`、`--json` 和 `--no-refresh`。总是离线，不加载设置、模型目录、项目资源、会话或登录模块，不触发刷新。既不从模型 ID 猜账号，也不检查账号权限或账单。文本输出一行 `ready`（退出 0）、`not_ready`（1）或 `invalid`（2）；JSON 额外给出固定 `provider`，可用时包括 `authType`、`source`，不可用时含原因 `reason`。非法调用是命令错误，不是一次检查。
+
+[来源选择](../src/auth/openai.zig)与[固定 HTTPS 传输](m2-http.md)共用。Zig 宿主可提供仅限当前进程的 `runtime` 覆盖；CLI 不接收密钥参数。之后的顺序：
+
+1. 已存的 `openai` 项（`stored`）。不支持的 OAuth、命令和变量引用返回 `credential_not_available`，不是未配置。不执行或展开。格式损坏、权限不合格、待核对轮换、用户状态不可确认等返回 `invalid_state`。这些情况一律不尝试其他来源。
+2. 仅确认没有该项时才检查 `OPENAI_API_KEY`（`environment`）；缺失或空值返回 `credentials_not_configured`。字面值最长 4 KiB，只接受 ASCII 字母、数字和 `-._~+/=`。不要在 `models.json` 或项目设置中存密钥。即使使用环境变量，也要能确认用户目录边界；可在项目外指定一个私有 `--agent-dir`。
+
+单个传输实例首次成功解析时固定来源与键指纹。普通调用、工具续轮、重试和摘要都重新解析；来源或键变化会阻止继续发送历史。观察到待核对的轮换标记后，即使标记文件消失，本传输也不会用环境键继续；请核实账号、处理待核对状态并重启。检查不能撤销已在途的请求，不跨进程绑定账号。存储读取返回独立副本，在传输返回或准备失败时清零；不保证擦除调用方环境或系统库内部的副本。
+
+对照固定 Pi 的[认证解析](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/resolve.ts#L28-L94)、[环境键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/helpers.ts#L4-L32)及[离线检查](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-check.ts#L22-L56)。Rho 不提供输出密钥的选项。`tests/compare_openai_auth.py` 只比较字面值、环境和缺失项；不可解析、取消、权限、切换账号和 TLS 头部由隔离进程测试覆盖。
+
+```sh
+python3 -B tests/compare_openai_auth.py /path/to/pinned-pi zig-out/bin/rho
+```
+
+## 存储与隔离
 
 文件最大 256 KiB，支持 UTF-8 BOM，单个 API 键不超过 4 KiB，单个 OAuth 字段不超过 16 KiB。用户根需私有（通常 `0700`），凭据是权限受限的**明文**文件（通常 `0600`），不在项目配置、会话或模型缓存内。拒绝链接、共享权限、ACL、非本地或忽略所有权的卷，并重新确认显式和默认的 Pi 排除路径。不会迁移或读取 Pi 用户凭据。还会检查 Pi 独立的 `auth.json` 链接；即使它指向尚不存在的 Rho 凭据文件，也不在该位置创建新凭据。解析和序列化使用单独的分配器，在归还底层内存前清零。不承诺防止同 UID 进程读取、文件系统快照、系统缓存和交换空间中的副本。请勿在工作目录中放置秘密文件或主动授权模型读取它们。
 
@@ -20,7 +41,7 @@ rho auth list --agent-dir /path/to/private-rho-directory
 ## Zig 宿主
 
 - 在同一个解析后的 `Location.agent` 上共享一份 [Store](../src/auth/store.zig)。它和模型缓存使用[同一个修订读取器](../src/store/reader.zig)，不共享文件、缓冲区或读取代次。同一修订只需要一项在途加载，每个调用者可以撤销自己的等待。最后一个读者退出时才撤销仍在运行的共享读取，并等线程收回。
-- `reload` 强制重读。换代时释放旧解析内存，只按值保留 `lastList()` 所需的**元数据**用于重载失败或取消后的提示；`list`、`readKey` 不会以旧成功结果冒充当前值。`readKey` 返回的独立副本必须 `deinit()`，不能打印或保存在会话。保持 Store 与路径地址有效，收回所有调用者后销毁。
+- `reload` 强制重读。换代时释放旧解析内存，只按值保留 `lastList()` 所需的**元数据**用于重载失败或取消后的提示；`list`、`readKey` 不会以旧成功结果冒充当前值。`readKey` 在借用修订前后核对提供方标记。发现待核对状态时拒绝借出；没有其他读者就立即淘汰旧秘密，否则等最后一个读者归还，不打断其他提供方。`readKey` 返回的独立副本必须 `deinit()`，不能打印或保存在会话。保持 Store 与路径地址有效，收回所有调用者后销毁。
 - `modify` 在目录锁内重新解析完整内容再调用一次同步回调；回调不得保留借用、重入同一目录的锁或发起不可撤销的轮换。返回 `null` 或同类型同内容即保留，不是删除，也不中断同版读取。`delete` 是独立操作。锁定需要时可创建私有目录；无变化不创建或替换 `auth.json`。拒绝覆盖损坏的数据。在暂存同步和最终交换之间再次确认目录权限、身份和 Pi 排除；不确定的结果不得自动重试。
 
 参照固定 Pi 的[共享重载](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/auth-storage.ts#L378-L440)、[修改与枚举](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/auth-storage.ts#L443-L495)、[运行时覆盖层](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/core/runtime-credentials.ts#L24-L62)、[损坏文件测试](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/test/auth-storage.test.ts#L667-L672)。不照搬环境/命令执行、凭据输出或跟随符号链接。
@@ -52,6 +73,12 @@ zig build unit store-probe -Doptimize=ReleaseSmall
 python3 -B tests/check_model_store.py zig-out/test/rho-store-test
 python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
 ```
+
+## OpenAI 离线检查实测 · `a040951`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 的 `auth check --provider openai --json`](measurements/m4-openai-auth-loop-macos-arm64.json) 从进程启动到退出并读完输出：临时私有目录下只有环境键时 P50/P95 为 3.9314/4.1303 ms；另有已存键时为 4.2277/4.3846 ms。各预热 5 次、测量 50 次，另用 `/usr/bin/time -lp` 各测 5 次，峰值 physical footprint 中位数为 1,835,416 和 1,851,800 B。未访问服务端。
+
+[标准版](measurements/m4-openai-auth-macos-arm64.json) ReleaseSmall 1,034,416 B（相对 `f7613db` 增加 17,680 B），ReleaseFast 1,641,936 B；[headless](measurements/m4-openai-auth-headless-macos-arm64.json) ReleaseSmall 977,696 B（增加 17,936 B）。只读传输只需确认轮换标记为空，不解析轮换回执。[交错各 150 次](measurements/m4-openai-auth-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.2946/3.5848 → 3.3175/3.6073 ms，PTY 首帧 4.3392/4.6218 → 4.3422/4.8219 ms。
 
 ## 凭据同步实测 · `45d3447`
 
