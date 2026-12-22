@@ -232,7 +232,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
                 try book.warnDamaged();
                 if (options.session_name == null) options.session_name = prior.title;
                 if (options.expected_model) |expected| {
-                    if (prior.provider != options.provider or prior.model == null or !std.mem.eql(u8, prior.model.?, expected)) return error.ExplicitModelRequired;
+                    if (!prior.canResumeAs(@tagName(options.provider.?), expected)) return error.ExplicitModelRequired;
                     const leaf = book.index.leaf() orelse return error.ResumeLeafChanged;
                     if (!std.mem.eql(u8, book.index.nodes.items[leaf].id, options.expected_leaf.?)) return error.ResumeLeafChanged;
                     options.model = expected;

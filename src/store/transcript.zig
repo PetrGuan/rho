@@ -121,6 +121,15 @@ pub const Saved = struct {
     thinking: ?msg.Thinking = null,
     title: ?Bytes = null,
 
+    /// An OSC resume precondition is not a new grant to send history across providers.
+    pub fn canResumeAs(self: Saved, target: Bytes, expected: Bytes) bool {
+        const provider = self.provider orelse return false;
+        const id = self.model orelse return false;
+        if (!std.mem.eql(u8, @tagName(provider), target) or !std.mem.eql(u8, id, expected)) return false;
+        _ = self.resumeModel(target, expected) catch return false;
+        return true;
+    }
+
     /// A log never selects a remote route, a paid model or a different provider.
     pub fn resumeModel(self: Saved, target: Bytes, configured: Bytes) !Bytes {
         if (std.mem.eql(u8, target, "openai")) {

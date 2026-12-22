@@ -254,7 +254,12 @@ class SelectionCases:
             c.call('clone');self.assertEqual(c.call('cycle_model',ok=False),'ExplicitModelRequired')
             self.assertEqual(current(c),('local','one','off'))
         self.assertFalse([e for e in c.trace if e['type']=='request'])
-        self.assertIs(file_rows(src)[-1]['rhoOpenAIHistory'],True)
+        checkpoint=file_rows(src)[-1];self.assertIs(checkpoint['rhoOpenAIHistory'],True)
+        with Server([stream([dict(content='unexpected')])]) as peer:
+            before=src.read_bytes()
+            err=self.manage('--session','context','--provider','local','--expect-model','m','--expect-leaf',checkpoint['id'],
+                            '--base-url',peer.url,'-p','resume',fail=True)
+            self.assertIn('explicitly choose',err);self.assertFalse(peer.requests);self.assertEqual(src.read_bytes(),before)
 
     def test_selection_globstar_after_slash_means_descendants_not_the_bare_id(self):
         state=self.resource_home();save(state/'models.json',dict(providers=dict(local=dict(models=[dict(id='team'),dict(id='team/chat')]))))
