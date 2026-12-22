@@ -12,12 +12,13 @@ const Run = @import("../run_channel.zig").Run;
 const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
 const commands = @import("commands.zig");
+const completion = @import("completion.zig");
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -42,6 +43,7 @@ const Ui = struct {
     run: Run,
     parser: input.Parser,
     editor: Editor,
+    picker: completion.Picker = .{},
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -53,6 +55,7 @@ const Ui = struct {
     warned: bool = false,
     rejected: bool = false,
     restoring: bool = false,
+    hold_enter: bool = false,
     dialog: ?Dialog = null,
 
     fn banner(self: *Ui) !void {
@@ -103,8 +106,13 @@ const Ui = struct {
             }
         }
         const cols = t.columns();
-        if (cols < 4) return t.write(">");
+        if (cols < 4) {
+            if (self.picker.active != null) self.hold_enter = true;
+            self.picker.dismiss();
+            return t.write(">");
+        }
         try t.write("> ");
+        if (self.picker.choices().len != 0) return self.drawChoice(cols - 3);
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
         try t.write(view.prefix);
@@ -116,6 +124,46 @@ const Ui = struct {
             if (view.after) try t.write("?");
             try t.write(view.suffix);
             if (t.ansi) try t.write("\x1b8");
+        }
+    }
+    fn drawChoice(self: *Ui, width: usize) !void {
+        const items = self.picker.choices();
+        const index = self.picker.selected;
+        var buf: [32]u8 = undefined;
+        const counter = try std.fmt.bufPrint(&buf, "[{d}/{d}] ", .{ index + 1, items.len });
+        const head = if (counter.len + 4 <= width) counter else "";
+        try self.term.write(head);
+        var label = Editor{ .gpa = self.editor.gpa };
+        defer label.deinit();
+        try label.loadDraft(std.mem.trimEnd(u8, items[index].value, " "));
+        label.cursor = 0;
+        const room = width - head.len;
+        var view = try label.window(room);
+        if (view.end == label.text.items.len) return self.term.display(label.text.items, false);
+        view = try label.window(room -| 1);
+        try self.term.display(label.text.items[0..view.end], false);
+        try self.term.write(">");
+    }
+    fn updatePicker(self: *Ui, result: anyerror!completion.Update) !void {
+        const update = result catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.LimitExceeded => {
+                self.hold_enter = true;
+                return self.rejectEdit(false);
+            },
+            else => completion.Update.unavailable,
+        };
+        if (update == .none or update == .waiting) return;
+        self.redraw = true;
+        // Even a failed lookup can have an Enter queued for the expected menu.
+        if (update != .menu) self.hold_enter = true;
+        switch (update) {
+            .empty => try self.term.write("\r\n[No completions]\r\n"),
+            .busy => try self.term.write("\r\n[Completion busy]\r\n"),
+            .too_many => try self.term.write("\r\n[Too many completions · type a longer prefix]\r\n"),
+            .large_directory => try self.term.write("\r\n[Directory too large · scan limit 4096 entries]\r\n"),
+            .unavailable => try self.term.write("\r\n[Completion unavailable]\r\n"),
+            else => {},
         }
     }
     fn newline(self: *Ui) !void {
@@ -399,6 +447,7 @@ const Ui = struct {
         try self.editor.remember();
     }
     fn cancel(self: *Ui) !void {
+        self.picker.dismiss();
         self.rest = &.{};
         if (self.dialog != null) {
             self.out.session.abort();
@@ -477,11 +526,43 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
+        if (self.hold_enter and k == .enter) return;
         if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
+        if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
+            if (k == .escape or (k == .enter and self.picker.waiting())) {
+                if (k == .escape) self.parser.dismissedEscape();
+                self.hold_enter = true;
+                self.picker.dismiss();
+                self.redraw = true;
+                return;
+            }
+            if (k == .tab or k == .enter) {
+                if (self.picker.waiting() or self.redraw) return;
+                return self.updatePicker(self.picker.accept(&self.editor));
+            }
+            if (k == .up or k == .down) {
+                // A pending picker owns its navigation keys too; never recall and send history.
+                if (!self.picker.waiting()) {
+                    self.picker.move(k == .up);
+                    self.redraw = true;
+                }
+                return;
+            }
+            if (k != .interrupt and k != .pause) self.hold_enter = true;
+            self.picker.dismiss();
+            self.redraw = true;
+        }
         switch (k) {
+            .tab => {
+                if (!self.term.ansi or self.run.active() or self.rejected or self.parser.stale or self.term.columns() < 4) return;
+                const s = self.out.session;
+                const sources = self.out.sources orelse return;
+                const catalog = if (sources.ready) sources.current.catalog else null;
+                return self.updatePicker(self.picker.start(&self.editor, catalog, s.cwd, s.credential_files));
+            },
             .interrupt, .escape => return self.cancel(),
             .pause => {
                 self.pause = true;
@@ -687,7 +768,7 @@ const Ui = struct {
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
-            if (self.restoring and !self.stopping and !self.pause) {
+            if ((self.restoring or self.hold_enter) and !self.stopping and !self.pause) {
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
@@ -695,10 +776,20 @@ const Ui = struct {
                 }
                 if (got < 0 and c.errno(got) == .INTR) continue;
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
-                self.parser.discardPartial();
+                if (self.restoring) self.parser.discardPartial();
                 self.restoring = false;
+                // Completion protects submission only. Preserve edits and pastes following Tab.
+                if (self.hold_enter and !self.parser.pendingKey()) {
+                    self.hold_enter = false;
+                    if (@hasDecl(@import("root"), "completionDrained")) @import("root").completionDrained();
+                }
             }
-            var fds = [_]c.pollfd{ .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 } };
+            var fds = [_]c.pollfd{
+                .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = self.picker.watch(0, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = self.picker.watch(1, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
+            };
             const n = c.poll(&fds, fds.len, 50);
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
@@ -714,6 +805,8 @@ const Ui = struct {
                 } else try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
             } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
             if (fds[1].revents != 0) try self.event();
+            // A split escape sequence or paste may already be moving or replacing the draft.
+            try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
         if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
         try self.newline();
@@ -731,6 +824,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     const result = self.loop(initial, images);
     out.session.abort();
     const stopped = term.stop();
+    const joined = self.picker.deinit();
     const worker_error = self.run.deinit();
     if (out.session.writes) |scope| scope.policy.host = null;
     if (out.session.request_uncertain and !self.warned) tty.diagnostic(modes.request_warning);
@@ -741,11 +835,13 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     };
     try stopped;
     try result;
+    if (!joined) return error.CompletionShutdownTimeout;
     return 0;
 }
 
 test {
     _ = commands;
+    _ = completion;
     _ = input;
     _ = Editor;
     _ = reports;

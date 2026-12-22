@@ -10,11 +10,15 @@ pub fn builtin(command: Bytes) !?Builtin {
     if (!std.mem.startsWith(u8, command, "/")) return null;
     const name = (try @import("../templates.zig").split(command[1..])).name;
     const action = std.meta.stringToEnum(Builtin, name) orelse return null;
-    if (name.len + 1 == command.len) return action;
+    if (name.len + 1 == command.len or acceptsArguments(action, command[name.len + 1])) return action;
+    return null;
+}
+
+pub fn acceptsArguments(action: Builtin, separator: u8) bool {
     return switch (action) {
-        .bug, .share, .@"export" => action,
-        .compact, .tree, .@"tree-summary" => if (command[name.len + 1] == ' ') action else null,
-        else => null,
+        .bug, .share, .@"export" => true,
+        .compact, .tree, .@"tree-summary" => separator == ' ',
+        else => false,
     };
 }
 

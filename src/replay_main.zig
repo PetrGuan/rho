@@ -19,6 +19,22 @@ pub fn storeSynced() void {
 pub fn storeContended() void {
     barrier("RHO_TEST_STORE_WAIT_FD");
 }
+pub fn completionReady(id: u64) void {
+    if (id == 1) barrier("RHO_TEST_COMPLETION_1_FD");
+    if (id == 2) barrier("RHO_TEST_COMPLETION_2_FD");
+}
+pub fn completionRetired(id: u64) void {
+    if (id == 1) notify("RHO_TEST_COMPLETION_1_FD");
+    if (id == 2) notify("RHO_TEST_COMPLETION_2_FD");
+}
+pub fn completionDrained() void {
+    notify("RHO_TEST_COMPLETION_DRAIN_FD");
+}
+fn notify(name: [*:0]const u8) void {
+    const raw = std.c.getenv(name) orelse return;
+    const fd = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch return;
+    _ = std.c.write(fd, ".", 1);
+}
 pub fn beforeSettlement() void {
     barrier("RHO_TEST_SETTLE_FD");
 }

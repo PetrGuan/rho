@@ -94,6 +94,7 @@ pub const Editor = struct {
     text: std.ArrayList(u8) = .empty,
     pastes: Pastes = .{},
     cursor: usize = 0,
+    version: u64 = 0,
     review: ?Review = null,
     // A displayed decision belongs to the exact live draft, never to an undo or history copy.
     reviewed: bool = false,
@@ -115,6 +116,7 @@ pub const Editor = struct {
         self.history.clear(self.gpa);
     }
     pub fn reset(self: *Editor) void {
+        self.version +%= 1;
         if (self.draft) |old| old.free(self.gpa);
         self.draft = null;
         self.pastes.deinit(self.gpa);
@@ -257,6 +259,7 @@ pub const Editor = struct {
         return self.pastes.expand(self.gpa, self.text.items);
     }
     pub fn reveal(self: *Editor, text: Bytes, start: usize, len: usize) !void {
+        self.version +%= 1;
         try self.replace(0, self.text.items.len, text, .plain);
         // Undo can cross the original paste. Never transplant expanded offsets into a folded draft.
         for (self.undo.entries.items) |*prior| prior.needs_review = true;
@@ -349,7 +352,25 @@ pub const Editor = struct {
         }
         return cells;
     }
+    fn boundary(self: *Editor, at: usize) !bool {
+        const text = self.text.items;
+        if (at == 0 or at == text.len) return true;
+        if (text[at - 1] == '\r' and text[at] == '\n') return false;
+        try self.indexThrough(at);
+        return self.boundaries.isSet(at);
+    }
+    /// Replace the offered token, never a folded block, a partial grapheme or an arbitrary suffix.
+    pub fn complete(self: *Editor, from: usize, to: usize, value: Bytes, inside_quote: bool) !void {
+        if (from > self.cursor or to < self.cursor or to > self.text.items.len) return error.InvalidCompletion;
+        if (to != self.cursor and (to != self.cursor + 1 or self.text.items[self.cursor] != '"')) return error.InvalidCompletion;
+        if (std.mem.findScalar(u8, self.text.items[from..to], 0) != null or !try self.boundary(from) or !try self.boundary(to)) return error.InvalidCompletion;
+        if (value.len == 0 or !std.unicode.utf8ValidateSlice(value) or (inside_quote and value[value.len - 1] != '"')) return error.InvalidCompletion;
+        self.version +%= 1;
+        try self.replace(from, to, value, .plain);
+        if (inside_quote) self.cursor = try self.step(self.cursor, true);
+    }
     pub fn edit(self: *Editor, key: Key) !void {
+        self.version +%= 1;
         if (key != .text) self.typing = false;
         if (key != .up and key != .down) self.rows.preferred = null;
         switch (key) {

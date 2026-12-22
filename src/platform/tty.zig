@@ -50,7 +50,7 @@ fn independent(fd: c_int) !c_int {
 }
 
 pub fn diagnostic(text: Bytes) void {
-    if (c.isatty(2) == 0 or !sameDevice(1, 2)) return os.write(2, text) catch {};
+    if (c.isatty(2) == 0 or !sameDevice(1, 2)) return @import("listing.zig").finalError(text);
     const fd = independent(2) catch return;
     defer _ = c.close(fd);
     const tty: Terminal = .{ .fd = fd, .ansi = false, .color = false };

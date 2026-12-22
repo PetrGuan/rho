@@ -47,6 +47,7 @@ pub const Parser = struct {
     dropped: bool = false,
     prefix: usize = 0,
     cut: usize = 0,
+    ambiguous_return: bool = false,
     utf: [4]u8 = undefined,
     used: usize = 0,
     need: usize = 0,
@@ -61,6 +62,7 @@ pub const Parser = struct {
         self.state = .normal;
         self.used = 0;
         self.prefix = 0;
+        self.ambiguous_return = false;
         self.paste.clearRetainingCapacity();
     }
     pub fn interrupt(self: *Parser) void {
@@ -111,8 +113,20 @@ pub const Parser = struct {
         if (self.state == .control_esc) self.begin(.esc);
         self.trackStale();
     }
+    pub fn partial(self: *const Parser) bool {
+        return self.state != .normal or self.used != 0 or self.prefix != 0;
+    }
+    /// After Escape expires the old paste guard is not a key waiting for its final byte.
+    pub fn pendingKey(self: *const Parser) bool {
+        return self.state != .normal or self.used != 0 or self.prefix > self.cut;
+    }
+    /// Dismissing a menu keeps the draft. A bare CR immediately after timed-out ESC
+    /// is indistinguishable from the delayed second byte of Alt+Enter.
+    pub fn dismissedEscape(self: *Parser) void {
+        self.ambiguous_return = self.prefix == 1 and self.cut == 1;
+    }
     fn trackStale(self: *Parser) void {
-        self.stale = self.state != .normal or self.used != 0 or self.prefix != 0;
+        self.stale = self.partial();
         if (self.state == .pasting) self.dropped = true;
     }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
@@ -156,6 +170,13 @@ pub const Parser = struct {
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
         for (input) |byte| {
+            if (self.ambiguous_return) {
+                self.ambiguous_return = false;
+                if (byte == '\r') {
+                    self.prefix = 0;
+                    continue;
+                }
+            }
             if (self.prefix != 0) {
                 if (byte == paste_start[self.prefix]) {
                     self.prefix += 1;
