@@ -447,6 +447,15 @@ class TranscriptCases:
             t.send(b'q');returned(t,b'draft');t.send(b'qqx');t.until(READY+b'draftx');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_transcript_closing_q_remembers_when_it_was_an_option_suffix(self):
+        self.context_log(conversation(1))
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.send(b'draft\x1b[200~ tail\x1b[201~');g=Grid(t);listing=g.frame(F6);g.frame(b'\r')
+            self.assertEqual(g.frame(b'\x1b'),listing);t.send(b'q');returned(t,b'draft tail')
+            t.send(b'\x1b');t.read(.12);t.send(b'qq\r');t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft tail')
+            t.until(b'\x1b[?25h');check_undo(t);t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_transcript_both_initial_and_repeated_option_chords_split_after_escape(self):
         for suffix in (b'\x7f',b'\x08',b'\r',b'\n'):
             with terminal(self,'--no-session',script={}) as t:

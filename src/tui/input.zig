@@ -168,9 +168,11 @@ pub const Parser = struct {
             self.interrupt();
             // A held Option/CSI key can start another ESC-prefixed repeat. Wait for its
             // suffix without cancelling the restored draft or forgetting the held key.
-            if (!self.in_view and self.handoff == .none and self.returned_by != null and self.returned_by.?.encoding != .legacy) {
-                self.deferred_cancel = true;
-                return self.dismissedEscape();
+            if (self.returned_by) |last| {
+                if (!self.in_view and self.handoff == .none and (last.encoding != .legacy or last.suffix != null)) {
+                    self.deferred_cancel = true;
+                    return self.dismissedEscape();
+                }
             }
             try sink.key(.escape);
         }
@@ -246,6 +248,13 @@ pub const Parser = struct {
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
     fn optionKey(self: *Parser, byte: u8, key: ?Key) void {
+        // A q that closed the list can also be the delayed suffix of Option+q.
+        if (self.handoff == .view) if (self.returned_by) |*last| {
+            if (last.key == .text and last.code == byte) {
+                last.suffix = byte;
+                return;
+            }
+        };
         self.returned_by = .{
             .key = if (key) |k| std.meta.activeTag(k) else null,
             .encoding = null,
@@ -271,7 +280,7 @@ pub const Parser = struct {
                 const code = if (byte > 0 and byte <= 26) byte - 1 + 'a' else physical(byte);
                 if (self.returned_by) |*last| {
                     if (last.suffix == byte or last.code == code or last.code == byte) {
-                        last.encoding = null;
+                        if (last.key != .text) last.encoding = null;
                         self.check_submission = true;
                         try sink.key(.review_restored);
                         continue;
@@ -433,7 +442,7 @@ pub const Parser = struct {
                 },
                 .normal => {
                     // The first press and a later repeat may both split after the ESC.
-                    defer if (after_escape and self.handoff != .view) self.optionKey(byte, control(byte));
+                    defer if (after_escape) self.optionKey(byte, control(byte));
                     if (!self.stale) self.pressed = byte;
                     if (byte >= 128) {
                         self.need = std.unicode.utf8ByteSequenceLength(byte) catch continue;
