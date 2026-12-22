@@ -72,6 +72,17 @@ class PasteCases:
                     t.send(b'\x04')
                 self.assertEqual(len(sent(t)),0);self.assertIn(b'> /tree private-id',t.data);self.assertIn(b'[Tree: InMemorySession]',t.data)
 
+    def test_pty_paste_block_review_marks_hidden_nonblank_suffix_not_trailing_spaces(self):
+        for term in ('dumb','xterm-256color'):
+            for hidden in ('','private-id'):
+                with self.subTest(term=term,hidden=hidden),terminal(self,'--no-session',term=term,script={}) as t:
+                    t.until(b'> ');t.send(paste('/new'+' '*73+hidden+' '*1000)+b'\r\r')
+                    t.until(b'[Paste expanded');t.until(b'> ');start=t.mark;t.until(b'/new')
+                    while t.read(.04):pass
+                    review=bytes(t.data[start:]).replace(b'\x1b7',b'').replace(b'\x1b8',b'')
+                    self.assertEqual(review,b'/new'+(b' '*70+b'...' if hidden else b' '*73))
+                    self.assertNotIn(b'New session',t.data);t.send(b'\x03\x04')
+
     def test_pty_paste_block_dumb_review_cannot_scroll_the_command_away(self):
         with terminal(self,'--no-session',term='dumb',script={}) as t:
             t.until(b'> ');t.send(paste(' '*1001+'/compact'+' '*3000)+b'\r\r')

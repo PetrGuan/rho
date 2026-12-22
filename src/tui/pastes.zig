@@ -198,7 +198,7 @@ fn exercise(gpa: Allocator) !void {
     const draft = (try e.expanded()).?;
     defer gpa.free(draft);
     try t.expectEqualStrings("draft\n" ++ lines, draft);
-    try e.reveal(draft, 0);
+    try e.reveal(draft, 0, draft.len);
     try t.expect(try e.expanded() == null);
     try e.edit(.undo);
     try t.expectEqualStrings("[paste #1 +12 lines]", e.badge(0, 80).?);

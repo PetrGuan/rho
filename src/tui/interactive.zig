@@ -102,7 +102,7 @@ const Ui = struct {
             try t.write("\r\x1b[2K");
         } else {
             if (text.len > 0) try self.newline();
-            if (!self.editor.reviewing) {
+            if (self.editor.review_end == null) {
                 try t.write("> ");
                 return self.preview(0, visible(text, 4096).len, 4096, false);
             }
@@ -111,13 +111,19 @@ const Ui = struct {
         if (cols < 4) return t.write(">");
         try t.write("> ");
         const cursor = self.editor.cursor;
-        const view = try self.editor.window(cols - 3);
+        var view = try self.editor.window(cols - 3);
+        var suffix: Bytes = "";
+        if (self.editor.review_end) |end| if (view.end < end) {
+            suffix = if (cols >= 7) "..." else ">";
+            view = try self.editor.window(cols - 3 - suffix.len);
+        };
         if (view.before) try t.write("?");
         try self.preview(view.start, cursor, cols - 3, false);
-        if (view.end > cursor or view.after) {
+        if (view.end > cursor or view.after or suffix.len != 0) {
             if (t.ansi) try t.write("\x1b7");
             try self.preview(cursor, view.end, cols - 3, false);
             if (view.after) try t.write("?");
+            try t.write(suffix);
             if (t.ansi) try t.write("\x1b8");
         }
     }
@@ -243,9 +249,9 @@ const Ui = struct {
         self.redraw = true;
         if (expanded != null and std.mem.startsWith(u8, command, "/")) {
             // Never execute a command hidden inside a badge, even with a buffered second Enter.
-            try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?);
+            try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?, command.len);
             self.restoring = true;
-            try self.term.write("\r\n[Paste expanded · check slash input before submitting · nothing sent]\r\n");
+            try self.term.write("\r\n[Paste expanded · unknown slash input goes to the model · nothing sent]\r\n");
             // Preserve the verb even if the editable row itself cannot fit it.
             if (self.term.columns() < 32) {
                 var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
