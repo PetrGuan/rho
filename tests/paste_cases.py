@@ -1,5 +1,5 @@
 """Bracketed paste blocks are editor-only: PTY preview, queue boundaries and request text."""
-from contract import CASES
+from contract import CASES,pack
 from terminal_cases import READY,terminal
 from session_cases import file_rows
 
@@ -111,6 +111,20 @@ class PasteCases:
                     while t.read(.05):pass
                     t.send(b'\x03\x04')
                 self.assertEqual(len(sent(t)),0);self.assertIn(b'leading whitespace: send original text',t.data)
+
+    def test_pty_paste_block_review_after_failed_reload_distinguishes_offline_commands(self):
+        self.user_home()
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(READY);self.manage('--set-settings',pack(dict(defaultModel='different')))
+            t.send(b'/reload\r');t.until(b'Reload failed: RestartRequired');t.until(READY)
+            t.send(paste('/compact'+' '*1001)+b'\r');t.until(b'Paste expanded');t.until(READY)
+            while t.read(.05):pass
+            self.assertIn(b'next Enter: resources unavailable',t.data);self.assertNotIn(b'summary may send',t.data)
+            t.send(b'\r');t.until(b'[Resources unavailable');t.until(READY);t.send(b'\x03');t.until(READY)
+            t.send(paste('/reload'+' '*1001)+b'\r');t.until(b'next Enter: built-in command');t.until(READY)
+            while t.read(.05):pass
+            t.send(b'\r');t.until(b'Reload failed: RestartRequired');t.until(READY);t.send(b'\x04')
+        self.assertFalse(sent(t))
 
     def test_pty_paste_block_undo_cannot_restore_a_prior_confirmation(self):
         from instruction_cases import put

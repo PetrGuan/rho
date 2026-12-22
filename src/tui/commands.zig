@@ -27,6 +27,13 @@ test "built-in command separators and exact names take precedence over resource 
     for ([_]Bytes{ "/new extra", "/tree\tid", "/compact\nfocus", "/share-other", "/help!", "/" }) |text| try t.expect(try builtin(text) == null);
 }
 
+pub fn offline(action: ?Builtin) bool {
+    return switch (action orelse return false) {
+        .quit, .exit, .bug, .share, .reload, .@"export" => true,
+        else => false,
+    };
+}
+
 pub const Intent = enum {
     builtin_command,
     summary,
@@ -37,12 +44,12 @@ pub const Intent = enum {
     unavailable,
 
     pub fn resolve(action: ?Builtin, catalog: ?Catalog, text: Bytes) !Intent {
+        if (catalog == null and !offline(action)) return .unavailable;
         if (action) |cmd| return switch (cmd) {
             .compact, .@"tree-summary" => .summary,
             else => .builtin_command,
         };
-        const current = catalog orelse return .unavailable;
-        if (try current.lookup(text)) |call| return if (call.command.source == .skill) .skill else .template;
+        if (try catalog.?.lookup(text)) |call| return if (call.command.source == .skill) .skill else .template;
         var it = std.unicode.Utf8View.initUnchecked(text).iterator();
         return if (@import("../cli.zig").whitespace(it.nextCodepoint() orelse return .raw)) .leading else .raw;
     }

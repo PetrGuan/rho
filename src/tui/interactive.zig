@@ -287,6 +287,7 @@ const Ui = struct {
             self.editor.reviewed = true;
             return;
         }
+        if (!self.out.ready() and !commands.offline(action)) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (action == .quit or action == .exit) {
             self.stopping = true;
             return;
@@ -341,7 +342,6 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Exporting raw branch locally, including hidden entries · Ctrl+C to cancel]\r\n");
         }
-        if (!self.out.ready()) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (action == .session) {
             try self.newline();
             try self.run.startChange(.stats);
