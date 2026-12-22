@@ -107,6 +107,7 @@ const Ui = struct {
         }
         const cols = t.columns();
         if (cols < 4) {
+            if (self.picker.active != null) self.hold_enter = true;
             self.picker.dismiss();
             return t.write(">");
         }
@@ -146,7 +147,10 @@ const Ui = struct {
     fn updatePicker(self: *Ui, result: anyerror!completion.Update) !void {
         const update = result catch |err| switch (err) {
             error.OutOfMemory => return err,
-            error.LimitExceeded => return self.rejectEdit(false),
+            error.LimitExceeded => {
+                self.hold_enter = true;
+                return self.rejectEdit(false);
+            },
             else => completion.Update.unavailable,
         };
         if (update == .none or update == .waiting) return;
@@ -538,11 +542,15 @@ const Ui = struct {
                 if (self.picker.waiting() or self.redraw) return;
                 return self.updatePicker(self.picker.accept(&self.editor));
             }
-            if ((k == .up or k == .down) and !self.picker.waiting()) {
-                self.picker.move(k == .up);
-                self.redraw = true;
+            if (k == .up or k == .down) {
+                // A pending picker owns its navigation keys too; never recall and send history.
+                if (!self.picker.waiting()) {
+                    self.picker.move(k == .up);
+                    self.redraw = true;
+                }
                 return;
             }
+            if (k != .interrupt and k != .pause) self.hold_enter = true;
             self.picker.dismiss();
             self.redraw = true;
         }

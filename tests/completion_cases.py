@@ -47,6 +47,31 @@ class CompletionCases:
             t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_completion_pending_picker_navigation_cannot_resubmit_history(self):
+        put(self.wd/'alpha','a');put(self.wd/'beta','b')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+            t.until(READY);t.send(b'previous\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\t\x1b[A\r');t.until(READY)
+            while t.read(.1):pass
+            t.send(b'\x03\x04')
+        self.assertEqual(sent(t),['previous'])
+
+    def test_pty_completion_edit_dismisses_menu_without_sending_a_buffered_enter(self):
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'/he\t');t.until(b'[1/1] /help');t.send(b'Z\r');displayed(t,b'/heZ')
+            self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['/heZ'])
+
+    def test_pty_completion_overflow_then_edit_cannot_send_the_remaining_prefix(self):
+        put(self.wd/'alpha','a');put(self.wd/'alpine','b');prefix=b'private-id ./al '
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(prefix+paste('x'*(8*1024*1024-len(prefix))));t.until(b' chars]',12)
+            t.send(b'\x1b[D\x1b[D\t');t.until(b'[1/2] ./alpha');t.send(b'\t\x0b\r')
+            t.until(b'edit rejected, draft kept');t.until(READY+b'private-id ./al')
+            while t.read(.1):pass
+            t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
     def test_pty_completion_builtin_suffix_respects_the_command_whitespace_policy(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send('/exp　report'.encode()+b'\x01'+b'\x1b[C'*4+b'\t');t.until(b'[1/1] /export')
