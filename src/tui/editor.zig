@@ -189,7 +189,8 @@ pub const Editor = struct {
     /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
     pub fn window(self: *Editor, columns: usize) !Window {
         const text = self.text.items;
-        var room: usize = @min(columns, 4096);
+        const width = @min(columns, 4096);
+        var room: usize = width;
         if (text.len <= room / 2) return .{ .start = 0, .end = text.len };
         var view: Window = .{ .start = self.cursor, .end = self.cursor };
         for ([_]bool{ true, false }) |left| {
@@ -198,9 +199,9 @@ pub const Editor = struct {
                 const next = try self.step(edge.*, left);
                 if (next == edge.*) break;
                 const g = text[@min(next, edge.*)..@max(next, edge.*)];
-                const cells = previewCells(g, room);
+                const cells = previewCells(g, width);
                 if (cells > room) {
-                    if (edge.* == self.cursor and cells > columns) {
+                    if (edge.* == self.cursor and cells > width) {
                         if (left) view.before = true else view.after = true;
                         room -= 1;
                     }
@@ -212,9 +213,9 @@ pub const Editor = struct {
         }
         return view;
     }
-    fn previewCells(g: Bytes, room: usize) usize {
+    fn previewCells(g: Bytes, width: usize) usize {
         if (g[g.len - 1] == '\n') return 2;
-        if (g.len > 2 * room) return g.len;
+        if (g.len > 2 * width) return g.len;
         var cells: usize = 0;
         for (g) |byte| {
             if (byte < 128) cells += 1 else if (byte >= 0xc0) cells += 2;
@@ -471,6 +472,21 @@ test "editing recalled text then moving to the edge does not discard the edit" {
     try t.expectEqual(7, e.cursor);
     try e.edit(.undo);
     try t.expectEqualStrings("recent", e.text.items);
+}
+
+test "the preview clips a wide cluster in the last cell without calling it oversized" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for ([_]Bytes{ "ab中", "ab😀" }) |text| {
+        try e.loadDraft(text);
+        try e.edit(.left);
+        const view = try e.window(3);
+        try t.expect(!view.after and view.end == 2);
+        try e.edit(.right);
+        const tail = try e.window(3);
+        try t.expect(!tail.before and tail.start == 1 and tail.end == text.len);
+    }
 }
 
 test "the preview allows two cells per ambiguous non-ASCII scalar" {
