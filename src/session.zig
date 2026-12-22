@@ -614,8 +614,7 @@ pub const Session = struct {
         };
         try msg.declare(arena, self.history.entries.items, &batch, try self.declarations(arena, binding));
         // Queue mode can change during a checkpoint. Recheck the actual batch before committing it.
-        const changing_model = self.journal == null and memory.pendingSelection(&self.history, self.model) != .none;
-        if (self.compaction.enabled or self.model.virtual or changing_model) self.checkBatch(batch.items, answer) catch |err| {
+        if (self.journal != null or self.compaction.enabled or self.model.virtual or memory.pendingSelection(&self.history, self.model) != .none) self.checkBatch(batch.items, answer) catch |err| {
             if (queued and err == error.HistoryLimitExceeded) return .queue_full;
             return err;
         };
@@ -895,8 +894,6 @@ pub const Session = struct {
                 try self.sink.emit(.{ .type = .message_start, .message = failure });
                 last = try self.commit(failure);
             } else {
-                // A first publication can include startup entries in addition to this batch.
-                if (self.compaction.enabled) if (self.journal) |j| try j.requireRows(1);
                 turns += 1;
                 last = answer: {
                     if (routing.enabled and self.model.virtual) {

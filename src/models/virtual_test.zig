@@ -236,6 +236,50 @@ test "the routed checkpoint needs only the rebuilt system and physical answer af
     try t.expect(j.index.id_bytes == frame and peer.routes == 3 and peer.sent == 3 and s.pendingCount() == 0);
 }
 
+test "a queued virtual to literal switch admits both journal changes, input and answer together" {
+    const Peer = struct {
+        room: usize,
+        starts: usize = 0,
+        sends: usize = 0,
+        fn next(ctx: ?*anyopaque, s: *Session) !void {
+            const p: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.journal.?.index.id_bytes = @import("../limits.zig").max.frame - p.room * 32;
+            s.model = .{ .id = "literal" };
+        }
+        fn send(ctx: *anyopaque, _: request.Request, d: *chat.Decoder) !?msg.Message {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.sends += 1;
+            return .{ .role = .assistant, .provider = "local", .model = d.model.id, .stopReason = .stop };
+        }
+        fn count(ctx: *anyopaque, e: @import("../protocol/events.zig").Event) !void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            if (e.type == .turn_start) p.starts += 1;
+        }
+    };
+    const temp = @import("../store/fixture.zig");
+    for ([_]usize{ 3, 4 }) |room| {
+        const dir = try temp.directory();
+        defer temp.cleanup(dir);
+        var j = try Journal.init(t.allocator, .{ .name = dir }, "/", "boundary");
+        defer j.deinit();
+        var peer = Peer{ .room = room };
+        var route = Fake{};
+        const router: routing.Router = .{ .ctx = &route, .id = "auto", .targets = &.{.{ .id = "child", .contextWindow = 2000 }}, .route = Fake.pick };
+        var s: Session = .{ .gpa = t.allocator, .cwd = "/", .system = "test", .registry = &.{}, .journal = &j, .model = .{ .id = "auto", .virtual = true }, .router = &router, .provider = .{ .ctx = &peer, .send = Peer.send }, .hooks = .{ .ctx = &peer, .prepareNext = Peer.next } };
+        defer s.deinit();
+        try s.bind(.{ .listeners = &.{.{ .ctx = &peer, .notify = Peer.count }} });
+        try s.queue(.follow_up, prompt);
+        const answer = try s.prompt(prompt);
+        const accepted = room == 4;
+        try t.expectEqualStrings(if (accepted) "literal" else "child", answer.model.?);
+        try t.expectEqual(@as(usize, if (accepted) 2 else 1), peer.sends);
+        try t.expectEqual(peer.sends, peer.starts);
+        try t.expectEqual(@as(usize, @intFromBool(!accepted)), s.pendingCount());
+        try t.expect(j.saved.virtual != accepted);
+        if (accepted) try t.expectEqual(@import("../limits.zig").max.frame, j.index.id_bytes);
+    }
+}
+
 test "capacity reserves the physical answer before consuming a queued input" {
     const Wide = struct {
         const body: [512]u8 = @splat('t');
