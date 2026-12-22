@@ -189,12 +189,13 @@ class TranscriptCases:
                 t.send(key);returned(t);t.send(b'\x1b[100;5:1u')
             self.assertEqual(sent(t),['hello'])
 
-    def test_pty_transcript_clear_to_empty_does_not_unlock_a_later_recall(self):
-        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
-            t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);t.send(b'/compact'+F6);t.until(END)
-            t.send(b'\x1b');returned(t);t.send(b'\x15\x10\r');t.until(b'Ctrl+Y to confirm: send original text')
-            t.until(READY+b'hello');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
-        self.assertEqual(sent(t),['hello'])
+    def test_pty_transcript_empty_draft_does_not_unlock_a_later_recall(self):
+        for draft,clear in ((b'/compact',b'\x15'),(b'/compact',b'\x1f'),(b'\x10',b'\x0e')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);t.send(draft+F6);t.until(END)
+                t.send(b'\x1b');returned(t);t.send(clear+b'\x10\r');t.until(b'Ctrl+Y to confirm: send original text')
+                t.until(READY+b'hello');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertEqual(sent(t),['hello'])
 
     def test_pty_transcript_a_late_ctrl_z_does_not_mask_a_real_suspend_signal(self):
         with terminal(self,'--no-session',script={}) as t:

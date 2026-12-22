@@ -241,6 +241,7 @@ pub const Parser = struct {
                         continue;
                     },
                     .undo, .history_previous, .history_next => {
+                        self.review_on_submit = true; // Even an empty snapshot can be followed by another recall.
                         try sink.key(key);
                         try sink.key(.review_restored);
                         continue;
