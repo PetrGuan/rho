@@ -65,9 +65,11 @@ pub const Parser = struct {
     stale_view: bool = false,
     pressed: ?u21 = null,
     encoding: Encoding = .legacy,
+    key_code: ?u21 = null,
+    in_view: bool = false,
     handoff: enum { none, draft, view } = .none,
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
-    returned_by: ?struct { key: std.meta.Tag(Key), encoding: ?Encoding } = null,
+    returned_by: ?struct { key: std.meta.Tag(Key), encoding: ?Encoding, code: ?u21 } = null,
     check_submission: bool = false,
 
     // A lost press may repeat, but suppressing arbitrary fresh text is unsafe.
@@ -83,7 +85,7 @@ pub const Parser = struct {
             .enter => self.check_submission = true,
             .text => self.lostPress(),
             .paste, .bad_paste, .transcript, .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
-            else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
+            else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding, .code = self.key_code },
         }
     }
     pub fn held(self: *Parser, k: Key) bool {
@@ -94,7 +96,7 @@ pub const Parser = struct {
         }
         if (self.encoding != .event and (last.encoding == null or self.encoding == last.encoding) and std.meta.activeTag(k) == last.key) {
             if (k == .escape) self.dismissedEscape();
-            return true;
+            return !self.in_view;
         }
         self.returned_by = null;
         return false;
@@ -521,6 +523,9 @@ fn kitty(parser: *Parser, params: Bytes, sink: anytype) !void {
     const base = decimal(codes.next() orelse "");
     return kittyEvent(parser, cp, shifted, base, groups.next() orelse "1", sink);
 }
+fn physical(cp: u21) u21 {
+    return if (cp < 128) std.ascii.toLower(@intCast(cp)) else cp;
+}
 fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: Bytes, sink: anytype) !void {
     var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
@@ -532,6 +537,9 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
         2 => if (parser.pressed != cp) return,
         3 => {
             if (parser.pressed == cp) parser.pressed = null;
+            if (parser.returned_by) |last| {
+                if (last.code == physical(cp)) parser.returned_by = null;
+            }
             return;
         },
         else => return,
@@ -551,6 +559,8 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
 }
 fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, repeated: bool, sink: anytype) !void {
     if (encoded == 0) return;
+    parser.key_code = physical(cp);
+    defer parser.key_code = null;
     const flags = (encoded - 1) & ~@as(u21, 192);
     // A released modifier can change a repeat into ordinary text or Enter, even if
     // the original chord has no binding. Classify before filtering by modifiers.
@@ -562,9 +572,9 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
         if (flags == 4) return keyEvent(action, repeated, sink);
         // Dropping Shift/Option can change both the binding and its wire encoding.
-        if (parser.encoding != .event and (parser.handoff != .none or parser.stale)) {
+        if (parser.encoding != .event and (parser.in_view or parser.handoff != .none or parser.stale)) {
             if (action) |key| if (key != .enter) {
-                parser.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null };
+                parser.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null, .code = parser.key_code };
             };
         }
         return;

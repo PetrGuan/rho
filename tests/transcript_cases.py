@@ -377,6 +377,15 @@ class TranscriptCases:
                 t.send(b'\x03\x1b'+tail);returned(t);t.send(b'\x1b[100;5:1u')
             self.assertEqual(sent(t),['hello'])
 
+    def test_pty_transcript_signal_keeps_unbound_ctrl_chord_until_the_matching_release(self):
+        for key in (b'\x1b[100;6u',b'\x1b[27;6;68~'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY);g=Grid(t);first=g.frame(F6)
+                t.send(key+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.proc.send_signal(signal.SIGINT);returned(t)
+                self.assertEqual(g.frame(b'\x1b[57441;1:3u\x1b[100;5u'+F6),first)
+                t.send(b'\x1b[100;5u');returned(t);t.send(b'\x1b[100;5:3u\x1b[100;5u')
+            self.assertEqual(sent(t),['hello'])
+
     def test_pty_transcript_discarded_modified_enter_cannot_repeat_as_submit(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()

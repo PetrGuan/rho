@@ -96,7 +96,7 @@ const Ui = struct {
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
-        if (self.view.active) return self.view.paint(self.term, self.out.session);
+        if (self.parser.in_view) return self.view.paint(self.term, self.out.session);
         const t = self.term;
         const text = self.editor.text.items;
         if (t.ansi) {
@@ -458,6 +458,7 @@ const Ui = struct {
     fn leaveView(self: *Ui) !void {
         try self.term.leaveView();
         self.view.close();
+        self.parser.in_view = false;
         self.parser.check_submission = false; // The old view's inner layers did not hand off this draft.
         self.editor.typing = false;
         // A released modifier can turn any held exit chord into plain text.
@@ -466,7 +467,7 @@ const Ui = struct {
         self.parser.handoff = .view;
     }
     fn cancel(self: *Ui) !void {
-        if (self.view.active) {
+        if (self.parser.in_view) {
             // SIGINT can return focus while a previously handled view key is still held.
             self.review_on_submit = true;
             return self.leaveView();
@@ -554,11 +555,11 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
         // A recall can replace a guarded draft with an older, even empty snapshot.
-        if (!self.view.active and (self.parser.check_submission or k == .review_restored or
+        if (!self.parser.in_view and (self.parser.check_submission or k == .review_restored or
             (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
         self.parser.check_submission = false;
         if (self.hold_enter and k == .enter) return;
-        if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.view.active or self.picker.active != null)) return self.parser.discardKey(k);
+        if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.parser.in_view or self.picker.active != null)) return self.parser.discardKey(k);
         if (self.parser.handoff == .view) switch (k) {
             .pause, .attributes, .kitty, .status => {},
             else => {
@@ -571,8 +572,8 @@ const Ui = struct {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
-        if (self.parser.held(k) and !self.view.active) return;
-        if (self.view.active) switch (k) {
+        if (self.parser.held(k)) return;
+        if (self.parser.in_view) switch (k) {
             .pause, .attributes, .kitty, .status => {},
             .ambiguous_edit, .review_restored => return,
             else => {
@@ -602,6 +603,7 @@ const Ui = struct {
                 _ = try self.view.input(k, self.out.session, self.term.size());
             }
             try self.term.enterView();
+            self.parser.in_view = true;
             self.redraw = true;
             return;
         }
@@ -835,7 +837,7 @@ const Ui = struct {
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
             if (tty.interrupted.swap(false, .acq_rel) and self.parser.handoff != .view) {
                 // On view exit the handoff still needs the old key prefix to discard its tail.
-                if (!self.view.active) self.parser.interrupt();
+                if (!self.parser.in_view) self.parser.interrupt();
                 try self.cancel();
             }
             if (tty.pause_requested.swap(false, .acq_rel)) {
@@ -850,7 +852,7 @@ const Ui = struct {
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;
                 self.pause = false;
-                if (self.view.active) {
+                if (self.parser.in_view) {
                     try self.term.enterView();
                     self.view.last = null;
                 }
@@ -863,7 +865,7 @@ const Ui = struct {
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
-            try self.term.cursor(!self.view.active and self.parser.handoff == .none and (!self.run.active() or self.dialog != null));
+            try self.term.cursor(!self.parser.in_view and self.parser.handoff == .none and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
@@ -913,7 +915,7 @@ const Ui = struct {
             try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
         if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
-        if (!self.view.active) try self.newline();
+        if (!self.parser.in_view) try self.newline();
     }
 };
 

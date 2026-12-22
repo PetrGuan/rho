@@ -51,7 +51,6 @@ pub const View = struct {
     scratch: Editor,
     indices: std.ArrayList(u32) = .empty,
     lines: std.ArrayList(Line) = .empty,
-    active: bool = false,
     detail: bool = false,
     help: bool = false,
     previous: enum { opened, back, other } = .opened,
@@ -87,11 +86,9 @@ pub const View = struct {
         }
         self.generation = s.generation;
         self.leaf = s.leaf();
-        self.active = true;
         self.last = null;
     }
     pub fn close(self: *View) void {
-        self.active = false;
         self.detail = false;
         self.help = false;
         self.previous = .opened;
