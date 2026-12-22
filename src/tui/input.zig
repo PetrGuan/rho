@@ -70,7 +70,7 @@ pub const Parser = struct {
     in_view: bool = false,
     handoff: enum { none, draft, view } = .none,
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
-    returned_by: ?struct { key: std.meta.Tag(Key), encoding: ?Encoding, code: ?u21 } = null,
+    returned_by: ?struct { key: ?std.meta.Tag(Key), encoding: ?Encoding, code: ?u21, suffix: ?u8 = null } = null,
     check_submission: bool = false,
 
     // A lost press may repeat, but suppressing arbitrary fresh text is unsafe.
@@ -240,8 +240,13 @@ pub const Parser = struct {
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
-    fn optionControl(self: *Parser, byte: u8, key: Key) void {
-        self.returned_by = .{ .key = std.meta.activeTag(key), .encoding = null, .code = byte - 1 + 'a' };
+    fn optionKey(self: *Parser, byte: u8, key: ?Key) void {
+        self.returned_by = .{
+            .key = if (key) |k| std.meta.activeTag(k) else null,
+            .encoding = null,
+            .code = if (byte > 0 and byte <= 26 and byte != '\r' and byte != '\n') byte - 1 + 'a' else physical(byte),
+            .suffix = byte,
+        };
     }
     fn parse(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         self.last = now;
@@ -254,7 +259,7 @@ pub const Parser = struct {
                 // repeat as 0x01. Option+Ctrl+D can repeat as either 0x04 or 'd'.
                 const code = if (byte > 0 and byte <= 26) byte - 1 + 'a' else physical(byte);
                 if (self.returned_by) |*last| {
-                    if (last.code == code or last.code == byte) {
+                    if (last.suffix == byte or last.code == code or last.code == byte) {
                         last.encoding = null;
                         self.check_submission = true;
                         try sink.key(.review_restored);
@@ -280,7 +285,7 @@ pub const Parser = struct {
                 if (control(byte)) |key| switch (key) {
                     .interrupt, .eof, .pause, .confirm => {
                         // Don't let a late Option chord clear a draft or exit a memory session.
-                        self.optionControl(byte, key);
+                        self.optionKey(byte, key);
                         try sink.key(.review_restored);
                         continue;
                     },
@@ -350,11 +355,12 @@ pub const Parser = struct {
             }
             // A control swallowed inside an unfinished escape can still repeat after focus
             // changes. Paste payload has already been handled above and is never a key.
-            if ((self.in_view or self.handoff != .none or self.stale) and self.state != .normal) if (control(byte)) |key| switch (key) {
+            const crossing = self.in_view or self.handoff != .none or self.stale;
+            if (crossing and self.state != .normal) if (control(byte)) |key| switch (key) {
                 .escape => {}, // Starts a new sequence.
                 // Even if ESC would map CR to a newline, a held key can next emit a bare CR.
                 .enter => if (self.handoff == .view or (self.stale and self.stale_view)) self.discardKey(key),
-                else => if (self.state == .esc and byte > 0 and byte <= 26) self.optionControl(byte, key) else self.discardKey(key),
+                else => if (self.state == .esc) self.optionKey(byte, key) else self.discardKey(key),
             };
             if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
                 self.state = .normal;
@@ -391,9 +397,13 @@ pub const Parser = struct {
                     '\r', '\n' => {
                         self.state = .normal;
                         try sink.key(.newline);
+                        if (crossing) self.optionKey(byte, .newline);
                     },
                     else => {
-                        if (byte >= 32 and byte != 127) self.lostPress();
+                        if (byte >= 32 and byte != 127) {
+                            self.lostPress();
+                            if (crossing) self.optionKey(byte, null);
+                        }
                         self.state = .normal;
                     },
                 },
