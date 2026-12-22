@@ -380,6 +380,7 @@ test "the final partial search window still honors a hard break before flags" {
     text[1000] = '\n';
     for (0..131) |i| @memcpy(text[1001 + i * 8 ..][0..8], "🇬🇧");
     try std.testing.expectEqual(1001, unicode.clusterStart(&text, 2048));
+    try std.testing.expectEqual(1001, unicode.clusterStart(&text, 2047));
 }
 
 test "jump anchors are boundaries in the full composed-character index" {
