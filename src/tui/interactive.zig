@@ -558,11 +558,14 @@ const Ui = struct {
         self.parser.discarded_enter = false;
         if (self.hold_enter and k == .enter) return;
         if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.view.active or self.picker.active != null)) return self.parser.discardKey(k);
-        if (self.parser.handoff == .view and (k == .escape or k == .eof or k == .interrupt or k == .enter)) {
-            self.parser.discardKey(k);
-            if (k == .escape) self.parser.dismissedEscape();
-            return;
-        }
+        if (self.parser.handoff == .view) switch (k) {
+            .pause, .attributes, .kitty, .status => {},
+            else => {
+                self.parser.discardKey(k);
+                if (k == .escape) self.parser.dismissedEscape();
+                return;
+            },
+        };
         if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.parser.handoff != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
@@ -574,13 +577,11 @@ const Ui = struct {
             else => {
                 // In the read-only view text keys change focus, never repeat an edit.
                 if (k == .text) self.parser.pressed = null;
-                if (k == .escape) {
-                    self.parser.dismissedEscape();
-                    self.parser.discardKey(k); // A signal can return focus after an inner Back.
-                }
+                if (k == .escape) self.parser.dismissedEscape();
+                // A signal can return focus without the next key releasing a held navigation key.
+                if (k != .enter) self.parser.discardKey(k);
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (self.parser.encoding != .event) {
-                        self.parser.discardKey(k);
                         if ((self.view.previous == .opened and k == .transcript) or
                             (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
                     }
@@ -597,7 +598,10 @@ const Ui = struct {
                 return;
             }
             try self.view.open(self.out.session);
-            if (k == .page_up) _ = try self.view.input(k, self.out.session, self.term.size());
+            if (k == .page_up) {
+                self.parser.discardKey(k);
+                _ = try self.view.input(k, self.out.session, self.term.size());
+            }
             try self.term.enterView();
             self.redraw = true;
             return;

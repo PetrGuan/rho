@@ -367,6 +367,16 @@ class TranscriptCases:
                     t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
                 self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_transcript_held_navigation_cannot_recall_history_and_destroy_undo_after_return(self):
+        for leave,repeat in ((None,UP),(F6+UP,UP),(F6+b'\x1b[',b'A'+UP),(F6+b'\x1b',b'[A'+UP),(F6+b'\x10',b'\x10')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
+                t.send(b'draft\x15');g=Grid(t);g.frame(F6);self.assertIn('1/2',g.frame(UP)[0])
+                if leave:t.send(leave)
+                else:t.proc.send_signal(signal.SIGINT)
+                returned(t);t.send(repeat+b'\x0e\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+            self.assertEqual(sent(t),['hello'])
+
     def test_pty_transcript_signal_preserves_undo_after_inner_escape_or_empty_enter(self):
         self.context_log(conversation(2))
         for suffix,key,undo in ((b'\x1b[200~ tail\x1b[201~',b'\x1b',b'\x1f'),(b'\x15',b'\r',b'\x1f'),

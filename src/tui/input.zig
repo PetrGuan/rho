@@ -68,7 +68,6 @@ pub const Parser = struct {
     handoff: enum { none, draft, view } = .none,
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
-
     discarded_enter: bool = false,
 
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
@@ -76,8 +75,8 @@ pub const Parser = struct {
         if (self.encoding == .event) return;
         switch (k) {
             .enter => self.discarded_enter = true,
-            .escape, .interrupt, .eof, .pause, .confirm => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
-            else => {},
+            .text, .paste, .bad_paste, .newline, .transcript, .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
+            else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
         }
     }
     pub fn held(self: *Parser, k: Key) bool {
@@ -390,7 +389,11 @@ pub const Parser = struct {
             const params = self.sequence[1..self.len];
             // Navigation, Shift+Tab, function keys, focus reports and keypad Enter
             // are terminal input even when there is no editor binding for them.
-            if (navigation(byte) != null or std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
+            if (navigation(byte)) |key| {
+                self.discardKey(key);
+                return true;
+            }
+            if (std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
             if (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c'))) {
                 if (byte == '~' and std.mem.eql(u8, params, "200")) {
                     self.beginPaste(.ignore);
