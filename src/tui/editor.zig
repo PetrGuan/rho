@@ -92,31 +92,11 @@ pub const Editor = struct {
         self.gpa.free(self.draft.?.text);
         self.draft = null;
     }
-    /// A jump can skip an unindexed gap. Restart only at a hard break or between plain bases.
-    fn localStart(text: Bytes, byte: usize) usize {
-        var start = byte -| 1024;
-        if (start == 0) return 0;
-        while (text[start] & 0xc0 == 0x80) start -= 1;
-        var it = std.unicode.Utf8View.initUnchecked(text[start..]).iterator();
-        var base = false;
-        while (start + it.i <= byte) {
-            const pos = start + it.i;
-            const cp = it.nextCodepoint().?;
-            if (cp == '\n' and pos < byte) return pos + 1;
-            const plain = switch (cp) {
-                0x20...0x7e, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xac00...0xd7a3 => true,
-                else => false,
-            };
-            if (plain and base) return pos;
-            base = plain;
-        }
-        return if (std.mem.findScalarLast(u8, text[0..start], '\n')) |lf| lf + 1 else 0;
-    }
     fn indexThrough(self: *Editor, byte: usize) !void {
         if (byte >= self.indexed_from and byte < self.indexed) return;
         const text = self.text.items;
         if (byte < self.indexed_from or byte > self.indexed + 1024) {
-            self.indexed_from = localStart(text, byte);
+            self.indexed_from = unicode.clusterStart(text, byte);
             self.indexed = self.indexed_from;
         }
         const capacity = self.boundaries.capacity();
@@ -193,13 +173,16 @@ pub const Editor = struct {
         try self.replace(self.cursor, self.cursor, text[0..n], false);
     }
     fn vertical(self: *Editor, up: bool) !void {
+        const edge = if (up) 0 else self.text.items.len;
+        if (self.cursor == edge) {
+            self.rows.preferred = null;
+            return self.recall(up);
+        }
         if (try self.rows.move(self, up)) |at| {
             self.cursor = at;
             return;
         }
         self.rows.preferred = null;
-        const edge = if (up) 0 else self.text.items.len;
-        if (self.cursor == edge) return self.recall(up);
         self.cursor = edge;
     }
     const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false };
@@ -356,6 +339,51 @@ test "jumps index the visible suffix and moving in the first two rows ignores la
     try e.edit(.right);
     try t.expectEqual("补".len, e.cursor);
     try t.expect(e.indexed_from == 0 and e.indexed < 1024);
+}
+
+test "a jump to the end of non-ASCII prose does not segment the skipped prefix" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for ([_]Bytes{ "слово ", "Ελληνικά", "é", "e\u{301}", "한국어", "👩‍💻" }) |token| {
+        e.reset();
+        for (0..2048) |_| try e.edit(.{ .text = token });
+        try e.edit(.home);
+        try e.edit(.{ .text = "x" });
+        try e.edit(.end);
+        const view = try e.window(77);
+        try t.expect(e.indexed_from > e.cursor - 2048);
+        if (std.mem.eql(u8, token, "👩‍💻")) try t.expectEqual(0, (view.start - 1) % token.len);
+    }
+}
+
+test "jump anchors are boundaries in the full composed-character index" {
+    const t = std.testing;
+    const fragment = "слово a\u{301}क्‍ष\u{600}ب👩‍💻🇯🇵🇬🇧1️⃣\u{1100}\u{1161}\u{11a8}한」";
+    var text: [40 * fragment.len]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * fragment.len ..][0..fragment.len], fragment);
+    var marks: std.bit_set.Dynamic = .{};
+    defer marks.deinit(t.allocator);
+    try marks.resize(t.allocator, text.len + 1, false);
+    try unicode.markClusters(&text, 0, &marks);
+    for (1025..1025 + fragment.len) |byte| {
+        const start = unicode.clusterStart(&text, byte);
+        try t.expect(start <= byte and marks.isSet(start));
+    }
+}
+
+test "vertical keys at the two outer edges need no layout or cluster index" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const text: [32768]u8 = @splat('x');
+    try e.loadDraft(&text);
+    try e.edit(.down);
+    try t.expectEqual(text.len, e.cursor);
+    try e.edit(.home);
+    try e.edit(.up);
+    try t.expectEqual(0, e.cursor);
+    try t.expect(e.rows.starts.capacity() == 0 and e.boundaries.capacity() == 0);
 }
 
 test "tail edits keep only the unaffected prefix of a long wrapped line" {

@@ -12,3 +12,4 @@
 #include <locale.h>
 #include <wchar.h>
 #include <xlocale.h>
+#include <unicode/uchar.h>

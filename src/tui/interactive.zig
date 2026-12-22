@@ -608,7 +608,10 @@ const Ui = struct {
                 try self.reporter.refresh();
                 self.redraw = true;
             }
-            if (tty.resized.swap(false, .acq_rel)) self.redraw = true;
+            if (tty.resized.swap(false, .acq_rel)) {
+                self.editor.rows.resize(self.term.columns() -| 3);
+                self.redraw = true;
+            }
             try self.term.cursor(!self.run.active() or self.dialog != null);
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially

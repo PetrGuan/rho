@@ -41,6 +41,37 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
     return out;
 }
 
+/// Find a break independent of earlier context (UAX #29). Otherwise start at the hard line.
+pub fn clusterStart(text: []const u8, byte: usize) usize {
+    var start = byte -| 1024;
+    if (start == 0) return 0;
+    while (text[start] & 0xc0 == 0x80) start -= 1;
+    if (std.mem.findScalar(u8, text[start..byte], '\n')) |lf| return start + lf + 1;
+    return nearbyBreak(text, start, byte) orelse if (std.mem.findScalarLast(u8, text[0..start], '\n')) |lf| lf + 1 else 0;
+}
+
+fn nearbyBreak(text: []const u8, start: usize, byte: usize) ?usize {
+    const sys = @import("system");
+    var icu = std.DynLib.openZ("/usr/lib/libicucore.A.dylib") catch return null;
+    defer icu.close();
+    const property = icu.lookup(@TypeOf(&sys.u_getIntPropertyValue), "u_getIntPropertyValue") orelse return null;
+    var it = std.unicode.Utf8View.initUnchecked(text[start..]).iterator();
+    var prev = property(it.nextCodepoint().?, sys.UCHAR_GRAPHEME_CLUSTER_BREAK);
+    while (start + it.i <= byte) {
+        const pos = start + it.i;
+        const cp = it.nextCodepoint().?;
+        const current = property(cp, sys.UCHAR_GRAPHEME_CLUSTER_BREAK);
+        // Do not guess across prepends, joiners, Indic linkers or regional-indicator pairs.
+        if (prev != sys.U_GCB_PREPEND and prev != sys.U_GCB_ZWJ) switch (current) {
+            sys.U_GCB_OTHER => if (prev == sys.U_GCB_OTHER or property(cp, sys.UCHAR_INDIC_CONJUNCT_BREAK) != sys.U_INCB_CONSONANT) return pos,
+            sys.U_GCB_LV, sys.U_GCB_LVT => if (prev != sys.U_GCB_L) return pos,
+            else => {},
+        };
+        prev = current;
+    }
+    return null;
+}
+
 /// Convert system UTF-16 composed-character ranges to UTF-8 boundaries in one pass.
 pub fn markClusters(input: []const u8, offset: usize, marks: *std.bit_set.Dynamic) !void {
     // Only the last ASCII base before a non-ASCII suffix could acquire a combining mark.
