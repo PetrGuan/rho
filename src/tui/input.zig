@@ -229,8 +229,8 @@ pub const Parser = struct {
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
         if (now - self.last < 35) return;
         try self.expireTerminator(now, sink);
-        // Only an ESC received after handoff can still be in control_esc here.
-        if (self.stale and self.state == .control_esc) {
+        // A palette reply can outlive focus. Wait for ST or classify a non-ST suffix in feed.
+        if (self.stale and self.state == .control_esc and !(self.osc and self.palette != null)) {
             self.stale = false;
             self.begin(.esc);
         }
@@ -345,6 +345,7 @@ pub const Parser = struct {
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
             if (self.state == .control_esc) {
+                if (byte == '\\' and self.osc and self.palette != null and now - self.last >= 35) try sink.key(.report_guard);
                 try self.expire(now, sink);
                 if (!self.stale) break;
             }

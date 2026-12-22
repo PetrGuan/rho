@@ -410,6 +410,16 @@ class ThemeCases:
                 peer.release.set();t.until(PROMPT);t.send(b'\x04')
         self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
 
+    def test_pty_theme_partial_report_survives_signal_return_from_history_and_late_st(self):
+        self.env.pop('NO_COLOR')
+        for delay in (.075,.4):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(b'private');t.until(PROMPT+b'private');frame(t,F6+b'\x1b]11;')
+                t.proc.send_signal(signal.SIGINT);returned(t);t.send(b'#ffffff');time.sleep(.4)
+                t.send(b'\x1b');time.sleep(delay);t.send(b'\\'+DA);t.until(SUN+PROMPT+b'private',1)
+                t.send(b'/tree private-id\r');t.until(b'Ctrl+Y to confirm');t.until(b'private/tree private-id');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
