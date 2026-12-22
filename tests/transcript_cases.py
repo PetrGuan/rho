@@ -7,7 +7,7 @@ from context_cases import message,edit
 from terminal_cases import READY,terminal
 from paste_cases import sent
 
-F6=b'\x1b[17~';PGUP=b'\x1b[5~';PGDN=b'\x1b[6~';UP=b'\x1b[A';DOWN=b'\x1b[B'
+CONFIRM=b'\x19';F6=b'\x1b[17~';PGUP=b'\x1b[5~';PGDN=b'\x1b[6~';UP=b'\x1b[A';DOWN=b'\x1b[B'
 ALT=b'\x1b[?1049h';MAIN=b'\x1b[?1049l'
 BEGIN=b'\x1b[?2026h';END=b'\x1b[?2026l'
 
@@ -91,7 +91,7 @@ class TranscriptCases:
                 t.until(READY);t.send(b'/quit\x01'+F6);t.until(END);t.send(close)
                 returned(t,b'\x1b7/quit\x1b8')
                 t.send(first.encode()+b'\r\r');t.until(b'[Review draft');t.until(READY+first.encode());t.until(b'\x1b[?25h')
-                self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                self.assertNotIn(b'[working',t.data);t.send(CONFIRM);t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),[first+'/quit'])
 
     def test_pty_transcript_ambiguous_edits_of_a_local_command_need_review_before_dispatch(self):
@@ -99,7 +99,7 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(b'\x1b')
                 returned(t,b'\x1b7/tree private-id\x1b8');t.send(tail+b'\r\r\x1b[13u')
-                t.until(b'next Enter: send original text to the model');t.until(READY);t.until(b'\x1b[?25h')
+                t.until(b'Ctrl+Y to confirm: send original text to the model');t.until(READY);t.until(b'\x1b[?25h')
                 t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
@@ -125,7 +125,7 @@ class TranscriptCases:
             t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'\x1b[17;1:1~');returned(t,b'draft')
             t.send(b'x\x1f!\r');t.until('done:月'.encode());t.until(READY)
             t.send(b'quit\x01'+F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'/\r\r')
-            t.until(b'next Enter: built-in command');t.until(b'/quit');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            t.until(b'Ctrl+Y to confirm: built-in command');t.until(b'/quit');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
         self.assertEqual(sent(t),['draft!'])
 
     def test_pty_transcript_ambiguous_slash_on_empty_draft_never_sends_history_without_confirmation(self):
@@ -133,15 +133,15 @@ class TranscriptCases:
         log=self.prepare_summary(split());before=log.read_bytes()
         with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
             t.until(READY);t.send(F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'/compact\r\r')
-            t.until(b'next Enter: summary may send history');t.until(b'/compact');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            t.until(b'Ctrl+Y to confirm: summary may send history');t.until(b'/compact');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
         self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
     def test_pty_transcript_late_raw_interrupt_and_eof_cannot_clear_or_exit(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'keep\x1b[200~ draft\x1b[201~'+F6);t.until(END);t.send(b'\x1b');returned(t)
-            t.send(b'\x03');t.until(READY+b'keep draft');t.send(b'\x1f!\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x03');t.until(READY+b'keep draft');t.send(b'\x03\x1f!\r');t.until('done:月'.encode());t.until(READY)
             t.send(F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'\x04');t.until(READY)
-            self.assertIn('2/2',Grid(t).frame(F6)[0]);t.send(b'\x1b');returned(t);t.send(b'\x1b[100;5u')
+            self.assertIn('2/2',Grid(t).frame(b'\x04'+F6)[0]);t.send(b'\x1b');returned(t);t.send(b'\x1b[100;5u')
         self.assertEqual(sent(t),['keep!'])
 
     def test_pty_transcript_untagged_back_crossing_layers_requires_review_even_without_an_edit(self):
@@ -150,7 +150,7 @@ class TranscriptCases:
         for back in (b'qq',b'\x1b\x1b'):
             with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
                 t.until(READY);t.send(b'/compact');g=Grid(t);g.frame(F6);g.frame(b'\r')
-                t.send(back);returned(t);t.send(b'\x1b[13u\x1b[13u');t.until(b'next Enter: summary may send history')
+                t.send(back);returned(t);t.send(b'\x1b[13u\x1b[13u');t.until(b'Ctrl+Y to confirm: summary may send history')
                 t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
@@ -170,7 +170,7 @@ class TranscriptCases:
         with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
             t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);g=Grid(t)
             t.send(b'/compact');g.frame(F6);t.send(F6);returned(t);t.send(b'\r')
-            t.until(b'next Enter: summary may send history');t.until(b'\x1b[?25h')
+            t.until(b'Ctrl+Y to confirm: summary may send history');t.until(b'\x1b[?25h')
             g.frame(F6);t.send(b'\x03');returned(t);t.send(b'\x03\x03!');t.until(READY+b'!\x1b7/compact')
             t.send(b'\x03');t.until(READY);g.frame(F6);t.send(b'\x04');returned(t);t.send(b'\x04\x04')
             self.assertIn('2/2',g.frame(F6)[0]);t.send(b'\x04');returned(t);t.send(b'\x1b[100;5u')
@@ -181,8 +181,23 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
                 g=Grid(t);first=g.frame(F6);t.send(key);returned(t)
-                self.assertEqual(g.frame(key+key+F6),first);t.send(key);returned(t);t.send(b'\x1b[100;5:1u')
+                self.assertEqual(g.frame(key+key+F6),first);t.send(F6+key);returned(t)
+                self.assertEqual(g.frame(key+key+F6),first)
+                if len(key)>1:
+                    t.send(F6+key[:-1]);returned(t);self.assertEqual(g.frame(key[-1:]+key+F6),first)
+                t.send(key);returned(t);t.send(b'\x1b[100;5:1u')
             self.assertEqual(sent(t),['hello'])
+
+    def test_pty_transcript_focus_review_is_not_confirmed_by_held_enter_or_old_keys(self):
+        from compaction_cases import summary
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
+            t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);t.send(b'/compact'+F6);t.until(END)
+            t.send(F6);returned(t);t.send(b'\r'+CONFIRM);t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h')
+            t.send(b'\r\r\x1b[13u\x1b[27;1;13~\x1b[13;1:2u\x1b[?1;2c');t.until(b'\x1b[>4;2m')
+            t.send(b'\x05 now'+CONFIRM);t.until(READY+b'/compact now');t.send(b'\r');t.until(b'Ctrl+Y to confirm: summary')
+            t.until(b'\x1b[?25h');self.assertNotIn(b'[Compacting',t.data);t.send(b'\x03\x04')
+        self.assertEqual(sent(t),['hello'])
 
     def test_pty_transcript_held_toggle_reviews_the_current_draft_after_navigation(self):
         from compaction_cases import summary
@@ -210,7 +225,7 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
                 t.until(READY);t.send(b'earlier\r');t.until('done:月'.encode());t.until(READY)
                 t.send(text+F6);t.until(END);t.send(b'\x1b');returned(t);t.send(key+b'\r\r')
-                t.until(b'next Enter: send original text to the model');t.until(READY+preview);t.until(b'\x1b[?25h')
+                t.until(b'Ctrl+Y to confirm: send original text to the model');t.until(READY+preview);t.until(b'\x1b[?25h')
                 t.send(b'\x03\x04')
             self.assertEqual(sent(t),['earlier'])
 
@@ -243,7 +258,7 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'private'+F6);t.until(END);t.send(close);returned(t,b'private')
                 t.send(tail+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.send(b'!\r')
-                if close.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(b'\r')
+                if close.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(CONFIRM)
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),['private!'])
 
@@ -276,7 +291,7 @@ class TranscriptCases:
                     t.until(READY);t.send(b'draft\x1b[200~ tail\x1b[201~'+F6);t.until(END)
                     t.send(action);returned(t,b'draft tail')
                     t.send(b'\x1f!\r')
-                    if action.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(b'\r')
+                    if action.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(CONFIRM)
                     t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
                 self.assertEqual(sent(t),['draft!'])
 
@@ -385,7 +400,7 @@ class TranscriptCases:
                 self.assertNotIn(ALT,t.data);self.assertEqual(len(peer.requests),1)
                 g=Grid(t);self.assertIn('2/2',g.frame(F6)[0]);t.send(F6);returned(t,b'two')
                 t.send(b'\r');t.until(b'[Review draft');t.until(b'\x1b[?25h');self.assertEqual(len(peer.requests),1)
-                t.send(b'\r');t.until(b'final');t.until(READY);t.send(b'\x04')
+                t.send(b'\r\r\x1b[13u\x1b[?1;2c');t.send(CONFIRM);t.until(b'final');t.until(READY);t.send(b'\x04')
         self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in peer.requests],['one','two'])
 
     def test_pty_transcript_empty_switch_returns_focus_without_logging(self):

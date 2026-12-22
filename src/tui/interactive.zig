@@ -46,7 +46,6 @@ const Ui = struct {
     editor: Editor,
     picker: completion.Picker = .{},
     view: View,
-    returned_by: ?struct { key: std.meta.Tag(input.Key), encoding: input.Encoding } = null,
     review_on_submit: bool = false,
     rest: []const Bytes,
     redraw: bool = true,
@@ -315,14 +314,15 @@ const Ui = struct {
             try self.editor.reveal(text, first, command.len);
             if (command[0] != '/') self.editor.cursor = 0;
         }
-        if (self.editor.review != null and !self.editor.reviewed) {
+        if (self.editor.review != null and self.editor.reviewed == .pending) {
             const catalog = if (self.out.sources) |src| src.current.catalog else @import("../resources.zig").Catalog{};
             const intent = try commands.Intent.resolve(action, if (self.out.ready()) catalog else null, text);
             if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
             self.editor.rows.preferred = null;
             self.editor.typing = false;
             self.restoring = .draft;
-            try self.term.write(if (expanded != null) "\r\n[Paste expanded · next Enter: " else "\r\n[Review draft · next Enter: ");
+            try self.term.write(if (expanded != null) "\r\n[Paste expanded" else "\r\n[Review draft");
+            try self.term.write(if (self.editor.review.?.reason == .focus) " · Ctrl+Y to confirm: " else " · next Enter: ");
             var notice = intent.notice();
             if (target != null and intent != .unavailable) if (self.treeProblem(target.?, action == .@"tree-summary")) |err| {
                 notice = switch (err) {
@@ -353,7 +353,7 @@ const Ui = struct {
                 try self.term.display(command[0..it.i], false);
                 try self.newline();
             }
-            self.editor.reviewed = true;
+            self.editor.reviewed = .shown;
             return;
         }
         if (!self.out.ready() and !commands.offline(action)) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
@@ -460,7 +460,7 @@ const Ui = struct {
         try self.term.leaveView();
         self.view.close();
         self.editor.typing = false;
-        self.editor.reviewed = false;
+        self.editor.reviewed = .pending;
         self.redraw = true;
         self.restoring = .view;
     }
@@ -477,7 +477,7 @@ const Ui = struct {
             self.out.session.abort();
         } else {
             self.review_on_submit = false;
-            self.returned_by = null;
+            self.parser.returned_by = null;
             self.editor.reset();
             self.redraw = true;
             try self.newline();
@@ -547,25 +547,25 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
-        if (self.hold_enter and k == .enter) return;
-        if (self.restoring == .view) switch (k) {
-            .escape => return self.parser.dismissedEscape(),
-            .interrupt, .eof => return,
-            else => {},
-        };
+        if (self.hold_enter and (k == .enter or k == .confirm)) return;
+        if (self.restoring == .view and (k == .escape or k == .eof or k == .interrupt)) {
+            self.parser.rememberExit(k);
+            if (k == .escape) self.parser.dismissedEscape();
+            return;
+        }
         if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
         // Draining the queue cannot tell us when a legacy terminal's key was released.
-        if (self.returned_by) |last| switch (k) {
+        if (self.parser.returned_by) |last| switch (k) {
             .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
             else => {
                 if (self.parser.encoding == last.encoding and std.meta.activeTag(k) == last.key) {
                     if (k == .escape) self.parser.dismissedEscape();
                     return;
                 }
-                self.returned_by = null;
+                self.parser.returned_by = null;
             },
         };
         if (self.view.active) switch (k) {
@@ -577,7 +577,7 @@ const Ui = struct {
                 if (k == .escape) self.parser.dismissedEscape();
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (self.parser.encoding != .event) {
-                        if (k == .escape or k == .interrupt or k == .eof) self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.parser.encoding };
+                        if (k == .escape or k == .interrupt or k == .eof) self.parser.rememberExit(k);
                         if ((self.view.previous == .opened and k == .transcript) or
                             (self.view.previous == .back and (k == .text or k == .escape))) self.review_on_submit = true;
                     }
@@ -599,6 +599,14 @@ const Ui = struct {
             self.redraw = true;
             return;
         }
+        // The same held Enter can repeat after the queue drains. An ambiguous focus
+        // change requires a different, explicit key for the exact previewed draft.
+        const confirming = self.editor.reviewed == .shown and self.editor.review.?.reason == .focus;
+        if (k == .confirm) {
+            if (confirming and self.picker.active == null and !self.run.active() and !self.rejected and !self.parser.stale) try self.submit();
+            return;
+        }
+        if (k == .enter and confirming and self.picker.active == null) return;
         if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
             if (k == .escape or (k == .enter and self.picker.waiting())) {
                 if (k == .escape) self.parser.dismissedEscape();
@@ -822,6 +830,7 @@ const Ui = struct {
             if (self.pause and !self.run.active()) {
                 // Suspension hands the input device back to the shell, ending this byte stream.
                 self.parser.reset();
+                self.parser.returned_by = null;
                 try self.newline();
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;

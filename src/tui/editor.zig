@@ -8,12 +8,14 @@ const Pastes = @import("pastes.zig").Pastes;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
+const Reason = enum { paste, focus };
 const Review = struct {
     start: usize,
     end: usize,
+    reason: Reason = .paste,
 
-    fn restored(text: Bytes) ?Review {
-        const empty: Review = .{ .start = 0, .end = 0 };
+    fn restored(text: Bytes, reason: Reason) ?Review {
+        const empty: Review = .{ .start = 0, .end = 0, .reason = reason };
         return empty.edited(text, 0, 0, text.len);
     }
 
@@ -29,7 +31,7 @@ const Review = struct {
                 if (!whitespace(cp)) break;
             } else {
                 if (from >= self.end) return self;
-                return .{ .start = self.start - (to - from) + added, .end = last };
+                return .{ .start = self.start - (to - from) + added, .end = last, .reason = self.reason };
             }
         }
         while (first < last) {
@@ -44,14 +46,14 @@ const Review = struct {
             last = pos;
         }
         // An empty visible range is not an empty draft: spaces still disable templates.
-        return if (first == last) .{ .start = 0, .end = 0 } else .{ .start = first, .end = last };
+        return if (first == last) .{ .start = 0, .end = 0, .reason = self.reason } else .{ .start = first, .end = last, .reason = self.reason };
     }
 };
 
 const Snapshot = struct {
     text: Bytes,
     cursor: usize,
-    needs_review: bool = false,
+    needs_review: ?Reason = null,
     pastes: Pastes = .{},
 
     fn size(self: Snapshot) usize {
@@ -97,7 +99,7 @@ pub const Editor = struct {
     version: u64 = 0,
     review: ?Review = null,
     // A displayed decision belongs to the exact live draft, never to an undo or history copy.
-    reviewed: bool = false,
+    reviewed: enum { pending, unchanged, shown } = .pending,
     typing: bool = false,
     undo: Archive = .{},
     history: Archive = .{},
@@ -126,7 +128,7 @@ pub const Editor = struct {
         self.rows.invalidate();
         self.cursor = 0;
         self.review = null;
-        self.reviewed = false;
+        self.reviewed = .pending;
         self.typing = false;
         self.undo.clear(self.gpa);
     }
@@ -139,7 +141,7 @@ pub const Editor = struct {
         self.reset();
     }
     fn capture(self: *const Editor) Snapshot {
-        return .{ .text = self.text.items, .cursor = self.cursor, .needs_review = self.review != null, .pastes = self.pastes };
+        return .{ .text = self.text.items, .cursor = self.cursor, .needs_review = if (self.review) |r| r.reason else null, .pastes = self.pastes };
     }
     fn restore(self: *Editor, s: Snapshot) !void {
         try self.text.ensureTotalCapacity(self.gpa, s.text.len);
@@ -149,8 +151,8 @@ pub const Editor = struct {
         self.text.clearRetainingCapacity();
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
-        self.review = if (s.needs_review) Review.restored(s.text) else null;
-        self.reviewed = false;
+        self.review = if (s.needs_review) |reason| Review.restored(s.text, reason) else null;
+        self.reviewed = .pending;
         self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
@@ -249,7 +251,7 @@ pub const Editor = struct {
             }
         }
         self.rows.changed(from);
-        self.reviewed = false;
+        self.reviewed = .pending;
         if (self.review) |review| self.review = review.edited(self.text.items, from, to, bytes.len);
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
@@ -270,21 +272,28 @@ pub const Editor = struct {
     }
     /// A delayed Alt shortcut must not silently turn a command into a request or vice versa.
     pub fn guardCommand(self: *Editor, byte: u8) void {
-        if (self.review != null) return;
-        const range = Review.restored(self.text.items) orelse if (byte == '/') Review{ .start = 0, .end = 0 } else return;
+        if (self.review) |*r| {
+            r.reason = .focus;
+            self.reviewed = .pending;
+            return;
+        }
+        const range = Review.restored(self.text.items, .focus) orelse if (byte == '/') Review{ .start = 0, .end = 0, .reason = .focus } else return;
         const may_expose = byte == '/' or byte == 21; // Insert a slash or delete a prefix.
         if (!may_expose and (range.end == 0 or (self.text.items[range.start] != '/' and self.badge(range.start, 1) == null))) return;
         self.review = range;
-        self.reviewed = true; // Only an actual edit invalidates the original draft.
+        self.reviewed = .unchanged; // Only an actual edit invalidates the original draft.
         self.typing = false;
     }
     pub fn reveal(self: *Editor, text: Bytes, start: usize, len: usize) !void {
         self.version +%= 1;
         try self.replace(0, self.text.items.len, text, .plain);
         // Undo can cross the original paste. Never transplant expanded offsets into a folded draft.
-        for (self.undo.entries.items) |*prior| prior.needs_review = true;
+        const reason = if (self.review) |r| r.reason else Reason.paste;
+        for (self.undo.entries.items) |*prior| {
+            if (prior.needs_review != .focus) prior.needs_review = reason;
+        }
         self.cursor = start;
-        self.review = .{ .start = start, .end = start + len };
+        self.review = .{ .start = start, .end = start + len, .reason = reason };
     }
     fn pasted(self: *Editor, data: Bytes) !void {
         if (std.mem.findScalar(u8, data, '\r') == null) return self.replace(self.cursor, self.cursor, data, .paste);
@@ -408,8 +417,8 @@ pub const Editor = struct {
             .up, .down => try self.vertical(key == .up),
             .history_previous, .history_next => try self.recall(key == .history_previous),
             .review_restored => {
-                self.review = Review.restored(self.text.items);
-                self.reviewed = false;
+                self.review = Review.restored(self.text.items, .focus);
+                self.reviewed = .pending;
             },
             .undo => if (self.undo.entries.getLastOrNull()) |s| {
                 try self.restore(s);

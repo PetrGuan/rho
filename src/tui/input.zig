@@ -9,6 +9,7 @@ pub const Key = union(enum) {
     bad_paste,
     ambiguous_edit: u8,
     review_restored,
+    confirm,
     enter,
     newline,
     backspace,
@@ -63,6 +64,12 @@ pub const Parser = struct {
     stale: bool = false,
     pressed: ?u21 = null,
     encoding: Encoding = .legacy,
+    // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
+    returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
+
+    pub fn rememberExit(self: *Parser, k: Key) void {
+        if (self.encoding != .event) self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding };
+    }
 
     pub fn deinit(self: *Parser) void {
         self.paste.deinit(self.gpa);
@@ -150,7 +157,10 @@ pub const Parser = struct {
     }
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
         const Ignore = struct {
-            pub fn key(_: @This(), _: Key) !void {}
+            parser: *Parser,
+            pub fn key(self_: @This(), k: Key) !void {
+                if (k == .escape or k == .eof or k == .interrupt) self_.parser.rememberExit(k);
+            }
         };
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
@@ -158,7 +168,7 @@ pub const Parser = struct {
             // Editing controls can clear the draft even while an old OSC is
             // incomplete. Its text, CR and LF remain quarantined until ST/BEL or a new key.
             if (self.state == .control) if (control(byte)) |key| switch (key) {
-                .enter, .newline, .escape, .pause => {}, // payload, introducer or SUB
+                .enter, .confirm, .newline, .escape, .pause => {}, // payload, introducer or SUB
                 else => try sink.key(key),
             };
             // A new ESC or editing control delimits a fresh key, not a suffix
@@ -177,11 +187,11 @@ pub const Parser = struct {
                 }
                 break;
             }
-            if (self.state != .pasting and self.state != .control and byte != '\r' and byte != '\n' and (control(byte) != null or (self.used != 0 and byte & 0xc0 != 0x80))) {
+            if (self.state != .pasting and self.state != .control and byte != '\r' and byte != '\n' and byte != 25 and (control(byte) != null or (self.used != 0 and byte & 0xc0 != 0x80))) {
                 self.reset();
                 break;
             }
-            try self.parse(input[start..][0..1], now, Ignore{});
+            try self.parse(input[start..][0..1], now, Ignore{ .parser = self });
             self.trackStale();
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
@@ -201,8 +211,9 @@ pub const Parser = struct {
                 }
                 // A recall replaces the entire draft, so guard its result, not the outgoing copy.
                 if (control(byte)) |key| switch (key) {
-                    .interrupt, .eof, .pause => {
+                    .interrupt, .eof, .pause, .confirm => {
                         // Don't let a late Option chord clear a draft or exit a memory session.
+                        self.rememberExit(key);
                         try sink.key(.review_restored);
                         continue;
                     },
@@ -428,6 +439,7 @@ fn control(b: u8) ?Key {
         14 => .history_next,
         16 => .history_previous,
         21 => .clear,
+        25 => .confirm,
         26 => .pause,
         27 => .escape,
         31 => .undo,
@@ -448,12 +460,13 @@ fn kitty(parser: *Parser, params: Bytes, sink: anytype) !void {
     return kittyEvent(parser, cp, shifted, base, groups.next() orelse "1", sink);
 }
 fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: Bytes, sink: anytype) !void {
-    if (parser.stale) return;
     var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
     switch (event) {
-        1 => parser.pressed = cp,
+        1 => if (!parser.stale) {
+            parser.pressed = cp;
+        },
         2 => if (parser.pressed != cp) return,
         3 => {
             if (parser.pressed == cp) parser.pressed = null;
@@ -469,7 +482,7 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     const key = action orelse return;
     // A held key can outlive the view, menu or confirmation that received its press.
     if (repeated) switch (key) {
-        .enter, .tab, .escape, .transcript, .interrupt, .eof, .pause => return,
+        .enter, .confirm, .tab, .escape, .transcript, .interrupt, .eof, .pause => return,
         else => {},
     };
     try sink.key(key);
