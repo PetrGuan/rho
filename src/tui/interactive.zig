@@ -46,7 +46,8 @@ const Ui = struct {
     editor: Editor,
     picker: completion.Picker = .{},
     view: View,
-    returned_by: ?std.meta.Tag(input.Key) = null,
+    returned_by: ?struct { key: std.meta.Tag(input.Key), encoding: input.Encoding } = null,
+    review_on_submit: bool = false,
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -289,6 +290,11 @@ const Ui = struct {
         try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
+        // Navigation after a held toggle may have recalled a different draft.
+        if (self.review_on_submit) {
+            try self.editor.edit(.review_restored);
+            self.review_on_submit = false;
+        }
         const expanded = try self.editor.expanded();
         defer if (expanded) |bytes| self.editor.gpa.free(bytes);
         const text = expanded orelse self.editor.text.items;
@@ -470,6 +476,8 @@ const Ui = struct {
         if (self.run.active()) {
             self.out.session.abort();
         } else {
+            self.review_on_submit = false;
+            self.returned_by = null;
             self.editor.reset();
             self.redraw = true;
             try self.newline();
@@ -553,9 +561,7 @@ const Ui = struct {
         if (self.returned_by) |last| switch (k) {
             .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
             else => {
-                if (last == .transcript) {
-                    if (k == .enter) try self.editor.edit(.review_restored);
-                } else if (!self.parser.tagged and std.meta.activeTag(k) == last) {
+                if (self.parser.encoding == last.encoding and std.meta.activeTag(k) == last.key) {
                     if (k == .escape) self.parser.dismissedEscape();
                     return;
                 }
@@ -570,14 +576,13 @@ const Ui = struct {
                 if (k == .text) self.parser.pressed = null;
                 if (k == .escape) self.parser.dismissedEscape();
                 if (try self.view.input(k, self.out.session, self.term.size())) {
-                    if (!self.parser.tagged) self.returned_by = switch (k) {
-                        .escape, .interrupt, .eof => std.meta.activeTag(k),
-                        .transcript => if (self.view.previous == .opened) .transcript else null,
-                        else => null,
-                    };
-                    const crossed = self.view.previous == .back and !self.parser.tagged and (k == .text or k == .escape);
+                    if (self.parser.encoding != .event) {
+                        if (k == .escape or k == .interrupt or k == .eof) self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.parser.encoding };
+                        if ((self.view.previous == .opened and k == .transcript) or
+                            (self.view.previous == .back and (k == .text or k == .escape))) self.review_on_submit = true;
+                    }
                     try self.leaveView();
-                    if (crossed) try self.editor.edit(.review_restored) else if (k == .text) self.editor.guardCommand('q');
+                    if (k == .text) self.editor.guardCommand('q');
                     return;
                 }
                 self.redraw = true;

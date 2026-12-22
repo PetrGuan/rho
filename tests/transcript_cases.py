@@ -57,7 +57,7 @@ class TranscriptCases:
             t.send(F6+b'\rqueued\r');returned(t,cursor)
             self.assertEqual(log.read_bytes(),original);self.assertNotIn(b'[working',t.data)
             self.assertEqual(g.frame(F6),before)
-            t.send(F6);returned(t,cursor)
+            t.send(b'\x1b[17;1:1~');returned(t,cursor)
             t.send(b'!\r');t.until('done:月'.encode());t.until(READY)
             rows=g.frame(F6);self.assertIn('82/82',rows[0]);self.assertEqual(rows[5],'>A done:月')
             t.send(F6);returned(t);t.send(b'\x04')
@@ -122,7 +122,7 @@ class TranscriptCases:
 
     def test_pty_transcript_new_edits_are_a_separate_undo_group_and_cannot_silently_expose_a_command(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(F6);returned(t,b'draft')
+            t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'\x1b[17;1:1~');returned(t,b'draft')
             t.send(b'x\x1f!\r');t.until('done:月'.encode());t.until(READY)
             t.send(b'quit\x01'+F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'/\r\r')
             t.until(b'next Enter: built-in command');t.until(b'/quit');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
@@ -176,6 +176,23 @@ class TranscriptCases:
             self.assertIn('2/2',g.frame(F6)[0]);t.send(b'\x04');returned(t);t.send(b'\x1b[100;5u')
         self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
 
+    def test_pty_transcript_untyped_event_repeats_cannot_exit_an_in_memory_session(self):
+        for key in (b'\x1b[27;5;100~',b'\x1b[100;5u',b'\x04'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'hello\r');t.until('done:月'.encode());t.until(READY)
+                g=Grid(t);first=g.frame(F6);t.send(key);returned(t)
+                self.assertEqual(g.frame(key+key+F6),first);t.send(key);returned(t);t.send(b'\x1b[100;5:1u')
+            self.assertEqual(sent(t),['hello'])
+
+    def test_pty_transcript_held_toggle_reviews_the_current_draft_after_navigation(self):
+        from compaction_cases import summary
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        for movement,intent in ((UP,b'summary may send history'),(UP+UP,b'send original text')):
+            with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
+                t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);t.send(b'/compact'+F6);t.until(END)
+                t.send(F6);returned(t);t.send(movement+b'\r\r');t.until(intent);t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
+
     def test_pty_transcript_repeated_back_only_leaves_one_layer(self):
         from compaction_cases import split,summary
         log=self.prepare_summary(split());before=log.read_bytes()
@@ -226,6 +243,7 @@ class TranscriptCases:
             with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                 t.until(READY);t.send(b'private'+F6);t.until(END);t.send(close);returned(t,b'private')
                 t.send(tail+b'\x1b[?1;2c');t.until(b'\x1b[>4;2m');t.send(b'!\r')
+                if close.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(b'\r')
                 t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
             self.assertEqual(sent(t),['private!'])
 
@@ -257,7 +275,9 @@ class TranscriptCases:
                 with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
                     t.until(READY);t.send(b'draft\x1b[200~ tail\x1b[201~'+F6);t.until(END)
                     t.send(action);returned(t,b'draft tail')
-                    t.send(b'\x1f!\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+                    t.send(b'\x1f!\r')
+                    if action.startswith(F6):t.until(b'[Review draft');t.until(b'\x1b[?25h');t.send(b'\r')
+                    t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
                 self.assertEqual(sent(t),['draft!'])
 
     def test_pty_transcript_truncated_tool_result_matches_restored_projection(self):

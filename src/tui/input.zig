@@ -41,6 +41,7 @@ const paste_end = "\x1b[201~";
 const status_prefix = "7501;?";
 const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, pasting };
 const PasteMode = enum { insert, reject, ignore };
+pub const Encoding = enum { legacy, modify_other, csi, event };
 
 pub const Parser = struct {
     gpa: std.mem.Allocator,
@@ -61,7 +62,7 @@ pub const Parser = struct {
     last: i64 = 0,
     stale: bool = false,
     pressed: ?u21 = null,
-    tagged: bool = false,
+    encoding: Encoding = .legacy,
 
     pub fn deinit(self: *Parser) void {
         self.paste.deinit(self.gpa);
@@ -370,8 +371,8 @@ pub const Parser = struct {
         if (final == '~') {
             if (std.mem.cutPrefix(u8, params, "27;")) |pair| {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
-                self.tagged = true;
-                defer self.tagged = false;
+                self.encoding = .modify_other;
+                defer self.encoding = .legacy;
                 return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
             var groups = std.mem.splitScalar(u8, params, ';');
@@ -460,8 +461,8 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
         },
         else => return,
     }
-    parser.tagged = cp != 57369 or std.mem.findScalar(u8, attributes, ':') != null;
-    defer parser.tagged = false;
+    parser.encoding = if (std.mem.findScalar(u8, attributes, ':') != null) .event else .csi;
+    defer parser.encoding = .legacy;
     try modified(cp, shifted, base, encoded, event == 2, sink);
 }
 fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
