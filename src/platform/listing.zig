@@ -8,6 +8,7 @@ const Bytes = []const u8;
 const Job = struct {
     fd: c_int,
     parts: []const Bytes,
+    cancel: ?*const os.Cancel,
     gate: Gate = .{},
     done: bool = false,
     result: anyerror!void = undefined,
@@ -19,11 +20,11 @@ const Job = struct {
         for (self.parts) |part| {
             var rest = part;
             while (rest.len != 0) {
-                if (os.signalStatus() != 0) return error.Aborted;
+                if (self.cancel) |token| try token.check();
                 const n = c.write(self.fd, rest.ptr, @min(rest.len, @import("system").PIPE_BUF));
                 if (n > 0) {
                     rest = rest[@intCast(n)..];
-                    self.progress.store(os.nowMs(.MONOTONIC), .release);
+                    if (self.cancel != null) self.progress.store(os.nowMs(.MONOTONIC), .release);
                     continue;
                 }
                 if (n == 0) return error.WriteFailed;
@@ -52,9 +53,17 @@ const Job = struct {
 };
 
 pub fn send(fd: c_int, parts: []const Bytes, budget: i64) !void {
-    const cancel = os.Cancel{};
-    try cancel.check();
-    var job = Job{ .fd = fd, .parts = parts, .progress = .init(os.nowMs(.MONOTONIC)) };
+    return sendWith(fd, parts, budget, &.{});
+}
+
+/// A first termination signal must not suppress a commit receipt. Bound the entire diagnostic.
+pub fn finalError(text: Bytes) void {
+    sendWith(2, &.{text}, 200, null) catch {};
+}
+
+fn sendWith(fd: c_int, parts: []const Bytes, budget: i64, cancel: ?*const os.Cancel) !void {
+    if (cancel) |token| try token.check();
+    var job = Job{ .fd = fd, .parts = parts, .cancel = cancel, .progress = .init(os.nowMs(.MONOTONIC)) };
     defer job.gate.deinit();
     var thread: c.pthread_t = undefined;
     if (c.pthread_create(&thread, null, Job.run, &job) != .SUCCESS) return error.WriteFailed;
@@ -66,7 +75,7 @@ pub fn send(fd: c_int, parts: []const Bytes, budget: i64) !void {
     };
     while (!job.done) {
         if (os.nowMs(.MONOTONIC) -| job.progress.load(.acquire) >= budget) return error.OutputStalled;
-        try job.gate.waitCancellable(&cancel);
+        try job.gate.waitCancellable(cancel);
     }
     return job.result;
 }

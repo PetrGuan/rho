@@ -168,6 +168,38 @@ test "a failed revision check drops secret data even when no replacement can be 
     try expectKey(&store);
 }
 
+test "an empty key comparison detects a login that appeared without creating a missing file" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try Store.init(location);
+    defer store.deinit();
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    try t.expectEqual(.unchanged, try store.changeKey(.openai, null, null, &.{}));
+    try t.expect(try tree.lookup(dir.root.fd, ".auth-openai.lock") == null);
+    try replace(dir, "{\"openai\":{\"type\":\"api_key\",\"key\":\"unexpected\"}}");
+    try t.expectError(error.CredentialChanged, store.changeKey(.openai, null, null, &.{}));
+}
+
+test "an exact prior string cannot authorize deleting a dynamic source as a literal key" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    const location = dirs.Location{ .name = path };
+    var store = try Store.init(location);
+    defer store.deinit();
+    const dir = (try location.open(false)).?;
+    defer dir.close();
+    for ([_]Bytes{ "$OPENAI_API_KEY", "!never" }) |raw| {
+        var edit = Change{ .next = .{ .api_key = raw } };
+        _ = try store.modify(.openai, edit.make(), &.{});
+        const before = (try tree.lookup(dir.root.fd, file)).?;
+        try t.expectError(error.UnsupportedCredentialSource, store.changeKey(.openai, raw, null, &.{}));
+        try t.expectError(error.UnsupportedCredentialSource, store.changeKey(.openai, raw, "literal", &.{}));
+        try t.expect(dirs.Directory.sameVersion(before, (try tree.lookup(dir.root.fd, file)).?));
+    }
+}
+
 test "key changes compare the previous account under lock and never consume rotation state" {
     const path = try temp.directory();
     defer temp.cleanup(path);

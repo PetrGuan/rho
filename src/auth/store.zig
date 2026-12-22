@@ -57,6 +57,9 @@ pub const List = struct {
 fn bounded(bytes: Bytes, max: usize) !void {
     if (bytes.len == 0 or bytes.len > max or !std.unicode.utf8ValidateSlice(bytes) or std.mem.findAny(u8, bytes, "\x00\r\n") != null) return error.InvalidCredentialStore;
 }
+fn requireLiteral(value: Bytes) !void {
+    if (value[0] == '!' or value[0] == '$') return error.UnsupportedCredentialSource;
+}
 fn validate(value: Credential) !void {
     switch (value) {
         .api_key => |key| try bounded(key, @import("key.zig").max_key),
@@ -364,8 +367,13 @@ pub const Store = struct {
         if (self.needsMarker(id)) return error.RotationNeedsReview;
         if (after) |value| {
             try validate(.{ .api_key = value });
-            if (value[0] == '!' or value[0] == '$') return error.UnsupportedCredentialSource;
-        } else if (before == null) return .unchanged;
+            try requireLiteral(value);
+            if (id == .openai) try @import("key.zig").validateOpenAI(value);
+        } else if (before == null) {
+            const found = try self.readKey(id, cancel) orelse return .unchanged;
+            found.deinit();
+            return error.CredentialChanged;
+        }
         const dir = try self.reader.open(before == null) orelse return error.CredentialChanged;
         defer dir.close();
         var pool = std.heap.ArenaAllocator.init(private);
@@ -381,7 +389,9 @@ pub const Store = struct {
         try cancel.check();
         const previous = draft.data.values[@backingInt(id)];
         if (previous) |old| {
-            if (old != .api_key or before == null or !std.mem.eql(u8, old.api_key, before.?)) return error.CredentialChanged;
+            if (old != .api_key) return error.CredentialChanged;
+            try requireLiteral(old.api_key);
+            if (before == null or !std.mem.eql(u8, old.api_key, before.?)) return error.CredentialChanged;
             if (after) |value| if (std.mem.eql(u8, old.api_key, value)) return .unchanged;
         } else if (before != null) return error.CredentialChanged;
         if (after) |value| draft.data.set(id, .{ .api_key = value }) else draft.data.values[@backingInt(id)] = null;
@@ -477,7 +487,8 @@ pub const Store = struct {
         if (mode == .availability) return state;
         try state.verifyFiles(self, id, mode);
         const value = current orelse return null;
-        if (value != .api_key or value.api_key[0] == '!' or value.api_key[0] == '$') return error.UnsupportedCredentialSource;
+        if (value != .api_key) return error.UnsupportedCredentialSource;
+        try requireLiteral(value.api_key);
         const bytes = try private.dupe(u8, value.api_key);
         errdefer private.free(bytes);
         try lease.?.check(cancel);

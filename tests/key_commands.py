@@ -103,6 +103,31 @@ class KeyCommands:
         self.assertIn('review',self.manage(*LOGOUT,fail=True));self.assertEqual((stamp(marker),stamp(file)),before)
         self.assertFalse((self.wd/'unexpected').exists())
 
+    def test_credential_logout_termination_after_commit_reports_but_cannot_stall(self):
+        state=self.resource_home();file=state/'auth.json'
+        for blocked in (False,True):
+            save(file,dict(openai=item()));read,write=os.pipe()
+            try:
+                if blocked:
+                    os.set_blocking(write,False)
+                    try:
+                        while True:os.write(write,b'x'*512)
+                    except BlockingIOError:pass
+                    os.set_blocking(write,True)
+                a,b=socket.socketpair()
+                with a,b,sp.Popen([self.replay_app,*LOGOUT],env=dict(self.env,RHO_TEST_KEY_APPLIED_FD=str(b.fileno())),
+                        pass_fds=(b.fileno(),),cwd=self.wd,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=write if blocked else sp.PIPE) as proc:
+                    b.close();a.settimeout(4)
+                    try:
+                        self.assertEqual(a.recv(1),b'!');self.assertEqual(json.loads(file.read_bytes()),{})
+                        proc.terminate();out,err=proc.communicate(timeout=2)
+                        self.assertEqual((proc.returncode,out),(143,b''))
+                        if not blocked:
+                            redacted(err);self.assertIn(b'committed, but local verification failed',err)
+                    finally:
+                        if proc.poll() is None:proc.kill()
+            finally:os.close(read);os.close(write)
+
     def test_credential_logout_reports_commit_even_if_inspection_or_output_fails(self):
         state=self.resource_home();file=save(state/'auth.json',dict(openai=item()))
         a,b=socket.socketpair()
@@ -199,6 +224,14 @@ class KeyPrompts:
             before=stamp(file);slow.send(OTHER.encode()+b'\r')
         self.assertEqual(stamp(file),before)
         self.assertTrue(json.loads(file.read_bytes())['openai']==item())
+
+    def test_credential_login_unchanged_keeps_the_marker_error_on_recheck(self):
+        state=self.resource_home();file=save(state/'auth.json',dict(openai=item()));before=stamp(file)
+        a,b=socket.socketpair();env=dict(self.env,RHO_TEST_KEY_APPLIED_FD=str(b.fileno()))
+        with a,b,prompt(self.replay_app,self.wd,env,status=1,error=b'needs review',pass_fds=(b.fileno(),)) as s:
+            b.close();a.settimeout(4);s.send(KEY.encode()+b'\r');self.assertEqual(a.recv(1),b'!')
+            (state/'.auth-openai.lock').write_bytes(b'\0');a.close()
+        self.assertEqual(stamp(file),before)
 
     def test_credential_login_restores_terminal_before_saving_and_rechecks_marker(self):
         state=self.resource_home();file=save(state/'auth.json',dict(openai=item()));before=stamp(file)

@@ -81,7 +81,7 @@ fn execute(store: *auth.Store, login: bool, comptime headless: bool) !sync.Recei
 }
 
 fn warn(text: Bytes) u8 {
-    listing.send(2, &.{text}, 200) catch {};
+    listing.finalError(text);
     return 1;
 }
 
@@ -97,7 +97,7 @@ pub fn run(store: *auth.Store, login: bool, comptime headless: bool) !u8 {
         .review_required => return error.RotationNeedsReview,
         .unknown => return warn("rho: credential update not confirmed; inspect private state before retrying\n"),
         .unsynchronized => |v| {
-            if (v.storage == .unchanged) return error.CredentialChanged;
+            if (v.storage == .unchanged) return v.cause;
             return warn(if (v.cause == error.AppliedButCleanupFailed)
                 "rho: credential change committed, but private staging cleanup failed; inspect the user directory\n"
             else
