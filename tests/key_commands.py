@@ -120,7 +120,8 @@ class KeyCommands:
                     b.close();a.settimeout(4)
                     try:
                         self.assertEqual(a.recv(1),b'!');self.assertEqual(json.loads(file.read_bytes()),{})
-                        proc.terminate();out,err=proc.communicate(timeout=2)
+                        proc.terminate();a.close()  # The signal can arrive before the barrier starts polling.
+                        out,err=proc.communicate(timeout=2)
                         self.assertEqual((proc.returncode,out),(143,b''))
                         if not blocked:
                             redacted(err);self.assertIn(b'committed, but local verification failed',err)
