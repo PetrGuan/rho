@@ -11,7 +11,6 @@ const Allocator = std.mem.Allocator;
 const Review = struct {
     start: usize,
     end: usize,
-    intent: ?@import("commands.zig").Intent = null,
 
     // Keep both omission indicators through edits without rescanning the middle of a large paste.
     fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
@@ -24,7 +23,7 @@ const Review = struct {
                 if (!whitespace(cp)) break;
             } else {
                 if (from >= self.end) return self;
-                return .{ .start = self.start - (to - from) + added, .end = last, .intent = self.intent };
+                return .{ .start = self.start - (to - from) + added, .end = last };
             }
         }
         while (first < last) {
@@ -38,7 +37,7 @@ const Review = struct {
             if (!whitespace(std.unicode.utf8Decode(text[pos..last]) catch unreachable)) break;
             last = pos;
         }
-        return if (first == last) null else .{ .start = first, .end = last, .intent = self.intent };
+        return if (first == last) null else .{ .start = first, .end = last };
     }
 };
 
@@ -89,6 +88,8 @@ pub const Editor = struct {
     pastes: Pastes = .{},
     cursor: usize = 0,
     review: ?Review = null,
+    // A displayed decision belongs to the exact live draft, never to an undo or history copy.
+    reviewed: bool = false,
     typing: bool = false,
     undo: Archive = .{},
     history: Archive = .{},
@@ -116,6 +117,7 @@ pub const Editor = struct {
         self.rows.invalidate();
         self.cursor = 0;
         self.review = null;
+        self.reviewed = false;
         self.typing = false;
         self.undo.clear(self.gpa);
     }
@@ -139,6 +141,7 @@ pub const Editor = struct {
         self.text.appendSliceAssumeCapacity(s.text);
         self.cursor = s.cursor;
         self.review = s.review;
+        self.reviewed = false;
         self.indexed_from = 0;
         self.indexed = 0;
         self.rows.invalidate();
@@ -227,6 +230,7 @@ pub const Editor = struct {
             }
         }
         self.rows.changed(from);
+        self.reviewed = false;
         if (self.review) |review| self.review = review.edited(self.text.items, from, to, bytes.len);
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;

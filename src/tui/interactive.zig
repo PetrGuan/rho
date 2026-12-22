@@ -243,33 +243,43 @@ const Ui = struct {
             return self.newline();
         }
         const action = try commands.builtin(command);
+        // Entry IDs are opaque. Review and dispatch consume the same single separating space.
+        const target: ?Bytes = if (action == .tree or action == .@"tree-summary") blk: {
+            const argument = text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(action.?).len ..];
+            break :blk std.mem.cutPrefix(u8, argument, " ") orelse "";
+        } else null;
         if (expanded != null and command[0] == '/') try self.editor.reveal(text, std.mem.findScalar(u8, text, '/').?, command.len);
-        if (self.editor.review) |*review| {
+        if (self.editor.review != null and !self.editor.reviewed) {
             const catalog = if (self.out.sources) |src| src.current.catalog else @import("../resources.zig").Catalog{};
             const intent = try commands.Intent.resolve(action, if (self.out.ready()) catalog else null, text);
-            if (review.intent != intent) {
-                // An edit can turn a template into a raw submission without changing its visible verb.
-                review.intent = intent;
-                if (command[0] == '/') self.editor.cursor = review.start;
-                self.restoring = true;
-                try self.term.write("\r\n[Paste expanded · next Enter: ");
-                try self.term.write(intent.notice());
-                try self.term.write(" · nothing sent]\r\n");
-                // Preserve the verb even if the editable row itself cannot fit it.
-                if (command[0] == '/' and self.term.columns() < 32) {
-                    var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
-                    while (it.i < it.bytes.len) {
-                        const at = it.i;
-                        if (cli.whitespace(it.nextCodepoint().?)) {
-                            it.i = at;
-                            break;
-                        }
-                    }
-                    try self.term.display(command[0..it.i], false);
-                    try self.newline();
-                }
-                return;
+            if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
+            self.restoring = true;
+            try self.term.write("\r\n[Paste expanded · next Enter: ");
+            try self.term.write(intent.notice());
+            try self.term.write(" · nothing sent]\r\n");
+            if (target) |id| {
+                if (id.len > 1024) return self.term.write("[Branch ID exceeds 1024 bytes · edit before submitting]\r\n");
+                const quoted = try approval.encode(self.editor.gpa, id, true);
+                defer self.editor.gpa.free(quoted);
+                try self.term.write("Branch ID: ");
+                try self.term.display(quoted, false);
+                try self.newline();
             }
+            // Preserve the verb even if the editable row itself cannot fit it.
+            if (command[0] == '/' and self.term.columns() < 32) {
+                var it = std.unicode.Utf8View.initUnchecked(visible(command, 128)).iterator();
+                while (it.i < it.bytes.len) {
+                    const at = it.i;
+                    if (cli.whitespace(it.nextCodepoint().?)) {
+                        it.i = at;
+                        break;
+                    }
+                }
+                try self.term.display(command[0..it.i], false);
+                try self.newline();
+            }
+            self.editor.reviewed = true;
+            return;
         }
         if (action == .quit or action == .exit) {
             self.stopping = true;
@@ -341,14 +351,9 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
         }
-        const summarize = action == .@"tree-summary";
-        if (summarize or action == .tree) {
+        if (target) |id| {
             try self.newline();
-            // Entry IDs are opaque. Only the first separating space belongs to the command.
-            const verb: Bytes = if (summarize) "/tree-summary" else "/tree";
-            const argument = text[std.mem.find(u8, text, verb).? + verb.len ..];
-            const id = std.mem.cutPrefix(u8, argument, " ") orelse "";
-            self.tree(id, summarize) catch |err| switch (err) {
+            self.tree(id, action == .@"tree-summary") catch |err| switch (err) {
                 error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
                 else => {
                     try self.term.write("[Tree: ");
@@ -723,6 +728,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
 }
 
 test {
+    _ = commands;
     _ = input;
     _ = Editor;
     _ = reports;

@@ -87,6 +87,66 @@ class PasteCases:
             self.assertNotIn(b'[working',t.data);t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['safe'])
 
+    def test_pty_paste_block_undo_cannot_restore_a_prior_confirmation(self):
+        from instruction_cases import put
+        put(self.resource_home()/'prompts'/'public.md','safe')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste(' /public private-id'+' '*1001)+b'\r')
+            t.until(b'leading whitespace: send original text');t.until(b'/public private-id')
+            while t.read(.05):pass
+            t.send(b'\x7f\r');t.until(b'send expanded template');t.until(b'/public private-id')
+            while t.read(.05):pass
+            t.send(b'\x1f\r');t.until(READY)
+            while t.read(.05):pass
+            t.send(b'\x03\x04')
+        self.assertEqual(len(sent(t)),0);self.assertEqual(t.data.count(b'leading whitespace: send original text'),2)
+
+    def test_pty_paste_block_history_requires_its_own_review(self):
+        from instruction_cases import put
+        put(self.resource_home()/'prompts'/'public.md','safe')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(paste('/public private-id'+' '*1001)+b'\r')
+            t.until(b'send expanded template');t.until(b'/public private-id')
+            while t.read(.05):pass
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY)
+            t.send(b'\x10\r\r');t.until(b'send expanded template');t.until(b'/public private-id')
+            t.send(b'\x03\x04')
+        self.assertEqual(sent(t),['safe'])
+
+    def test_pty_paste_block_reviews_escaped_tree_id_before_navigation(self):
+        import json
+        from context_cases import message
+        key=' x\t月\x1b]52;not-a-control\x07 '
+        self.context_log([message('x',None,'user','different'),message(key,None,'user','chosen')])
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.send(paste(' '*1001+'/tree '+key)+b'\r')
+            t.until(b'Branch ID: ');start=t.mark;t.until(b'\r\n')
+            quoted=t.data[start:t.mark-2];self.assertTrue(quoted.isascii());self.assertEqual(json.loads(quoted),key)
+            t.until(READY)
+            while t.read(.05):pass
+            t.send(b'\r');t.until(b'Draft restored');t.until(b'> chosen');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertNotIn(b'\x1b]52;',t.data)
+
+    def test_pty_paste_block_reviews_the_exact_branch_summary_destination(self):
+        from context_cases import message
+        from compaction_cases import answer,summary
+        base='x'*36
+        for i,key in enumerate((base,base+' ')):
+            name=f'paste{i}'
+            rows=[answer(base,None,'other root'),message('common',None,'user','shared private text'),
+                  answer(base+' ','common','shared reply'),message('old',base+' ','user','old task')]
+            log=self.context_log(rows,name=name)
+            with self.subTest(index=i):
+                with terminal(self,'--session',name,script=dict(responses=[summary('handoff')])) as t:
+                    t.until(READY);t.size(53);t.until(READY);t.send(paste(' '*1001+'/tree-summary '+key)+b'\r')
+                    t.until(b'Paste expanded');t.until(READY)
+                    while t.read(.05):pass
+                    self.assertNotIn(b'[Summarizing',t.data)
+                    t.send(b'\r');t.until(b'Branch summary saved');t.until(READY);t.send(b'\x04')
+                self.assertEqual(file_rows(log)[-1]['parentId'],key)
+                self.assertEqual('shared private text' in sent(t)[0],not i)
+                self.assertIn(b'Branch ID: "'+key.encode()+b'"',t.data)
+
     def test_pty_paste_block_buffered_eof_cannot_delete_a_local_command_prefix(self):
         for key in (b'\x04',b'\x1b[100;5u',b'\x1b[27;5;100~'):
             with self.subTest(key=key):
