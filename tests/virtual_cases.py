@@ -308,6 +308,54 @@ class VirtualCases:
                     if p.poll() is None:p.kill()
                     c.reader.join(4)
 
+    def test_virtual_continuation_check_refuses_without_closing_rpc_or_losing_steer(self):
+        (self.wd/'example.txt').write_text('synthetic')
+        fixture=script(['large'],[CASES['read'][0]],continuation_check='reject')
+        with self.rpc(*FLAGS,'--no-session',script=fixture) as c:
+            c.call('prompt',message='inspect')
+            self.assertEqual(c.until('agent_settled')['error'],'NotAvailable')
+            self.assertEqual(c.call('clear_queue')['steering'],['held'])
+            self.assertFalse(c.call('get_state')['isStreaming'])
+            self.assertEqual(c.call('get_messages')['messages'][-1]['role'],'toolResult')
+            c.call('new_session');selected(c)
+        self.assertEqual(len(requests(c)),1)
+
+    def test_virtual_queued_continuation_refusal_releases_claimed_prefix(self):
+        self.auto_settings(reserveTokens=1,keepRecentTokens=1)
+        fixture=script(['large'],[completion('first')],continuation_check='reject')
+        with self.rpc(*FLAGS,'--no-session',script=fixture) as c:
+            c.call('follow_up',message='later');c.call('prompt',message='first')
+            self.assertEqual(c.until('agent_settled')['error'],'NotAvailable')
+            self.assertEqual(c.call('clear_queue'),dict(steering=['held'],followUp=['later']))
+            self.assertEqual(c.call('get_last_assistant_text')['text'],'first')
+        self.assertEqual(len(requests(c)),1)
+
+    def test_virtual_continuation_storage_failure_still_terminates_rpc(self):
+        (self.wd/'example.txt').write_text('synthetic')
+        fixture=script(['large'],[CASES['read'][0]],continuation_check='fatal')
+        with self.rpc(*FLAGS,'--no-session',script=fixture,status=1,stderr=b'sync failed') as c:
+            c.call('prompt',message='inspect')
+            self.assertEqual(c.until('agent_settled')['error'],'SessionSyncFailed')
+            self.assertEqual(c.proc.wait(4),1)
+        self.assertEqual(len(requests(c)),1)
+
+    def test_virtual_continuation_check_remains_cancellable_after_tool_result(self):
+        from rpc_cases import Client
+        (self.wd/'example.txt').write_text('synthetic')
+        self.script.write_text(pack(script(['large'],[CASES['read'][0]],continuation_check='wait')))
+        a,b=socket.socketpair()
+        with a,b,sp.Popen([self.replay_app,'--mode','rpc',*FLAGS,'--no-session'],cwd=self.wd,
+                env=dict(self.env,RHO_TEST_HOLD_FD=str(b.fileno())),pass_fds=(b.fileno(),),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+            b.close();a.settimeout(4);c=Client(p)
+            try:
+                c.call('prompt',message='inspect');self.assertEqual(a.recv(1),b'!')
+                state=c.call('get_state');self.assertTrue(state['isStreaming']);self.assertEqual(state['model']['id'],'literal')
+                c.call('abort');self.assertEqual(events(c,'agent_settled')[-1]['error'],'Aborted')
+                self.assertEqual(c.call('clear_queue')['steering'],['held']);c.finish();self.assertFalse(p.stderr.read())
+            finally:
+                if p.poll() is None:p.kill()
+                c.reader.join(4)
+
     def test_virtual_final_agent_end_does_not_accept_a_stranded_followup(self):
         from rpc_cases import Client
         self.auto_settings(reserveTokens=1,keepRecentTokens=1,contextWindow=50000)

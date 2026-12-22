@@ -60,6 +60,7 @@ pub const Session = struct {
     retry_policy: retry.Policy = .{},
     warming: ?*cache.Warmer = null,
     retrying: bool = false,
+    rejected_model: ?anyerror = null,
     memory_id: [32]u8 = @splat('0'),
     steering: Queue = .{},
     follow_up: Queue = .{},
@@ -485,6 +486,7 @@ pub const Session = struct {
         }
         self.run_id = try std.math.add(u64, self.run_id, 1);
         self.request_uncertain = false;
+        self.rejected_model = null;
         self.cancel = .{};
         self.initial_steers = self.steering.items.items.len;
         self.active = true;
@@ -617,6 +619,7 @@ pub const Session = struct {
         if (queued) {
             if (restart == .queued) try self.sink.emit(.{ .type = .agent_start });
             try self.sink.emit(.{ .type = .turn_start });
+            if (self.hooks.prepareNext != null) try self.preflightNext();
             try self.cancel.check();
         }
         for (batch.items, 0..) |m, i| _ = try self.commitFrom(m, if (i >= batch.items.len - claimed) source else null, null);
@@ -717,6 +720,13 @@ pub const Session = struct {
         try routing.checkSelection(self);
         if (self.model.virtual) try self.router.?.validate() else try request.check(self, self.model);
         try self.cancel.check();
+    }
+    // turn_start hands the RPC owner back to poll before a provider check can block.
+    fn preflightNext(self: *Session) !void {
+        self.preflightModel() catch |err| {
+            self.rejected_model = err;
+            return err;
+        };
     }
     fn runActive(self: *Session, initial: ?msg.Message) !msg.Message {
         const binding = tools.Binding.pin(&self.cwd, &self.writes);
@@ -854,13 +864,12 @@ pub const Session = struct {
             const resubmitting = restart == .recovery;
             const queued = restart == .queued or restart == .queued_turn;
             if (restart != .none and !queued) try self.sink.emit(.{ .type = .agent_start });
-            if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) {
-                if (self.hooks.prepareNext) |f| {
-                    try f(self.hooks.ctx, self);
-                    try self.preflightModel();
-                }
+            const prepare_next = if ((restart == .none or restart == .continuation or queued) and turns > 0 and turns < limits.max.turns) self.hooks.prepareNext else null;
+            if (prepare_next) |f| try f(self.hooks.ctx, self);
+            if (!queued) {
+                try self.sink.emit(.{ .type = .turn_start });
+                if (prepare_next != null) try self.preflightNext();
             }
-            if (!queued) try self.sink.emit(.{ .type = .turn_start });
             // A refused request has already committed its inputs and previous tools.
             if (turns < limits.max.turns and restart != .refusal) {
                 const start = self.history.entries.items.len;

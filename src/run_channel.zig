@@ -30,6 +30,15 @@ pub const Run = struct {
     pub fn active(self: *const Run) bool {
         return self.thread != null;
     }
+    /// Only inspect the worker's rejection after joining. Infrastructure failures stay fatal.
+    pub fn recoverable(self: *const Run, err: anyerror) bool {
+        if (self.active()) return false;
+        return switch (err) {
+            error.HistoryLimitExceeded, error.ToolResultsExceedHistoryBudget, error.QueuedInputRejected, error.AutoCompactionFailed, error.Aborted => true,
+            error.OutOfMemory, error.WriteFailed, error.WriteOutcomeUnknown, error.AppliedButCleanupFailed, error.StagingCleanupFailed, error.ProcessOutcomeUnknown, error.SessionWriteOutcomeUnknown, error.SessionSyncFailed, error.SessionChanged, error.SessionClosed, error.SessionCloseFailed, error.SessionReadFailed, error.RunChannelFailed => false,
+            else => if (self.session.rejected_model) |failure| failure == err else false,
+        };
+    }
     pub fn deinit(self: *Run) ?anyerror {
         if (self.active()) {
             self.session.abort();

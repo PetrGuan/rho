@@ -138,6 +138,8 @@ const Handoff = struct {
 const Controller = struct {
     out: *modes.Output,
     s: *Session,
+    // The transport stays fixed even while a worker replaces its model in prepareNext.
+    transport: Bytes,
     job: Run,
     options: Options,
     queued: usize = 0,
@@ -201,7 +203,7 @@ const Controller = struct {
             return first;
         }
         return self.job.take() catch |err| {
-            const recoverable = !self.settled and !self.job.active() and (err == error.HistoryLimitExceeded or err == error.ToolResultsExceedHistoryBudget or err == error.QueuedInputRejected or err == error.AutoCompactionFailed or err == error.Aborted);
+            const recoverable = !self.settled and self.job.recoverable(err);
             if (recoverable) try self.queueEvent(false);
             if (!self.settled) try self.out.line(.{ .type = .agent_settled, .aborted = true, .@"error" = @errorName(err), .requestOutcomeUnknown = if (!self.job.active() and self.s.request_uncertain) @as(?bool, true) else null });
             self.settled = true;
@@ -523,15 +525,15 @@ const Controller = struct {
             const j = &candidate.next.?;
             const saved = j.saved;
             if (!defaults.explicit_model) {
-                candidate.model = try saved.resumeModel(self.s.model.provider, defaults.unscoped_model);
+                candidate.model = try saved.resumeModel(self.transport, defaults.unscoped_model);
                 candidate.thinking = defaults.unscoped_thinking;
             }
-            if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.s.model.provider)) if (saved.thinking) |level| {
+            if (!defaults.explicit_thinking and saved.provider != null and eq(@tagName(saved.provider.?), self.transport)) if (saved.thinking) |level| {
                 candidate.thinking = @tagName(level);
             };
-            if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.s.model.provider, candidate.model, self.s.cwd);
+            if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.transport, candidate.model, self.s.cwd);
         }
-        candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.s.model.provider, candidate.model, if (candidate.next) |*j| j.saved else null, defaults.explicit_model);
+        candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.transport, candidate.model, if (candidate.next) |*j| j.saved else null, defaults.explicit_model);
         if (os.signalStatus() != 0) return error.Aborted;
         if (self.refreshing()) {
             std.debug.assert(selection == null);
@@ -711,7 +713,7 @@ const Controller = struct {
             },
             .get_available_models => {
                 const models = try a.alloc(views.Model, self.options.models.len);
-                for (models, self.options.models) |*model, entry| model.* = .{ .provider = self.s.model.provider, .id = entry.id };
+                for (models, self.options.models) |*model, entry| model.* = .{ .provider = self.transport, .id = entry.id };
                 const data = .{ .models = models };
                 try r.checkData(data);
                 try r.success(data);
@@ -719,7 +721,7 @@ const Controller = struct {
             .set_model => {
                 const provider = try required(v, "provider");
                 const id = try required(v, "modelId");
-                if (!eq(provider, self.s.model.provider)) return error.ProviderMismatch;
+                if (!eq(provider, self.transport)) return error.ProviderMismatch;
                 for (self.options.models) |entry| {
                     if (!eq(entry.id, id)) continue;
                     const model = views.Model{ .provider = provider, .id = entry.id };
@@ -731,7 +733,7 @@ const Controller = struct {
             },
             .cycle_model => {
                 const entry = scope.next(self.options.models, self.s.model.id) orelse return r.success(@as(Value, .null));
-                const model = views.Model{ .provider = self.s.model.provider, .id = entry.id };
+                const model = views.Model{ .provider = self.transport, .id = entry.id };
                 const data = .{ .model = model, .thinkingLevel = entry.thinking, .isScoped = self.options.scoped };
                 try r.checkData(data);
                 try self.out.sources.?.switchModel(self.s, entry);
@@ -798,7 +800,7 @@ pub fn serve(out: *modes.Output, options: Options) !void {
         _ = std.c.fcntl(1, sys.F_SETFL, flags);
     };
     const s = out.session;
-    var self: Controller = .{ .out = out, .s = s, .job = .{ .session = s }, .options = options };
+    var self: Controller = .{ .out = out, .s = s, .transport = s.model.provider, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
     defer if (self.handoff) |*pending| pending.deinit();
     defer if (self.preflight) |r| r.release();

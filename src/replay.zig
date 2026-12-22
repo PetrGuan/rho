@@ -32,6 +32,7 @@ const Script = struct {
     full_on_retry: bool = false,
     fail_first_preflight: bool = false,
     wait_first_preflight: bool = false,
+    continuation_check: ?enum { wait, reject, fatal } = null,
     reject_input: ?Bytes = null,
     wait_input: ?Bytes = null,
     replacement_text: ?Bytes = null,
@@ -161,6 +162,30 @@ pub const Replay = struct {
             return error.ScriptedPreflightFailure;
         }
     }
+    pub fn prepareNext(_: ?*anyopaque, s: *session.Session) !void {
+        try s.queue(.steer, .{ .role = .user, .content = &.{.{ .text = "held" }} });
+        s.commits.lock();
+        defer s.commits.unlock();
+        s.model = .{ .id = "literal" };
+    }
+    pub fn check(ctx: *anyopaque, model: chat.Model, cancel: *const os.Cancel) !void {
+        const self: *Replay = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, model.id, "literal")) return;
+        switch (self.script.continuation_check.?) {
+            .reject => return error.NotAvailable,
+            .fatal => return error.SessionSyncFailed,
+            .wait => return self.waitForAbort(cancel),
+        }
+    }
+    fn waitForAbort(self: *Replay, cancel: *const os.Cancel) !void {
+        if (self.hold_fd) |hold| {
+            self.hold_fd = null;
+            try os.write(hold, "!");
+        }
+        var none: [0]std.c.pollfd = .{};
+        while (!cancel.stopped()) _ = std.c.poll(&none, 0, 10);
+        return error.Aborted;
+    }
     pub fn finalText(p: ?*anyopaque, _: Allocator, text: Bytes) !?Bytes {
         const self: *Replay = @ptrCast(@alignCast(p.?));
         const replacement = self.script.replacement_text orelse return null;
@@ -180,15 +205,7 @@ pub const Replay = struct {
         if (n >= decisions.len) return error.RouteExhausted;
         const decision = decisions[n];
         if (decision.fail) return error.FakeRouteFailure;
-        if (decision.wait) {
-            if (self.hold_fd) |hold| {
-                self.hold_fd = null;
-                try os.write(hold, "!");
-            }
-            var none: [0]std.c.pollfd = .{};
-            while (!query.cancel.stopped()) _ = std.c.poll(&none, 0, 10);
-            return error.Aborted;
-        }
+        if (decision.wait) try self.waitForAbort(query.cancel);
         return .{ .id = decision.id, .thinking = decision.thinking orelse std.meta.stringToEnum(msg.Thinking, query.selected.thinking).?, .state = if (decision.state) |v| .{ .bytes = v.bytes } else null };
     }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
