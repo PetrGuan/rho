@@ -50,6 +50,7 @@ from transport_cases import TransportCases
 from terminal_cases import TerminalCases,HeadlessCases
 from paste_cases import PasteCases
 from completion_cases import CompletionCases
+from transcript_cases import TranscriptCases
 
 APP, REPLAY = [Path(name).resolve() for name in sys.argv[1:3]]
 del sys.argv[1:3]
@@ -118,7 +119,7 @@ def expected_requests(data):
     return reqs
 
 
-UI_CASES = (HeadlessCases,) if HEADLESS else (TerminalCases, PasteCases, CompletionCases)
+UI_CASES = (HeadlessCases,) if HEADLESS else (TerminalCases, PasteCases, CompletionCases, TranscriptCases)
 
 
 class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCases, UsageCases, WarmingCases, IdentityCases, ExportCases, TraceCases, InventoryCases, SelectionCases, VirtualCases, CatalogRefreshCases, CredentialCases, KeyCommands, KeyHeadless if HEADLESS else KeyPrompts, SearchCases, SessionCases, ContextCases, ForkCases, TreeCases, ClientCases, CompactionCases, BranchSummaryCases, RetryCases, RecoveryCases, RpcCases, TransportCases, *UI_CASES, unittest.TestCase):

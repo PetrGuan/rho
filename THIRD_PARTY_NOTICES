@@ -38,7 +38,7 @@ collection and interactive
 terminal keyboard negotiation, input framing, history, editor word wrapping,
 visual navigation, folded paste rules and labels, undo snapshots, slash and
 file completion and stale-result handling, program status and
-resume reporting, and terminal lifecycle. tests/fixtures contains normalized output from the
+resume reporting, alternate-screen scrolling, row updates and terminal lifecycle. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
 indexes the upstream repository; an index entry does not imply redistribution.
 

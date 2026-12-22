@@ -13,12 +13,13 @@ const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
 const commands = @import("commands.zig");
 const completion = @import("completion.zig");
+const View = @import("transcript.zig").View;
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -44,6 +45,8 @@ const Ui = struct {
     parser: input.Parser,
     editor: Editor,
     picker: completion.Picker = .{},
+    view: View,
+    review_on_submit: bool = false,
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -54,7 +57,6 @@ const Ui = struct {
     held: bool = false,
     warned: bool = false,
     rejected: bool = false,
-    restoring: bool = false,
     hold_enter: bool = false,
     dialog: ?Dialog = null,
 
@@ -94,6 +96,7 @@ const Ui = struct {
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
+        if (self.parser.in_view) return self.view.paint(self.term, self.out.session);
         const t = self.term;
         const text = self.editor.text.items;
         if (t.ansi) {
@@ -228,7 +231,7 @@ const Ui = struct {
         const action = self.run.change.?.action;
         const compact = action == .compact;
         self.redraw = true;
-        self.restoring = action == .tree or compact;
+        self.parser.handoff = if (action == .tree or compact) .draft else .none;
         const result = self.run.finishChange() catch |err| {
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
@@ -285,12 +288,15 @@ const Ui = struct {
         try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
+        // Navigation after a held toggle may have recalled a different draft.
+        if (self.review_on_submit) try self.editor.edit(.review_restored);
         const expanded = try self.editor.expanded();
         defer if (expanded) |bytes| self.editor.gpa.free(bytes);
         const text = expanded orelse self.editor.text.items;
         const command = try cli.trimPipe(text);
         self.redraw = true;
         if (command.len == 0) {
+            if (self.review_on_submit) return; // An empty draft may still have undo history.
             self.editor.reset();
             return self.newline();
         }
@@ -300,19 +306,20 @@ const Ui = struct {
             const argument = text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(action.?).len ..];
             break :blk std.mem.cutPrefix(u8, argument, " ") orelse "";
         } else null;
-        if (expanded != null and (command[0] == '/' or self.editor.review != null)) {
+        if (expanded != null and (command[0] == '/' or self.editor.activeReview() != null)) {
             const first = @intFromPtr(command.ptr) - @intFromPtr(text.ptr);
             try self.editor.reveal(text, first, command.len);
             if (command[0] != '/') self.editor.cursor = 0;
         }
-        if (self.editor.review != null and !self.editor.reviewed) {
+        if (self.editor.review != null and self.editor.reviewed == .pending) {
             const catalog = if (self.out.sources) |src| src.current.catalog else @import("../resources.zig").Catalog{};
             const intent = try commands.Intent.resolve(action, if (self.out.ready()) catalog else null, text);
             if (command[0] == '/') self.editor.cursor = self.editor.review.?.start;
             self.editor.rows.preferred = null;
             self.editor.typing = false;
-            self.restoring = true;
-            try self.term.write("\r\n[Paste expanded · next Enter: ");
+            self.parser.handoff = .draft;
+            try self.term.write(if (expanded != null) "\r\n[Paste expanded" else "\r\n[Review draft");
+            try self.term.write(if (self.editor.review.?.reason == .focus) " · Ctrl+Y to confirm: " else " · next Enter: ");
             var notice = intent.notice();
             if (target != null and intent != .unavailable) if (self.treeProblem(target.?, action == .@"tree-summary")) |err| {
                 notice = switch (err) {
@@ -343,9 +350,11 @@ const Ui = struct {
                 try self.term.display(command[0..it.i], false);
                 try self.newline();
             }
-            self.editor.reviewed = true;
+            self.editor.reviewed = .shown;
+            self.review_on_submit = self.editor.review.?.reason == .focus;
             return;
         }
+        if (self.editor.reviewed == .shown) self.editor.reviewed = .pending;
         if (!self.out.ready() and !commands.offline(action)) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (action == .quit or action == .exit) {
             self.stopping = true;
@@ -446,7 +455,23 @@ const Ui = struct {
         };
         try self.editor.remember();
     }
+    fn leaveView(self: *Ui) !void {
+        try self.term.leaveView();
+        self.view.close();
+        self.parser.in_view = false;
+        self.parser.check_submission = false; // The old view's inner layers did not hand off this draft.
+        self.editor.typing = false;
+        // A released modifier can turn any held exit chord into plain text.
+        self.editor.guardCommand(null);
+        self.redraw = true;
+        self.parser.handoff = .view;
+    }
     fn cancel(self: *Ui) !void {
+        if (self.parser.in_view) {
+            // SIGINT can return focus while a previously handled view key is still held.
+            self.review_on_submit = true;
+            return self.leaveView();
+        }
         self.picker.dismiss();
         self.rest = &.{};
         if (self.dialog != null) {
@@ -457,6 +482,9 @@ const Ui = struct {
         if (self.run.active()) {
             self.out.session.abort();
         } else {
+            self.review_on_submit = false;
+            self.parser.check_submission = false;
+            self.parser.returned_by = null;
             self.editor.reset();
             self.redraw = true;
             try self.newline();
@@ -526,14 +554,77 @@ const Ui = struct {
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
+        // A recall can replace a guarded draft with an older, even empty snapshot.
+        if (!self.parser.in_view and (self.parser.check_submission or k == .review_restored or
+            (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
+        self.parser.check_submission = false;
         if (self.hold_enter and k == .enter) return;
-        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.restoring) switch (k) {
+        if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.parser.in_view or self.picker.active != null)) return self.parser.discardKey(k);
+        if (self.parser.handoff == .view) switch (k) {
+            .pause, .attributes, .kitty, .status => {},
+            else => {
+                self.parser.discardKey(k);
+                if (k == .escape) self.parser.dismissedEscape();
+                return;
+            },
+        };
+        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.parser.handoff != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
+        if (self.parser.held(k)) return;
+        if (self.parser.in_view) switch (k) {
+            .pause, .attributes, .kitty, .status => {},
+            .ambiguous_edit, .review_restored => return,
+            else => {
+                // In the read-only view text keys change focus, never repeat an edit.
+                if (k == .text) self.parser.pressed = null;
+                if (k == .escape) self.parser.dismissedEscape();
+                // A signal can return focus without the next key releasing a held navigation key.
+                if (k != .enter) self.parser.discardKey(k);
+                if (try self.view.input(k, self.out.session, self.term.size())) {
+                    if (self.parser.encoding != .event) {
+                        if (k == .text) self.parser.returned_by = .{ .key = .text, .encoding = self.parser.encoding, .code = 'q' };
+                        if ((self.view.previous == .opened and k == .transcript) or
+                            (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
+                    }
+                    return self.leaveView();
+                }
+                self.redraw = true;
+                return;
+            },
+        } else if (k == .transcript or k == .page_up or k == .page_down) {
+            if (self.picker.active != null or self.run.active() or !self.term.ansi or self.hold_enter or self.parser.stale or k == .page_down) {
+                self.parser.pressed = null;
+                return;
+            }
+            try self.view.open(self.out.session);
+            if (k == .page_up) {
+                self.parser.discardKey(k);
+                _ = try self.view.input(k, self.out.session, self.term.size());
+            }
+            try self.term.enterView();
+            self.parser.in_view = true;
+            self.redraw = true;
+            return;
+        }
+        // The same held Enter can repeat after the queue drains. An ambiguous focus
+        // change requires a different, explicit key for the exact previewed draft.
+        const confirming = self.editor.reviewed == .shown and self.editor.review.?.reason == .focus;
+        if (k == .confirm) {
+            if (confirming and !self.run.active() and !self.rejected and !self.parser.stale) {
+                self.review_on_submit = false;
+                try self.submit();
+            }
+            return;
+        }
+        if (k == .enter and confirming and self.picker.active == null) return;
         if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
             if (k == .escape or (k == .enter and self.picker.waiting())) {
-                if (k == .escape) self.parser.dismissedEscape();
+                if (k == .escape) {
+                    self.parser.dismissedEscape();
+                    self.editor.guardCommand(null);
+                }
                 self.hold_enter = true;
                 self.picker.dismiss();
                 self.redraw = true;
@@ -575,7 +666,7 @@ const Ui = struct {
                     self.stopping = true;
                     self.rest = &.{};
                     self.out.session.abort();
-                } else if (!self.restoring and !self.parser.stale) {
+                } else if (self.parser.handoff == .none and !self.parser.stale) {
                     // An old Ctrl+D must not delete the slash of a newly revealed local command.
                     try self.editor.edit(.delete);
                     self.redraw = true;
@@ -584,6 +675,7 @@ const Ui = struct {
             },
             .kitty, .attributes => return self.term.negotiate(k == .kitty),
             .status => return self.reporter.negotiated(),
+            .ambiguous_edit => |byte| return self.editor.guardCommand(byte),
             .bad_paste => return self.rejectEdit(false),
             .enter => {
                 if (self.rejected) {
@@ -744,31 +836,41 @@ const Ui = struct {
         }
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
-            if (tty.interrupted.swap(false, .acq_rel)) {
-                self.parser.interrupt();
+            if (tty.interrupted.swap(false, .acq_rel) and self.parser.handoff != .view) {
+                // On view exit the handoff still needs the old key prefix to discard its tail.
+                if (!self.parser.in_view) self.parser.interrupt();
                 try self.cancel();
             }
-            if (tty.pause_requested.swap(false, .acq_rel)) try self.key(.pause);
+            if (tty.pause_requested.swap(false, .acq_rel)) {
+                self.parser.returned_by = null; // SIGTSTP cannot be a repeat of a terminal byte.
+                try self.key(.pause);
+            }
             if (self.pause and !self.run.active()) {
                 // Suspension hands the input device back to the shell, ending this byte stream.
                 self.parser.reset();
+                self.parser.returned_by = null;
                 try self.newline();
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;
                 self.pause = false;
+                if (self.parser.in_view) {
+                    try self.term.enterView();
+                    self.view.last = null;
+                }
                 try self.reporter.refresh();
                 self.redraw = true;
             }
             if (tty.resized.swap(false, .acq_rel)) {
+                self.view.last = null; // A coalesced resize can clip cells and end at the old size.
                 self.editor.rows.preferred = null; // Coalesced resizes can return to the old width.
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
-            try self.term.cursor(!self.run.active() or self.dialog != null);
+            try self.term.cursor(!self.parser.in_view and self.parser.handoff == .none and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
-            if ((self.restoring or self.hold_enter) and !self.stopping and !self.pause) {
+            if ((self.parser.handoff != .none or self.hold_enter) and !self.stopping and !self.pause) {
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
@@ -776,8 +878,13 @@ const Ui = struct {
                 }
                 if (got < 0 and c.errno(got) == .INTR) continue;
                 if (got == 0 or c.errno(got) != .AGAIN) return error.TerminalLost;
-                if (self.restoring) self.parser.discardPartial();
-                self.restoring = false;
+                // Resolve a second bare ESC on the old side of the handoff. Otherwise the
+                // next fresh text (even "OK", an apparent SS3 key) can disappear.
+                if (self.parser.handoff != .none and (self.parser.handoff != .view or self.parser.state != .esc)) {
+                    self.parser.discardPartial();
+                    try self.term.cursor(true);
+                    self.parser.handoff = .none;
+                }
                 // Completion protects submission only. Preserve edits and pastes following Tab.
                 if (self.hold_enter and !self.parser.pendingKey()) {
                     self.hold_enter = false;
@@ -809,7 +916,7 @@ const Ui = struct {
             try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
         if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
-        try self.newline();
+        if (!self.parser.in_view) try self.newline();
     }
 };
 
@@ -817,7 +924,8 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     var term = try tty.Terminal.open();
     defer term.close();
     const gpa = out.session.gpa;
-    var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .rest = rest };
+    var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .view = .{ .scratch = .{ .gpa = gpa } }, .rest = rest };
+    defer self.view.deinit();
     defer self.reporter.deinit();
     defer self.editor.deinit();
     defer self.parser.deinit();
@@ -842,6 +950,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
 test {
     _ = commands;
     _ = completion;
+    _ = View;
     _ = input;
     _ = Editor;
     _ = reports;

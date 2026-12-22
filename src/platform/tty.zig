@@ -88,6 +88,10 @@ test "a failed final termios restore cannot leave the terminal owner stuck" {
     try t.expect(active == null and !os.terminal_owned.load(.seq_cst));
 }
 
+pub const Size = struct { columns: usize = 80, rows: usize = 24 };
+// Kitty keyboard stacks are per screen. Pop before switching back to the main screen.
+const exit_view = "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[<u\x1b[?2004l\x1b[?1049l";
+
 pub const Terminal = struct {
     fd: c_int,
     ansi: bool,
@@ -97,6 +101,7 @@ pub const Terminal = struct {
     raw: bool = false,
     negotiated: bool = false,
     cursor_hidden: bool = false,
+    alternate: bool = false,
     keyboard: bool = false,
     modify_keys: bool = false,
     status_supported: bool = false,
@@ -117,6 +122,7 @@ pub const Terminal = struct {
     pub fn close(self: *Terminal) void {
         self.stop() catch {};
         if (active == self) {
+            self.resetDisplay();
             // After a permanent restore failure the closing descriptor can no longer own input.
             self.raw = false;
             active = null;
@@ -185,23 +191,40 @@ pub const Terminal = struct {
         try apply(self.fd, &self.saved);
         self.raw = false;
         active = null;
+        self.resetDisplay();
+        // Darwin sets PENDIN on raw -> canonical. Do not give queued replies to the shell.
+        if (foreground(self.fd)) _ = sys.tcflush(self.fd, sys.TCIFLUSH);
+        os.terminal_owned.store(false, .seq_cst);
+    }
+    fn resetDisplay(self: *Terminal) void {
         if (self.negotiated) {
             self.negotiated = false;
-            var buf: [128]u8 = undefined;
-            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+            var buf: [192]u8 = undefined;
+            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+                if (self.alternate) @as(Bytes, exit_view ++ "\r\n") else "",
                 if (self.status_supported) @as(Bytes, "\x1b]7501;state=clear:app=rho\x1b\\") else "",
                 if (self.cursor_hidden) @as(Bytes, "\x1b[?25h") else "",
                 if (self.modify_keys) @as(Bytes, "\x1b[>4;0m") else "",
             }) catch unreachable;
             self.output(bytes, 100) catch {};
+            self.alternate = false;
             self.status_supported = false;
             self.status_pending = false;
             self.cursor_hidden = false;
             self.pending_attributes = false;
         }
-        // Darwin sets PENDIN on raw -> canonical. Do not give queued replies to the shell.
-        if (foreground(self.fd)) _ = sys.tcflush(self.fd, sys.TCIFLUSH);
-        os.terminal_owned.store(false, .seq_cst);
+    }
+    pub fn enterView(self: *Terminal) !void {
+        if (!self.raw or !self.ansi or self.alternate) return error.TerminalModeFailed;
+        try self.cursor(false);
+        self.alternate = true;
+        // A terminal's ambiguous or joined glyph widths need not agree with wcwidth_l.
+        try self.write("\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[>7u");
+    }
+    pub fn leaveView(self: *Terminal) !void {
+        if (!self.alternate) return;
+        try self.write(exit_view ++ "\x1b[?2004h");
+        self.alternate = false;
     }
     pub fn pause(self: *Terminal) !void {
         try self.stop();
@@ -220,10 +243,13 @@ pub const Terminal = struct {
         try self.write(if (show) "\x1b[?25h" else "\x1b[?25l");
         self.cursor_hidden = !show;
     }
-    pub fn columns(self: *const Terminal) usize {
+    pub fn size(self: *const Terminal) Size {
         var w: sys.struct_winsize = undefined;
-        if (sys.ioctl(self.fd, sys.TIOCGWINSZ, &w) != 0 or w.ws_col == 0) return 80;
-        return @min(4096, w.ws_col);
+        if (sys.ioctl(self.fd, sys.TIOCGWINSZ, &w) != 0) return .{};
+        return .{ .columns = if (w.ws_col == 0) 80 else @min(4096, w.ws_col), .rows = if (w.ws_row == 0) 24 else @min(256, w.ws_row) };
+    }
+    pub fn columns(self: *const Terminal) usize {
+        return self.size().columns;
     }
     pub fn negotiate(self: *Terminal, kitty: bool) !void {
         if (!self.ansi) return;

@@ -37,7 +37,10 @@ class CompletionCases:
             t.send(b'/he\t');t.until(b'[1/1] /help');t.send(b'\x10');displayed(t,b'first');t.send(b'\x0e');t.until(READY+b'/he')
             t.send(b'\t');t.until(b'[1/1] /help');t.send(b'\x1b');displayed(t,b'/he')
             t.send(b'\x15/pu\t');t.until(b'[1/1] /public');t.send(b'\r');displayed(t,b'/public ')
-            t.send(b'arg\r');t.until('done:月'.encode());t.until(READY)
+            # Ctrl+U immediately following the expired Escape may be a split key, even
+            # when it cleared the draft before completing another command.
+            t.send(b'arg\r');t.until(b'Ctrl+Y to confirm: send expanded template');t.until(b'\x1b[?25h')
+            self.assertEqual(t.data.count(b'[working'),1);t.send(b'\x19');t.until('done:月'.encode());t.until(READY)
             t.send(b'/pro\t');t.until(b'[1/1] /skill:probe');t.send(b'\t');displayed(t,b'/skill:probe ')
             t.send(b'go\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         texts=sent(t);self.assertEqual(texts[:2],['first','chosen arg']);self.assertEqual(len(texts),3)
@@ -77,6 +80,33 @@ class CompletionCases:
             while t.read(.1):pass
             t.send(b'\x03\x04')
         self.assertEqual(len(sent(t)),0);self.assertNotIn(b'[working',t.data)
+
+    def test_pty_completion_late_printable_at_menu_exit_cannot_silently_change_a_command(self):
+        for tail in (b'[98u',b'[27;3;98~'):
+            with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree private-id\x01'+b'\x1b[C'*5+b'\t');t.until(b'[1/2] /tree')
+                t.send(b'\x1b');displayed(t,b'/tree');t.send(tail+b'\x1b[98u\r')
+                t.until(b'Ctrl+Y to confirm: send original text');t.until(b'/treeb');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_completion_late_modified_delete_cannot_send_a_private_branch_id(self):
+        for tail in (b'[3;2~',b'[3;6~'):
+            for release,intent,draft in ((b'',b'built-in command',b'/tree private-id'),
+                                         (b'\x1b[3;1:3~',b'send original text',b'/treeprivate-id')):
+                with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(READY);t.send(b'/tree private-id\x01'+b'\x1b[C'*5+b'\t');t.until(b'[1/2] /tree')
+                    t.send(b'\x1b');displayed(t,b'/tree');t.send(tail+release+b'\x1b[3~\r')
+                    t.until(b'Ctrl+Y to confirm: '+intent);t.until(draft);t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+                self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
+    def test_pty_completion_late_modified_enter_cannot_repeat_as_a_summary_request(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        for tail in (b'\n',b'[10u',b'[13;2u',b'[27;2;13~',b'[57414;6u'):
+            with replay_completion(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+                t.until(READY);t.send(b'/compact\t');t.until(b'[1/1] /compact');t.send(b'\x1b');displayed(t,b'/compact')
+                t.send(tail+b'\r');t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
     def test_pty_completion_pending_picker_navigation_cannot_resubmit_history(self):
         put(self.wd/'alpha','a');put(self.wd/'beta','b')

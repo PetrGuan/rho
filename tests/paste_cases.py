@@ -213,8 +213,12 @@ class PasteCases:
                 with self.subTest(term=term,hidden=hidden),terminal(self,'--no-session',term=term,script={}) as t:
                     t.until(b'> ');t.send(paste('/new'+' '*73+hidden+' '*1000)+b'\r\r')
                     t.until(b'[Paste expanded');t.until(b'> ');start=t.mark;t.until(b'/new')
-                    while t.read(.04):pass
-                    review=bytes(t.data[start:]).replace(b'\x1b7',b'').replace(b'\x1b8',b'')
+                    if term=='dumb':
+                        while t.read(.04):pass
+                        end=len(t.data)
+                    else:
+                        t.until(b'\x1b[?25h');end=t.mark-len(b'\x1b[?25h')
+                    review=bytes(t.data[start:end]).replace(b'\x1b7',b'').replace(b'\x1b8',b'')
                     self.assertEqual(review,b'/new'+(b' '*70+b'...' if hidden else b' '*73))
                     self.assertNotIn(b'New session',t.data);t.send(b'\x03\x04')
 

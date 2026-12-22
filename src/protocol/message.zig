@@ -316,7 +316,8 @@ pub const History = struct {
         truncated: bool = false,
         pub fn accept(self: *Retained, entry: Entry) bool {
             if (entry.message.role == .assistant) self.truncated = entry.message.stopReason == .length;
-            if (entry.message.role == .toolResult and self.truncated) return false;
+            // A detached result belongs to a different assistant removed by a context edit.
+            if (entry.message.role == .toolResult and self.truncated and !entry.detached_result) return false;
             return !entry.hidden and entry.memory != .keep and entry.message.role != .system;
         }
     };
