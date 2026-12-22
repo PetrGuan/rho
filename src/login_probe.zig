@@ -15,6 +15,7 @@ const Script = struct {
     twice: bool = false,
     fail_load: bool = false,
     fail_notify: bool = false,
+    hold_notify: bool = false,
     exchange: enum { ok, failure, wait } = .ok,
     port: u16 = 0,
     expires_ms: u32 = 5000,
@@ -67,7 +68,7 @@ const Host = struct {
             .failed => error.AuthorizationDenied,
         };
     }
-    fn notify(ctx: *anyopaque, uri: Bytes, nonce: Bytes, _: login.Window) !void {
+    fn notify(ctx: *anyopaque, uri: Bytes, nonce: Bytes, window: login.Window) !void {
         const self = from(ctx);
         if (self.fd < 3) return error.MissingTestChannel;
         try os.write(self.fd, uri);
@@ -75,6 +76,7 @@ const Host = struct {
         try os.write(self.fd, nonce);
         try os.write(self.fd, "\n");
         if (self.script.fail_notify) return error.FakeLaunchFailure;
+        if (self.script.hold_notify) while (true) try window.wait(20);
     }
     fn complete(ctx: *anyopaque, _: Bytes, code: Bytes, window: login.Window) !auth.Credential {
         const self = from(ctx);

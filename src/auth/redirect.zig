@@ -46,35 +46,39 @@ pub const Redirect = struct {
     }
 
     fn wait(self: Redirect, window: Window, state: Bytes, claim: *Claim, address: []u8) !Bytes {
-        var term: ?tty.Terminal = null;
-        defer if (term) |*t| t.closeHidden() catch {};
-        if (self.mode != .browser) {
-            if (pthread_main_np() == 0 or os.terminal_owned.load(.seq_cst)) return error.TerminalBusy;
-            term = try tty.Terminal.open();
-            try term.?.startHidden();
-        }
-        var listener: c_int = -1;
-        defer if (listener >= 0) {
-            _ = c.close(listener);
+        if (self.mode == .browser) return self.collect(window, state, claim, address, null);
+        if (pthread_main_np() == 0 or os.terminal_owned.load(.seq_cst)) return error.TerminalBusy;
+        var term = try tty.Terminal.open();
+        term.startHidden() catch |err| {
+            try term.closeHidden();
+            return err;
         };
+        var prompt = window;
+        prompt.terminal = term.fd;
+        const result = self.collect(prompt, state, claim, address, &term);
+        try term.closeHidden();
+        return result;
+    }
+
+    fn collect(self: Redirect, window: Window, state: Bytes, claim: *Claim, address: []u8, term: ?*tty.Terminal) !Bytes {
         var port = self.port;
-        if (self.mode != .manual) listener = try listen(&port);
+        const reserved = try reserve(&port, self.mode != .manual);
+        defer _ = c.close(reserved);
+        const listener = if (self.mode == .manual) -1 else reserved;
         const uri = try std.fmt.bufPrint(address, "http://127.0.0.1:{d}" ++ route, .{port});
         const host = uri["http://".len .. uri.len - route.len];
         _ = try window.remaining();
-        if (term) |*t| if (!tty.connected(t.fd)) return error.Aborted;
         try self.notify(self.ctx, uri, state, window);
         _ = try window.remaining();
-        if (term) |*t| try t.write("Paste the full redirect URL (hidden), or Ctrl+C to cancel: ");
+        if (term) |t| try t.write("Paste the full redirect URL (hidden), or Ctrl+C to cancel: ");
         var line: Line = .{};
         defer std.crypto.secureZero(u8, &line.data);
         var clients: [max_clients]Peer = @splat(.{});
         defer for (&clients) |*peer| peer.close();
         while (true) {
             const left = try window.remaining();
-            if (term) |*t| if (!tty.connected(t.fd)) return error.Aborted;
             var fds: [max_clients + 2]c.pollfd = undefined;
-            fds[0] = watch(if (term) |*t| t.fd else -1);
+            fds[0] = watch(window.terminal orelse -1);
             fds[1] = watch(listener);
             for (&clients, fds[2..]) |*peer, *fd| fd.* = watch(peer.fd);
             const n = c.poll(&fds, fds.len, @intCast(@min(50, left)));
@@ -84,8 +88,7 @@ pub const Redirect = struct {
             }
             if (n == 0) continue;
             _ = try window.remaining();
-            if (term) |*t| {
-                if (!tty.connected(t.fd)) return error.Aborted;
+            if (term) |t| {
                 if (fds[0].revents != 0) if (try line.read(t.fd)) |text| {
                     const rest = std.mem.cutPrefix(u8, text, uri) orelse return error.InvalidRedirect;
                     const query = std.mem.cutPrefix(u8, rest, "?") orelse return error.InvalidRedirect;
@@ -134,11 +137,6 @@ pub const Redirect = struct {
             slot.fd = fd;
             slot.opened = window.clock.now();
         }
-        if (term) |*t| {
-            const restored = t.closeHidden();
-            term = null;
-            try restored;
-        }
         return uri;
     }
 };
@@ -149,15 +147,16 @@ fn configure(fd: c_int) !void {
         c.fcntl(fd, sys.F_SETFL, @as(c_int, flags | sys.O_NONBLOCK)) < 0 or
         c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &@as(c_int, 1), @sizeOf(c_int)) != 0) return error.CallbackUnavailable;
 }
-fn listen(port: *u16) !c_int {
+// Manual paste still needs exclusive use of the redirect port, but no listener.
+fn reserve(port: *u16, listen: bool) !c_int {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.CallbackUnavailable;
     errdefer _ = c.close(fd);
     try configure(fd);
     var address = c.sockaddr.in{ .addr = std.mem.nativeToBig(u32, 0x7f000001), .port = std.mem.nativeToBig(u16, port.*) };
     var size: c.socklen_t = @sizeOf(c.sockaddr.in);
-    if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &@as(c_int, 1), @sizeOf(c_int)) != 0 or
-        c.bind(fd, @ptrCast(&address), size) != 0 or c.listen(fd, max_clients) != 0 or
+    if ((listen and c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &@as(c_int, 1), @sizeOf(c_int)) != 0) or
+        c.bind(fd, @ptrCast(&address), size) != 0 or (listen and c.listen(fd, max_clients) != 0) or
         c.getsockname(fd, @ptrCast(&address), &size) != 0) return error.CallbackUnavailable;
     port.* = std.mem.bigToNative(u16, address.port);
     return fd;
@@ -172,23 +171,28 @@ const Line = struct {
     fn read(self: *Line, fd: c_int) !?Bytes {
         var chunk: [512]u8 = undefined;
         defer std.crypto.secureZero(u8, &chunk);
-        const n = c.read(fd, &chunk, chunk.len);
-        if (n < 0) switch (c.errno(n)) {
-            .INTR, .AGAIN => return null,
-            else => return error.TerminalLost,
-        };
-        if (n == 0) return error.Aborted;
-        for (chunk[0..@intCast(n)]) |ch| switch (ch) {
-            '\r', '\n' => return self.data[0..self.len],
-            3, 4, 26, 27 => return error.Aborted,
-            8, 127 => self.len -|= 1,
-            0x21...0x7e => {
-                if (self.len == self.data.len) return error.InvalidRedirect;
-                self.data[self.len] = ch;
-                self.len += 1;
-            },
-            else => return error.InvalidRedirect,
-        };
+        // Drain one bounded line before accepting a simultaneously ready browser result.
+        var budget: usize = capacity + 1;
+        while (budget != 0) {
+            const n = c.read(fd, &chunk, @min(chunk.len, budget));
+            if (n < 0) switch (c.errno(n)) {
+                .INTR, .AGAIN => return null,
+                else => return error.TerminalLost,
+            };
+            if (n == 0) return error.Aborted;
+            budget -= @intCast(n);
+            for (chunk[0..@intCast(n)]) |ch| switch (ch) {
+                '\r', '\n' => return self.data[0..self.len],
+                3, 4, 26, 27 => return error.Aborted,
+                8, 127 => self.len -|= 1,
+                0x21...0x7e => {
+                    if (self.len == self.data.len) return error.InvalidRedirect;
+                    self.data[self.len] = ch;
+                    self.len += 1;
+                },
+                else => return error.InvalidRedirect,
+            };
+        }
         return null;
     }
 };

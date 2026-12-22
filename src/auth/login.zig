@@ -2,6 +2,7 @@
 //! Pi ai/src/auth/{helpers,oauth/load,oauth/device-code}.ts (MIT, Earendil Inc.).
 const std = @import("std");
 const os = @import("../platform.zig");
+const tty = @import("../platform/tty.zig");
 const Clock = @import("../runtime.zig").Clock;
 const auth = @import("store.zig");
 const Login = @import("runtime.zig").Login;
@@ -42,6 +43,7 @@ pub const Window = struct {
     clock: Clock,
     cancel: *const os.Cancel,
     deadline: i64,
+    terminal: ?c_int = null,
 
     pub fn start(clock: Clock, cancel: *const os.Cancel, lifetime_ms: u32) !Window {
         try cancel.check();
@@ -50,6 +52,7 @@ pub const Window = struct {
     }
     pub fn remaining(self: Window) !u32 {
         try self.cancel.check();
+        if (self.terminal) |fd| if (!tty.connected(fd)) return error.Aborted;
         const left = self.deadline -| self.clock.now();
         if (left <= 0) return error.LoginTimeout;
         return @intCast(@min(left, std.math.maxInt(u32)));
@@ -60,7 +63,14 @@ pub const Window = struct {
             const left = try self.remaining();
             const delay = until -| self.clock.now();
             if (delay <= 0) return;
-            try self.clock.sleep(self.clock.ctx, @intCast(@min(delay, left, 50)));
+            const slice: u32 = @intCast(@min(delay, left, 50));
+            if (self.terminal) |fd| {
+                // Before the prompt opens, input (including raw Ctrl+C) can only cancel.
+                var fds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+                const n = std.c.poll(&fds, 1, @intCast(slice));
+                if (n > 0) return error.Aborted;
+                if (n < 0 and std.c.errno(n) != .INTR) return error.WaitFailed;
+            } else try self.clock.sleep(self.clock.ctx, slice);
         }
     }
 };

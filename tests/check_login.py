@@ -107,21 +107,23 @@ class Peer:
 
 
 @contextlib.contextmanager
-def attempt(probe,work,env,mode='browser',*,tty=False,**flags):
-    master=slave=None
+def attempt(probe,work,env,mode='browser',*,tty=False,term='xterm',**flags):
+    master=slave=p=None
     first,second=socket.socketpair();first.settimeout(5)
     try:
         argv=[probe,pack(dict(mode=mode,**flags))]
         if tty:
             master,slave=os.openpty();before=termios.tcgetattr(slave);argv=owner(argv)
+        settings=dict(env,RHO_TEST_LOGIN_FD=str(second.fileno()));settings.pop('TERM',None)
+        if term is not None:settings['TERM']=term
         with first,second,first.makefile('rb') as reader,sp.Popen(argv,cwd=work,pass_fds=(second.fileno(),),
-                env=dict(env,TERM='xterm',RHO_TEST_LOGIN_FD=str(second.fileno())),stdin=slave if tty else sp.DEVNULL,
+                env=settings,stdin=slave if tty else sp.DEVNULL,
                 stdout=slave if tty else sp.PIPE,stderr=sp.PIPE) as proc:
             second.close();p=Peer(proc,first,reader,master)
             try:
                 yield p
                 assert p.finished
-                if tty:
+                if tty and p.master is not None:
                     assert termios.tcgetattr(slave)==before
                     while select.select([master],[],[],0)[0]:p.screen.extend(os.read(master,8192))
                     p.private(p.screen)
@@ -131,7 +133,9 @@ def attempt(probe,work,env,mode='browser',*,tty=False,**flags):
             finally:
                 if proc.poll() is None:proc.kill()
     finally:
-        if slave is not None:os.close(slave);os.close(master)
+        if slave is not None:
+            os.close(slave)
+            if p is None or p.master is not None:os.close(master)
 
 
 def check(probe,app,home):
@@ -162,9 +166,25 @@ def check(probe,app,home):
     with login('manual',tty=True) as p:p.finish('MissingRedirectPort')
     with socket.socket() as occupied:
         occupied.bind((HOST,0));occupied.listen();port=occupied.getsockname()[1]
-        with login('either',tty=True,port=port) as p:p.finish('CallbackUnavailable')
-        with login('manual',tty=True,port=port) as p:
-            assert p.ready(True)==port;p.submit('X\x7f'+p.manual());p.finish(writes=1,exchanges=1,received='manual')
+        for mode in ('either','manual'):
+            with login(mode,tty=True,port=port) as p:p.finish('CallbackUnavailable')
+    for term in ('dumb',None):
+        with login('manual',tty=True,port=port,term=term) as p,socket.socket() as other:
+            # A bound, non-listening socket can silently drop a SYN on macOS.
+            assert p.ready(True)==port and listeners(p.proc.pid)==[]
+            try:other.bind((HOST,port))
+            except OSError as e:assert e.errno==errno.EADDRINUSE
+            else:raise AssertionError('manual redirect port was unreserved')
+            p.submit('X\x7f'+p.manual());p.finish(writes=1,exchanges=1,received='manual')
+            other.bind((HOST,port))
+    for sig in (signal.SIGINT,signal.SIGTSTP,None):
+        with login('either',tty=True,hold_notify=True,expires_ms=1800) as p:
+            p.ready();start=time.monotonic()
+            if sig is None:p.submit(b'\x03')
+            else:p.proc.send_signal(sig)
+            p.finish('Aborted');assert time.monotonic()-start<1;closed(p.port)
+    with login('either',tty=True) as p:
+        p.ready(True);os.close(p.master);p.master=None;p.finish('Aborted');closed(p.port)
     with login() as p:
         port=p.ready();assert listeners(p.proc.pid)==[f'{HOST}:{port}']
         with p.connect() as spare:
@@ -194,10 +214,11 @@ def check(probe,app,home):
     with login('either',tty=True) as p:
         p.ready(True)
         with p.connect() as browser:
+            browser.sendall(b'GET ');assert p.get(path='/other')==404
             p.proc.send_signal(signal.SIGSTOP)
             Screen(p.master,None,p.proc).stopped()
-            browser.sendall(f'GET /callback?state={p.nonce}&code={BROWSER} HTTP/1.1\r\nHost: {HOST}:{p.port}\r\n\r\n'.encode())
-            p.submit(p.manual());p.proc.send_signal(signal.SIGCONT)
+            browser.sendall(f'/callback?state={p.nonce}&code={BROWSER} HTTP/1.1\r\nHost: {HOST}:{p.port}\r\n\r\n'.encode())
+            p.submit(p.manual()[:-1]+'&extra='+'a'*650+'\r');p.proc.send_signal(signal.SIGCONT)
             p.finish(writes=1,exchanges=1,received='manual');disconnected(browser);closed(p.port)
     for how in ('ok','abort','expiry'):
         with login('either',tty=True,exchange='wait',expires_ms=450 if how=='expiry' else 5000) as p:

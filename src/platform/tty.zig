@@ -73,6 +73,17 @@ pub fn connected(fd: c_int) bool {
     return sys.tcgetpgrp(fd) == sys.getpgrp();
 }
 
+test "a failed final termios restore cannot leave the terminal owner stuck" {
+    const t = std.testing;
+    var lost = Terminal{ .fd = -1, .ansi = false, .color = false, .raw = true };
+    for (signals, &lost.handlers) |sig, *prior| std.posix.sigaction(sig, null, prior);
+    active = &lost;
+    os.terminal_owned.store(true, .seq_cst);
+    defer os.terminal_owned.store(false, .seq_cst);
+    try t.expectError(error.TerminalModeFailed, lost.closeHidden());
+    try t.expect(active == null and !os.terminal_owned.load(.seq_cst));
+}
+
 pub const Terminal = struct {
     fd: c_int,
     ansi: bool,
@@ -101,7 +112,12 @@ pub const Terminal = struct {
     }
     pub fn close(self: *Terminal) void {
         self.stop() catch {};
-        if (active == self) active = null;
+        if (active == self) {
+            // After a permanent restore failure the closing descriptor can no longer own input.
+            self.raw = false;
+            active = null;
+            os.terminal_owned.store(false, .seq_cst);
+        }
         for (signals, &self.handlers) |sig, *prior| std.posix.sigaction(sig, prior, null);
         _ = c.close(self.fd);
     }
@@ -110,7 +126,7 @@ pub const Terminal = struct {
     }
     /// No terminal queries, queued typeahead, history or echo during a login prompt.
     pub fn startHidden(self: *Terminal) !void {
-        if (!canAsk() or self.raw) return error.BackgroundTerminal;
+        if (sys.tcgetpgrp(self.fd) != sys.getpgrp() or self.raw) return error.BackgroundTerminal;
         self.ansi = false;
         try self.acquire(true);
     }
