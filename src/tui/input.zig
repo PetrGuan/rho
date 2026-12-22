@@ -49,6 +49,7 @@ pub const Encoding = enum { legacy, modify_other, csi, event };
 
 pub const Parser = struct {
     gpa: std.mem.Allocator,
+    palette: ?*@import("../platform/colors.zig").Reports = null,
     state: State = .normal,
     sequence: [128]u8 = undefined,
     len: usize = 0,
@@ -135,6 +136,14 @@ pub const Parser = struct {
     pub fn interrupt(self: *Parser) void {
         if (self.state == .pasting) {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
+            return;
+        }
+        // The terminal can still be finishing a color reply after SIGINT cleared the editor.
+        if (self.palette != null and ((self.state == .control and self.osc) or self.state == .control_esc or
+            (self.state == .csi and self.len != 0 and self.sequence[0] == '?')))
+        {
+            self.pressed = null;
+            self.stale = true;
             return;
         }
         const prefix = switch (self.state) {
@@ -343,6 +352,14 @@ pub const Parser = struct {
                 continue;
             }
             if (self.prefix != 0) {
+                // A timed-out bare ESC can be the first byte of an asynchronous reply.
+                if (self.palette != null and ((self.prefix == 1 and byte == ']') or (self.prefix == 2 and byte == '?'))) {
+                    self.prefix = 0;
+                    self.begin(.possible_key);
+                    if (byte == '?') self.add('[');
+                    self.add(byte);
+                    continue;
+                }
                 if (byte == paste_start[self.prefix]) {
                     self.prefix += 1;
                     if (self.prefix == paste_start.len) {
@@ -476,12 +493,15 @@ pub const Parser = struct {
     fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
         const start = self.sequence[0];
         if (start == ']') {
-            // Only this reply is solicited. A literal "]0,1[" must not wait forever for ST.
-            if (byte == status_prefix[self.len - 1]) {
+            // Wait for ST only after a solicited prefix. A literal "]0,1[" is ordinary text.
+            for ([_]Bytes{ status_prefix, "10;", "11;", "4;" }, 0..) |prefix, i| {
+                if (i != 0 and self.palette == null) break;
+                if (!std.mem.startsWith(u8, prefix, self.sequence[1..self.len]) or byte != prefix[self.len - 1]) continue;
                 self.add(byte);
-                if (self.len == 1 + status_prefix.len) {
-                    self.osc = false;
+                if (self.len == 1 + prefix.len) {
+                    self.osc = i != 0;
                     self.begin(.control);
+                    if (self.osc) for (prefix) |b| self.add(b);
                 }
                 return true;
             }
@@ -495,7 +515,7 @@ pub const Parser = struct {
             // Navigation, Shift+Tab, function keys, focus reports and keypad Enter
             // are terminal input even when there is no editor binding for them.
             if (std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
-            if (navigation(byte) != null or (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c')))) {
+            if (navigation(byte) != null or (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and (byte == 'c' or byte == 'n'))))) {
                 if (byte == '~' and std.mem.eql(u8, params, "200")) {
                     self.beginPaste(.ignore);
                 } else {
@@ -522,10 +542,23 @@ pub const Parser = struct {
     }
     fn endControl(self: *Parser, sink: anytype) !void {
         self.state = .normal;
-        if (self.osc and std.mem.startsWith(u8, self.sequence[0..self.len], status_prefix)) try sink.key(.status);
+        if (!self.osc) return;
+        const body = self.sequence[0..self.len];
+        if (std.mem.startsWith(u8, body, status_prefix)) return sink.key(.status);
+        if (!self.full) if (self.palette) |reports| reports.osc(body);
     }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
-        if (final == 'c' and std.mem.startsWith(u8, params, "?")) return sink.key(.attributes);
+        if (final == 'c' and std.mem.startsWith(u8, params, "?")) {
+            for (params[1..]) |b| if (!std.ascii.isDigit(b) and b != ';') return;
+            if (self.palette) |reports| reports.fence();
+            return sink.key(.attributes);
+        }
+        if (final == 'n' and std.mem.startsWith(u8, params, "?997;")) {
+            const reports = self.palette orelse return;
+            if (std.mem.eql(u8, params, "?997;1")) reports.appearance(.dark);
+            if (std.mem.eql(u8, params, "?997;2")) reports.appearance(.light);
+            return;
+        }
         if (final == 'u' and std.mem.startsWith(u8, params, "?")) return sink.key(.kitty);
         if (final == '~' and std.mem.eql(u8, params, "200")) {
             self.beginPaste(.insert);
@@ -777,6 +810,26 @@ test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layo
         } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
         try p.expire(500, &q);
         try std.testing.expectEqual(keys.len, q.index);
+    }
+}
+
+test "OSC colors and scheme reports are not keys at any split, and stay literal inside paste" {
+    const raw = "\x1b]10;rgb:0/0/0\x07\x1b]11;#ff8844\x1b\\\x1b[?1;2c\x1b[?997;2n";
+    for (0..raw.len + 1) |cut| {
+        var reports: @import("../platform/colors.zig").Reports = .{ .automatic = true };
+        reports.start();
+        try std.testing.expect(reports.request(0));
+        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
+        defer p.deinit();
+        var sink: Probe = .{ .wanted = &.{ .{ .paste = raw }, .attributes, .{ .text = "x" } } };
+        try p.feed(paste_start ++ raw ++ paste_end, 10, &sink);
+        try std.testing.expect(reports.current.scheme == null and reports.pending.?.seen == 0);
+        try p.feed(raw[0..cut], 12, &sink);
+        try p.feed(raw[cut..], 20, &sink);
+        try p.feed("x", 21, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
+        try std.testing.expectEqual([3]u8{ 255, 136, 68 }, reports.current.bg.?);
+        try std.testing.expect(reports.current.scheme == .light and reports.refresh);
     }
 }
 

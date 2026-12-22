@@ -1,0 +1,196 @@
+"""Real PTY color replies, no host appearance, profiles or account data."""
+import signal
+import termios
+import time
+from completion_cases import replay_completion
+from context_cases import message
+from contract import CASES,batch,pack
+from graphics_cases import png
+from paste_cases import paste,sent
+from terminal_cases import READY,terminal
+from transcript_cases import BEGIN,END,F6,MAIN,DOWN,conversation,returned
+
+ON=b'\x1b[?2031h';OFF=b'\x1b[?2031l'
+DA=b'\x1b[?1;2c';LIGHT=b'\x1b[?997;2n';DARK=b'\x1b[?997;1n'
+QUERY=b'\x1b]10;?\x07\x1b]11;?\x07'+b''.join(b'\x1b]4;%d;?\x07'%i for i in range(16))+b'\x1b[c'
+RESET=b'\x1b[0m';PROMPT=READY+RESET
+INDEX=b'\x1b[1;38;5;5m';SUN=b'\x1b[1;38;5;97m';MOON=b'\x1b[1;38;5;140m'
+SUN_RGB=b'\x1b[1;38;2;116;89;180m';MOON_RGB=b'\x1b[1;38;2;167;152;215m'
+BLACK=b'\x1b]11;rgb:0/0/0\x07';WHITE=b'\x1b]11;#FFFFFFFFFFFF\x1b\\'
+
+
+def frame(t,data):
+    t.send(data);t.until(BEGIN);start=t.mark;t.until(END)
+    return bytes(t.data[start:t.mark-len(END)])
+
+
+class ThemeCases:
+    def test_pty_theme_initial_override_and_explicit_choice_never_persist(self):
+        self.env.pop('NO_COLOR');home=self.user_home()
+        self.manage('--set-settings','{"theme":"dark"}')
+        cfg=home/'settings.json';original=cfg.read_bytes()
+        with terminal(self,'--no-session','--use-theme','light',script={}) as t:
+            t.until(SUN+'ρ Rho'.encode()+RESET);t.until(SUN+PROMPT)
+            t.send(DARK+BLACK+DA+b'/reload\r');t.until(b'Resources reloaded');t.until(SUN+PROMPT)
+            self.assertEqual(cfg.read_bytes(),original)
+            t.send(b'/theme dark\r');t.until(b'Theme applied');t.until(MOON+PROMPT)
+            self.manage('--set-settings','{"theme":"light"}');final=cfg.read_bytes()
+            t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(MOON+PROMPT);t.send(b'\x04')
+        self.assertEqual(cfg.read_bytes(),final);self.assertFalse(sent(t))
+        self.assertNotIn(ON,t.data);self.assertNotIn(OFF,t.data);self.assertEqual(t.data.count(QUERY),1)
+
+    def test_pty_theme_reload_trust_color_mode_and_automatic_detection(self):
+        self.env.pop('NO_COLOR');self.env['COLORTERM']='truecolor';self.user_home()
+        self.manage('--set-settings','{"theme":"light"}')
+        self.manage('--approve','--set-project-settings','{"theme":"dark","terminal":{"trueColor":false}}')
+        with terminal(self,'--no-session','--no-approve') as t:
+            t.until(SUN_RGB+PROMPT);t.send(b'\x04')
+        with terminal(self,'--no-session','--approve') as t:
+            t.until(MOON+PROMPT);t.send(DA);t.until(b'\x1b[>4;2m')
+            self.manage('--approve','--set-project-settings','{"theme":"light","terminal":{"trueColor":"auto"}}')
+            t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(SUN_RGB+PROMPT)
+            (self.wd/'.rho'/'settings.json').write_text('{"theme":"light/dark"}')
+            t.send(b'/reload\r');t.until(ON);t.until(QUERY);t.until(MOON_RGB+PROMPT)
+            t.send(WHITE+DA);t.until(SUN_RGB+PROMPT);t.send(b'\x04')
+        self.assertEqual((t.data.count(ON),t.data.count(OFF)),(1,1))
+
+    def test_pty_theme_setting_validation_matches_initial_reload_and_repair(self):
+        self.env.pop('NO_COLOR');cfg=self.user_home()/'settings.json'
+        self.manage('--set-settings','{"theme":"dark"}')
+        for bad in (dict(theme=4),dict(theme='light/'),dict(theme='a/b/c'),dict(theme='x\x1b[0m'),dict(terminal=dict(trueColor='yes'))):
+            self.assertIn('user settings.json',self.manage('--set-settings',pack(bad),fail=True))
+            with terminal(self,'--no-session') as t:
+                t.until(MOON+PROMPT);cfg.write_text(pack(bad))
+                t.send(b'/reload\r');t.until(b'Reload failed: InvalidUserSettings');t.until(MOON+PROMPT)
+                with terminal(self,'--no-session',status=1,error=b'user settings.json') as other:pass
+                self.assertFalse(other.data)
+                cfg.write_text('{"theme":"dark"}');t.send(b'/reload\r');t.until(b'Resources reloaded');t.until(MOON+PROMPT);t.send(b'\x04')
+        cfg.write_text('{"theme":"missing"}')
+        with terminal(self,'--no-session') as t:
+            t.until(b'Theme unavailable');t.until(INDEX+PROMPT);t.send(b'\x04')
+
+    def test_pty_theme_timeout_partial_late_palette_and_duplicate_replies(self):
+        self.env.pop('NO_COLOR');self.env['COLORTERM']='24bit'
+        with terminal(self,'--no-session') as t:
+            t.until(ON+QUERY);t.until(INDEX+PROMPT);t.send(b'draft');t.until(PROMPT+b'draft')
+            time.sleep(.14)  # Beyond the color deadline. This is still the same unanswered query.
+            t.send(b'\x1b]11;rgb:0/');t.send(b'0/0\x07');t.until(MOON_RGB+PROMPT+b'draft')
+            t.send(WHITE+b'\x1b]10;#ffffff\x07'+b''.join(b'\x1b]4;%d;#22ff44\x07'%i for i in range(15)))
+            t.send(b'!');t.until(MOON_RGB+PROMPT+b'draft!')
+            accent=b'\x1b[1;38;2;34;255;68m'
+            t.send(b'\x1b]4;15;#00ff00\x1b\\');t.until(accent+PROMPT+b'draft!')
+            t.send(DA+DARK);t.until(QUERY);start=t.mark
+            t.send(BLACK+DA);t.send(b'\x1b[?7u');t.until(b'\x1b[>4;0m')
+            t.send(LIGHT);t.until(QUERY);self.assertNotIn(READY,t.data[start:t.mark])
+            t.send(DA+b'?');t.until(accent+PROMPT+b'draft!?');t.send(b'\x03\x04')
+        self.assertNotIn(SUN_RGB,t.data);self.assertNotIn(b'\x1b[2J',t.data)
+
+    def test_pty_theme_scheme_fallback_superseded_fences_and_real_background_win(self):
+        self.env.pop('NO_COLOR');self.env['COLORFGBG']='0;xpm;15'
+        with terminal(self,'--no-session','--use-theme','light / dark') as t:
+            t.until(QUERY);t.until(SUN+PROMPT)
+            t.send(DARK);t.until(QUERY);t.until(MOON+PROMPT)
+            t.send(LIGHT);t.until(SUN+PROMPT);start=t.mark
+            t.send(BLACK+DA);t.until(QUERY);t.send(BLACK+DA+b'x');t.until(SUN+PROMPT+b'x')
+            self.assertNotIn(MOON,t.data[start:t.mark]);t.send(BLACK+DA);t.until(MOON+PROMPT+b'x')
+            t.send(DARK);t.until(QUERY);t.send(WHITE+DA);t.until(SUN+PROMPT+b'x')
+            t.send(b'/\x03\x04')
+        self.assertEqual(t.data.count(QUERY),4)
+
+    def test_pty_theme_tab_preview_cancel_and_failed_preview_do_not_commit(self):
+        self.env.pop('NO_COLOR')
+        with replay_completion(self,'--no-session','--use-theme','light',script={}) as t:
+            t.until(SUN+PROMPT);t.send(b'/theme \t');t.until(INDEX+PROMPT+b'[1/4] /theme system')
+            t.send(DOWN);t.until(SUN+PROMPT+b'[2/4] /theme light')
+            t.send(DOWN);t.until(MOON+PROMPT+b'[3/4] /theme dark')
+            t.send(b'\x1b[27u');t.until(SUN+PROMPT+b'/theme ');self.assertEqual(t.drained.recv(1),b'.')
+            t.send(b'd\t');t.until(MOON+PROMPT+b'[1/1] /theme dark')
+            t.send(b'\x1b[27u');t.until(SUN+PROMPT+b'/theme d');self.assertEqual(t.drained.recv(1),b'.')
+            t.send(b'\x03');t.until(SUN+PROMPT);t.send(b'/theme invalid');t.until(INDEX+PROMPT+b'/theme invalid')
+            t.send(BLACK+DA);t.until(MOON+PROMPT+b'/theme invalid');t.send(b'\x1b');t.until(SUN+PROMPT)
+            t.send(b'/theme invalid\r');t.until(b'previous selection kept');t.until(SUN+PROMPT)
+            t.send(b'/theme d\t');t.until(MOON+PROMPT+b'[1/1] /theme dark');t.send(b'\t\r')
+            t.until(MOON+PROMPT+b'/theme dark');self.assertEqual(t.drained.recv(1),b'.')
+            self.assertNotIn(b'Theme applied',t.data);t.send(b'\r');t.until(b'Theme applied');t.until(MOON+PROMPT);t.send(b'\x04')
+        self.assertFalse(sent(t));self.assertNotIn(ON,t.data)
+
+    def test_pty_theme_recolor_only_heading_in_history_help_and_find(self):
+        self.env.pop('NO_COLOR');self.context_log(conversation(10))
+        with terminal(self,'--session','context','--use-theme','light/dark',script={}) as t:
+            t.until(MOON+PROMPT);t.send(b'draft');t.until(PROMPT+b'draft');self.assertIn(MOON+b'History',frame(t,F6))
+            for key,heading,report,style in ((b'',b'History',WHITE,SUN),(b'?',b'History keys',BLACK,MOON),(b'?',b'History',WHITE,SUN),(b'/answer',b'1/10 answer|',BLACK,MOON)):
+                if key:
+                    body=frame(t,key)
+                    if b'Searching' in body:body=frame(t,b'')
+                    self.assertIn(heading,body)
+                    t.send(LIGHT if report==WHITE else DARK);t.until(QUERY)
+                body=frame(t,report+DA)
+                self.assertTrue(body.startswith(b'\x1b[1;1H\x1b[2K'+style+heading),body)
+                self.assertEqual(body.count(b'\x1b[2K'),1);self.assertTrue(body.endswith(RESET))
+            t.send(F6);returned(t)
+            self.assertIn(MOON+PROMPT+b'draft',t.data[t.data.rfind(MAIN):]);t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_theme_replies_do_not_release_find_or_change_the_restored_cursor(self):
+        self.env.pop('NO_COLOR');toggle=b'\x1b[102;6u'
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(PROMPT);t.send('草稿ab'.encode()+b'\x1b[D');draft='草稿a'.encode()+b'\x1b7b\x1b8'
+            t.until(PROMPT+draft);frame(t,F6);frame(t,toggle)
+            t.send(WHITE+DA+LIGHT);t.until(QUERY);t.until(END)
+            t.send(BLACK+DA);t.until(END)
+            self.assertIn(b'sqlite|',frame(t,toggle+b'sqlite\r'))
+            t.send(F6);returned(t);self.assertIn(MOON+PROMPT+draft,t.data[t.data.rfind(MAIN):])
+            t.size(3,2);t.until(b'\r\x1b[2K>'+RESET);t.send(b'\x03\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_theme_color_change_does_not_reupload_or_move_an_image(self):
+        self.env.pop('NO_COLOR');self.env.update(RHO_TERMINAL_IMAGES='kitty',TERM_PROGRAM='kitty')
+        self.context_log([message('u',None,'user',[png(72,72)])])
+        with terminal(self,'--session','context') as t:
+            t.until(PROMPT);frame(t,F6);self.assertIn(b'f=100,a=T',frame(t,b'\r'))
+            changed=frame(t,WHITE+DA);self.assertIn(SUN_RGB+b'Message',changed)
+            self.assertNotIn(b'\x1b_G',changed);self.assertNotIn(b'\x1b[2J',changed)
+            t.send(F6);returned(t);t.send(b'\x04')
+        self.assertEqual(t.data.count(b'd=I,a=d'),1)
+
+    def test_pty_theme_permission_keyboard_and_program_status_are_independent(self):
+        self.env.pop('NO_COLOR');op=batch(('write',dict(path='approved',content='once')))
+        with terminal(self,'--no-session',script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
+            t.until(PROMPT);t.send(b'\x1b]7501;?\x1b\\go\r');_,code=t.challenge();start=t.mark
+            t.send(code[:3]+WHITE+DA+code[3:]+b'\r');t.until(b'Allowed once')
+            self.assertNotIn(READY,t.data[start:t.mark]);t.until('done:月'.encode());t.until(SUN+PROMPT);t.send(b'\x04')
+        self.assertEqual((self.wd/'approved').read_text(),'once');self.assertIn(b'state=clear:app=rho',t.data)
+
+    def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'\x1b]11;#ffffff'+b' '*150+b'\x07\x1b]11;#fff\x07\x1b[?997;3n'+DA)
+            t.send(WHITE+b'x');t.until(INDEX+PROMPT+b'x')
+            raw=(WHITE+LIGHT).decode();t.send(paste(raw));t.until(INDEX+PROMPT+b'x?]11;#FFFFFFFFFFFF')
+            t.send(b'\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+        self.assertEqual(sent(t),['x'+raw]);self.assertEqual(t.data.count(QUERY),1);self.assertNotIn(WHITE,t.data)
+
+    def test_pty_theme_suspend_shutdown_and_early_error_release_notifications(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',status=143) as t:
+            t.until(ON+QUERY);t.until(PROMPT);t.send(b'copy'+WHITE+DA);t.until(SUN+PROMPT+b'copy')
+            t.send(b'\x1a');t.stopped();self.assertEqual(termios.tcgetattr(t.slave),t.original);t.until(OFF)
+            t.proc.send_signal(signal.SIGCONT);t.until(ON+QUERY);t.until(INDEX+PROMPT+b'copy')
+            t.send(BLACK+DA);t.until(MOON+PROMPT+b'copy');t.proc.send_signal(signal.SIGTERM)
+        self.assertEqual((t.data.count(ON),t.data.count(OFF)),(2,2));self.assertTrue(t.data.endswith(RESET))
+        for script,status in ((dict(exit_on_bind=True),73),(dict(fail_on_bind=1),1)):
+            with terminal(self,'--no-session',script=script,status=status) as t:pass
+            self.assertEqual((t.data.count(ON),t.data.count(OFF)),(1,1));self.assertTrue(t.data.endswith(RESET))
+
+    def test_pty_theme_disabled_dumb_and_noninteractive_paths(self):
+        with terminal(self,'--no-session','--use-theme','system') as t:
+            t.until(READY);t.send(b'/theme dark\r');t.until(b'terminal color disabled');t.until(READY);t.send(b'\x04')
+        self.assertNotIn(QUERY,t.data);self.assertNotIn(ON,t.data);self.assertNotIn(b'\x1b[1;',t.data)
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',term='dumb') as t:
+            t.until(b'> ');t.send(b'\x04')
+        self.assertNotIn(b'\x1b',t.data)
+        for args,err in ((['--use-theme','a/'],b'InvalidTheme'),(['--theme','dark'],b'ResourceLoadingNotAvailable'),
+                         (['--use-theme','dark','-p','hello'],b'ThemeRequiresInteractiveMode')):
+            with terminal(self,*args,status=1,error=err) as t:pass
+            self.assertFalse(t.data)

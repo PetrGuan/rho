@@ -6,6 +6,7 @@ const c = std.c;
 const sys = @import("system");
 const os = @import("../platform.zig");
 const kitty_graphics = @import("kitty.zig");
+const colors = @import("colors.zig");
 const Bytes = []const u8;
 extern "c" fn atexit(handler: *const fn () callconv(.c) void) c_int;
 var active: ?*Terminal = null;
@@ -104,6 +105,8 @@ pub const Terminal = struct {
     fd: c_int,
     ansi: bool,
     color: bool,
+    palette: colors.Reports = .{},
+    accent: colors.Accent = .{ .ansi = 5 },
     saved: sys.struct_termios = undefined,
     handlers: [signals.len]c.Sigaction = undefined,
     raw: bool = false,
@@ -190,8 +193,34 @@ pub const Terminal = struct {
             const override = if (c.getenv("RHO_PROGRAM_STATUS")) |raw| std.mem.span(raw) else "";
             self.status_supported = std.mem.eql(u8, override, "1");
             self.status_pending = !self.status_supported and !std.mem.eql(u8, override, "0");
-            try self.write(if (!self.status_pending) "\x1b[?2004h\x1b[>7u\x1b[?u\x1b[c" else "\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c");
+            try self.write(if (!self.status_pending) "\x1b[?2004h\x1b[>7u\x1b[?u" else "\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\");
+            if (self.color) {
+                self.palette.start();
+                if (self.palette.automatic) try self.write(colors.enable);
+                if (self.palette.request(os.nowMs(.MONOTONIC))) try self.write(colors.query);
+            } else try self.write("\x1b[c");
         }
+    }
+    pub fn watchColors(self: *Terminal, automatic: bool) !void {
+        if (self.palette.automatic == automatic) return;
+        self.palette.automatic = automatic;
+        if (!self.palette.live) return;
+        if (automatic) self.palette.refresh = true;
+        try self.write(if (automatic) colors.enable else colors.disable);
+    }
+    pub fn updateColors(self: *Terminal) !bool {
+        if (!self.palette.live) return false;
+        if (!self.palette.refresh and !self.palette.changed) {
+            const batch = &(self.palette.pending orelse return false);
+            if (batch.seen == batch.applied) return false;
+        }
+        const now = os.nowMs(.MONOTONIC);
+        if (self.palette.request(now)) try self.write(colors.query);
+        return self.palette.updated(now);
+    }
+    pub fn highlight(self: *const Terminal) !void {
+        var buf: [24]u8 = undefined;
+        if (self.color) try self.write(self.accent.bold(&buf));
     }
     pub fn stop(self: *Terminal) !void {
         if (!self.raw) return;
@@ -210,15 +239,17 @@ pub const Terminal = struct {
             self.negotiated = false;
             var cleanup: kitty_graphics.Cleanup = undefined;
             var buf: [192 + @sizeOf(kitty_graphics.Cleanup)]u8 = undefined;
-            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
+            const bytes = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}{s}\x1b[<u\x1b[?2004l\x1b[0m", .{
                 if (self.alternate) self.graphics.deletions(&cleanup, null) else "",
                 if (self.alternate) @as(Bytes, exit_view ++ "\r\n") else "",
+                if (self.palette.live and self.palette.automatic) @as(Bytes, colors.disable) else "",
                 if (self.status_supported) @as(Bytes, "\x1b]7501;state=clear:app=rho\x1b\\") else "",
                 if (self.cursor_hidden) @as(Bytes, "\x1b[?25h") else "",
                 if (self.modify_keys) @as(Bytes, "\x1b[>4;0m") else "",
             }) catch unreachable;
             self.output(bytes, 100, .total) catch {};
             self.graphics = .{};
+            self.palette.stop();
             self.alternate = false;
             self.status_supported = false;
             self.status_pending = false;

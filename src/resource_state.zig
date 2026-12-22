@@ -23,10 +23,14 @@ const Snapshot = struct {
     prefix: Bytes = "",
     system: Bytes = "",
     default_system: Bytes = "",
+    theme: Bytes = "system",
+    true_color: ?bool = null,
 
     fn build(self: *Snapshot, state: *const State, options: *const cli.Options, startup: *const config.Startup, model: Bytes) !void {
         const a = self.pool.allocator();
         const cwd = state.cwd;
+        if (options.theme) |setting| self.theme = try a.dupe(u8, setting);
+        self.true_color = options.true_color;
         if (@hasDecl(@import("root"), "settingsLoaded")) @import("root").settingsLoaded();
         try startup.verify();
         const discover = !options.no_context_files or !options.no_skills or !options.no_templates;

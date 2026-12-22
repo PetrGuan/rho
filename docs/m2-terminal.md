@@ -13,6 +13,21 @@ zig build -Doptimize=ReleaseSmall
 - 主屏使用终端原有回滚，文本增量只追加，工具显示运行/完成/失败。输入是单行视窗，多行内容用 `↵` 预览；保守截取视窗，光标由终端按实际显示位置恢复。非 ASCII 光标边界使用系统 CoreFoundation 组合字符范围。支持[显式 Tab 补全](#tab-补全)和[备用屏历史视图](#备用屏历史视图)，主屏没有行内图片或自动弹出的建议；真机 IME 和其他系统尚未验证。
 - 单一前台所有者处理按键、控制串与事件。关闭、异常返回、libc `exit`、Ctrl+Z 或 SIGTSTP 共用幂等还原；SIGCONT 重新检查前台再进入。断开时不无限等待写入。没有进程能保证在 SIGKILL、硬件故障或不可捕获的崩溃后还原终端。`TERM=dumb` 不发送 ANSI 协商，`NO_COLOR` 关闭颜色。助手、工具与文件文本中的控制符不作为终端指令执行。
 
+## 终端主题
+
+```sh
+rho --use-theme light/dark                 # 只影响本次交互
+rho --set-settings '{"theme":"system"}'    # 单独保存偏好
+```
+
+- 默认 `system`。另有 `dark`、`light`，或用 `浅色名/深色名` 跟随终端外观。`--use-theme` 优先于项目和用户设置，重载仍有效，不写入文件或宿主恢复命令。`--theme PATH` 是 Pi 的资源参数，**不是**选择主题；当前不加载外部主题文件。设置限 256 字节，至多一个 `/`，两侧不能空。语法错误拒绝；配置的名称不可用时提示并退回 `system`。
+- 在输入框键入 `/theme `（含空格）再按 Tab，用 ↑/↓ 预览，Esc 收起，Enter 或 Tab 只填入。也可直接键入 `/theme dark`，提示符预览颜色；未知名称预览 `system`。按 Esc 清稿取消，或按 Enter 确认。成功的选择只对本进程生效，后续 `/reload` 不覆盖它；无效选择不替换原主题。重载失败时保留已有配色，[资源权限仍失效](m3-resources.md#配置与空闲重载)。
+- `terminal.trueColor` 为 `true` / `false` 时强制真彩色 / 256 色，`"auto"` 或未设时看 `COLORTERM`、`TERM` 和已知宿主，保守退到基础 ANSI。`NO_COLOR`、`TERM=dumb`、非交互和隐藏录入不查询颜色。颜色只用于标题、提示符和历史视图的标题行，不给模型正文、工具参数或授权码着色，不重放已滚走的输出。选中行仍反显，查找仍按整字形加下划线。
+- 启动直接用可用颜色，不像 Pi 先灰度再等候。用 OSC 10 / 11 和 4 查询前景、背景和 16 个索引色。与键盘协商共用最后的 DA1：按应答顺序封口；收齐或等到 100 ms 可先用已有值，迟到数据继续补齐。调色板收齐 16 色才替换；未报的项保留，不根据超时清空。自动主题开启 `?2031`，收到 `?997` 外观通知后重新查询；同时至多两批，更多变更合并。旧批的 DA1 前不把应答当作新批，缺失边界时宁可保留回退色。挂起与退出取消通知，恢复后重新协商。
+- 外观优先取实际背景与前景，再看通知、`COLORFGBG`、最后取深色。`system` 只求当前需要的强调色，不复刻 Pi 整套色阶：有背景且支持 256 色或真彩色时优先取完整调色板的第 5 号色，再尝试深浅主题的固定色，对比度达不到 4.5:1 时改用黑或白。没有背景时取索引 5。只在实际样式变化时更新，不因颜色应答重传图片。RGB 与 SGR 均由数值生成，不透传控制串。
+
+固定 Pi 的[命令行参数](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/args.ts#L243-L259)、[主题控制器](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/theme/theme-controller.ts#L114-L249)、[外观判定](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/theme/system-theme.ts#L416-L432)、[应答解析](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/terminal-colors.ts#L48-L90)与[有序查询](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui.ts#L1938-L1967)。`python3 -B tests/compare_theme.py /path/to/pinned-pi zig-out/bin/rho` 对照两种色深下的自动选择和固定主题强调色；[PTY 用例](../tests/theme_cases.py)另验超时、迟到、预览、重载、撤销、焦点和清理，不等同于真实显示器校色。
+
 ## 备用屏历史视图
 
 在空闲的主屏按 **F6** 查看当前分支的消息，再按 F6 或 Ctrl+C 返回原来的输入框。PageUp 也可直接进入并向前翻页。↑/↓ 逐条选择，PageUp/PageDown 翻页，Home/End 到两端，Enter 查看或收起所选消息，`?` 切换按键帮助，Esc 或 `q` 逐层返回。Ctrl+D 在视图中只返回主屏。运行、补全菜单和工具确认期间不能切入，`TERM=dumb` 与 headless 不使用备用屏。
