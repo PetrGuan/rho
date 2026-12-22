@@ -4,7 +4,7 @@ import termios
 import time
 from completion_cases import replay_completion
 from context_cases import message
-from contract import CASES,batch,pack
+from contract import CASES,Server,batch,pack
 from graphics_cases import png
 from paste_cases import paste,sent
 from terminal_cases import READY,terminal
@@ -68,6 +68,32 @@ class ThemeCases:
         cfg.write_text('{"theme":"missing"}')
         with terminal(self,'--no-session') as t:
             t.until(b'Theme unavailable');t.until(INDEX+PROMPT);t.send(b'\x04')
+
+    def test_pty_theme_escape_gap_inside_a_color_reply_keeps_draft_undo_and_request(self):
+        self.env.pop('NO_COLOR')
+        with Server([CASES['read'][1]]) as peer,terminal(self,'--no-session','--base-url',peer.url,'--model','m') as t:
+            peer.before_body=lambda:peer.release.wait(4)
+            t.until(PROMPT);t.send(b'draft'+paste('!')+WHITE[:1]);t.until(PROMPT+b'draft!')
+            time.sleep(.075)  # Past ordinary Escape expiry, inside the query disambiguation window.
+            t.send(WHITE[1:]+DA);t.until(SUN+PROMPT+b'draft!',1)
+            t.send(b'\x1f');t.until(SUN+PROMPT+b'draft');t.send(b'\r');self.assertTrue(peer.entered.wait(3))
+            t.send(DARK);t.until(QUERY);t.send(BLACK[:1]);time.sleep(.075);t.send(BLACK[1:]+DA+b'\x1b[?7u')
+            t.until(b'\x1b[>4;0m');peer.release.set();t.until('done:月'.encode());t.until(MOON+PROMPT);t.send(b'\x04')
+        self.assertNotIn(b'[Cancelled]',t.data);self.assertEqual(len(peer.requests),1)
+
+    def test_pty_theme_ended_query_does_not_eat_literal_reply_like_text_after_escape(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(DA+b'old');t.until(PROMPT+b'old');t.send(b'\x1b');t.until(PROMPT)
+            t.send(b']4;note');t.until(PROMPT+b']4;note',1);t.send(b'\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+        self.assertEqual(sent(t),[']4;note'])
+
+    def test_pty_theme_same_appearance_during_pending_query_also_refreshes(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session') as t:
+            t.until(PROMPT);t.send(DA+DARK);t.until(QUERY)
+            t.send(BLACK+DARK+DA);t.until(QUERY,1);t.send(WHITE+DA);t.until(SUN+PROMPT);t.send(b'\x04')
+        self.assertNotIn(MOON,t.data);self.assertEqual(t.data.count(QUERY),3)
 
     def test_pty_theme_timeout_partial_late_palette_and_duplicate_replies(self):
         self.env.pop('NO_COLOR');self.env['COLORTERM']='24bit'

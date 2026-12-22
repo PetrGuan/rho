@@ -117,8 +117,8 @@ pub const Reports = struct {
         if (self.current.scheme != scheme) {
             self.current.scheme = scheme;
             self.changed = true;
-            self.refresh = true;
-        } else if (self.pending == null) self.refresh = true; // Same appearance, possibly a new palette.
+        }
+        self.refresh = true; // Same appearance, possibly a new palette.
     }
     pub fn osc(self: *Reports, body: Bytes) void {
         if (self.pending == null or self.older or self.refresh) return;

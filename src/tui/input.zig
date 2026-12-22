@@ -175,7 +175,16 @@ pub const Parser = struct {
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
-        if (now - self.last < 35) return;
+        try self.expireBefore(now, sink, null);
+    }
+    fn expireBefore(self: *Parser, now: i64, sink: anytype, next: ?u8) !void {
+        const gap = now - self.last;
+        if (gap < 35) return;
+        // Only a possible asynchronous reply earns extra time, not unrelated typing.
+        if (self.state == .esc and gap < 150) if (self.palette) |p| {
+            if ((p.automatic or p.pending != null) and (next == null or next == '[')) return;
+            if (p.pending != null and next == ']') return;
+        };
         // Only an ESC received after handoff can still be in control_esc here.
         if (self.stale and self.state == .control_esc) {
             self.stale = false;
@@ -230,6 +239,7 @@ pub const Parser = struct {
     };
 
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
+        if (self.palette != null and self.state == .esc and input.len != 0) try self.expireBefore(now, sink, input[0]);
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
@@ -353,7 +363,7 @@ pub const Parser = struct {
             }
             if (self.prefix != 0) {
                 // A timed-out bare ESC can be the first byte of an asynchronous reply.
-                if (self.palette != null and ((self.prefix == 1 and byte == ']') or (self.prefix == 2 and byte == '?'))) {
+                if (self.palette != null and ((self.prefix == 1 and byte == ']' and self.palette.?.pending != null) or (self.prefix == 2 and byte == '?'))) {
                     self.prefix = 0;
                     self.begin(.possible_key);
                     if (byte == '?') self.add('[');
@@ -495,7 +505,7 @@ pub const Parser = struct {
         if (start == ']') {
             // Wait for ST only after a solicited prefix. A literal "]0,1[" is ordinary text.
             for ([_]Bytes{ status_prefix, "10;", "11;", "4;" }, 0..) |prefix, i| {
-                if (i != 0 and self.palette == null) break;
+                if (i != 0 and (self.palette == null or self.palette.?.pending == null)) break;
                 if (!std.mem.startsWith(u8, prefix, self.sequence[1..self.len]) or byte != prefix[self.len - 1]) continue;
                 self.add(byte);
                 if (self.len == 1 + prefix.len) {

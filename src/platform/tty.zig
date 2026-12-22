@@ -90,6 +90,21 @@ test "a failed final termios restore cannot leave the terminal owner stuck" {
     try t.expect(active == null and !os.terminal_owned.load(.seq_cst));
 }
 
+test "a failed notification disable stays armed for final display cleanup" {
+    var term: Terminal = .{ .fd = -1, .ansi = true, .color = true, .negotiated = true };
+    term.palette = .{ .live = true, .automatic = true };
+    try std.testing.expectError(error.TerminalLost, term.watchColors(false));
+    const pipe = try os.signalPipe();
+    defer for (pipe) |fd| {
+        _ = c.close(fd);
+    };
+    term.fd = pipe[1];
+    term.resetDisplay();
+    var buf: [192]u8 = undefined;
+    const n = c.read(pipe[0], &buf, buf.len);
+    try std.testing.expect(n > 0 and std.mem.find(u8, buf[0..@intCast(n)], colors.disable) != null);
+}
+
 pub fn replaced(ch: u21) bool {
     return switch (ch) {
         0...8, 11...31, 0x7f...0x9f, 0x2028...0x202e, 0x2066...0x2069 => true,
@@ -203,10 +218,13 @@ pub const Terminal = struct {
     }
     pub fn watchColors(self: *Terminal, automatic: bool) !void {
         if (self.palette.automatic == automatic) return;
+        // Keep cleanup armed from the first enable byte through the final disable byte.
+        if (self.palette.live and !automatic) try self.write(colors.disable);
         self.palette.automatic = automatic;
-        if (!self.palette.live) return;
-        if (automatic) self.palette.refresh = true;
-        try self.write(if (automatic) colors.enable else colors.disable);
+        if (self.palette.live and automatic) {
+            self.palette.refresh = true;
+            try self.write(colors.enable);
+        }
     }
     pub fn updateColors(self: *Terminal) !bool {
         if (!self.palette.live) return false;
