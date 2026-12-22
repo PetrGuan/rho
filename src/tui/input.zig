@@ -70,6 +70,7 @@ pub const Parser = struct {
     need: usize = 0,
     last: i64 = 0,
     stale: bool = false,
+    reject_stale_paste: bool = false,
     stale_view: bool = false,
     pressed: ?u21 = null,
     encoding: Encoding = .legacy,
@@ -129,6 +130,7 @@ pub const Parser = struct {
     pub fn reset(self: *Parser) void {
         self.pressed = null;
         self.stale = false;
+        self.reject_stale_paste = false;
         self.state = .normal;
         self.used = 0;
         self.prefix = 0;
@@ -152,6 +154,24 @@ pub const Parser = struct {
         self.len -= 1;
         std.mem.copyForwards(u8, self.sequence[0..self.len], self.sequence[1..][0..self.len]);
     }
+    // The final ESC of a candidate OSC is either ST or the start of an old key.
+    // It must not start a second cancellation timer or shed a paste introducer.
+    fn holdTerminator(self: *Parser) void {
+        self.reset();
+        self.state = .old_st;
+        self.stale = true;
+        self.stale_view = false;
+        self.reject_stale_paste = true;
+    }
+    fn expireTerminator(self: *Parser, now: i64, sink: anytype) !void {
+        if (self.stale or now - self.last < 150 or self.len == 0) return;
+        if (self.state != .esc and self.state != .interrupted and self.state != .possible_key) return;
+        if (self.sequence[self.len - 1] != 27) return;
+        try sink.key(.report_guard);
+        self.state = .esc;
+        self.restorePrefix();
+        self.holdTerminator();
+    }
     pub fn interrupt(self: *Parser) void {
         // A candidate that began after a dismissed Escape can be the same late reply.
         if (self.state == .possible_key and (self.sequence[0] == ']' or std.mem.startsWith(u8, self.sequence[0..self.len], "[?"))) self.state = .esc;
@@ -160,10 +180,10 @@ pub const Parser = struct {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
             return;
         }
-        if (self.palette != null and self.state == .control_esc) self.state = .old_st;
-        const osc = (self.state == .control or self.state == .old_st) and self.osc;
+        if (self.palette != null and (self.state == .control_esc or self.state == .old_st)) return self.holdTerminator();
+        const osc = self.state == .control and self.osc;
         if (!self.full and (osc or self.state == .csi)) {
-            if (replies.interrupted(self.palette, &self.sequence, self.len, osc, self.state == .old_st)) |count| {
+            if (replies.interrupted(self.palette, &self.sequence, self.len, osc)) |count| {
                 self.reset();
                 self.state = .interrupted;
                 self.signal_len = count;
@@ -201,7 +221,7 @@ pub const Parser = struct {
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
         if (now - self.last < 35) return;
-        if (!self.stale and self.possibleTerminator() and now - self.last >= 150) try self.replayLate(sink);
+        try self.expireTerminator(now, sink);
         // Only an ESC received after handoff can still be in control_esc here.
         if (self.stale and self.state == .control_esc) {
             self.stale = false;
@@ -223,11 +243,6 @@ pub const Parser = struct {
         const from = if (interrupted and answer.decision == .literal) self.signal_len else 0;
         if (interrupted) {
             self.state = if (answer.decision == .literal) .normal else .esc;
-            // A would-be ST interrupted after ESC can still start a bracketed paste.
-            if (from != 0 and saved[from - 1] == 27) {
-                self.prefix = 1;
-                self.cut = 1;
-            }
         } else if (answer.decision == .literal) try self.cancelEscape(sink);
         // A plausible fragment replayed as text might now prefix a local slash command.
         if (answer.decision == .report or (len > from and (interrupted or gap >= 150 or len == saved.len))) try sink.key(.report_guard);
@@ -279,7 +294,11 @@ pub const Parser = struct {
     }
     fn trackStale(self: *Parser) void {
         self.stale = self.partial();
-        if (self.state == .pasting) self.paste_mode = .ignore;
+        if (self.state == .pasting) {
+            self.paste_mode = if (self.reject_stale_paste) .reject else .ignore;
+            if (self.reject_stale_paste) self.stale = false;
+        }
+        if (!self.stale) self.reject_stale_paste = false;
     }
     const Ignore = struct {
         parser: *Parser,
@@ -297,6 +316,7 @@ pub const Parser = struct {
     };
 
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
+        try self.expireTerminator(now, sink);
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
@@ -344,7 +364,7 @@ pub const Parser = struct {
         if (self.state == .interrupted) {
             start += try self.afterGap(now, input[start..], sink);
         } else if (!self.stale and now - self.last >= 35) {
-            if (self.possibleTerminator() and (now - self.last >= 150 or (start < input.len and input[start] != '\\'))) try self.replayLate(sink);
+            if (self.possibleTerminator() and start < input.len and input[start] != '\\') try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
@@ -650,7 +670,7 @@ pub const Parser = struct {
         if (!self.full) if (self.palette) |reports| reports.osc(body);
     }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
-        if (std.mem.startsWith(u8, params, "?")) switch (replies.csi(params, final) orelse return) {
+        if (std.mem.startsWith(u8, params, "?")) switch (replies.csi(params, final) orelse return self.lostPress()) {
             .attributes => {
                 if (self.palette) |reports| reports.fence();
                 return sink.key(.attributes);
@@ -889,22 +909,6 @@ test "split viewport keys stay distinct from releases and from bracketed paste t
 
 test {
     _ = replies;
-}
-
-test "draft handoff drops only the incomplete key across every byte boundary" {
-    for ([_]Bytes{ "\x1b\r", "\x1b[13u", "\x1b[27;2;13~", "月", "\x1b[200~old\r/quit\r\x1b[201~" }) |sequence| {
-        for (1..sequence.len) |cut| {
-            var p: Parser = .{ .gpa = std.testing.allocator };
-            defer p.deinit();
-            var q: Probe = .{ .wanted = &.{ .{ .text = "x" }, .enter } };
-            try p.feed(sequence[0..cut], 0, &q);
-            p.discardPartial();
-            try p.expire(200, &q);
-            try p.feed(sequence[cut..], 201, &q);
-            try p.feed("x\r", 202, &q);
-            try std.testing.expectEqual(q.wanted.len, q.index);
-        }
-    }
 }
 
 test "a new clear is not the terminator of a stale key" {

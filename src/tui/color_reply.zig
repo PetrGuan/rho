@@ -84,13 +84,12 @@ pub fn possibleOsc(p: ?*const Reports, text: Bytes) bool {
 
 // A signal cancels a draft, not the terminal's reply. Keep its prefix separately
 // from the point where fresh typed bytes must be replayed on a mismatch.
-pub fn interrupted(p: ?*const Reports, buf: []u8, n: usize, osc: bool, st: bool) ?usize {
-    if (p == null or n + 2 >= buf.len) return null;
+pub fn interrupted(p: ?*const Reports, buf: []u8, n: usize, osc: bool) ?usize {
+    if (p == null or n + 1 >= buf.len) return null;
     if (!(if (osc) possibleOsc(p, buf[0..n]) else possiblePrivate(p, buf[0..n]))) return null;
     std.mem.copyBackwards(u8, buf[1..][0..n], buf[0..n]);
     buf[0] = if (osc) ']' else '[';
-    if (st) buf[n + 1] = 27;
-    return n + 1 + @intFromBool(st);
+    return n + 1;
 }
 
 pub const Result = struct { decision: Decision, taken: usize };
@@ -178,6 +177,22 @@ test "a dismissed escape quarantines split keys and late replies without consumi
         for (suffix) |byte| try p.feed(&.{byte}, 51, &sink);
         try p.feed("x", 60, &sink);
         try std.testing.expectEqual(sink.wanted.len, sink.index);
+    }
+}
+
+test "draft handoff drops only the incomplete key across every byte boundary" {
+    for ([_]Bytes{ "\x1b\r", "\x1b[13u", "\x1b[27;2;13~", "月", "\x1b[200~old\r/quit\r\x1b[201~" }) |sequence| {
+        for (1..sequence.len) |cut| {
+            var p: Parser = .{ .gpa = std.testing.allocator };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = &.{ .{ .text = "x" }, .enter } };
+            try p.feed(sequence[0..cut], 0, &q);
+            p.discardPartial();
+            try p.expire(200, &q);
+            try p.feed(sequence[cut..], 201, &q);
+            try p.feed("x\r", 202, &q);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
     }
 }
 

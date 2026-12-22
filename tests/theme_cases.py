@@ -373,6 +373,21 @@ class ThemeCases:
             t.until(b'edit rejected',2);t.until(PROMPT);t.send(b'\x04')
         self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
 
+    def test_pty_theme_interrupted_st_also_owns_a_split_arrow_key(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'old\x1b]11;\x1b');t.until(PROMPT+b'old');t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
+            t.send(b'[D/tree private-id\r');t.until(b'InMemorySession',1);t.until(PROMPT);t.send(b'\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_theme_late_st_terminator_cannot_cancel_the_guard_or_prefix_the_next_command(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(b'old\x1b]11;');t.until(PROMPT+b'old');t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
+            t.send(b'#ffffff\x1b');time.sleep(.4);t.send(b'\\'+DA+b'/tree private-id\r')
+            t.until(b'Ctrl+Y to confirm: built-in command',2);t.until(b'\x1b[?25h');t.send(b'\x19');t.until(b'InMemorySession');t.until(SUN+PROMPT);t.send(b'\x04')
+        self.assertFalse(sent(t))
+
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
