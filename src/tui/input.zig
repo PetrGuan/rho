@@ -79,6 +79,8 @@ pub const Parser = struct {
     }
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
+        // Typeahead can also end the run of identical q presses that closed the view.
+        if (k == .text and self.returned_by != null and self.returned_by.?.key == .text) _ = self.held(k);
         if (self.encoding == .event) return;
         // A held Shift/Option+Enter may repeat as Enter after the modifier is released.
         if (k == .newline and (self.handoff == .view or (self.stale and self.stale_view))) self.check_submission = true;
@@ -485,9 +487,13 @@ pub const Parser = struct {
         self.state = .normal;
         if (self.deferred_cancel) {
             self.deferred_cancel = false;
-            if (self.unknownBase()) self.check_submission = true else try sink.key(.escape);
+            if (self.unknownBase() or (self.returned_by != null and self.returned_by.?.code == physical(start))) {
+                self.check_submission = true;
+            } else try sink.key(.escape);
         } else try sink.key(.{ .ambiguous_edit = start });
         try sink.key(.{ .text = self.sequence[0..self.len] });
+        // A literal [, ] or O can itself be the beginning of another held Option repeat.
+        if (self.len == 1 and byte == 0x1b) self.optionKey(start, null);
         return false;
     }
     fn endControl(self: *Parser, sink: anytype) !void {

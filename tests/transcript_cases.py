@@ -415,10 +415,24 @@ class TranscriptCases:
             t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
+    def test_pty_transcript_unshifted_option_prefix_is_still_held_after_literal_replay(self):
+        for first,repeat in ((b'{',b'['),(b'}',b']'),(b'o',b'O')):
+            with terminal(self,'--no-session',script={}) as t:
+                t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'\x1b');returned(t,b'draft')
+                t.send(first);t.until(READY+b'draft'+first);t.send(b'\x1b');t.read(.12)
+                t.send(repeat+b'\x1b');t.until(READY+b'draft'+first+repeat);t.read(.12);t.send(repeat+b'\r')
+                t.until(b'Ctrl+Y to confirm');t.until(READY+b'draft'+first+repeat*2);t.until(b'\x1b[?25h')
+                t.send(b'\x1f');t.until(READY+b'draft');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
     def test_pty_transcript_held_q_only_suppresses_identical_return_bytes(self):
         with terminal(self,'--no-session',script={}) as t:
             t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(b'q');returned(t,b'draft')
-            t.send(b'qqxq');t.until(READY+b'draftxq');t.send(b'\x03\x04')
+            t.send(b'qqxq');t.until(READY+b'draftxq')
+            for other in (b'x',b'\x1b[113u',b'\x1b[120;1:1u'):
+                t.send(b'\x03draft'+F6);t.until(END);t.send(b'q'+other);returned(t,b'draft')
+                t.send(b'q!');t.until(READY+b'draftq!')
+            t.send(b'\x03\x04')
         self.assertFalse(sent(t))
 
     def test_pty_transcript_both_initial_and_repeated_option_chords_split_after_escape(self):
