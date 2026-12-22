@@ -14,8 +14,9 @@ const Review = struct {
 
     // Keep both omission indicators through edits without rescanning the middle of a large paste.
     fn edited(self: Review, text: Bytes, from: usize, to: usize, added: usize) ?Review {
+        if (text.len == 0) return null;
         const whitespace = @import("../cli.zig").whitespace;
-        var first = @min(from, self.start);
+        var first = if (self.end == 0) from else @min(from, self.start);
         var last = from + added + (self.end -| to);
         if (to <= self.start or from >= self.end) {
             var insert = std.unicode.Utf8View.initUnchecked(text[from..][0..added]).iterator();
@@ -37,7 +38,8 @@ const Review = struct {
             if (!whitespace(std.unicode.utf8Decode(text[pos..last]) catch unreachable)) break;
             last = pos;
         }
-        return if (first == last) null else .{ .start = first, .end = last };
+        // An empty visible range is not an empty draft: spaces still disable templates.
+        return if (first == last) .{ .start = 0, .end = 0 } else .{ .start = first, .end = last };
     }
 };
 
@@ -284,6 +286,7 @@ pub const Editor = struct {
         const width: usize = @min(columns, 4096);
         var view = try self.clip(width, width);
         const review = self.review orelse return view;
+        if (review.end == 0) return view;
         var prefix: Bytes = "";
         var suffix: Bytes = "";
         // Reserving one side can cause the other side to clip as well.
@@ -382,7 +385,11 @@ test "review bounds follow trimmed text across edits to either end and the middl
                 const edited = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ original[0..from], s, original[to..] });
                 const text = try trim(edited);
                 const actual = range.edited(edited, from, to, s.len);
-                if (text.len == 0) try t.expect(actual == null) else {
+                if (edited.len == 0) {
+                    try t.expect(actual == null);
+                } else if (text.len == 0) {
+                    try t.expect(actual.?.start == 0 and actual.?.end == 0);
+                } else {
                     const at = @intFromPtr(text.ptr) - @intFromPtr(edited.ptr);
                     try t.expectEqual(at, actual.?.start);
                     try t.expectEqual(at + text.len, actual.?.end);
