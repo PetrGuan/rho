@@ -136,6 +136,27 @@ class TranscriptCases:
             t.until(b'next Enter: summary may send history');t.until(b'/compact');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
         self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
+    def test_pty_transcript_repeated_back_only_leaves_one_layer(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+            t.until(READY);t.send(b'/compact');g=Grid(t);listing=g.frame(F6);detail=g.frame(b'\r')
+            g.frame(b'?');self.assertEqual(g.frame(b'\x1b[113;1:1u\x1b[113;1:2u'),detail)
+            self.assertEqual(g.frame(b'\x1b[113;1:1u'),listing)
+            self.assertEqual(g.frame(b'\x1b[113;1:2u\r'),detail)
+            self.assertNotIn(MAIN,t.data);t.send(F6);returned(t,b'/compact');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_transcript_split_undo_or_history_cannot_submit_the_replacement_snapshot(self):
+        for text,key,preview in ((b'tree private-id\x01/',b'\x1f',b'\x1b7tree private-id'),
+                                 (b'/tree private-id',b'\x10',b'earlier'),(b'draft\x10',b'\x0e',b'draft')):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]]*2)) as t:
+                t.until(READY);t.send(b'earlier\r');t.until('done:月'.encode());t.until(READY)
+                t.send(text+F6);t.until(END);t.send(b'\x1b');returned(t);t.send(key+b'\r\r')
+                t.until(b'next Enter: send original text to the model');t.until(READY+preview);t.until(b'\x1b[?25h')
+                t.send(b'\x03\x04')
+            self.assertEqual(sent(t),['earlier'])
+
     def test_pty_transcript_repeated_keys_cannot_cross_the_focus_boundary(self):
         self.context_log(conversation(40))
         with terminal(self,'--session','context',script={}) as t:

@@ -551,6 +551,8 @@ const Ui = struct {
         if (self.view.active) switch (k) {
             .pause, .attributes, .kitty, .status => {},
             else => {
+                // In the read-only view text keys change focus, never repeat an edit.
+                if (k == .text) self.parser.pressed = null;
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (k == .escape) self.parser.dismissedEscape();
                     try self.leaveView();

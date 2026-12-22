@@ -407,6 +407,10 @@ pub const Editor = struct {
             .clear => try self.replace(0, self.cursor, "", .plain),
             .up, .down => try self.vertical(key == .up),
             .history_previous, .history_next => try self.recall(key == .history_previous),
+            .review_restored => {
+                self.review = Review.restored(self.text.items);
+                self.reviewed = false;
+            },
             .undo => if (self.undo.entries.getLastOrNull()) |s| {
                 try self.restore(s);
                 self.undo.bytes -= s.size();

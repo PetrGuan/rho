@@ -8,6 +8,7 @@ pub const Key = union(enum) {
     paste: Bytes,
     bad_paste,
     ambiguous_edit: u8,
+    review_restored,
     enter,
     newline,
     backspace,
@@ -196,6 +197,15 @@ pub const Parser = struct {
                     self.add(byte);
                     continue;
                 }
+                // A recall replaces the entire draft, so guard its result, not the outgoing copy.
+                if (control(byte)) |key| switch (key) {
+                    .undo, .history_previous, .history_next => {
+                        try sink.key(key);
+                        try sink.key(.review_restored);
+                        continue;
+                    },
+                    else => {},
+                };
                 // Legacy Option+letter looks exactly like fresh text after a timed-out Esc.
                 if (byte != 0x1b) try sink.key(.{ .ambiguous_edit = byte });
             }
