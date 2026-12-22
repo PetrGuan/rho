@@ -68,14 +68,18 @@ pub const Parser = struct {
     handoff: enum { none, draft, view } = .none,
     // Not a parsing prefix: consecutive untagged actions can outlive an ESC timeout.
     returned_by: ?struct { key: std.meta.Tag(Key), encoding: Encoding } = null,
-    discarded_enter: bool = false,
+    check_submission: bool = false,
 
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
         if (self.encoding == .event) return;
         switch (k) {
-            .enter => self.discarded_enter = true,
-            .text, .paste, .bad_paste, .newline, .transcript, .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
+            .enter => self.check_submission = true,
+            // A lost text press may repeat, but suppressing arbitrary fresh text is unsafe.
+            .text => if (self.handoff == .view or (self.stale and self.stale_view)) {
+                self.check_submission = true;
+            },
+            .paste, .bad_paste, .transcript, .attributes, .kitty, .status, .ambiguous_edit, .review_restored => {},
             else => self.returned_by = .{ .key = std.meta.activeTag(k), .encoding = self.encoding },
         }
     }
@@ -227,8 +231,10 @@ pub const Parser = struct {
                 self.ambiguous_return = false;
                 self.prefix = 0;
                 // Legacy Option+Enter and Option+Backspace have a one-byte suffix.
-                if (byte == '\r') self.discardKey(.enter);
-                if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) continue;
+                if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) {
+                    self.discardKey(control(byte).?);
+                    continue;
+                }
                 if (byte == '[' or byte == 'O' or byte == ']') {
                     self.begin(.possible_key);
                     self.add(byte);
@@ -303,10 +309,10 @@ pub const Parser = struct {
             // A control swallowed inside an unfinished escape can still repeat after focus
             // changes. Paste payload has already been handled above and is never a key.
             if ((self.handoff != .none or self.stale) and self.state != .normal) if (control(byte)) |key| switch (key) {
-                .interrupt, .eof, .pause, .confirm => self.discardKey(key),
+                .escape => {}, // Starts a new sequence.
                 // Even if ESC would map CR to a newline, a held key can next emit a bare CR.
                 .enter => if (self.handoff == .view or (self.stale and self.stale_view)) self.discardKey(key),
-                else => {},
+                else => self.discardKey(key),
             };
             if (self.state != .normal and (byte == 0x18 or byte == 0x1a)) {
                 self.state = .normal;

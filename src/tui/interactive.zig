@@ -458,7 +458,7 @@ const Ui = struct {
     fn leaveView(self: *Ui) !void {
         try self.term.leaveView();
         self.view.close();
-        self.parser.discarded_enter = false; // The old view's inner layers did not hand off this draft.
+        self.parser.check_submission = false; // The old view's inner layers did not hand off this draft.
         self.editor.typing = false;
         self.editor.reviewed = .pending;
         self.redraw = true;
@@ -481,7 +481,7 @@ const Ui = struct {
             self.out.session.abort();
         } else {
             self.review_on_submit = false;
-            self.parser.discarded_enter = false;
+            self.parser.check_submission = false;
             self.parser.returned_by = null;
             self.editor.reset();
             self.redraw = true;
@@ -553,9 +553,9 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
         // A recall can replace a guarded draft with an older, even empty snapshot.
-        if (!self.view.active and (self.parser.discarded_enter or k == .review_restored or
+        if (!self.view.active and (self.parser.check_submission or k == .review_restored or
             (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
-        self.parser.discarded_enter = false;
+        self.parser.check_submission = false;
         if (self.hold_enter and k == .enter) return;
         if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.view.active or self.picker.active != null)) return self.parser.discardKey(k);
         if (self.parser.handoff == .view) switch (k) {
