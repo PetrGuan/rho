@@ -273,9 +273,10 @@ pub const Parser = struct {
                 self.ambiguous_return = false;
                 self.prefix = 0;
                 // Legacy Option+Enter and Option+Backspace have a one-byte suffix.
-                if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) {
-                    if (byte == '\r') self.discardKey(.enter);
-                    self.optionKey(byte, if (byte == '\r' or byte == '\n') .newline else .backspace);
+                const line_break = byte == '\r' or byte == '\n';
+                if (line_break or byte == 8 or byte == 127) {
+                    if (line_break) self.discardKey(.enter);
+                    self.optionKey(byte, if (line_break) .newline else .backspace);
                     continue;
                 }
                 if (byte == '[' or byte == 'O' or byte == ']') {
@@ -604,7 +605,7 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     const flags = (encoded - 1) & ~@as(u21, 192);
     // A released modifier can change a repeat into ordinary text or Enter, even if
     // the original chord has no binding. Classify before filtering by modifiers.
-    if (parser.encoding != .event and (flags != 0 or cp == 13 or cp == 57414)) parser.lostPress();
+    if (parser.encoding != .event and (flags != 0 or cp == 10 or cp == 13 or cp == 57414)) parser.lostPress();
     const function: ?Key = switch (cp) {
         57349 => .delete,
         57350 => .left,

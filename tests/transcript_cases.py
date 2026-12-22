@@ -358,7 +358,9 @@ class TranscriptCases:
         for key in (b'\x08',b'\x7f',b'\n'):
             with terminal(self,'--no-session',script={}) as t:
                 t.until(READY);t.send(b'/tree private-id\x01\x1b[C'+F6);t.until(END);t.send(b'\x1b');returned(t)
-                t.send(key*2+b'\r');t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
+                t.send(key*2+b'\r')
+                if key==b'\n':t.until(b'Ctrl+Y to confirm: built-in command');t.until(b'\x1b[?25h');t.send(CONFIRM)
+                t.until(b'[Tree: InMemorySession]');t.until(READY);t.send(b'\x04')
             self.assertFalse(sent(t))
 
     def test_pty_transcript_releasing_a_modifier_first_cannot_change_a_local_command_silently(self):
@@ -449,6 +451,14 @@ class TranscriptCases:
                 t.send(b'\x1b[1;1:3B'+UP+b'\x1b[?7u');t.until(b'\x1b[>4;0m')
                 t.send(b'\x1b[1;1:3A'+UP);t.until(READY+b'hello');t.send(b'\x03\x04')
             self.assertEqual(sent(t),['hello'])
+
+    def test_pty_transcript_late_line_feed_cannot_repeat_as_a_summary_request(self):
+        from compaction_cases import split,summary
+        log=self.prepare_summary(split());before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+            t.until(READY);t.send(b'/compact'+F6);t.until(END);t.send(b'\x1b');returned(t);t.send(b'\n\r')
+            t.until(b'Ctrl+Y to confirm: summary');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
 
     def test_pty_transcript_discarded_modified_enter_cannot_repeat_as_submit(self):
         from compaction_cases import split,summary
