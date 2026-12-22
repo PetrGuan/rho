@@ -107,6 +107,19 @@ class TranscriptCases:
             t.send(b'b\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
         self.assertEqual(sent(t),['plainb'])
 
+    def test_pty_transcript_late_tab_and_held_enter_cannot_confirm_an_edited_command(self):
+        from completion_cases import displayed,replay_completion
+        # The replay script itself is the only directory entry.
+        for key,preview in ((b'\t',self.script.name.encode()),(b'b',b'b')):
+            with replay_completion(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(READY);t.send(b'/tree private-id\x01'+F6);t.until(END);t.send(b'\x1b');returned(t)
+                t.send(key)
+                if key==b'\t':displayed(t,preview)
+                t.send(b'\x1b[13;1:1u');t.until(b'[Review draft');t.until(READY+preview);t.until(b'\x1b[?25h')
+                t.send(b'\x1b[13;1:2u\x1b[57414;1:2u\x1b[109;5:2u\x1b[13;1:3u!')
+                t.until(READY+preview+b'!');t.send(b'\x03\x04')
+            self.assertFalse(sent(t));self.assertNotIn(b'[working',t.data)
+
     def test_pty_transcript_new_edits_are_a_separate_undo_group_and_cannot_silently_expose_a_command(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.send(b'draft'+F6);t.until(END);t.send(F6);returned(t,b'draft')

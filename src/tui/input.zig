@@ -194,7 +194,7 @@ pub const Parser = struct {
                     continue;
                 }
                 // Legacy Option+letter looks exactly like fresh text after a timed-out Esc.
-                if (byte >= 32 or byte == 4 or byte == 11 or byte == 21) try sink.key(.{ .ambiguous_edit = byte });
+                if (byte != 0x1b) try sink.key(.{ .ambiguous_edit = byte });
             }
             if (self.state == .possible_key and try self.lateKey(byte, sink)) continue;
             if (self.prefix != 0) {
@@ -348,7 +348,7 @@ pub const Parser = struct {
         if (final == '~') {
             if (std.mem.cutPrefix(u8, params, "27;")) |pair| {
                 const args = std.mem.cutScalar(u8, pair, ';') orelse return;
-                return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, sink);
+                return modified(decimal(args[1]) orelse return, null, null, decimal(args[0]) orelse return, false, sink);
             }
             const number = decimal(params) orelse return;
             return switch (number) {
@@ -414,9 +414,18 @@ fn kitty(params: Bytes, sink: anytype) !void {
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
     if (event != 1 and event != 2) return;
-    try modified(cp, shifted, base, encoded, sink);
+    try modified(cp, shifted, base, encoded, event == 2, sink);
 }
-fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, sink: anytype) !void {
+fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
+    const key = action orelse return;
+    // A held key can outlive the view, menu or confirmation that received its press.
+    if (repeated) switch (key) {
+        .enter, .tab, .escape, .transcript, .interrupt, .eof, .pause => return,
+        else => {},
+    };
+    try sink.key(key);
+}
+fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, repeated: bool, sink: anytype) !void {
     if (encoded == 0) return;
     const flags = (encoded - 1) & ~@as(u21, 192);
     if (flags == 4) {
@@ -424,19 +433,15 @@ fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, sink: anytype) !vo
         if (ch > 127) return;
         const code: u8 = @intCast(ch);
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
-        if (action) |key| try sink.key(key);
-        return;
+        return keyEvent(action, repeated, sink);
     }
-    if ((cp == 13 or cp == 57414) and flags <= 3) return sink.key(if (flags != 0) .newline else .enter);
+    if ((cp == 13 or cp == 57414) and flags <= 3) return keyEvent(if (flags != 0) .newline else .enter, repeated, sink);
     if (flags > 1) return;
-    if (cp < 32 or cp == 127) {
-        if (control(@intCast(cp))) |k| try sink.key(k);
-        return;
-    }
+    if (cp < 32 or cp == 127) return keyEvent(control(@intCast(cp)), repeated, sink);
     if (flags == 0) switch (cp) {
         57354 => return sink.key(.page_up),
         57355 => return sink.key(.page_down),
-        57369 => return sink.key(.transcript),
+        57369 => return keyEvent(.transcript, repeated, sink),
         else => {},
     };
     if (cp >= 57344 and cp <= 63743) return;
@@ -456,6 +461,15 @@ const Probe = struct {
         self.index += 1;
     }
 };
+
+test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
+    var p: Parser = .{ .gpa = std.testing.allocator };
+    defer p.deinit();
+    var sink: Probe = .{ .wanted = &.{ .{ .text = "x" }, .page_up, .enter } };
+    try p.feed("\x1b[13;1:2u\x1b[57414;1:2u\x1b[109;5:2u\x1b[9;1:2u\x1b[57369;1:2u\x1b[27;1:2u", 0, &sink);
+    try p.feed("\x1b[120;1:2u\x1b[57354;1:2u\x1b[13;1:3u\x1b[13;1:1u", 1, &sink);
+    try std.testing.expectEqual(sink.wanted.len, sink.index);
+}
 
 test "split viewport keys stay distinct from releases and from bracketed paste text" {
     const bytes = "\x1b[17~\x1b[5~\x1b[6~\x1b[57369u\x1b[57369;1:3u\x1b[200~\x1b[17~\x1b[201~";
