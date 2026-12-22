@@ -21,6 +21,12 @@ zig build -Doptimize=ReleaseSmall
 
 参考 Pi 的[粘贴阈值](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1211-L1267)、[提交与删除](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1315-L1382)和[撤销恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/test/editor.test.ts#L4339-L4371)。Rho 保留原有的制表符和正文，不将 CSI-u 文本解释为控制键，不自动为路径补空格。删除后不重编号，撤销副本共享不可变正文而独立保存位置。恢复日志中的文字不会凭外观重新折叠。
 
+### 折叠粘贴实测 · `1b6250b`
+
+Apple M5，macOS arm64 27.3，Zig 0.17.1。与 `35e97a0` 的标准 ReleaseSmall 交错比较，80 × 24 PTY，每批新进程先粘贴 2 MiB ASCII，再预热 5 次、采集 50 次，共 3 批。[每次 Ctrl+U 清稿、等空提示、撤销并等恢复](measurements/m4-paste-loop-macos-arm64.json)，P50/P95 为 0.0816/0.0968 → 0.0204/0.0251 ms。每批第 55 次后独立测 `vmmap`，physical footprint 中位数 8,339,456 → 6,225,920 B。新旧两版分别回显标记与原文的可见部分；此处不测初次接收、发送时展开、模型耗时或模拟器绘制。
+
+[标准版](measurements/m4-paste-macos-arm64.json) ReleaseSmall 1,106,784 B（+880 B），ReleaseFast 1,757,120 B；[headless](measurements/m4-paste-headless-macos-arm64.json) ReleaseSmall 1,031,584 B，体积不变但共享资源查找代码有改动。[同机交错各 150 次](measurements/m4-paste-ab-macos-arm64.json)，PTY 首帧 P50/P95 4.4366/4.9105 → 4.4681/4.8785 ms，首次 RPC 3.3295/3.6293 → 3.3153/3.6495 ms。
+
 ## 编辑器的视觉行
 
 ↑/↓ 按硬换行和当前可用列宽软换行。遇到空行、短行或跨越目标列的宽字形，光标停在可以到达的边界；下一行足够长时回到原目标列。左右移动、编辑、恢复草稿或列宽改变会重新确定目标。到首行再按 ↑ 先回到草稿开头，在开头按 ↑ 取历史；末行按 ↓ 先到末尾，在末尾再按 ↓ 取下一项或还原草稿。Ctrl+P/N 不经过这些步骤。与 Pi 不同，Rho 保留原有的历史末尾落点，退回草稿时恢复进入历史前的光标。历史与撤销副本不会被后续编辑改写。
