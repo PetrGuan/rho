@@ -243,6 +243,40 @@ class TransportCases:
         self.assertFalse((self.wd/'executed').exists())
         for file in self.logs():self.assertNotIn(STORED.encode(),file.read_bytes())
 
+    def test_transport_tls_logout_blocks_retry_and_second_summary_request(self):
+        from inventory_cases import save
+        from retry_cases import reject
+        from rpc_cases import Client
+        if not self.tls_probe:self.skipTest('run zig build test for the isolated TLS probe')
+        cert=self.cert();state=self.resource_home();path=state/'auth.json'
+        save(state/'settings.json',dict(retry=dict(enabled=True,baseDelayMs=1),compaction=dict(enabled=False,keepRecentTokens=1)))
+        for retry in (True,False):
+            save(path,dict(openai=dict(type='api_key',key=STORED)))
+            def respond(peer,i):
+                if i==(0 if retry else 2):path.unlink()
+                if retry:reject(peer)
+                else:peer.reply(stream([dict(content='synthetic text')]))
+            with endpoint(respond,cert) as srv:
+                env=dict(self.env,RHO_TEST_TLS_BASE=srv.url,RHO_TEST_TLS_KEY=FAKE,RHO_TEST_TLS_CA=str(cert[0]))
+                with sp.Popen([self.tls_probe,'--mode','rpc','--model','openai/mock','--no-session'],cwd=self.wd,
+                              env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as p:
+                    c=Client(p)
+                    try:
+                        c.call('prompt',message='first question');c.until('agent_settled')
+                        if retry:
+                            end,=[e for e in c.seen if e['type']=='auto_retry_end']
+                            self.assertEqual((end['success'],end['finalError']),(False,'CredentialChanged'))
+                        else:
+                            c.call('prompt',message='second question');c.until('agent_settled');before=c.call('get_entries')
+                            self.assertEqual(c.call('compact',ok=False),'CredentialChanged')
+                            self.assertEqual(c.call('get_entries'),before)
+                        c.finish();self.assertFalse(p.stderr.read());self.assertEqual(len(srv.requests),1 if retry else 3)
+                        self.assertTrue(all(headers==['Bearer '+STORED] for headers in srv.auth))
+                        for key in (STORED,FAKE):self.assertNotIn(key,pack(c.seen)+pack(srv.requests))
+                    finally:
+                        if p.poll() is None:p.kill()
+                        c.reader.join(4)
+
     def test_transport_unusable_stored_credentials_block_fallback_and_never_affect_local(self):
         from inventory_cases import save
         cert=self.cert();state=self.resource_home();path=state/'auth.json'

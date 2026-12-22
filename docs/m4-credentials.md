@@ -26,6 +26,12 @@ rho auth check --json --provider openai --no-refresh --agent-dir /path/to/privat
 
 对照固定 Pi 的[认证解析](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/resolve.ts#L28-L94)、[环境键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/auth/helpers.ts#L4-L32)及[离线检查](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/cli/auth-check.ts#L22-L56)。Rho 不提供输出密钥的选项。`tests/compare_openai_auth.py` 只比较字面值、环境和缺失项；不可解析、取消、权限、切换账号和 TLS 头部由隔离进程测试覆盖。
 
+```sh
+python3 -B tests/compare_openai_auth.py /path/to/pinned-pi zig-out/bin/rho
+```
+
+## 存储与隔离
+
 文件最大 256 KiB，支持 UTF-8 BOM，单个 API 键不超过 4 KiB，单个 OAuth 字段不超过 16 KiB。用户根需私有（通常 `0700`），凭据是权限受限的**明文**文件（通常 `0600`），不在项目配置、会话或模型缓存内。拒绝链接、共享权限、ACL、非本地或忽略所有权的卷，并重新确认显式和默认的 Pi 排除路径。不会迁移或读取 Pi 用户凭据。还会检查 Pi 独立的 `auth.json` 链接；即使它指向尚不存在的 Rho 凭据文件，也不在该位置创建新凭据。解析和序列化使用单独的分配器，在归还底层内存前清零。不承诺防止同 UID 进程读取、文件系统快照、系统缓存和交换空间中的副本。请勿在工作目录中放置秘密文件或主动授权模型读取它们。
 
 `read`、`grep` 对实际打开的文件检查设备号和 inode，包括默认、显式和被覆盖的 Rho/Pi 凭据路径。即使从 HOME 启动导致默认状态目录停用，或 `auth.json` 是指向其他文件的符号链接，也不允许把对应正文送入模型。这里只取目标身份，不把链接当作有效凭据。被 `--agent-dir` 覆盖、无法解析或访问的旧 `RHO_CODING_AGENT_DIR` 不阻止正常的项目访问。循环链接在模型文件排除检查中没有可比较的目标，不能当作存储读取许可。
@@ -67,6 +73,12 @@ zig build unit store-probe -Doptimize=ReleaseSmall
 python3 -B tests/check_model_store.py zig-out/test/rho-store-test
 python3 -B tests/compare_auth_sync.py /path/to/pinned-pi zig-out/test/rho-store-test
 ```
+
+## OpenAI 离线检查实测 · `75caf68`
+
+Apple M5、macOS arm64 27.3、Zig 0.17.1。[ReleaseSmall 的 `auth check --provider openai --json`](measurements/m4-openai-auth-loop-macos-arm64.json) 从进程启动到退出并读完输出：临时私有目录下只有环境键时 P50/P95 为 3.9192/4.0464 ms；另有已存键时为 4.2027/4.3792 ms。各预热 5 次、测量 50 次，另用 `/usr/bin/time -lp` 各测 5 次，峰值 physical footprint 中位数为 1,802,648 和 1,819,032 B。未访问服务端。
+
+[标准版](measurements/m4-openai-auth-macos-arm64.json) ReleaseSmall 1,034,416 B（相对 `f7613db` 增加 17,680 B），ReleaseFast 1,641,936 B；[headless](measurements/m4-openai-auth-headless-macos-arm64.json) ReleaseSmall 977,696 B（增加 17,936 B）。只读传输只需确认轮换标记为空，不解析轮换回执。[交错各 150 次](measurements/m4-openai-auth-ab-macos-arm64.json)，首次 RPC `get_state` P50/P95 为 3.3076/3.5024 → 3.3488/3.5369 ms，PTY 首帧 4.3716/4.6801 → 4.4195/4.6719 ms。
 
 ## 凭据同步实测 · `45d3447`
 
