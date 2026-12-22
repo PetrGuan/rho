@@ -575,6 +575,14 @@ const Ui = struct {
     }
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
+        if (k == .report_guard) {
+            if (self.dialog) |*d| d.invalid = true;
+            if (self.editor.text.items.len != 0) {
+                self.review_on_submit = true;
+                self.editor.reviewed = .pending;
+            }
+            return;
+        }
         if (self.dialog != null) return self.answer(k);
         // A recall can replace a guarded draft with an older, even empty snapshot.
         if (!self.parser.in_view and (self.parser.check_submission or k == .review_restored or

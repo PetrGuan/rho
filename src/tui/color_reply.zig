@@ -1,6 +1,7 @@
 //! After ordinary Escape expiry, only a terminal reply can still claim the ESC.
 const std = @import("std");
-const Reports = @import("../platform/colors.zig").Reports;
+const colors = @import("../platform/colors.zig");
+const Reports = colors.Reports;
 const Bytes = []const u8;
 const Decision = enum { wait, report, literal };
 
@@ -37,17 +38,18 @@ pub fn classify(p: ?*const Reports, text: Bytes) Decision {
     if (text[0] != ']') return .literal;
     // Do not suppress cancellation at the first ESC of ST: it could start an encoded Enter.
     const last = text[text.len - 1];
-    if (text.len >= 2 and text[text.len - 2] == 27) return if (last == '\\') .report else .literal;
-    if (std.mem.startsWith(u8, text, "]7501;?")) {
-        if (text.len == "]7501;?".len or last == 27) return .wait;
-        return if (last == 7) .report else .literal;
+    const st = text.len >= 2 and text[text.len - 2] == 27;
+    if (st and last != '\\') return .literal;
+    if (st or last == 7) {
+        const body = text[1 .. text.len - 1 - @intFromBool(st)];
+        if (std.mem.eql(u8, body, "7501;?")) return .report;
+        return if (p != null and p.?.pending != null and colors.parse(body) != null) .report else .literal;
     }
-    if (std.mem.startsWith(u8, "]7501;?", text)) return .wait;
+    if (std.mem.startsWith(u8, "]7501;?\x1b", text)) return .wait;
     if (p == null or p.?.pending == null) return .literal;
     for ([_]Bytes{ "]10;", "]11;", "]4;" }) |prefix| {
         if (std.mem.startsWith(u8, prefix, text)) return .wait;
         const body = std.mem.cutPrefix(u8, text, prefix) orelse continue;
-        if (last == 7) return .report;
         if (last == 27) return .wait;
         if (prefix[1] == '4' and std.mem.findScalar(u8, body, ';') == null) return if (body.len <= 3 and std.ascii.isDigit(last)) .wait else .literal;
         if (std.ascii.isHex(last) or std.mem.findScalar(u8, " \t#;:/rRgG", last) != null) return .wait;
@@ -77,13 +79,34 @@ const Parser = @import("input.zig").Parser;
 const Key = @import("input.zig").Key;
 pub const Probe = struct {
     index: usize = 0,
+    guards: usize = 0,
     wanted: []const Key,
     pub fn key(self: *Probe, v: Key) !void {
+        if (v == .report_guard) {
+            self.guards += 1;
+            return;
+        }
         try std.testing.expect(self.index < self.wanted.len);
         try std.testing.expectEqualDeep(self.wanted[self.index], v);
         self.index += 1;
     }
 };
+
+test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layout survive any cut" {
+    const raw = "\x1b]7501;?\x1b\\\x1b[?7u\x1b[?1;2c\x1b]11;blah\x18A\x1bPxyz\x1a月\x1b[200~x\r\ny🍎\x1b[201~\x1b[1089::99;5u\x1b[99;5:3u\x1b[13;2u\x1b[D\r";
+    const keys = [_]Key{ .status, .kitty, .attributes, .{ .text = "A" }, .{ .text = "月" }, .{ .paste = "x\r\ny🍎" }, .interrupt, .newline, .left, .enter };
+    for (0..raw.len + 2) |cut| {
+        var p: Parser = .{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &keys };
+        if (cut <= raw.len) {
+            try p.feed(raw[0..cut], 0, &q);
+            try p.feed(raw[cut..], 1, &q);
+        } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
+        try p.expire(500, &q);
+        try std.testing.expectEqual(keys.len, q.index);
+    }
+}
 
 test "OSC colors and scheme reports are not keys at any split, and stay literal inside paste" {
     const raw = "\x1b]10;rgb:0/0/0\x07\x1b]11;#ff8844\x1b\\\x1b[?1;2c\x1b[?997;2n";
@@ -101,6 +124,7 @@ test "OSC colors and scheme reports are not keys at any split, and stay literal 
         for (raw[cut..]) |b| try p.feed(&.{b}, 90, &sink);
         try p.feed("x", 91, &sink);
         try std.testing.expectEqual(sink.wanted.len, sink.index);
+        try std.testing.expectEqual(@as(usize, @intFromBool(cut > 0 and raw[cut - 1] == 27 and raw[cut] != '\\')), sink.guards);
         try std.testing.expectEqual([3]u8{ 255, 136, 68 }, reports.current.bg.?);
         try std.testing.expect(reports.current.scheme == .light and reports.refresh);
     }

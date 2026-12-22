@@ -76,7 +76,8 @@ class ThemeCases:
             t.until(PROMPT);t.send(b'draft'+paste('!')+WHITE[:1]);t.until(PROMPT+b'draft!')
             time.sleep(.075)  # Past ordinary Escape expiry, inside the query disambiguation window.
             t.send(WHITE[1:]+DA);t.until(SUN+PROMPT+b'draft!',1)
-            t.send(b'\x1f');t.until(SUN+PROMPT+b'draft');t.send(b'\r');self.assertTrue(peer.entered.wait(3))
+            t.send(b'\x1f');t.until(SUN+PROMPT+b'draft');t.send(b'\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h')
+            t.send(b'\x19');self.assertTrue(peer.entered.wait(3))
             t.send(DARK);t.until(QUERY);t.send(BLACK[:1]);time.sleep(.075);t.send(BLACK[1:]+DA+b'\x1b[?7u')
             t.until(b'\x1b[>4;0m');peer.release.set();t.until('done:月'.encode());t.until(MOON+PROMPT);t.send(b'\x04')
         self.assertNotIn(b'[Cancelled]',t.data);self.assertEqual(len(peer.requests),1)
@@ -117,12 +118,33 @@ class ThemeCases:
     def test_pty_theme_ambiguous_menu_text_survives_encoded_enter_without_compacting(self):
         from compaction_cases import split,summary
         self.env.pop('NO_COLOR');log=self.prepare_summary(split());before=log.read_bytes()
-        for suffix in (b']11;abc',b']4;2;12',b']7501;?',b'[?custom]'):
+        for suffix in (b']11;abc\x07',b']4;16;#112233\x07',b']11;#fff\x1b\\',b']11;abc',b']4;2;12',b']7501;?',b'[?custom]'):
             with replay_completion(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
                 t.until(PROMPT);t.send(b'/compact\t');t.until(b'[1/1] /compact');t.send(b'\x1b')
                 t.until(PROMPT+b'/compact');self.assertEqual(t.drained.recv(1),b'.')
-                t.send(suffix+b'\x1b[13u');t.until(b'Ctrl+Y to confirm',2);t.until(b'/compact'+suffix);t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+                t.send(suffix+b'\x1b[13u');t.until(b'Ctrl+Y to confirm',2);t.until(b'/compact'+suffix.rstrip(b'\x07\x1b\\'));t.until(b'\x1b[?25h');t.send(b'\x03\x04')
             self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+
+    def test_pty_theme_ambiguous_but_valid_reply_after_menu_cannot_confirm_an_old_command(self):
+        self.env.pop('NO_COLOR')
+        for reply in (b']11;#112233\x07',b']4;5;rgb:1/2/3\x1b\\',b'[?1;2c'):
+            with replay_completion(self,'--no-session',script={}) as t:
+                t.until(PROMPT);t.send(b'/quit\t');t.until(b'[1/1] /quit');t.send(b'\x1b');t.until(PROMPT+b'/quit')
+                self.assertEqual(t.drained.recv(1),b'.');t.send(reply+b'\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+            self.assertFalse(sent(t))
+
+    def test_pty_theme_da1_after_escape_expiry_still_negotiates_the_keyboard(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session','--use-theme','light') as t:
+            t.until(PROMPT);t.send(b'\x1b');t.until(PROMPT)
+            t.send(DA[1:]);t.until(b'\x1b[>4;2m',1);t.send(b'\x04')
+        self.assertEqual(t.data.count(b'\x1b[>4;2m'),1);self.assertEqual(t.data.count(b'\x1b[>4;0m'),1)
+
+    def test_pty_theme_keyboard_and_status_replies_cross_the_history_handoff(self):
+        self.env.pop('NO_COLOR')
+        for reply,marker in ((DA,b'\x1b[>4;2m'),(b'\x1b]7501;?\x07',b'state=idle:app=rho'),(b'\x1b]7501;?\x1b\\',b'state=idle:app=rho'),(WHITE,SUN+PROMPT)):
+            with terminal(self,'--no-session') as t:
+                t.until(PROMPT);frame(t,F6);t.send(F6+reply[:-1]);returned(t);t.send(reply[-1:]);t.until(marker,1);t.send(b'\x04')
 
     def test_pty_theme_ended_query_does_not_eat_literal_reply_like_text_after_escape(self):
         self.env.pop('NO_COLOR')
@@ -230,6 +252,14 @@ class ThemeCases:
             t.send(code[:3]+WHITE+DA+code[3:]+b'\r');t.until(b'Allowed once')
             self.assertNotIn(READY,t.data[start:t.mark]);t.until('done:月'.encode());t.until(SUN+PROMPT);t.send(b'\x04')
         self.assertEqual((self.wd/'approved').read_text(),'once');self.assertIn(b'state=clear:app=rho',t.data)
+
+    def test_pty_theme_ambiguous_escape_invalidates_a_typed_permission(self):
+        self.env.pop('NO_COLOR');op=batch(('write',dict(path='never',content='no')))
+        with terminal(self,'--no-session',script=dict(responses=[op,CASES['read'][1]]),controlling=True) as t:
+            t.until(PROMPT);t.send(b'go\r');_,code=t.challenge()
+            t.send(code+WHITE[:1]);t.until(b'*'*8);time.sleep(.075);t.send(WHITE[1:]+DA+b'\r')
+            t.until(b'[Denied]');t.until(PROMPT);t.send(b'\x04')
+        self.assertFalse((self.wd/'never').exists());self.assertNotIn(b'[Allowed once]',t.data)
 
     def test_pty_theme_malformed_unrequested_and_pasted_reports_are_not_commands(self):
         self.env.pop('NO_COLOR')

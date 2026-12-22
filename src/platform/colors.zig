@@ -61,7 +61,7 @@ fn color(raw: Bytes) ?Rgb {
 }
 
 const Reply = struct { slot: u5, rgb: Rgb };
-fn parse(body: Bytes) ?Reply {
+pub fn parse(body: Bytes) ?Reply {
     const first = std.mem.cutScalar(u8, body, ';') orelse return null;
     var value = first[1];
     const slot: u5 = if (std.mem.eql(u8, first[0], "10")) foreground else if (std.mem.eql(u8, first[0], "11")) background else blk: {

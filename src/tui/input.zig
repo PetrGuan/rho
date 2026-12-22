@@ -10,6 +10,7 @@ pub const Key = union(enum) {
     bad_paste,
     ambiguous_edit: u8,
     review_restored,
+    report_guard,
     confirm,
     enter,
     newline,
@@ -44,7 +45,7 @@ pub const Key = union(enum) {
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const status_prefix = "7501;?";
-const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, pasting };
+const State = enum { normal, esc, csi, possible_key, ss3, control, control_esc, old_st, pasting };
 const PasteMode = enum { insert, reject, ignore };
 pub const Encoding = enum { legacy, modify_other, csi, event };
 
@@ -156,7 +157,8 @@ pub const Parser = struct {
             return;
         }
         // The terminal can still be finishing a color reply after SIGINT cleared the editor.
-        if (self.palette != null and ((self.state == .control and self.osc) or self.state == .control_esc or
+        if (self.palette != null and self.state == .control_esc) self.state = .old_st;
+        if (self.palette != null and ((self.state == .control and self.osc) or self.state == .old_st or
             (self.state == .csi and self.len != 0 and self.sequence[0] == '?')))
         {
             self.pressed = null;
@@ -193,7 +195,7 @@ pub const Parser = struct {
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
         if (now - self.last < 35) return;
-        if (!self.stale and self.possibleTerminator()) try self.replayLate(sink);
+        if (!self.stale and self.possibleTerminator() and now - self.last >= 150) try self.replayLate(sink);
         // Only an ESC received after handoff can still be in control_esc here.
         if (self.stale and self.state == .control_esc) {
             self.stale = false;
@@ -207,10 +209,8 @@ pub const Parser = struct {
         const saved = self.sequence;
         const len = self.len;
         self.len = 0;
-        if (answer.decision == .literal) try self.cancelEscape(sink) else if (!self.in_view and saved[0] == '[') {
-            // A valid CSI suffix can also be the start of literal text after a real Escape.
-            self.check_submission = true;
-        }
+        // Even a valid suffix can be text and Ctrl+G after a real Escape.
+        if (answer.decision == .literal) try self.cancelEscape(sink) else try sink.key(.report_guard);
         if (len != 0) {
             // A rejected prefix must not be claimed again by lateKey after cancellation.
             const palette = self.palette;
@@ -240,7 +240,7 @@ pub const Parser = struct {
         self.pressed = null; // No held key belongs to the newly focused draft.
         // In an unfinished OSC, an ESC already seen belongs to the old stream.
         // Its ST or key suffix must be discarded. An ESC read later starts a new key.
-        if (self.state == .control_esc) self.begin(.esc);
+        if (self.state == .control_esc) self.state = .old_st;
         // An expired Escape already closed the view. Keep its CR/paste guards, not a stale key.
         if (self.ambiguous_return and !self.pendingKey()) return;
         self.trackStale();
@@ -263,8 +263,16 @@ pub const Parser = struct {
     }
     const Ignore = struct {
         parser: *Parser,
+        report: ?*?Key = null,
         pub fn key(self: @This(), k: Key) !void {
-            self.parser.discardKey(k);
+            if (self.report) |dest| switch (k) {
+                .attributes, .kitty, .status => {
+                    dest.* = k;
+                    return;
+                },
+                else => {},
+            };
+            if (k != .report_guard) self.parser.discardKey(k);
         }
     };
 
@@ -272,6 +280,14 @@ pub const Parser = struct {
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
+            if (self.state == .old_st) {
+                if (byte == '\\' and self.palette != null) {
+                    try self.endControl(sink);
+                    self.trackStale();
+                    continue;
+                }
+                self.begin(.esc);
+            }
             // Editing controls can clear the draft even while an old OSC is
             // incomplete. Its text, CR and LF remain quarantined until ST/BEL or a new key.
             if (self.state == .control) if (control(byte)) |key| switch (key) {
@@ -298,12 +314,15 @@ pub const Parser = struct {
                 self.reset();
                 break;
             }
-            try self.parse(input[start..][0..1], now, Ignore{ .parser = self });
+            // A focus handoff retires key events, not this terminal's pending negotiations.
+            var report: ?Key = null;
+            try self.parse(input[start..][0..1], now, Ignore{ .parser = self, .report = if (self.palette != null) &report else null });
             self.trackStale();
+            if (report) |event| try sink.key(event);
         }
         // A stale OSC can have handed the same read back with a new ESC pending.
         if (!self.stale and now - self.last >= 35) {
-            if (self.possibleTerminator()) try self.replayLate(sink);
+            if (self.possibleTerminator() and (now - self.last >= 150 or (start < input.len and input[start] != '\\'))) try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
@@ -547,10 +566,14 @@ pub const Parser = struct {
                     },
                     .report => {
                         self.state = .normal;
-                        if (start == '[') {
-                            if (!self.in_view and self.palette != null) self.check_submission = true;
-                            try self.dispatch(self.sequence[1..self.len], byte, Ignore{ .parser = self });
-                        } else if (self.palette) |p| p.osc(self.sequence[1 .. self.len - @intFromBool(byte == '\\')]);
+                        if (self.palette != null) {
+                            try sink.key(.report_guard);
+                            if (start == '[') {
+                                try self.dispatch(self.sequence[1..self.len], byte, sink);
+                            } else if (std.mem.startsWith(u8, self.sequence[1..self.len], status_prefix)) {
+                                try sink.key(.status);
+                            } else self.palette.?.osc(self.sequence[1 .. self.len - @intFromBool(byte == '\\')]);
+                        }
                         return true;
                     },
                 }
@@ -839,22 +862,6 @@ test "split viewport keys stay distinct from releases and from bracketed paste t
         try p.feed(bytes[0..cut], 0, &sink);
         try p.feed(bytes[cut..], 1, &sink);
         try std.testing.expectEqual(sink.wanted.len, sink.index);
-    }
-}
-
-test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layout survive any cut" {
-    const raw = "\x1b]7501;?\x1b\\\x1b[?7u\x1b[?1;2c\x1b]11;blah\x18A\x1bPxyz\x1a月\x1b[200~x\r\ny🍎\x1b[201~\x1b[1089::99;5u\x1b[99;5:3u\x1b[13;2u\x1b[D\r";
-    const keys = [_]Key{ .status, .kitty, .attributes, .{ .text = "A" }, .{ .text = "月" }, .{ .paste = "x\r\ny🍎" }, .interrupt, .newline, .left, .enter };
-    for (0..raw.len + 2) |cut| {
-        var p: Parser = .{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var q: Probe = .{ .wanted = &keys };
-        if (cut <= raw.len) {
-            try p.feed(raw[0..cut], 0, &q);
-            try p.feed(raw[cut..], 1, &q);
-        } else for (raw, 0..) |_, i| try p.feed(raw[i .. i + 1], @intCast(i), &q);
-        try p.expire(500, &q);
-        try std.testing.expectEqual(keys.len, q.index);
     }
 }
 
