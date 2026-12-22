@@ -1,0 +1,144 @@
+"""Drive the installed terminal protocol through a PTY; apply absolute row updates to a grid."""
+import re
+import signal
+import termios
+from contract import CASES,Server,stream
+from context_cases import message,edit
+from terminal_cases import READY,terminal
+from paste_cases import sent
+
+F6=b'\x1b[17~';PGUP=b'\x1b[5~';PGDN=b'\x1b[6~';UP=b'\x1b[A';DOWN=b'\x1b[B'
+ALT=b'\x1b[?1049h';MAIN=b'\x1b[?1049l'
+BEGIN=b'\x1b[?2026h';END=b'\x1b[?2026l'
+
+
+class Grid:
+    def __init__(self,screen):self.t=screen;self.rows={}
+    def frame(self,keys=None):
+        if keys:self.t.send(keys)
+        self.t.until(BEGIN);start=self.t.mark;self.t.until(END)
+        body=bytes(self.t.data[start:self.t.mark-len(END)])
+        self.full=body.startswith(b'\x1b[2J\x1b[H')
+        if self.full:self.rows.clear();body=body[7:]
+        self.changed=[]
+        while body:
+            match=re.match(rb'\x1b\[(\d+);1H\x1b\[2K([^\x1b]*)',body)
+            assert match,body[:100]
+            y=int(match[1]);self.changed.append(y);self.rows[y]=match[2].decode();body=body[match.end():]
+        return [self.rows.get(i,'') for i in range(1,max(self.rows,default=0)+1)]
+
+
+def conversation(n):
+    rows=[];parent=None
+    for i in range(n):
+        rows.append(message(f'u{i}',parent,'user',f'question-{i:03d}'))
+        parent=f'a{i}';rows.append(message(parent,f'u{i}','assistant',f'answer-{i:03d}',provider='local',model='mock',stopReason='stop'))
+    return rows
+
+
+class TranscriptCases:
+    def test_pty_transcript_returns_to_the_exact_draft_and_does_not_append_the_view(self):
+        log=self.context_log(conversation(40));original=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.size(36,7);t.until(READY)
+            t.send('草稿ab'.encode()+b'\x1b[D');cursor='草稿a'.encode()+b'\x1b7b\x1b8';t.until(cursor)
+            g=Grid(t);t.send(F6);t.until(ALT);rows=g.frame()
+            self.assertTrue(g.full);self.assertEqual(len(rows),7);self.assertEqual(rows[5],'>A answer-039')
+            self.assertTrue(rows[0].startswith('History 80/80'))
+            rows=g.frame(UP);self.assertEqual(g.changed,[1,5,6]);self.assertFalse(g.full)
+            self.assertEqual(rows[4],'>U question-039');self.assertEqual(rows[5],' A answer-039')
+            before=g.frame(PGUP);self.assertEqual(before[4],'>A answer-038');self.assertIn('78/80',before[0])
+            self.assertTrue(g.frame(b'?')[0].startswith('History keys'));self.assertEqual(g.frame(b'?'),before)
+            t.send(F6+b'\rqueued\r');t.until(MAIN);t.until(READY+cursor)
+            while t.read(.05):pass
+            self.assertEqual(log.read_bytes(),original);self.assertNotIn(b'[working',t.data)
+            self.assertEqual(g.frame(F6),before)
+            t.send(F6);t.until(MAIN);t.until(READY+cursor)
+            while t.read(.05):pass
+            t.send(b'!\r');t.until('done:月'.encode());t.until(READY)
+            rows=g.frame(F6);self.assertIn('82/82',rows[0]);self.assertEqual(rows[5],'>A done:月')
+            t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+        self.assertEqual(sent(t),['草稿a!b']);self.assertTrue(log.read_bytes().startswith(original))
+        main=re.sub(re.escape(ALT)+b'.*?'+re.escape(MAIN),b'',bytes(t.data),flags=re.S)
+        self.assertNotIn(b'answer-039',main);self.assertNotIn(b'\x1b[2J',main);self.assertNotIn(b'\x1b[3J',t.data)
+        self.assertEqual(main.count('done:月'.encode()),1);self.assertEqual(t.data.count(ALT),3);self.assertEqual(t.data.count(MAIN),3)
+        self.assertEqual(t.data.count(b'\x1b[>7u'),t.data.count(b'\x1b[<u'))
+
+    def test_pty_transcript_narrow_detail_resizes_overlay_and_hides_omissions_and_control_strings(self):
+        text='甲e\u0301👩‍💻乙\n\n\nnext\x1b]52;not-active\x07\nlast'
+        rows=conversation(2)+[edit('hide','a1','a1',None),message('selected','hide','user',text)]
+        log=self.context_log(rows);original=log.read_bytes()
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.size(21,6);t.until(READY);g=Grid(t)
+            view=g.frame(F6);self.assertIn('4/4',view[0]);self.assertNotIn('answer-001',str(view))
+            body=g.frame(b'\r');self.assertEqual(body[1],'甲e\u0301👩‍💻乙');self.assertEqual(body[2:4],['',''])
+            self.assertIn('next?]52;',body[4]);self.assertNotIn(b'\x1b]52;',t.data)
+            self.assertEqual(g.frame(PGDN)[4],'last');self.assertIn('History keys',g.frame(b'?')[0])
+            t.size(9,5);small=g.frame();self.assertTrue(g.full);self.assertEqual(len(small),5)
+            detail=g.frame(b'?');self.assertTrue(all(len(line)<=8 for line in detail));self.assertFalse(g.full)
+            t.size(9,8);detail=g.frame();self.assertTrue(g.full);self.assertEqual(len(detail),8)
+            t.size(40,8);detail=g.frame();self.assertTrue(g.full);self.assertIn('last',detail)
+            g.frame(b'\r');t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+        self.assertEqual(log.read_bytes(),original);self.assertFalse(sent(t))
+
+    def test_pty_transcript_suspension_and_signal_restore_both_keyboard_stacks(self):
+        self.context_log(conversation(18))
+        for sig in (signal.SIGTERM,signal.SIGHUP):
+            with terminal(self,'--session','context',script={},status=128+sig) as t:
+                t.until(READY);g=Grid(t);first=g.frame(F6);self.assertIn('36/36',first[0]);prior=g.frame(PGUP)
+                t.send(b'\x1a');t.stopped();self.assertEqual(t.original,termios.tcgetattr(t.slave));t.until(MAIN)
+                t.proc.send_signal(signal.SIGCONT);t.until(ALT);self.assertEqual(g.frame(),prior);self.assertTrue(g.full)
+                t.proc.send_signal(sig)
+            self.assertEqual(t.data.count(ALT),2);self.assertEqual(t.data.count(MAIN),2)
+            self.assertEqual(t.data.count(b'\x1b[>7u'),4);self.assertEqual(t.data.count(b'\x1b[<u'),4)
+            for block in bytes(t.data).split(ALT)[1:]:
+                alt,main=block.split(MAIN,1);self.assertIn(b'\x1b[<u',alt);self.assertNotIn(b'\x1b[?25h',alt)
+                self.assertIn(b'\x1b[?25h',main)
+
+    def test_pty_transcript_memory_detail_paste_and_pending_keys_never_become_model_input(self):
+        (self.wd/'example.txt').write_text('result\nline two')
+        with terminal(self,'--no-session',script=dict(responses=CASES['read'])) as t:
+            t.until(READY);t.send(b'read\r');t.until('done:月'.encode());t.until(READY)
+            g=Grid(t);view=g.frame(F6);self.assertIn('4/4',view[0]);self.assertIn('[tool: read]',view[2])
+            view=g.frame(UP+b'\r');self.assertIn('toolResult',view[0]);self.assertIn('line two',view)
+            t.send(b'\x1b[200~'+F6+b'\r/quit\r\x1b[201~');view=g.frame(b'\r');self.assertIn('3/4',view[0])
+            t.send(b'\x03');t.until(MAIN);t.until(READY);t.send(b'\x04')
+        self.assertEqual(sum(e['type']=='request' for e in t.trace),2);self.assertFalse(self.logs())
+
+    def test_pty_transcript_placeholders_disappear_without_forwarding_graphics_or_thinking(self):
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        blocks=[dict(type='text',text='before'),image,dict(type='text',text='after')]
+        spoof='\x1b_Gfake\x1b\\\x1b]1337;File=fake\x07'
+        rows=[message('a',None,'user',blocks),message('b','a','assistant',[dict(type='thinking',thinking='internal-only'),dict(type='text',text=spoof)],stopReason='stop'),message('c','b','user','last')]
+        self.context_log(rows)
+        with terminal(self,'--session','context',script={}) as t:
+            t.until(READY);t.size(40,4);t.until(READY);g=Grid(t);g.frame(F6)
+            first=g.frame(b'\x1b[H');self.assertIn('before[image]after',first[1]);self.assertIn('?_Gfake',first[2])
+            self.assertNotIn('[image]',str(g.frame(b'\x1b[F')))
+            t.size(9,5);tiny=g.frame();self.assertTrue(all(len(line)<=8 for line in tiny))
+            t.send(F6);t.until(MAIN);t.until(READY);t.send(b'\x04')
+        for forbidden in (image['data'].encode(),b'internal-only',b'\x1b_G',b'\x1b]1337;File='):self.assertNotIn(forbidden,t.data)
+        self.assertFalse(sent(t))
+
+    def test_pty_transcript_f6_is_inert_during_a_live_request_and_the_draft_survives(self):
+        with Server([stream([dict(content='response')]),stream([dict(content='final')])]) as peer:
+            peer.before_body=lambda:peer.release.wait(4)
+            with terminal(self,'--no-session','--base-url',peer.url,'--model','m') as t:
+                t.until(READY);t.send(b'one\r');self.assertTrue(peer.entered.wait(4))
+                t.send(F6+b'two\r\x1b[?1;2c');t.until(b'\x1b[>4;2m');peer.release.set();t.until(b'[Draft kept');t.until(READY+b'two')
+                self.assertNotIn(ALT,t.data);self.assertEqual(len(peer.requests),1)
+                g=Grid(t);self.assertIn('2/2',g.frame(F6)[0]);t.send(F6);t.until(MAIN);t.until(READY+b'two')
+                while t.read(.05):pass
+                t.send(b'\r');t.until(b'final');t.until(READY);t.send(b'\x04')
+        self.assertEqual([r['messages'][-1]['content'][0]['text'] for r in peer.requests],['one','two'])
+
+    def test_pty_transcript_empty_switch_returns_focus_without_logging(self):
+        with terminal(self,'--session-id','empty',script={}) as t:
+            t.until(READY);g=Grid(t);self.assertEqual(g.frame(PGUP)[1],'No conversation yet')
+            t.send(b'\x1b');t.until(MAIN);t.until(READY);t.send(b'\x04')
+        self.assertFalse(self.logs());self.assertFalse(sent(t))
+
+    def test_pty_transcript_dumb_does_not_enter_alternate_screen(self):
+        with terminal(self,'--no-session',term='dumb',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(b'> ');t.send(b'ab'+F6+PGUP+b'c\r');t.until('done:月'.encode());t.until(b'> ');t.send(b'\x04')
+        self.assertFalse(b'\x1b' in t.data);self.assertEqual(sent(t),['abc'])

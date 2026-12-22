@@ -13,12 +13,13 @@ const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
 const commands = @import("commands.zig");
 const completion = @import("completion.zig");
+const View = @import("transcript.zig").View;
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -44,6 +45,7 @@ const Ui = struct {
     parser: input.Parser,
     editor: Editor,
     picker: completion.Picker = .{},
+    view: View,
     rest: []const Bytes,
     redraw: bool = true,
     stopping: bool = false,
@@ -94,6 +96,7 @@ const Ui = struct {
     fn draw(self: *Ui) !void {
         if (!self.redraw or self.run.active() or self.stopping) return;
         self.redraw = false;
+        if (self.view.active) return self.view.paint(self.term, self.out.session);
         const t = self.term;
         const text = self.editor.text.items;
         if (t.ansi) {
@@ -446,7 +449,15 @@ const Ui = struct {
         };
         try self.editor.remember();
     }
+    fn leaveView(self: *Ui) !void {
+        try self.term.leaveView();
+        self.view.close();
+        self.editor.reviewed = false;
+        self.redraw = true;
+        self.restoring = true;
+    }
     fn cancel(self: *Ui) !void {
+        if (self.view.active) return self.leaveView();
         self.picker.dismiss();
         self.rest = &.{};
         if (self.dialog != null) {
@@ -531,6 +542,25 @@ const Ui = struct {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
+        if (self.view.active) switch (k) {
+            .pause, .attributes, .kitty, .status => {},
+            else => {
+                if (try self.view.input(k, self.out.session, self.term.size())) {
+                    if (k == .escape) self.parser.dismissedEscape();
+                    return self.leaveView();
+                }
+                self.redraw = true;
+                return;
+            },
+        } else if (k == .transcript or k == .page_up or k == .page_down) {
+            if (self.picker.active != null or self.run.active() or !self.term.ansi or self.hold_enter or self.parser.stale) return;
+            if (k == .page_down) return;
+            try self.view.open(self.out.session);
+            if (k == .page_up) _ = try self.view.input(k, self.out.session, self.term.size());
+            try self.term.enterView();
+            self.redraw = true;
+            return;
+        }
         if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
             if (k == .escape or (k == .enter and self.picker.waiting())) {
                 if (k == .escape) self.parser.dismissedEscape();
@@ -756,6 +786,10 @@ const Ui = struct {
                 try self.term.pause();
                 if (os.signalStatus() != 0) break;
                 self.pause = false;
+                if (self.view.active) {
+                    try self.term.enterView();
+                    self.view.last = null;
+                }
                 try self.reporter.refresh();
                 self.redraw = true;
             }
@@ -764,7 +798,7 @@ const Ui = struct {
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
-            try self.term.cursor(!self.run.active() or self.dialog != null);
+            try self.term.cursor(!self.view.active and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
@@ -809,7 +843,7 @@ const Ui = struct {
             try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
         if (self.stopping and os.signalStatus() == 0) try self.reporter.clear();
-        try self.newline();
+        if (!self.view.active) try self.newline();
     }
 };
 
@@ -817,7 +851,8 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     var term = try tty.Terminal.open();
     defer term.close();
     const gpa = out.session.gpa;
-    var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .rest = rest };
+    var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .view = .{ .scratch = .{ .gpa = gpa } }, .rest = rest };
+    defer self.view.deinit();
     defer self.reporter.deinit();
     defer self.editor.deinit();
     defer self.parser.deinit();
@@ -842,6 +877,7 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
 test {
     _ = commands;
     _ = completion;
+    _ = View;
     _ = input;
     _ = Editor;
     _ = reports;

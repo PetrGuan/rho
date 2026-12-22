@@ -170,6 +170,27 @@ pub const Editor = struct {
         self.draft.?.free(self.gpa);
         self.draft = null;
     }
+    /// A bounded read-only detail will visit every row. Segment it once, not once per LF.
+    pub fn indexAll(self: *Editor) !void {
+        self.indexed_from = 0;
+        self.indexed = 0;
+        if (self.text.items.len != 0) try self.extendIndex(self.text.items.len);
+    }
+    fn extendIndex(self: *Editor, end: usize) !void {
+        const text = self.text.items;
+        const capacity = self.boundaries.capacity();
+        if (capacity <= text.len) try self.boundaries.resize(self.gpa, @min(limits.max.frame + 1, @max(text.len + 1, capacity * 2)), false);
+        // CoreFoundation can group a following combining mark with a control byte.
+        var pos = self.indexed;
+        for (self.pastes.slots.items) |slot| {
+            if (slot.at < pos) continue;
+            if (slot.at >= end) break;
+            try unicode.markClusters(text[0..slot.at], pos, &self.boundaries);
+            pos = slot.at + 1;
+        }
+        try unicode.markClusters(text[0..end], pos, &self.boundaries);
+        self.indexed = end;
+    }
     fn indexThrough(self: *Editor, byte: usize) !void {
         if (byte >= self.indexed_from and byte < self.indexed) return;
         const text = self.text.items;
@@ -177,23 +198,12 @@ pub const Editor = struct {
             self.indexed_from = unicode.clusterStart(text, byte);
             self.indexed = self.indexed_from;
         }
-        const capacity = self.boundaries.capacity();
-        if (capacity <= text.len) try self.boundaries.resize(self.gpa, @min(limits.max.frame + 1, @max(text.len + 1, capacity * 2)), false);
         var span: usize = 1024;
         while (self.indexed <= byte) : (span *= 2) {
             var end = @min(text.len, byte + span);
             if (std.mem.findScalar(u8, text[byte..end], '\n')) |i| end = byte + i + 1;
             while (end < text.len and text[end] & 0xc0 == 0x80) end += 1;
-            // CoreFoundation can group a following combining mark with a control byte.
-            var pos = self.indexed;
-            for (self.pastes.slots.items) |slot| {
-                if (slot.at < pos) continue;
-                if (slot.at >= end) break;
-                try unicode.markClusters(text[0..slot.at], pos, &self.boundaries);
-                pos = slot.at + 1;
-            }
-            try unicode.markClusters(text[0..end], pos, &self.boundaries);
-            self.indexed = end;
+            try self.extendIndex(end);
             if (end == text.len or text[end - 1] == '\n') return;
             // A partial final cluster can still grow. Extend geometrically if it spans the cursor.
             self.indexed -= 1;
@@ -343,7 +353,7 @@ pub const Editor = struct {
         if (self.text.items[at] != 0) return null;
         return self.pastes.badge(at, columns);
     }
-    fn previewCells(g: Bytes, width: usize) usize {
+    pub fn previewCells(g: Bytes, width: usize) usize {
         if (g[g.len - 1] == '\n') return 2;
         if (g.len > 2 * width) return g.len;
         var cells: usize = 0;

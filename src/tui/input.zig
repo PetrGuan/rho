@@ -19,6 +19,9 @@ pub const Key = union(enum) {
     down,
     history_previous,
     history_next,
+    transcript,
+    page_up,
+    page_down,
     clear,
     kill,
     interrupt,
@@ -299,6 +302,9 @@ pub const Parser = struct {
                 1, 7 => sink.key(.home),
                 3 => sink.key(.delete),
                 4, 8 => sink.key(.end),
+                5 => sink.key(.page_up),
+                6 => sink.key(.page_down),
+                17 => sink.key(.transcript),
                 else => {},
             };
         }
@@ -369,6 +375,12 @@ fn modified(cp: u21, shifted: ?u21, base: ?u21, encoded: u21, sink: anytype) !vo
         if (control(@intCast(cp))) |k| try sink.key(k);
         return;
     }
+    if (flags == 0) switch (cp) {
+        57354 => return sink.key(.page_up),
+        57355 => return sink.key(.page_down),
+        57369 => return sink.key(.transcript),
+        else => {},
+    };
     if (cp >= 57344 and cp <= 63743) return;
     const ch = if (flags == 1) shifted orelse cp else cp;
     if (ch < 32 or ch == 127) return;
@@ -386,6 +398,18 @@ const Probe = struct {
         self.index += 1;
     }
 };
+
+test "split viewport keys stay distinct from releases and from bracketed paste text" {
+    const bytes = "\x1b[17~\x1b[5~\x1b[6~\x1b[57369u\x1b[57369;1:3u\x1b[200~\x1b[17~\x1b[201~";
+    for (0..bytes.len + 1) |cut| {
+        var p = Parser{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var sink = Probe{ .wanted = &.{ .transcript, .page_up, .page_down, .transcript, .{ .paste = "\x1b[17~" } } };
+        try p.feed(bytes[0..cut], 0, &sink);
+        try p.feed(bytes[cut..], 1, &sink);
+        try std.testing.expectEqual(sink.wanted.len, sink.index);
+    }
+}
 
 test "CSI, OSC, aborted replies, UTF-8, bracketed paste and Kitty alternate layout survive any cut" {
     const raw = "\x1b]7501;?\x1b\\\x1b[?7u\x1b[?1;2c\x1b]11;blah\x18A\x1bPxyz\x1a月\x1b[200~x\r\ny🍎\x1b[201~\x1b[1089::99;5u\x1b[99;5:3u\x1b[13;2u\x1b[D\r";
