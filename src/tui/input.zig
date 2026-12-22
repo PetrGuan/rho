@@ -23,6 +23,9 @@ pub const Key = union(enum) {
     history_previous,
     history_next,
     transcript,
+    search,
+    search_next,
+    search_previous,
     page_up,
     page_down,
     clear,
@@ -451,6 +454,8 @@ pub const Parser = struct {
                         self.used = 1;
                     } else if (byte >= 32 and byte != 127) {
                         try sink.key(.{ .text = &.{byte} });
+                    } else if (self.in_view and byte == 7) {
+                        try sink.key(.search_next);
                     } else if (control(byte)) |action| try sink.key(action);
                 },
                 else => unreachable,
@@ -621,7 +626,7 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     const key = action orelse return;
     // A held key can outlive the view, menu or confirmation that received its press.
     if (repeated) switch (key) {
-        .enter, .confirm, .tab, .escape, .transcript, .interrupt, .eof, .pause => return,
+        .enter, .confirm, .tab, .escape, .transcript, .search, .interrupt, .eof, .pause => return,
         else => {},
     };
     try sink.key(key);
@@ -660,6 +665,10 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         const ch = if (cp > 127) base orelse cp else cp;
         if (ch > 127) return;
         const code: u8 = @intCast(ch);
+        if (parser.in_view and !parser.stale) {
+            if (flags == 5 and std.ascii.toLower(code) == 'f') return keyEvent(.search, repeated, sink);
+            if ((flags == 4 or flags == 5) and std.ascii.toLower(code) == 'g') return sink.key(if (flags == 4) .search_next else .search_previous);
+        }
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
         if (flags == 4) return keyEvent(action, repeated, sink);
         // Dropping Shift/Option can change both the binding and its wire encoding.

@@ -22,7 +22,18 @@ zig build -Doptimize=ReleaseSmall
 - 返回时先恢复原草稿和撤销，排空积压的输入后才显示主屏光标。积压的 Enter、Ctrl+C 和 Ctrl+D 不作用于刚恢复的编辑器。连续按 Esc 时也等最后一个 Esc 分类后再交回光标。
 - 进入、收到缩放通知或视图类型改变时重画备用屏，普通选中项移动只更新变动行，关闭帮助时整行恢复下方内容。详情按字形估算列宽；备用屏内禁用自动折行，离开前重新开启，避免歧义宽度覆盖下一行。挂起先退回主屏并还原终端；继续后重新进入原视图。终端必须支持 ANSI 备用屏与光标定位。断管、模拟器故障或无法接收退出序列时不能保证显示状态恢复。
 
-参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑、鼠标选择或搜索算作已支持。
+参考固定 Pi 的[重绑定与焦点](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1056-L1110)、[备用屏生命周期](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L356-L451)、[滚动](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L768-L815)和[变化行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L1705-L1799)。`python3 -B tests/compare_view.py /path/to/pinned-pi zig-out/bin/rho` 比较 256 条记录、4 种正文高度、64 个滚动窗口的行内容；[真实 PTY 用例](../tests/transcript_cases.py)另查切换、缩放、覆盖和清理。没有把 Pi 的完整全屏编辑或鼠标选择算作已支持。
+
+### 查找历史正文
+
+F6 进入列表，再按 `/` 或支持增强键盘协议的 Ctrl+Shift+F。标题行显示结果序号、查询和 `|` 光标。Enter、↓ 或 Ctrl+G 到下一处，Shift+Enter、↑ 或 Ctrl+Shift+G 到上一处，两端循环。PageUp/PageDown 仍翻动列表。Esc 或 Ctrl+Shift+F 收起查找；在命中项按 Enter 可直接打开对应行。Ctrl+C 和 Ctrl+D 在查找时只返回列表，F6 直接返回主屏。
+
+- 查询最多 256 个 UTF-8 字节，独立编辑、粘贴和撤销。粘贴中的换行和制表符视为空格，不当作按键。在查找框内 `?`、`q`、斜杠命令都是查找文字。查询不进入主屏草稿、输入历史、模型请求或会话日志。
+- 按[固定 Pi 的字面匹配规则](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/alt-screen-search.ts#L103-L166)折叠连续空白，忽略 Unicode 简单大小写差异。匹配不重叠，不执行正则。选中项在命中附近显示摘录；有色终端加下划线，无色时有空间就用方括号标出。显示不切开字形。
+- Rho 搜索当前历史视图的**单条消息详情文字**（每条最多 64 KiB）。可跨原文换行，不把屏宽造成的软折行当成空格，也不跨两条消息拼接。图片只查 `[image]` 文字，不查数据和未显示的元信息。最多保留最早 4,096 处命中，计数带 `+` 时请缩小查询。不是跨会话搜索。
+- 查询以当前视口为起点，进一步输入后优先靠近上次选中的消息。查找与输入同一所有者，分批处理，查询变更时停止旧扫描；关闭后不保留可回调的后台任务。窄屏下标题以 `~` 表示扫描中、`-` 表示无匹配、`!` 表示输入被拒绝或功能不可用。
+
+`python3 -B tests/compare_find.py /path/to/pinned-pi zig-out/bin/rho` 对照同一消息内的命中数与逐次选中位置。参考 Pi 的[导航和焦点恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/tui-alt-screen.ts#L541-L678)，另以[真实 PTY](../tests/find_cases.py)核对内容、控制串、缩放与取消。
 
 ### 图片预览
 

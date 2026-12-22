@@ -7,13 +7,14 @@ const msg = @import("../protocol/message.zig");
 const Session = @import("../session.zig").Session;
 const Editor = @import("editor.zig").Editor;
 const Key = @import("input.zig").Key;
+const search = @import("find.zig");
 const Bytes = []const u8;
 const detail_limit = 64 * 1024;
 const instructions = [_]Bytes{
     "History keys (read only)",
     "Up/Down: one row   PgUp/PgDn: one page",
     "Home/End: first or last",
-    "Enter: open or close message",
+    "Enter: open or close message   /: find in list",
     "Esc: back   F6: return to draft",
     "U user   A assistant   T tool   S summary   C custom",
 };
@@ -35,11 +36,13 @@ const Pictures = struct {
 };
 const Paint = union(enum) {
     heading: usize,
+    find_heading: u64,
+    find_legend,
     legend,
     help: usize,
     empty,
     blank,
-    entry: struct { index: usize, selected: bool },
+    entry: struct { index: usize, selected: bool, hit: ?search.Hit },
     detail: usize,
 };
 const Frame = struct {
@@ -49,16 +52,19 @@ const Frame = struct {
     selected: usize,
     detail: bool,
     help: bool,
+    query: ?u64,
+    hit: ?search.Hit,
 
     fn row(self: Frame, y: usize) Paint {
         if (self.help and y < instructions.len) return .{ .help = y };
+        if (y == 0 and self.query != null) return .{ .find_heading = self.query.? };
         if (y == 0 and self.size.rows > 1) return .{ .heading = if (self.detail) self.top else self.selected };
-        if (self.size.rows > 2 and y + 1 == self.size.rows) return .legend;
+        if (self.size.rows > 2 and y + 1 == self.size.rows) return if (self.query != null) .find_legend else .legend;
         const index = self.top + (y -| 1);
         if (self.count == 0 and index == 0) return .empty;
         if (index >= self.count) return .blank;
         if (self.detail) return .{ .detail = index };
-        return .{ .entry = .{ .index = index, .selected = self.selected == index } };
+        return .{ .entry = .{ .index = index, .selected = self.selected == index, .hit = if (self.hit != null and self.hit.?.ordinal == index) self.hit else null } };
     }
 };
 
@@ -67,6 +73,8 @@ pub const View = struct {
     indices: std.ArrayList(u32) = .empty,
     lines: std.ArrayList(Line) = .empty,
     pictures: Pictures = .{},
+    finder: ?*search.Find = null,
+    hit: ?search.Hit = null,
     detail: bool = false,
     help: bool = false,
     previous: enum { opened, back, other } = .opened,
@@ -80,6 +88,7 @@ pub const View = struct {
     last: ?Frame = null,
 
     pub fn deinit(self: *View) void {
+        self.endFind();
         self.indices.deinit(self.scratch.gpa);
         self.lines.deinit(self.scratch.gpa);
         self.scratch.deinit();
@@ -105,6 +114,8 @@ pub const View = struct {
         self.last = null;
     }
     pub fn close(self: *View) void {
+        self.endFind();
+        self.hit = null;
         self.detail = false;
         self.help = false;
         self.previous = .opened;
@@ -115,6 +126,37 @@ pub const View = struct {
     }
     fn message(self: *const View, s: *const Session, index: usize) msg.Message {
         return s.history.entries.items[self.indices.items[index]].message;
+    }
+    fn endFind(self: *View) void {
+        if (self.finder) |find| find.destroy();
+        self.finder = null;
+    }
+    pub fn searching(self: *const View) bool {
+        return self.finder != null and self.finder.?.pending;
+    }
+    fn selectHit(self: *View, find: *const search.Find) void {
+        self.hit = find.hit();
+        if (self.hit) |h| self.selected = h.ordinal;
+    }
+    /// No worker borrows the projection. A new query or a closed view retires all old work.
+    pub fn advance(self: *View, s: *const Session) !bool {
+        const find = self.finder orelse return false;
+        if (!find.pending) return false;
+        const stop = @min(self.indices.items.len, find.next + 512);
+        var bytes: usize = 0;
+        while (find.next < stop and bytes < 128 * 1024 and !find.truncated) {
+            _ = try collect(&self.scratch, self.message(s, find.next), detail_limit, null);
+            bytes += self.scratch.text.items.len;
+            find.scan(self.scratch.text.items) catch |err| {
+                if (err != error.UnicodeLibraryUnavailable) return err;
+                find.reject("Unicode unavailable");
+                return true;
+            };
+        }
+        if (find.next != self.indices.items.len and !find.truncated) return false;
+        find.finish();
+        self.selectHit(find);
+        return true;
     }
     fn move(self: *View, k: Key, height: usize) void {
         const page = @max(1, height -| 2);
@@ -135,10 +177,33 @@ pub const View = struct {
             .end => max,
             else => cursor.*,
         };
+        if (self.hit != null and self.hit.?.ordinal != self.selected) self.hit = null;
     }
     /// true returns focus to the original editor; no key is forwarded or submitted.
     pub fn input(self: *View, k: Key, s: *const Session, size: tty.Size) !bool {
-        if (k == .transcript or k == .eof or k == .interrupt) return true;
+        if (k == .transcript) return true;
+        if (self.finder) |find| {
+            if (k == .escape or k == .search or k == .interrupt or k == .eof) {
+                self.endFind();
+                self.previous = .back;
+            } else if (k == .page_up or k == .page_down) {
+                try self.layout(size);
+                self.move(k, size.rows);
+            } else {
+                try find.input(k);
+                self.selectHit(find);
+            }
+            return false;
+        }
+        if (k == .eof or k == .interrupt) return true;
+        if (!self.help and !self.detail and (k == .search or (k == .text and std.mem.eql(u8, k.text, "/")))) {
+            try self.layout(size);
+            self.finder = try search.Find.create(self.scratch.gpa, self.top);
+            self.hit = null;
+            self.previous = .other;
+            self.last = null;
+            return false;
+        }
         const back = k == .escape or (k == .text and std.mem.eql(u8, k.text, "q"));
         if (back and !self.help and !self.detail) return true;
         self.previous = if (back) .back else .other;
@@ -167,6 +232,7 @@ pub const View = struct {
                 self.scroll = 0;
                 self.wrapped = 0;
                 try self.layout(size);
+                if (self.hit) |h| self.locate(h.from);
             }
         } else {
             try self.layout(size);
@@ -245,6 +311,7 @@ pub const View = struct {
         for (self.lines.items, 0..) |part, i| {
             if (part.from > byte) break;
             self.scroll = i;
+            if (part.picture != null and byte < part.to) break;
         }
     }
     fn placements(self: *const View, frame: Frame) kitty.Slots {
@@ -282,7 +349,16 @@ pub const View = struct {
     fn paintFrame(self: *View, term: *tty.Terminal, s: *const Session) !void {
         const size = term.size();
         try self.layout(size);
-        const frame: Frame = .{ .size = size, .top = if (self.detail) self.scroll else self.top, .count = if (self.detail) self.lines.items.len else self.indices.items.len, .selected = self.selected, .detail = self.detail, .help = self.help };
+        const frame: Frame = .{
+            .size = size,
+            .top = if (self.detail) self.scroll else self.top,
+            .count = if (self.detail) self.lines.items.len else self.indices.items.len,
+            .selected = self.selected,
+            .detail = self.detail,
+            .help = self.help,
+            .query = if (self.finder) |f| f.revision else null,
+            .hit = self.hit,
+        };
         const full = self.last == null or !std.meta.eql(self.last.?.size, size) or self.last.?.detail != frame.detail;
         if (!full and std.meta.eql(self.last.?, frame)) return;
         var next: kitty.Slots = undefined;
@@ -313,7 +389,9 @@ pub const View = struct {
         const ascii: Bytes = switch (item) {
             .blank => return,
             .help => |i| instructions[i],
-            .legend => if (self.detail) "Esc: list  Up/Down  PgUp/PgDn  F6: return" else "F6: return  Enter: open  PgUp/PgDn  ?: keys",
+            .legend => if (self.detail) "Esc: list  Up/Down  PgUp/PgDn  F6: return" else "F6: return  Enter: open  /: find  PgUp/PgDn  ?: keys",
+            .find_heading => return self.finder.?.draw(t, width),
+            .find_legend => "Enter: next  Shift+Enter: previous  Esc: list",
             .empty => "No conversation yet",
             .heading => |pos| if (self.detail)
                 try std.fmt.bufPrint(&buf, "Message {d} ({s}) {d}/{d}{s}", .{ self.selected + 1, @tagName(self.message(s, self.selected).role), pos + 1, frame.count, if (self.clipped) @as(Bytes, " [clipped]") else "" })
@@ -339,6 +417,10 @@ pub const View = struct {
                 try t.write(prefix[0..@min(width, prefix.len)]);
                 if (width <= prefix.len) return;
                 const room = width - prefix.len;
+                if (row.hit) |h| {
+                    const clipped = try collect(&self.scratch, m, detail_limit, null);
+                    return search.preview(t, &self.scratch, h, room, clipped);
+                }
                 const more = try collect(&self.scratch, m, 2 * room + 8, null);
                 const text = self.scratch.text.items;
                 const view = try self.scratch.window(room);
@@ -392,6 +474,7 @@ fn collect(e: *Editor, m: msg.Message, max: usize, pictures: ?*Pictures) !bool {
 
 test {
     _ = kitty;
+    _ = search;
 }
 
 test "viewer ordinal index follows memory checkpoint projection, not the raw journal" {
@@ -421,6 +504,32 @@ test "viewer ordinal index follows memory checkpoint projection, not the raw jou
     try session.reset();
     try view.open(&session);
     try t.expect(view.selected == 0 and view.indices.items.len == 0);
+}
+
+test "Find yields to edits and disposal without publishing a partial result" {
+    const t = std.testing;
+    var s = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "m" }, .provider = undefined };
+    defer s.deinit();
+    for (0..513) |i| _ = try s.history.append(t.allocator, .{ .role = .user, .content = &.{.{ .text = if (i == 512) "new" else "old" }} });
+    var view = View{ .scratch = .{ .gpa = t.allocator } };
+    defer view.deinit();
+    try view.open(&s);
+    _ = try view.input(.search, &s, .{});
+    _ = try view.input(.{ .text = "old" }, &s, .{});
+    try t.expect(!try view.advance(&s));
+    try t.expect(view.searching() and view.hit == null and view.selected == 512);
+    _ = try view.input(.clear, &s, .{});
+    _ = try view.input(.{ .text = "new" }, &s, .{});
+    try t.expect(!try view.advance(&s));
+    try t.expect(try view.advance(&s));
+    try t.expectEqual(1, view.finder.?.hits.items.len);
+    try t.expectEqual(512, view.hit.?.ordinal);
+    _ = try view.input(.backspace, &s, .{});
+    try t.expect(!try view.advance(&s));
+    view.close();
+    try s.reset();
+    try t.expect(!try view.advance(&s));
+    try t.expect(!view.searching() and view.hit == null);
 }
 
 fn exercise(gpa: std.mem.Allocator) !void {

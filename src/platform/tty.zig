@@ -89,6 +89,13 @@ test "a failed final termios restore cannot leave the terminal owner stuck" {
     try t.expect(active == null and !os.terminal_owned.load(.seq_cst));
 }
 
+pub fn replaced(ch: u21) bool {
+    return switch (ch) {
+        0...8, 11...31, 0x7f...0x9f, 0x2028...0x202e, 0x2066...0x2069 => true,
+        else => false,
+    };
+}
+
 pub const Size = struct { columns: usize = 80, rows: usize = 24 };
 // Kitty keyboard stacks are per screen. Pop before switching back to the main screen.
 const exit_view = "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[<u\x1b[?2004l\x1b[?1049l";
@@ -328,8 +335,7 @@ pub const Terminal = struct {
             const text: Bytes = switch (ch) {
                 '\n' => if (multiline) "\r\n" else "↵",
                 '\t' => " ",
-                0...8, 11...31, 0x7f...0x9f, 0x2028...0x202e, 0x2066...0x2069 => "?",
-                else => bytes[start_byte..it.i],
+                else => if (replaced(ch)) "?" else bytes[start_byte..it.i],
             };
             if (len + text.len > buf.len) {
                 try self.write(buf[0..len]);

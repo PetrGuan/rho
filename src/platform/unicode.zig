@@ -41,6 +41,27 @@ pub fn normalize(a: std.mem.Allocator, text: []const u8, form: Form) ![]const u8
     return out;
 }
 
+/// Unicode simple case folding retains a one-scalar mapping for literal search.
+pub const Fold = struct {
+    const sys = @import("system");
+    lib: ?std.DynLib = null,
+    convert: ?@TypeOf(&sys.u_foldCase) = null,
+
+    pub fn deinit(self: *Fold) void {
+        if (self.lib) |*lib| lib.close();
+    }
+    pub fn scalar(self: *Fold, cp: u21) !u21 {
+        if (cp < 128) return std.ascii.toLower(@intCast(cp));
+        if (self.convert == null) {
+            var lib = std.DynLib.openZ("/usr/lib/libicucore.A.dylib") catch return error.UnicodeLibraryUnavailable;
+            errdefer lib.close();
+            self.convert = try symbol(&lib, @TypeOf(&sys.u_foldCase), "u_foldCase");
+            self.lib = lib;
+        }
+        return @intCast(self.convert.?(@intCast(cp), sys.U_FOLD_CASE_DEFAULT));
+    }
+};
+
 /// Find a break independent of earlier context (UAX #29). Otherwise start at the hard line.
 pub fn clusterStart(text: []const u8, byte: usize) usize {
     var right = byte;

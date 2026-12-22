@@ -19,7 +19,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -577,15 +577,14 @@ const Ui = struct {
             .pause, .attributes, .kitty, .status => {},
             .ambiguous_edit, .review_restored => return,
             else => {
-                // In the read-only view text keys change focus, never repeat an edit.
-                if (k == .text) self.parser.pressed = null;
+                if (k == .text and self.view.finder == null) self.parser.pressed = null;
                 if (k == .escape) self.parser.dismissedEscape();
                 // A signal can return focus without the next key releasing a held navigation key.
                 if (k != .enter) self.parser.discardKey(k);
                 if (try self.view.input(k, self.out.session, self.term.size())) {
                     if (self.parser.encoding != .event) {
                         if (k == .text) self.parser.returned_by = .{ .key = .text, .encoding = self.parser.encoding, .code = 'q' };
-                        if ((self.view.previous == .opened and k == .transcript) or
+                        if (self.view.finder != null or (self.view.previous == .opened and k == .transcript) or
                             (self.view.previous == .back and k != .transcript)) self.review_on_submit = true;
                     }
                     return self.leaveView();
@@ -866,6 +865,7 @@ const Ui = struct {
                 self.editor.rows.resize(self.term.columns() -| 3);
                 self.redraw = true;
             }
+            if (self.parser.in_view and try self.view.advance(self.out.session)) self.redraw = true;
             try self.term.cursor(!self.parser.in_view and self.parser.handoff == .none and (!self.run.active() or self.dialog != null));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
@@ -897,7 +897,7 @@ const Ui = struct {
                 .{ .fd = self.picker.watch(0, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
                 .{ .fd = self.picker.watch(1, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
             };
-            const n = c.poll(&fds, fds.len, 50);
+            const n = c.poll(&fds, fds.len, if (self.view.searching()) 0 else 50);
             if (n < 0) {
                 if (c.errno(n) == .INTR) continue;
                 return error.TerminalLost;
