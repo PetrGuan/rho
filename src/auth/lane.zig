@@ -45,11 +45,10 @@ pub const Lane = struct {
     pub fn acquire(a: Allocator, dir: dirs.Directory, reader: anytype, name: [:0]const u8, mode: enum { create, inspect, api_key, recover, restore }, cancel: *const os.Cancel) !Lane {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const credentials = try dirs.credentialFiles(a, try os.cwd(&buf), reader.location, &.{});
-        try credentials.checkWrite(a, dir.root, name, cancel);
-        const entry = try tree.lookup(dir.root.fd, name.ptr);
+        const initial = try credentials.checkedEntry(a, dir.root, name, cancel);
+        const entry = if (mode == .api_key) initial else try tree.lookup(dir.root.fd, name.ptr);
         if (entry) |old| {
             try dir.validate(old);
-            if (@hasDecl(@import("root"), "markerObserved")) @import("root").markerObserved();
             // A missing or empty replacement must not erase the first observation.
             if (mode == .api_key and old.size != 0) return error.RotationNeedsReview;
         } else if (mode == .api_key) return error.FileNotFound;
