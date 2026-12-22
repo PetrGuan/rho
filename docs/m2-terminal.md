@@ -15,9 +15,9 @@ zig build -Doptimize=ReleaseSmall
 
 ## 编辑器的视觉行
 
-↑/↓ 按硬换行和当前可用列宽软换行。遇到空行、短行或跨越目标列的宽字形，光标停在可以到达的边界；下一行足够长时回到原目标列。左右移动、编辑、恢复草稿或列宽改变会重新确定目标。到首行再按 ↑ 先回到草稿开头，在开头按 ↑ 取历史；末行按 ↓ 到末尾，在浏览历史时则取下一项。Ctrl+P/N 不经过这些步骤。与 Pi 不同，Rho 保留原有的历史末尾落点，退回草稿时恢复进入历史前的光标。历史与撤销副本不会被后续编辑改写。
+↑/↓ 按硬换行和当前可用列宽软换行。遇到空行、短行或跨越目标列的宽字形，光标停在可以到达的边界；下一行足够长时回到原目标列。左右移动、编辑、恢复草稿或列宽改变会重新确定目标。到首行再按 ↑ 先回到草稿开头，在开头按 ↑ 取历史；末行按 ↓ 先到末尾，在末尾再按 ↓ 取下一项或还原草稿。Ctrl+P/N 不经过这些步骤。与 Pi 不同，Rho 保留原有的历史末尾落点，退回草稿时恢复进入历史前的光标。历史与撤销副本不会被后续编辑改写。
 
-主屏还是单行横向视窗，`↵` 是换行的预览，不占下一行的目标列。导航使用终端宽度减去 `> ` 和一列光标余量，至少一列。软换行只影响定位，不写入发送内容。参考 Pi 的[软换行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L120-L211)、[列恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1433-L1563)、[历史快捷键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/test/editor-history-keybindings.test.ts#L14-L43)和[撤销快照](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/undo-stack.ts#L1-L29)。Rho 用显示单元而非 UTF-16 列号：系统 `wcwidth_l` 只用独立 UTF-8 locale，常见旗帜、带肤色或 ZWJ 的 emoji 按两列，制表符按预览的一格算。终端字体、歧义宽度、未知组合及 CJK 分词可能不同。`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置；宽字形另做本机用例，不以 ASCII 差分代替。
+主屏还是单行横向视窗，`↵` 是换行的预览，不占下一行的目标列。导航使用终端宽度减去 `> ` 和一列光标余量，至少一列。软换行只影响定位，不写入发送内容。参考 Pi 的[软换行](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L120-L211)、[列恢复](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/components/editor.ts#L1433-L1563)、[历史快捷键](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/test/editor-history-keybindings.test.ts#L14-L43)和[撤销快照](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/undo-stack.ts#L1-L29)。Rho 用显示单元而非 UTF-16 列号：系统 `wcwidth_l` 只用独立 UTF-8 locale，常见旗帜、带肤色或 ZWJ 的 emoji 按两列，制表符按预览的一格算。终端字体、歧义宽度、未知组合及 CJK 分词可能不同。因此绘制仍按每个非 ASCII 标量最多两列保守裁切，不在字形中间截断；单个字形放不下时用 `?` 预览，提交时保留原文。`python3 -B tests/compare_editor.py /path/to/pinned-pi zig-out/test/rho` 对照固定 Pi 编辑器和真实 PTY 提交的位置；宽字形另做本机用例，不以 ASCII 差分代替。
 
 ## 逐次确认
 

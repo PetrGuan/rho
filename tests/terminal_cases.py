@@ -809,6 +809,15 @@ class TerminalCases:
         sent=[e['body']['messages'][-1]['content'][0]['text'] for e in t.trace if e['type']=='request']
         self.assertEqual(sent,[expected for _,_,expected in cases])
 
+    def test_pty_editor_marks_oversized_clusters_without_altering_submission(self):
+        text='a'+'\u0301'*8192
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(READY);t.send(b'\x1b[200~'+text.encode()+b'\x1b[201~');t.until(READY+b'?')
+            t.send(b'\x01');t.until(READY+b'\x1b7?\x1b8')
+            t.send(b'\r');t.until('done:月'.encode());t.until(READY);t.send(b'\x04')
+        request,=[e['body'] for e in t.trace if e['type']=='request']
+        self.assertEqual(request['messages'][-1]['content'][0]['text'],text)
+
     def test_pty_editor_soft_wrap_reflows_on_resize(self):
         with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
             t.until(READY);t.size(11);t.until(READY)

@@ -43,6 +43,7 @@ pub const Rows = struct {
         try self.starts.resize(e.gpa, text.len + 1, false);
         self.starts.unsetAll();
         self.starts.set(0);
+        if (text.len > 0) try e.indexThrough(text.len - 1);
         var pos: usize = 0;
         var used: usize = 0;
         var previous: Kind = .other;

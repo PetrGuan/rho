@@ -89,11 +89,24 @@ pub const Editor = struct {
         self.gpa.free(self.draft.?.text);
         self.draft = null;
     }
-    fn index(self: *Editor) !void {
-        if (self.indexed == self.text.items.len) return;
-        try self.boundaries.resize(self.gpa, self.text.items.len + 1, false);
-        try unicode.markClusters(self.text.items, self.indexed, &self.boundaries);
-        self.indexed = self.text.items.len;
+    /// A join near the start of a large draft needs only the cluster containing `byte`.
+    pub fn indexThrough(self: *Editor, byte: usize) !void {
+        if (byte < self.indexed) return;
+        const text = self.text.items;
+        const capacity = self.boundaries.capacity();
+        if (capacity <= text.len) try self.boundaries.resize(self.gpa, @min(limits.max.frame + 1, @max(text.len + 1, capacity * 2)), false);
+        var span: usize = 1024;
+        while (self.indexed <= byte) : (span *= 2) {
+            var end = @min(text.len, byte + span);
+            if (std.mem.findScalar(u8, text[byte..end], '\n')) |i| end = byte + i + 1;
+            while (end < text.len and text[end] & 0xc0 == 0x80) end += 1;
+            try unicode.markClusters(text[0..end], self.indexed, &self.boundaries);
+            self.indexed = end;
+            if (end == text.len or text[end - 1] == '\n') return;
+            // A partial final cluster can still grow. Extend geometrically if it spans the cursor.
+            self.indexed -= 1;
+            while (!self.boundaries.isSet(self.indexed)) self.indexed -= 1;
+        }
     }
     pub fn step(self: *Editor, cursor: usize, left: bool) !usize {
         const text = self.text.items;
@@ -103,7 +116,7 @@ pub const Editor = struct {
         if (left and pos != 0 and text[pos] == '\n' and text[pos - 1] == '\r') return pos - 1;
         if (!left and std.mem.startsWith(u8, text[pos..], "\r\n")) return pos + 2;
         if (text[pos] < 128 and (pos == 0 or text[pos - 1] < 128) and (pos + 1 == text.len or text[pos + 1] < 128)) return if (left) pos else pos + 1;
-        try self.index();
+        try self.indexThrough(pos);
         var at = if (left) pos else pos + 1;
         while (!self.boundaries.isSet(at)) {
             if (left) at -= 1 else at += 1;
@@ -128,7 +141,7 @@ pub const Editor = struct {
         self.cursor = from + bytes.len;
         if (self.cursor > 0 and self.cursor < self.text.items.len and self.text.items[self.cursor - 1] == '\r' and self.text.items[self.cursor] == '\n') self.cursor += 1;
         if (self.cursor < self.text.items.len and self.cursor != 0 and (self.text.items[self.cursor] >= 128 or self.text.items[self.cursor - 1] >= 128)) {
-            try self.index();
+            try self.indexThrough(self.cursor);
             while (!self.boundaries.isSet(self.cursor)) self.cursor += 1;
         }
         self.typing = typing;
@@ -156,30 +169,45 @@ pub const Editor = struct {
             return;
         }
         self.rows.preferred = null;
-        if (self.draft != null or (up and self.cursor == 0)) return self.recall(up);
-        self.cursor = if (up) 0 else self.text.items.len;
+        const edge = if (up) 0 else self.text.items.len;
+        if (self.cursor == edge) return self.recall(up);
+        self.cursor = edge;
     }
-    /// Clip only at whole clusters. A zero-width or huge combining run must not flood the TTY.
-    pub fn window(self: *Editor, columns: usize) !struct { start: usize, end: usize } {
+    const Window = struct { start: usize, end: usize, before: bool = false, after: bool = false };
+    /// Drawing must not wrap even if the terminal treats ambiguous scalars as wide.
+    pub fn window(self: *Editor, columns: usize) !Window {
         const text = self.text.items;
-        if (text.len <= columns / 2) return .{ .start = 0, .end = text.len };
-        var room = columns;
-        var start = self.cursor;
-        var end = start;
+        var room: usize = @min(columns, 4096);
+        if (text.len <= room / 2) return .{ .start = 0, .end = text.len };
+        var view: Window = .{ .start = self.cursor, .end = self.cursor };
         for ([_]bool{ true, false }) |left| {
+            const edge = if (left) &view.start else &view.end;
             while (room > 0) {
-                const at = if (left) start else end;
-                const next = try self.step(at, left);
-                if (next == at) break;
-                const g = text[@min(next, at)..@max(next, at)];
-                if (end - start + g.len > 16384) break;
-                const cells = if (g[g.len - 1] == '\n') 2 else @max(1, try self.rows.cells.width(g));
-                if (cells > room) break;
+                const next = try self.step(edge.*, left);
+                if (next == edge.*) break;
+                const g = text[@min(next, edge.*)..@max(next, edge.*)];
+                const cells = previewCells(g, room);
+                if (cells > room) {
+                    if (edge.* == self.cursor and cells > columns) {
+                        if (left) view.before = true else view.after = true;
+                        room -= 1;
+                    }
+                    break;
+                }
                 room -= cells;
-                if (left) start = next else end = next;
+                edge.* = next;
             }
         }
-        return .{ .start = start, .end = end };
+        return view;
+    }
+    fn previewCells(g: Bytes, room: usize) usize {
+        if (g[g.len - 1] == '\n') return 2;
+        if (g.len > 2 * room) return g.len;
+        var cells: usize = 0;
+        for (g) |byte| {
+            if (byte < 128) cells += 1 else if (byte >= 0xc0) cells += 2;
+        }
+        return cells;
     }
     pub fn edit(self: *Editor, key: Key) !void {
         if (key != .text) self.typing = false;
@@ -240,16 +268,16 @@ test "the draft window never cuts a grapheme and the updated index matches a fre
     defer clean.deinit();
     for ([_]Bytes{ "ab", "e", "\u{301}", "👩", "‍", "💻", "🇬", "🇧", "🇺", "🇸", "\r", "\n", "中" }) |part| {
         try e.edit(.{ .text = part });
-        try e.index();
+        try e.indexThrough(e.cursor - 1);
         try clean.loadDraft(e.text.items);
-        try clean.index();
+        try clean.indexThrough(clean.cursor - 1);
         for (0..e.cursor + 1) |i| try t.expectEqual(clean.boundaries.isSet(i), e.boundaries.isSet(i));
     }
     try e.loadDraft("e\u{301}👩‍💻");
-    const left = try e.window(2);
+    const left = try e.window(6);
     try t.expectEqualStrings("👩‍💻", e.text.items[left.start..left.end]);
     try e.edit(.home);
-    const right = try e.window(2);
+    const right = try e.window(3);
     try t.expectEqualStrings("e\u{301}", e.text.items[right.start..right.end]);
 }
 
@@ -275,6 +303,59 @@ test "dedicated history bypasses rows and undo snapshots cannot alias recalled e
     try e.edit(.history_next);
     try t.expectEqualStrings("pending\nxyz", e.text.items);
     try t.expectEqual("pending\nxy".len, e.cursor);
+}
+
+test "repair near the start is local and partial index pages never split a combining run" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    const tail: [16384]u8 = @splat('z');
+    try e.loadDraft("x\n中" ++ &tail);
+    try e.edit(.home);
+    try e.edit(.{ .text = "字" });
+    try t.expect(e.indexed <= "字x\n".len);
+    try e.loadDraft("x" ++ &tail);
+    try e.edit(.home);
+    try e.edit(.{ .text = "字" });
+    try t.expect(e.indexed < 2048);
+    var run: [4096]u8 = undefined;
+    for (0..run.len / 2) |i| @memcpy(run[i * 2 ..][0..2], "\u{301}");
+    const text = try std.mem.concat(t.allocator, u8, &.{ "a", &run, "b" });
+    defer t.allocator.free(text);
+    try e.loadDraft(text);
+    try e.edit(.home);
+    try e.edit(.right);
+    try t.expectEqual(1 + run.len, e.cursor);
+    try e.edit(.backspace);
+    try t.expectEqualStrings("b", e.text.items);
+}
+
+test "editing recalled text then moving to the edge does not discard the edit" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for ([_]Bytes{ "old", "recent" }) |text| {
+        try e.loadDraft(text);
+        try e.remember();
+    }
+    try e.edit(.history_previous);
+    try e.edit(.{ .text = "!" });
+    try e.edit(.up);
+    try t.expectEqual(0, e.cursor);
+    try e.edit(.down);
+    try t.expectEqualStrings("recent!", e.text.items);
+    try t.expectEqual(7, e.cursor);
+    try e.edit(.undo);
+    try t.expectEqualStrings("recent", e.text.items);
+}
+
+test "the preview allows two cells per ambiguous non-ASCII scalar" {
+    const t = std.testing;
+    var e: Editor = .{ .gpa = t.allocator };
+    defer e.deinit();
+    for (0..60) |_| try e.edit(.{ .text = "α" });
+    const window = try e.window(77);
+    try t.expectEqual(38 * "α".len, window.end - window.start);
 }
 
 test "restored CRLF is a single editable boundary, including after a join" {

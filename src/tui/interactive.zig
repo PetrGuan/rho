@@ -97,10 +97,12 @@ const Ui = struct {
         try t.write("> ");
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
+        if (view.before) try t.write("?");
         try t.draft(text[view.start..cursor], false);
-        if (view.end > cursor) {
+        if (view.end > cursor or view.after) {
             try t.write("\x1b7");
             try t.draft(text[cursor..view.end], false);
+            if (view.after) try t.write("?");
             try t.write("\x1b8");
         }
     }
