@@ -290,10 +290,7 @@ const Ui = struct {
     }
     fn submit(self: *Ui) !void {
         // Navigation after a held toggle may have recalled a different draft.
-        if (self.review_on_submit) {
-            try self.editor.edit(.review_restored);
-            self.review_on_submit = false;
-        }
+        if (self.review_on_submit) try self.editor.edit(.review_restored);
         const expanded = try self.editor.expanded();
         defer if (expanded) |bytes| self.editor.gpa.free(bytes);
         const text = expanded orelse self.editor.text.items;
@@ -354,8 +351,11 @@ const Ui = struct {
                 try self.newline();
             }
             self.editor.reviewed = .shown;
+            // Keep this requirement across older undo and history snapshots until Ctrl+Y or cancel.
+            self.review_on_submit = self.editor.review.?.reason == .focus;
             return;
         }
+        if (self.editor.reviewed == .shown) self.editor.reviewed = .pending;
         if (!self.out.ready() and !commands.offline(action)) return self.term.write("\r\n[Resources unavailable · fix and /reload or restart]\r\n");
         if (action == .quit or action == .exit) {
             self.stopping = true;
@@ -548,6 +548,7 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (self.dialog != null) return self.answer(k);
         if (self.hold_enter and (k == .enter or k == .confirm)) return;
+        if (self.restoring == .view and k == .enter and self.parser.encoding != .event) self.review_on_submit = true;
         if (self.restoring == .view and (k == .escape or k == .eof or k == .interrupt)) {
             self.parser.rememberExit(k);
             if (k == .escape) self.parser.dismissedEscape();
@@ -563,7 +564,8 @@ const Ui = struct {
             else => {
                 if (self.parser.encoding == last.encoding and std.meta.activeTag(k) == last.key) {
                     if (k == .escape) self.parser.dismissedEscape();
-                    return;
+                    if (k != .enter) return;
+                    self.review_on_submit = true;
                 }
                 self.parser.returned_by = null;
             },
@@ -603,7 +605,10 @@ const Ui = struct {
         // change requires a different, explicit key for the exact previewed draft.
         const confirming = self.editor.reviewed == .shown and self.editor.review.?.reason == .focus;
         if (k == .confirm) {
-            if (confirming and self.picker.active == null and !self.run.active() and !self.rejected and !self.parser.stale) try self.submit();
+            if (confirming and self.picker.active == null and !self.run.active() and !self.rejected and !self.parser.stale) {
+                self.review_on_submit = false;
+                try self.submit();
+            }
             return;
         }
         if (k == .enter and confirming and self.picker.active == null) return;

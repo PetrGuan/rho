@@ -155,13 +155,14 @@ pub const Parser = struct {
         self.stale = self.partial();
         if (self.state == .pasting) self.paste_mode = .ignore;
     }
+    const Ignore = struct {
+        parser: *Parser,
+        pub fn key(self: @This(), k: Key) !void {
+            if (k == .escape or k == .eof or k == .interrupt or k == .enter) self.parser.rememberExit(k);
+        }
+    };
+
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
-        const Ignore = struct {
-            parser: *Parser,
-            pub fn key(self_: @This(), k: Key) !void {
-                if (k == .escape or k == .eof or k == .interrupt) self_.parser.rememberExit(k);
-            }
-        };
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
@@ -203,6 +204,7 @@ pub const Parser = struct {
                 self.ambiguous_return = false;
                 self.prefix = 0;
                 // Legacy Option+Enter and Option+Backspace have a one-byte suffix.
+                if (byte == '\r') self.rememberExit(.enter);
                 if (byte == '\r' or byte == '\n' or byte == 8 or byte == 127) continue;
                 if (byte == '[' or byte == 'O' or byte == ']') {
                     self.begin(.possible_key);
@@ -358,7 +360,15 @@ pub const Parser = struct {
             // are terminal input even when there is no editor binding for them.
             if (navigation(byte) != null or std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
             if (params.len != 0 and (byte == 'u' or byte == '~' or (params[0] == '?' and byte == 'c'))) {
-                if (byte == '~' and std.mem.eql(u8, params, "200")) self.beginPaste(.ignore);
+                if (byte == '~' and std.mem.eql(u8, params, "200")) {
+                    self.beginPaste(.ignore);
+                } else {
+                    // Decode exactly as for a stale CSI split after the introducer.
+                    const stale = self.stale;
+                    self.stale = true;
+                    defer self.stale = stale;
+                    try self.dispatch(params, byte, Ignore{ .parser = self });
+                }
                 return true;
             }
         }

@@ -58,8 +58,8 @@ class TranscriptCases:
             self.assertEqual(log.read_bytes(),original);self.assertNotIn(b'[working',t.data)
             self.assertEqual(g.frame(F6),before)
             t.send(b'\x1b[17;1:1~');returned(t,cursor)
-            t.send(b'!\r');t.until('done:月'.encode());t.until(READY)
-            rows=g.frame(F6);self.assertIn('82/82',rows[0]);self.assertEqual(rows[5],'>A done:月')
+            t.send(b'!\r');t.until(b'Ctrl+Y to confirm');t.until(b'\x1b[?25h');t.send(CONFIRM)
+            t.until('done:月'.encode());t.until(READY);rows=g.frame(F6);self.assertIn('82/82',rows[0]);self.assertEqual(rows[5],'>A done:月')
             t.send(F6);returned(t);t.send(b'\x04')
         self.assertEqual(sent(t),['草稿a!b']);self.assertTrue(log.read_bytes().startswith(original))
         main=re.sub(re.escape(ALT)+b'.*?'+re.escape(MAIN),b'',bytes(t.data),flags=re.S)
@@ -183,10 +183,21 @@ class TranscriptCases:
                 g=Grid(t);first=g.frame(F6);t.send(key);returned(t)
                 self.assertEqual(g.frame(key+key+F6),first);t.send(F6+key);returned(t)
                 self.assertEqual(g.frame(key+key+F6),first)
-                if len(key)>1:
-                    t.send(F6+key[:-1]);returned(t);self.assertEqual(g.frame(key[-1:]+key+F6),first)
+                for cut in range(1,len(key)):
+                    t.send(F6+key[:cut]);returned(t);self.assertEqual(g.frame(key[cut:]+key+F6),first)
                 t.send(key);returned(t);t.send(b'\x1b[100;5:1u')
             self.assertEqual(sent(t),['hello'])
+
+    def test_pty_transcript_dropped_enter_and_review_follow_the_draft_through_undo_and_recall(self):
+        from compaction_cases import summary
+        self.auto_settings(enabled=False,keepRecentTokens=1)
+        with terminal(self,'--no-session',script=dict(responses=[summary('first'),summary('memo')])) as t:
+            t.until(READY);t.send(b'hello\r');t.until(b'first');t.until(READY);g=Grid(t)
+            t.send(b'/compact\x1b[200~x\x1b[201~');g.frame(F6);g.frame(UP);t.send(F6+b'\r');returned(t)
+            for keys,intent in ((b'',b'send original text'),(b'\x1f',b'summary may send history'),(b'\x10',b'send original text')):
+                t.send(keys+b'\r\r');t.until(b'Ctrl+Y to confirm: '+intent);t.until(b'\x1b[?25h')
+            t.send(b'\x03\x04')
+        self.assertEqual(sent(t),['hello']);self.assertNotIn(b'[Compacting',t.data)
 
     def test_pty_transcript_focus_review_is_not_confirmed_by_held_enter_or_old_keys(self):
         from compaction_cases import summary
