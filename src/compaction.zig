@@ -65,6 +65,7 @@ const Text = struct {
         var calls: Text = .{ .a = self.a };
         for (m.content) |b| switch (b) {
             .text => |s| try body.add(s),
+            .signed_text => |signed| try body.add(signed.text),
             .image => try body.add("[image omitted]"),
             .thinking => {},
             .call => |c| {
@@ -185,6 +186,7 @@ fn generate(s: *Session, model: chat.Model, payload: Bytes, result: *Text, usage
     var text: Text = .{ .a = a };
     for (answer.content) |block| switch (block) {
         .text => |value| try text.add(value),
+        .signed_text => |part| try text.add(part.text),
         .thinking => {},
         else => return error.InvalidSummary,
     };

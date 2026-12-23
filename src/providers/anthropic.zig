@@ -10,8 +10,8 @@ const Bytes = []const u8;
 const Raw = wire.Raw;
 const Blocks = std.ArrayList(Raw);
 const Frame = struct { role: enum { user, assistant, system }, content: []const Raw };
-const Policy = enum { prefer, require };
-pub const Strict = struct { name: Bytes, policy: Policy };
+const common = @import("replay_common.zig");
+pub const Strict = common.Strict;
 pub const Options = struct {
     model: Bytes,
     provider: Bytes = "anthropic",
@@ -42,41 +42,16 @@ const Payload = struct {
     thread: ?struct { type: enum { create, @"continue" }, previous_message_id: ?Bytes = null } = null,
 };
 
-fn eq(a: Bytes, b: Bytes) bool {
-    return std.mem.eql(u8, a, b);
-}
-fn nonblank(value: Bytes) !bool {
-    var it = (try std.unicode.Utf8View.init(value)).iterator();
-    while (it.nextCodepoint()) |cp| {
-        if (cp != 0x85 and !@import("../cli.zig").whitespace(cp)) return true;
-    }
-    return false;
-}
-fn raw(a: Allocator, value: anytype) !Raw {
-    if (try wire.encodedSize(value) > limits.max.record) return error.LimitExceeded;
-    return .{ .bytes = try wire.encode(a, value) };
-}
+const eq = common.eq;
+const nonblank = common.nonblank;
+const raw = common.raw;
+const object = common.object;
+const mapId = common.mapId;
 fn text(a: Allocator, value: Bytes) !Raw {
     return raw(a, .{ .type = "text", .text = value });
 }
 fn image(a: Allocator, value: msg.Image) !Raw {
     return raw(a, .{ .type = "image", .source = .{ .type = "base64", .media_type = value.mimeType, .data = value.data } });
-}
-fn object(a: Allocator, value: Raw) !Raw {
-    if (try wire.parse(a, value.bytes) != .object) return error.InvalidToolObject;
-    return value;
-}
-fn mapId(a: Allocator, id: Bytes) !Bytes {
-    if (id.len == 0) return error.InvalidToolId;
-    var buf: [64]u8 = undefined;
-    var n: usize = 0;
-    var it = (try std.unicode.Utf8View.init(id)).iterator();
-    while (it.nextCodepoint()) |ch| {
-        if (n == buf.len) break;
-        buf[n] = if (ch < 128 and (std.ascii.isAlphanumeric(@intCast(ch)) or ch == '-' or ch == '_')) @intCast(ch) else '_';
-        n += 1;
-    }
-    return a.dupe(u8, buf[0..n]);
 }
 
 const Projection = struct {
@@ -136,6 +111,7 @@ const Projection = struct {
         var parts: Blocks = .empty;
         for (m.content) |block| switch (block) {
             .text => |s| if (try nonblank(s)) try parts.append(a, try text(a, s)),
+            .signed_text => |p| if (try nonblank(p.text)) try parts.append(a, try text(a, p.text)),
             .thinking => |thought| {
                 const signature = thought.thinkingSignature orelse "";
                 if (same and signature.len > 0) {
@@ -167,8 +143,7 @@ const Projection = struct {
             (m.stopReason == .stop or m.stopReason == .toolUse)) self.checkpoint_id = m.responseId;
     }
     fn projected(self: *Projection, m: msg.Message) ![]const msg.Block {
-        if (self.opts.images != .enabled) return @import("chat_context.zig").blocks(self.a, .{ .id = self.opts.model, .images = self.opts.images }, m);
-        return @import("../attachments.zig").project(self.a, m.content, self.opts.resize, &self.image_budget);
+        return common.projected(self.a, self.opts, m, &self.image_budget);
     }
     fn user(self: *Projection, m: msg.Message) !void {
         var parts: Blocks = .empty;
@@ -361,10 +336,7 @@ pub const Rejection = struct {
 
     fn strictLimit(self: Rejection) bool {
         if (self.status != 400 or !eq(self.category, "invalid_request_error")) return false;
-        for ([_]Bytes{ "The compiled grammar is too large", "Too many strict tools (", "Schemas contains too many parameters with union types (" }) |phrase| {
-            if (std.mem.find(u8, self.message, phrase) != null) return true;
-        }
-        return false;
+        return common.strictLimit(self.message);
     }
     fn lostThread(self: Rejection) bool {
         const code = self.code orelse return false;

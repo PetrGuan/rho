@@ -546,9 +546,9 @@ pub const Session = struct {
             const a = replacements.allocator();
             var parts: ?[]msg.Block = null;
             var total: usize = 0;
-            for (value.content, 0..) |part, i| if (part == .text) {
-                const updated = try edit(self.hooks.ctx, a, part.text) orelse continue;
-                if (std.mem.eql(u8, updated, part.text)) continue;
+            for (value.content, 0..) |part, i| if (part.visibleText()) |text| {
+                const updated = try edit(self.hooks.ctx, a, text) orelse continue;
+                if (std.mem.eql(u8, updated, text)) continue;
                 replaced = true;
                 try limits.check(total, updated.len, limits.max.frame);
                 if (!std.unicode.utf8ValidateSlice(updated)) return error.InvalidUtf8;

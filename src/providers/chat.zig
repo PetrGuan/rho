@@ -94,7 +94,7 @@ pub const Decoder = struct {
             .call => .toolcall_start,
             .text => .text_start,
             .thinking => .thinking_start,
-            .image => unreachable,
+            .image, .signed_text => unreachable,
         }, .contentIndex = i });
         return i;
     }
@@ -318,7 +318,7 @@ pub const Decoder = struct {
             .text => |s| try self.update(.{ .type = .text_end, .contentIndex = i, .content = s }),
             .thinking => |s| try self.update(.{ .type = .thinking_end, .contentIndex = i, .content = s.thinking }),
             .call => |c| if (include_calls) try self.update(.{ .type = .toolcall_end, .contentIndex = i, .toolCall = c }),
-            .image => unreachable,
+            .image, .signed_text => unreachable,
         };
     }
 };

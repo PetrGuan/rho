@@ -814,9 +814,9 @@ const Ui = struct {
                 if (self.streamed) try self.newline();
                 if (self.streamed and e.textReplaced == true) try t.write("[Final text updated]\r\n");
                 if (!self.streamed or e.textReplaced == true) for (m.content) |part| {
-                    if (part != .text) continue;
+                    const text = part.visibleText() orelse continue;
                     try t.write("ρ ");
-                    try t.display(part.text, true);
+                    try t.display(text, true);
                     try self.newline();
                 };
                 if (m.stopReason == .@"error") {

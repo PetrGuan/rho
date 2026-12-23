@@ -20,7 +20,13 @@ const EditRow = struct { replacement: Body };
 
 fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, edited: bool, index: usize, parts: *?[]const Part) !msg.Block {
     const kind = try string(v, "type");
-    if (std.mem.eql(u8, kind, "text")) return .{ .text = try wire.str(v, "text") orelse return error.InvalidContent };
+    if (std.mem.eql(u8, kind, "text")) {
+        const text = try wire.str(v, "text") orelse return error.InvalidContent;
+        if (role == .assistant and !edited) if (try wire.str(v, "textSignature")) |signature| {
+            return .{ .signed_text = .{ .text = text, .textSignature = signature } };
+        };
+        return .{ .text = text };
+    }
     if (std.mem.eql(u8, kind, "thinking") and role == .assistant) {
         const redacted = wire.field(v, "redacted") orelse Value.null;
         if (redacted != .null and redacted != .bool) return error.InvalidContent;
@@ -82,7 +88,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
     m.timestamp = std.math.cast(i64, time) orelse return error.InvalidTimestamp;
     if (try wire.number(v, "durationMs")) |ms| m.durationMs = std.math.cast(i64, ms) orelse return error.InvalidTimestamp;
     if (role == .assistant) {
-        inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel" }) |key| @field(m, key) = try wire.str(v, key);
+        inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel", "reasoningPrefix" }) |key| @field(m, key) = try wire.str(v, key);
         m.stopReason = std.meta.stringToEnum(msg.Stop, try string(v, "stopReason")) orelse return error.InvalidFinishReason;
         if (m.stopReason == .pending) return error.IncompleteSessionTurn;
         if (wire.field(v, "requestOutcomeUnknown")) |unknown| {

@@ -49,6 +49,7 @@ fn estimate(a: Allocator, model: Model, m: msg.Message, projected: bool) !u64 {
     }
     for (try context.blocks(a, model, m)) |part| count += switch (part) {
         .text => |s| try chars(s),
+        .signed_text => |part_text| try chars(part_text.text),
         .image => 4800,
         .thinking, .call => return error.InvalidSummaryInput,
     };
