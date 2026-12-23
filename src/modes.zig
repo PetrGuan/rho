@@ -168,8 +168,7 @@ pub const Output = struct {
             return 1;
         }
         for (m.content) |b| {
-            if (b != .text) continue;
-            try writeText(b.text);
+            try writeText(b.visibleText() orelse continue);
             try os.write(1, "\n");
         }
         if (m.stopReason == .length) {

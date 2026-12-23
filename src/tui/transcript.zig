@@ -463,6 +463,7 @@ fn collect(e: *Editor, m: msg.Message, max: usize, pictures: ?*Pictures) !bool {
         if (m.toolName) |name| if (try append(e, name, max) or try append(e, ": ", max)) break :blk true;
         for (m.content) |block| switch (block) {
             .text => |text| if (try append(e, text, max)) break :blk true,
+            .signed_text => |part| if (try append(e, part.text, max)) break :blk true,
             .image => |block_image| {
                 const at = e.text.items.len;
                 if (try append(e, marker, max)) break :blk true;

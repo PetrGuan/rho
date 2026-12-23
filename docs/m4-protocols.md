@@ -2,6 +2,18 @@
 
 Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig) 和调用方提供的请求 arena。端点选择、网络连接、凭据和实际工具权限仍归宿主，不会因模块存在而把这些 API 标为 CLI 可用。离线样本见 [responses_test.zig](../src/providers/responses_test.zig)；`zig build build-unit` 仅编译单元二进制。
 
+## Google 和 Vertex
+
+[`google.request`](../src/providers/google.zig) 生成 `contents` 与合并的 `systemInstruction`。宿主负责选择服务、授权、工具声明和 SDK 分帧。`google.Part` 每个原生 part 单独累积，后续分片省略签名不抹掉旧值；只有 `thought: true` 标记思考。可见文本与 `textSignature` 独立保存，包括签名承载的空文本；同一提供方、同模型且格式有效才回放签名，跨模型不转移到工具调用上。
+
+按 [Pi Google 共享转换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/google-shared.ts#L246) 识别含前缀和 `gemini-live-` 的模型。Gemini 2 在带图结果后插入独立图片轮次，Vertex（`vertex=true` 或 `provider=google-vertex`）等整批结果发完才放图片；3 及以后将图片嵌在对应的 `functionResponse.parts`。纯空白结果按无文字处理。和 Pi 的主要差异是使用 Rho 的请求侧图片校验、批次身份检查，不把坏图发给模型。3+ 不续接其他模型尚未结束的工具轮，Vertex 还检查本轮首个工具签名；需由原模型完成或另起用户轮。
+
+## Bedrock Converse
+
+[`bedrock.request`](../src/providers/bedrock.zig) 输出 JSON 请求和前缀标识；宿主处理 AWS 鉴权及二进制事件帧，`Decoder.feed` 接收单个解帧后的 JSON 对象，二进制字段按 base64 传递。`partial` 借用当前状态，不暴露解析器和未完成参数，`finish` 才输出可执行批次。工具 JSON 中的空属性名在历史中完整保留，只在 Bedrock 请求副本中递归移除。相邻结果集中在一条 user 消息，只有 Claude 把错误图片放在结果组后。可用 `supports_cache` 显式指定缓存能力，默认只向匹配的 Claude 型号发送缓存点。
+
+普通推理签名和不透明分片分开处理；后者先按块拼接原始字节，落盘和请求中才以 base64 表示。`reasoningPrefix` 绑定模型、系统消息、工具定义、缓存策略及该回复之前的实际消息投影；回放不使用无匹配前缀的签名或密文。Kimi K3 和关闭推理回放的模型直接跳过推理。`bedrock.run` 只允许明确支持 strict 的模型为 `prefer` 工具在流前 `ValidationException` 限制时降级一次。与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/bedrock-converse-stream.ts#L1036) 不同，签名失效在请求侧处理，不依赖服务器识别旧前缀。见 [Google 和 Bedrock 离线样本](../src/providers/multimodal_test.zig)。
+
 ## Responses
 
 向 [Decoder](../src/providers/responses.zig) 的 `feed` 逐条交付 JSON 事件，返回 `true` 即终止读取。仅将 `finish()` 返回的 `toolUse` 消息交给工具调度器。单事件至多 8 MiB，全流累计 32 MiB JSON、131072 个事件、256 个输出槽。模型、提供方和自定义工具参数映射随请求保持有效。

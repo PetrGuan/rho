@@ -24,8 +24,8 @@ pub fn last(a: Allocator, s: *Session) !?Bytes {
         const m = entry.message;
         if (m.role != .assistant) continue;
         var all: std.ArrayList(u8) = .empty;
-        for (m.content) |part| if (part == .text) {
-            try all.appendSlice(a, part.text);
+        for (m.content) |part| if (part.visibleText()) |visible| {
+            try all.appendSlice(a, visible);
         };
         const text = try cli.trimPipe(all.items);
         if (text.len != 0) return text;

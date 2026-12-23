@@ -25,13 +25,22 @@ pub const Call = struct {
 
 pub const Block = union(enum) {
     text: Bytes,
+    signed_text: struct { text: Bytes, textSignature: Bytes },
     thinking: Thought,
     image: Image,
     call: Call,
 
+    pub fn visibleText(b: Block) ?Bytes {
+        return switch (b) {
+            .text => |s| s,
+            .signed_text => |part| part.text,
+            else => null,
+        };
+    }
     pub fn jsonStringify(b: Block, w: *std.json.Stringify) !void {
         switch (b) {
             .text => |text| try w.write(.{ .type = .text, .text = text }),
+            .signed_text => |part| try w.write(.{ .type = .text, .text = part.text, .textSignature = part.textSignature }),
             .thinking => |value| try w.write(value),
             .image => |img| try w.write(.{ .type = .image, .data = img.data, .mimeType = img.mimeType }),
             .call => |c| try w.write(c),
@@ -184,6 +193,7 @@ pub const Message = struct {
     api: ?Bytes = null,
     responseId: ?Bytes = null,
     responseModel: ?Bytes = null,
+    reasoningPrefix: ?Bytes = null,
     requestOutcomeUnknown: ?bool = null,
     thinkingLevel: ?Bytes = null,
     errorMessage: ?Bytes = null,
@@ -202,13 +212,17 @@ pub const Message = struct {
     /// Promote borrowed request data into the recipient's arena, including all nested strings.
     pub fn owned(m: Message, a: Allocator) !Message {
         var copy = m;
-        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "thinkingLevel", "errorMessage", "summary", "fromId" }) |key| {
+        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "reasoningPrefix", "thinkingLevel", "errorMessage", "summary", "fromId" }) |key| {
             if (@field(m, key)) |v| @field(copy, key) = try a.dupe(u8, v);
         }
         if (m.details) |v| copy.details = .{ .bytes = try a.dupe(u8, v.bytes) };
         const blocks = try a.dupe(Block, m.content);
         for (blocks) |*block| switch (block.*) {
             .text => |*v| v.* = try a.dupe(u8, v.*),
+            .signed_text => |*part| {
+                part.text = try a.dupe(u8, part.text);
+                part.textSignature = try a.dupe(u8, part.textSignature);
+            },
             .thinking => |*part| {
                 part.thinking = try a.dupe(u8, part.thinking);
                 if (part.thinkingSignature) |signature| part.thinkingSignature = try a.dupe(u8, signature);

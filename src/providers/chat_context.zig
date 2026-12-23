@@ -193,6 +193,7 @@ pub fn assistantChars(a: Allocator, model: Model, m: msg.Message) !u64 {
     var metadata = false;
     for (m.content) |part| switch (part) {
         .text => |text| units += try chars(text),
+        .signed_text => |signed| units += try chars(signed.text),
         .thinking => metadata = true,
         .call => |call| if (m.stopReason == .toolUse) {
             units += try chars(call.name) + try chars(call.arguments.bytes);
@@ -238,6 +239,7 @@ const Projection = struct {
         var calls: std.ArrayList(RequestCall) = .empty;
         for (m.content) |part| switch (part) {
             .text => |t| try text.appendSlice(self.a, t),
+            .signed_text => |part_text| try text.appendSlice(self.a, part_text.text),
             .thinking => {},
             .call => |c| if (m.stopReason == .toolUse) {
                 try calls.append(self.a, try self.addCall(c, same));
