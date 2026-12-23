@@ -59,6 +59,8 @@ const Ui = struct {
     warned: bool = false,
     rejected: bool = false,
     hold_enter: bool = false,
+    cursor_only: bool = false,
+    plain_columns: usize = 0,
     dialog: ?Dialog = null,
 
     fn banner(self: *Ui) !void {
@@ -98,6 +100,7 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         const t = self.term;
         const text = self.editor.text.items;
+        const previous_accent = t.accent;
         const changed = try t.updateColors();
         if (changed) self.theme.rebuild(t.palette.current);
         if (self.run.active() or (!self.redraw and !changed)) return;
@@ -108,7 +111,15 @@ const Ui = struct {
             if (!self.redraw and std.meta.eql(t.accent, accent)) return;
             t.accent = accent;
         }
+        const cursor_only = self.cursor_only and !changed and std.meta.eql(previous_accent, t.accent) and self.plain_columns != 0 and self.picker.active == null and
+            !self.parser.in_view and self.parser.handoff == .none and self.plain_columns == t.columns();
+        self.cursor_only = false;
         self.redraw = false;
+        if (cursor_only) {
+            var buf: [24]u8 = undefined;
+            return t.write(try std.fmt.bufPrint(&buf, "\x1b[{d}G", .{self.editor.cursor + 3}));
+        }
+        self.plain_columns = 0;
         if (self.parser.in_view) return self.view.paint(t, self.out.session);
         if (t.ansi) {
             try t.highlight();
@@ -137,6 +148,11 @@ const Ui = struct {
         }
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
+        if (t.ansi and self.editor.activeReview() == null and text.len <= cols - 3) {
+            for (text) |ch| {
+                if (ch < 32 or ch > 126) break;
+            } else self.plain_columns = cols;
+        }
         try t.write(view.prefix);
         if (view.before) try t.write("?");
         try self.preview(view.start, cursor, cols - 3, false);
@@ -502,6 +518,7 @@ const Ui = struct {
         self.parser.handoff = .view;
     }
     fn cancel(self: *Ui) !void {
+        self.cursor_only = false;
         if (self.parser.in_view) {
             // SIGINT can return focus while a previously handled view key is still held.
             self.review_on_submit = true;
@@ -588,6 +605,10 @@ const Ui = struct {
     }
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
+        const motion = k == .left or k == .right or k == .home or k == .end;
+        const cursor_only = motion and self.plain_columns != 0 and (!self.redraw or self.cursor_only) and
+            self.picker.active == null and self.dialog == null and !self.run.active() and !self.parser.in_view;
+        self.cursor_only = false;
         if (k == .report_guard or k == .report_timeout) {
             if (k == .report_timeout and self.run.active()) {
                 self.parser.consumedTimeout();
@@ -600,6 +621,11 @@ const Ui = struct {
             return;
         }
         if (self.dialog != null) return self.answer(k);
+        // An unbound reverse Tab must not change the view's exit guard or a held key.
+        if (k == .backtab) {
+            if (!self.parser.in_view and self.parser.handoff == .none and !self.parser.stale and self.picker.reverseTab()) self.redraw = true;
+            return;
+        }
         // A recall can replace a guarded draft with an older, even empty snapshot.
         if (!self.parser.in_view and (self.parser.check_submission or k == .review_restored or
             (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
@@ -764,6 +790,7 @@ const Ui = struct {
             error.TooManyPastes => return self.rejectEdit(true),
             else => return err,
         };
+        self.cursor_only = cursor_only and self.editor.activeReview() == null;
         self.rejected = false;
         self.redraw = true;
     }
@@ -942,6 +969,7 @@ const Ui = struct {
                 self.redraw = true;
             }
             if (tty.resized.swap(false, .acq_rel)) {
+                self.cursor_only = false;
                 self.view.last = null; // A coalesced resize can clip cells and end at the old size.
                 self.editor.rows.preferred = null; // Coalesced resizes can return to the old width.
                 self.editor.rows.resize(self.term.columns() -| 3);

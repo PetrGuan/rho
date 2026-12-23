@@ -38,6 +38,7 @@ pub const Key = union(enum) {
     pause,
     escape,
     tab,
+    backtab,
     undo,
     kitty,
     attributes,
@@ -96,6 +97,9 @@ pub const Parser = struct {
     }
     /// A discarded press may still be held after the handoff, regardless of read boundaries.
     pub fn discardKey(self: *Parser, k: Key) void {
+        if (k == .backtab) return;
+        // A timed-out prefix may still be a split reverse Tab. Keep the actual exit key.
+        if (k == .escape and self.handoff == .view and self.returned_by != null and self.prefix == 1 and self.cut == 1) return;
         // Typeahead can also end the run of identical q presses that closed the view.
         if (self.returned_by != null and self.returned_by.?.key == .text) _ = self.held(k);
         if (self.encoding == .event) return;
@@ -875,6 +879,9 @@ pub const Parser = struct {
             return;
         }
         if (final == 'u') return kitty(self, params, sink);
+        if (final == 'Z' and (params.len == 0 or std.mem.eql(u8, params, "1;2"))) {
+            return modified(self, 9, null, null, 2, false, sink);
+        }
         var groups = std.mem.splitScalar(u8, params, ';');
         const first = groups.next().?;
         const code: u21 = if (final == '~') blk: {
@@ -959,6 +966,10 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
     var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
+    if (cp == 9 and encoded != 0 and (encoded - 1) & ~@as(u21, 192) == 1) {
+        if (event != 1) return;
+        return modified(parser, cp, shifted, base, encoded, false, sink);
+    }
     if ((event == 2 or event == 3) and parser.osc_press == cp and parser.suspended_len != null) {
         parser.resumeOsc();
         if (event == 3) parser.osc_press = null;
@@ -985,20 +996,25 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     const key = action orelse return;
     // A held key can outlive the view, menu or confirmation that received its press.
     if (repeated) switch (key) {
-        .enter, .confirm, .tab, .escape, .transcript, .search, .interrupt, .eof, .pause => return,
+        .enter, .confirm, .tab, .backtab, .escape, .transcript, .search, .interrupt, .eof, .pause => return,
         else => {},
     };
     try sink.key(key);
 }
 fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, repeated: bool, sink: anytype) !void {
     if (encoded == 0) return;
+    const flags = (encoded - 1) & ~@as(u21, 192);
+    if (cp == 9 and flags == 1) {
+        try parser.replayLiteral(sink);
+        if (parser.in_view or parser.handoff != .none or parser.stale) return;
+        return keyEvent(.backtab, repeated, sink);
+    }
     parser.key_code = physical(cp);
     defer parser.key_code = null;
     // Even an unbound chord can end a run of identical closing characters.
     if (parser.returned_by) |last| {
         if (last.key == .text and last.code != parser.key_code) parser.returned_by = null;
     }
-    const flags = (encoded - 1) & ~@as(u21, 192);
     const ch = if (cp > 127) base orelse cp else cp;
     if (flags != 4 or (physical(ch) != 'c' and ch != 3)) try parser.replayLiteral(sink);
     if (parser.in_view and !parser.stale) {
