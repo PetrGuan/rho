@@ -5,6 +5,60 @@ const limits = @import("../limits.zig");
 const wire = @import("../protocol/wire.zig");
 const Bytes = []const u8;
 
+/// SSE framing is shared; only the protocol state can recognize a terminal event.
+pub fn Stream(comptime State: type) type {
+    return struct {
+        const Self = @This();
+        state: State,
+        framer: wire.Framer,
+        bytes: usize = 0,
+        events: usize = 0,
+        closed: bool = false,
+        done: bool = false,
+
+        pub fn init(a: std.mem.Allocator, options: State.Options) Self {
+            return .{ .state = State.init(a, options), .framer = .{ .allocator = std.heap.c_allocator, .kind = .sse } };
+        }
+        pub fn deinit(self: *Self) void {
+            self.framer.deinit();
+        }
+        pub fn feed(self: *Self, bytes: Bytes) !void {
+            if (self.closed) return error.StreamClosed;
+            if (self.done) return;
+            errdefer self.closed = true;
+            const n = @min(bytes.len, limits.max.record - self.bytes);
+            self.bytes += n;
+            self.framer.feed(bytes[0..n], self) catch |err| {
+                if (self.done) return;
+                return err;
+            };
+            if (n != bytes.len) return error.LimitExceeded;
+        }
+        pub fn onFrame(self: *Self, event: Bytes, data: Bytes) !void {
+            if (std.mem.eql(u8, event, "error")) return error.ProviderError;
+            if (data.len == 0) return;
+            try limits.check(self.events, 1, limits.max.tokens);
+            self.events += 1;
+            if (std.mem.eql(u8, data, "[DONE]")) {
+                try self.state.endMarker();
+                self.done = true;
+            } else {
+                var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                defer scratch.deinit();
+                self.done = try self.state.event(scratch.allocator(), event, data);
+            }
+            if (self.done) return error.TerminalReceived;
+        }
+        pub fn finish(self: *Self) !msg.Message {
+            if (self.closed) return error.StreamClosed;
+            self.closed = true;
+            // A disconnected peer can leave a syntactically valid but unterminated data line.
+            if (!self.done and (self.framer.has_data or self.framer.line.items.len != 0 or self.framer.name.items.len != 0)) return error.IncompleteSseFrame;
+            return self.state.finish();
+        }
+    };
+}
+
 pub const Builder = struct {
     arena: std.mem.Allocator,
     blocks: std.ArrayList(msg.Block) = .empty,

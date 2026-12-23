@@ -1,4 +1,4 @@
-//! Request-only Anthropic Messages projection. Pi ai/src/api/{anthropic-messages,transform-messages,
+//! Anthropic Messages projection. Pi ai/src/api/{anthropic-messages,transform-messages,
 //! strict-tool-limits}.ts (MIT, Earendil Inc.). No change to journal entries or tool permissions.
 const std = @import("std");
 const msg = @import("../protocol/message.zig");
@@ -12,6 +12,8 @@ const Blocks = std.ArrayList(Raw);
 const Frame = struct { role: enum { user, assistant, system }, content: []const Raw };
 const common = @import("replay_common.zig");
 pub const Strict = common.Strict;
+pub const Decoder = @import("block_stream.zig").Stream(@import("anthropic_stream.zig").State);
+pub const Alias = struct { local: Bytes, remote: Bytes };
 pub const Options = struct {
     model: Bytes,
     provider: Bytes = "anthropic",
@@ -20,8 +22,34 @@ pub const Options = struct {
     inline_tools: bool = false,
     threads: bool = false,
     strict: []const Strict = &.{},
+    aliases: []const Alias = &.{},
+    cache: bool = false,
     images: msg.ImageProjection = .enabled,
     resize: ?msg.ImageLimits = .{},
+
+    pub fn validateNames(self: Options) !void {
+        try limits.check(0, self.aliases.len, limits.max.blocks);
+        for (self.aliases, 0..) |alias, i| {
+            if (alias.local.len == 0 or alias.remote.len == 0 or eq(alias.remote, placeholder)) return error.InvalidToolName;
+            for (self.aliases[0..i]) |prior| {
+                if (eq(prior.local, alias.local) or eq(prior.remote, alias.remote)) return error.AmbiguousToolName;
+            }
+        }
+    }
+    pub fn toolName(self: Options, name: Bytes, inbound: bool) !Bytes {
+        var mapped: ?Bytes = null;
+        for (self.aliases) |alias| {
+            const from = if (inbound) alias.remote else alias.local;
+            const to = if (inbound) alias.local else alias.remote;
+            if (!eq(from, name)) continue;
+            if (mapped != null or to.len == 0 or from.len == 0) return error.AmbiguousToolName;
+            mapped = to;
+        }
+        if (mapped == null) for (self.aliases) |alias| {
+            if (eq(if (inbound) alias.local else alias.remote, name)) return error.AmbiguousToolName;
+        };
+        return mapped orelse name;
+    }
 };
 const placeholder = "__rho_deferred_placeholder__";
 const image_note = "(image attached after the tool results)";
@@ -38,6 +66,7 @@ const Payload = struct {
     stream: bool = true,
     system: ?[]const Raw = null,
     tools: ?[]const Tool = null,
+    cache_control: ?struct { type: enum { ephemeral } = .ephemeral } = null,
     messages: []const Frame,
     thread: ?struct { type: enum { create, @"continue" }, previous_message_id: ?Bytes = null } = null,
 };
@@ -73,7 +102,9 @@ const Projection = struct {
 
     fn definition(self: *Projection, decl: msg.Declaration) !Tool {
         if (eq(decl.name, placeholder)) return error.ReservedToolName;
-        var tool = Tool{ .name = decl.name, .description = decl.description, .input_schema = try object(self.a, decl.parameters) };
+        const name = try self.opts.toolName(decl.name, false);
+        if (eq(name, placeholder) or !eq(try self.opts.toolName(name, true), decl.name)) return error.AmbiguousToolName;
+        var tool = Tool{ .name = name, .description = decl.description, .input_schema = try object(self.a, decl.parameters) };
         for (self.opts.strict) |rule| {
             if (!eq(decl.name, rule.name)) continue;
             if (rule.policy == .require or !self.downgrade) tool.strict = true;
@@ -94,7 +125,7 @@ const Projection = struct {
             const added = m.toolsAdded orelse &.{};
             removed: for (m.toolsRemoved orelse &.{}) |old| {
                 for (added) |new| if (eq(old.name, new.name)) continue :removed;
-                try parts.append(a, try raw(a, .{ .type = "tool_removal", .tool = .{ .type = "tool_reference", .name = old.name } }));
+                try parts.append(a, try raw(a, .{ .type = "tool_removal", .tool = .{ .type = "tool_reference", .name = try self.opts.toolName(old.name, false) } }));
             }
             for (added) |decl| try parts.append(a, try raw(a, .{ .type = "tool_addition", .tool = .{ .type = "tool_definition", .definition = try self.definition(decl) } }));
         }
@@ -107,7 +138,7 @@ const Projection = struct {
     fn assistant(self: *Projection, m: msg.Message) !void {
         const a = self.a;
         if (m.stopReason == .aborted or m.stopReason == .@"error") return;
-        const same = eq(m.api orelse "", "anthropic-messages") and eq(m.provider orelse "", self.opts.provider) and eq(m.model orelse "", self.opts.model);
+        const same = eq(m.api orelse "", "anthropic-messages") and eq(m.provider orelse "", self.opts.provider) and eq(m.responseModel orelse m.model orelse "", self.opts.model);
         var parts: Blocks = .empty;
         for (m.content) |block| switch (block) {
             .text => |s| if (try nonblank(s)) try parts.append(a, try text(a, s)),
@@ -133,7 +164,7 @@ const Projection = struct {
                 for (self.pending.items) |p| if (eq(p.id, id)) return error.ToolIdCollision;
                 try limits.check(self.pending.items.len, 1, limits.max.blocks);
                 try self.pending.append(a, .{ .original = call.id, .id = id, .name = call.name });
-                try parts.append(a, try raw(a, .{ .type = "tool_use", .id = id, .name = call.name, .input = try object(a, call.arguments) }));
+                try parts.append(a, try raw(a, .{ .type = "tool_use", .id = id, .name = try self.opts.toolName(call.name, false), .input = try object(a, call.arguments) }));
             },
         };
         if (parts.items.len == 0) return;
@@ -211,6 +242,7 @@ const Projection = struct {
     }
 
     fn build(self: *Projection, history: []const msg.Entry) !Payload {
+        try self.opts.validateNames();
         const a = self.a;
         var initial = true;
         var initial_tools: []const msg.Declaration = &.{};
@@ -254,6 +286,7 @@ const Projection = struct {
         return .{
             .model = self.opts.model,
             .max_tokens = self.opts.max_tokens,
+            .cache_control = if (self.opts.cache) .{} else null,
             .system = if (self.system.items.len != 0) self.system.items else null,
             .messages = self.messages.items,
             .tools = if (tools.items.len != 0) tools.items else null,
@@ -351,7 +384,7 @@ pub const Stream = struct {
     read: *const fn (*anyopaque, Allocator, *const Cancel) anyerror!msg.Message,
     close: *const fn (*anyopaque) void,
 };
-pub const Open = union(enum) { rejected: Rejection, accepted: Stream };
+pub const Open = union(enum) { rejected: Rejection, accepted: Stream, sse: @import("https.zig").Reader };
 pub const Transport = struct {
     ctx: *anyopaque,
     /// Only a provider HTTP rejection is .rejected. Hook and transport errors propagate directly.
@@ -390,6 +423,20 @@ pub fn run(arena: Allocator, opts: Options, history: []const msg.Entry, session:
         const body = (try raw(a, payload)).bytes;
         try cancel.check();
         switch (try transport.open(transport.ctx, body, cancel)) {
+            .sse => |reader| {
+                defer reader.close(reader.ctx);
+                var decoder = Decoder.init(arena, opts);
+                defer decoder.deinit();
+                while (!decoder.done) {
+                    try cancel.check();
+                    const chunk = try reader.next(reader.ctx, cancel) orelse break;
+                    try decoder.feed(chunk);
+                }
+                try cancel.check();
+                const answer = try decoder.finish();
+                if (payload.thread != null) checkpoint = checkpointFor(a, opts, full, answer) catch null;
+                return answer;
+            },
             .accepted => |stream| {
                 defer stream.close(stream.ctx);
                 try cancel.check();

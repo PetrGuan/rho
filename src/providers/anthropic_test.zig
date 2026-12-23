@@ -21,6 +21,66 @@ fn name(v: Value) Bytes {
     return field(v, "type").string;
 }
 
+const stream_start =
+    \\event: message_start
+    \\data: {"type":"message_start","message":{"id":"msg_fake","model":"local-fixture","usage":{"input_tokens":5,"cache_read_input_tokens":3}}}
+    \\
+    \\data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"why","signature":"a"}}
+    \\
+    \\data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"b"}}
+    \\
+    \\data: {"type":"content_block_stop","index":0}
+    \\
+    \\data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"Read","input":{}}}
+    \\
+    \\data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
+    \\
+    \\data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"ok\"}"}}
+    \\
+    \\data: {"type":"content_block_stop","index":1}
+    \\
+    \\data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}
+    \\
+    \\
+;
+
+test "Messages requires message_stop, restores tool names and replays the complete signature" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var opts = options;
+    opts.cache = true;
+    opts.aliases = &.{.{ .local = "read", .remote = "Read" }};
+    var dropped = api.Decoder.init(a, opts);
+    defer dropped.deinit();
+    try dropped.feed(stream_start);
+    try t.expectError(error.MissingMessageStop, dropped.finish());
+    var d = api.Decoder.init(a, opts);
+    defer d.deinit();
+    const all = stream_start ++ "data: {\"type\":\"message_stop\"}\n\n";
+    for (0..all.len) |i| try d.feed(all[i..][0..1]);
+    const m = try d.finish();
+    try t.expect(m.stopReason == .toolUse and m.usage.?.totalTokens == 10);
+    try t.expectEqualStrings("read", m.content[1].call.name);
+    try t.expectEqualStrings("{\"path\":\"ok\"}", m.content[1].call.arguments.bytes);
+    var h = msg.History{};
+    defer h.deinit(t.allocator);
+    _ = try h.append(t.allocator, .{ .role = .system, .toolsAdded = &.{preferred} });
+    _ = try h.append(t.allocator, m);
+    _ = try h.append(t.allocator, .{ .role = .toolResult, .toolCallId = "a", .toolName = "read", .content = &.{.{ .text = "ok" }} });
+    const body = try api.request(a, opts, h.entries.items);
+    try t.expectEqual(2, std.mem.count(u8, body, "\"name\":\"Read\""));
+    try t.expect(std.mem.find(u8, body, "\"signature\":\"ab\"") != null and std.mem.find(u8, body, "cache_control") != null);
+    h.entries.items[1].message.responseModel = "fallback";
+    try t.expect(std.mem.find(u8, try api.request(a, opts, h.entries.items), "\"signature\"") == null);
+    var cut = api.Decoder.init(a, opts);
+    defer cut.deinit();
+    try cut.feed(all[0 .. all.len - 1]);
+    try t.expectError(error.IncompleteSseFrame, cut.finish());
+    opts.aliases = &.{ .{ .local = "old", .remote = "Read" }, .{ .local = "new", .remote = "Read" } };
+    try t.expectError(error.AmbiguousToolName, api.request(a, opts, &.{}));
+}
+
 test "system updates cannot split parallel results and only error images follow the result group" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
