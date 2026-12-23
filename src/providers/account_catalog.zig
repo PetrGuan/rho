@@ -18,6 +18,7 @@ pub const Model = struct {
     id: Bytes,
     type: @import("../models/compose.zig").Kind = .chat,
     api: Bytes,
+    image_input: bool = false,
     image_with_text: bool = false,
     contextWindow: u64 = 0,
     maxTokens: u64 = 0,
