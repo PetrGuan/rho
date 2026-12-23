@@ -22,9 +22,13 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 
 ## Google 和 Vertex
 
+[`google.native.prepare`](../src/providers/google_native.zig) 接受宿主选择的版本化 HTTPS 基址与授权类型，不读环境。Generative AI 仅用 Google key；Vertex 接受独立 Vertex key 或指定项目与位置的 ADC；Interactions 仅用独立 Ultra 注册。由宿主校验授权来源并派发。`Decoder` 消费完整空行分隔的 SSE，分块任意。候选协议中无文字的显式 STOP 仍是终态，空流、没有 finishReason、提示拦截和服务错误分别处理。Gemini 2.5 映射 token 预算，3 Pro/Flash 与 4+ 使用离散等级；传入等级应已按目录能力限制。
+
+Interactions 独立编码 `input` 步骤与 `generation_config`，按索引拼接思考签名和工具参数。`step.stop`、EOF 或 `[DONE]` 均不能代替 `interaction.completed`。相较 Pi，当前不伪造跳过签名验证的标记；缺少已签名思考步骤的工具轮拒绝执行或重放。未支持的服务端步骤明确报错。见[三种接口的离线样本](../src/providers/multimodal_test.zig)。
+
 [`google.request`](../src/providers/google.zig) 生成 `contents` 与合并的 `systemInstruction`。宿主负责选择服务、授权、工具声明和 SDK 分帧。`google.Part` 每个原生 part 单独累积，后续分片省略签名不抹掉旧值；只有 `thought: true` 标记思考。可见文本与 `textSignature` 独立保存，包括签名承载的空文本；同一提供方、同模型且格式有效才回放签名，跨模型不转移到工具调用上。
 
-按 [Pi Google 共享转换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/google-shared.ts#L246) 识别含前缀和 `gemini-live-` 的模型。Gemini 2 在带图结果后插入独立图片轮次，Vertex（`vertex=true` 或 `provider=google-vertex`）等整批结果发完才放图片；3 及以后将图片嵌在对应的 `functionResponse.parts`。纯空白结果按无文字处理。和 Pi 的主要差异是使用 Rho 的请求侧图片校验、批次身份检查，不把坏图发给模型。3+ 不续接其他模型尚未结束的工具轮，Vertex 还检查本轮首个工具签名；需由原模型完成或另起用户轮。
+按 [Pi Google 共享转换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/google-shared.ts#L246) 识别含前缀和 `gemini-live-` 的模型。Gemini 2 在带图结果后插入独立图片轮次，Vertex（`vertex=true` 或 `provider=google-vertex`）等整批结果发完才放图片；3 及以后将图片嵌在对应的 `functionResponse.parts`。纯空白结果按无文字处理。和 Pi 的主要差异是使用 Rho 的请求侧图片校验、批次身份检查，不把坏图发给模型。3+ 两条候选路由都要求本轮首个工具签名，不续接其他模型尚未结束的工具轮。Interactions 要求 `step.start` 索引递增，已开始的步骤可交错接收增量。
 
 ## Bedrock Converse
 
