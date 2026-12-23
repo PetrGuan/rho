@@ -4,6 +4,7 @@ const msg = @import("../protocol/message.zig");
 const wire = @import("../protocol/wire.zig");
 const limits = @import("../limits.zig");
 const Builder = @import("block_stream.zig").Builder;
+const https = @import("https.zig");
 const Cancel = @import("../platform.zig").Cancel;
 const eq = @import("replay_common.zig").eq;
 const Bytes = []const u8;
@@ -18,6 +19,65 @@ pub const Reader = struct {
     update: ?*const fn (*anyopaque, Bytes, msg.Message) anyerror!void = null,
 };
 pub const Model = struct { id: Bytes, provider: Bytes, api: Bytes };
+pub const Options = struct {
+    temperature: ?f64 = null,
+    samplingParams: ?wire.Raw = null,
+    maxTokens: ?u32 = null,
+    reasoning: ?Bytes = null,
+    cacheRetention: ?Bytes = null,
+    sessionId: ?Bytes = null,
+    disableContinuation: ?bool = null,
+    headers: ?wire.Raw = null,
+    metadata: ?wire.Raw = null,
+    transport: ?Bytes = null,
+    thinkingBudgets: ?wire.Raw = null,
+    maxRetryDelayMs: ?u32 = null,
+};
+
+pub const Local = struct {
+    transport: https.Transport,
+    cancel: *const Cancel = &.{},
+    /// Called with the opened reader's context, just like run().
+    update: @FieldType(Reader, "update") = null,
+};
+
+fn aborted(model: Model) msg.Message {
+    return .{ .role = .assistant, .provider = model.provider, .model = model.id, .api = model.api, .stopReason = .aborted, .errorMessage = "Request aborted by user" };
+}
+
+/// Credentials and local callback state live in Local, not in Options.
+pub fn send(a: Allocator, base_url: Bytes, model: Model, context: Bytes, options: Options, local: Local) !msg.Message {
+    const cancel = local.cancel;
+    if (cancel.stopped()) return aborted(model);
+    const url = try a.print("{s}/api/stream", .{try https.base(base_url)});
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    const transcript = try wire.parseLimited(temp, context, limits.max.record);
+    if ((wire.field(transcript, "messages") orelse Value.null) != .array) return error.InvalidProxyContext;
+    if (options.temperature) |n| if (!std.math.isFinite(n)) return error.InvalidProxyOption;
+    inline for (.{ "samplingParams", "headers", "metadata", "thinkingBudgets" }) |key| {
+        if (@field(options, key)) |v| {
+            const value = try wire.parse(temp, v.bytes);
+            if (value != .object) return error.InvalidProxyOption;
+            if (comptime eq(key, "headers")) {
+                for (value.object.keys(), value.object.values()) |name, item| {
+                    if (item != .string or std.mem.findAny(u8, item.string, "\r\n\x00") != null) return error.InvalidProxyOption;
+                    for ([_]Bytes{ "x-title", "openai-intent", "copilot-vision-request", "x-initiator", "anthropic-version", "anthropic-beta" }) |allowed| {
+                        if (std.ascii.eqlIgnoreCase(name, allowed)) break;
+                    } else return error.LocalProxyHeader;
+                }
+            }
+        }
+    }
+    const body = try @import("replay_common.zig").raw(a, .{ .model = model, .context = wire.Raw{ .bytes = context }, .options = options });
+    if (cancel.stopped()) return aborted(model);
+    const reader = local.transport.open(local.transport.ctx, .{ .method = .POST, .url = url, .body = body.bytes, .content_type = "application/json" }, cancel) catch |err| {
+        if (err != error.Aborted and !cancel.stopped()) return err;
+        return aborted(model);
+    };
+    return run(a, model, .{ .ctx = reader.ctx, .next = reader.next, .close = reader.close, .update = local.update }, cancel);
+}
 const Event = enum { start, text_start, text_delta, text_end, thinking_start, thinking_delta, thinking_end, toolcall_start, toolcall_delta, toolcall_end, done, @"error" };
 
 const Stream = struct {
@@ -161,9 +221,9 @@ pub fn run(arena: Allocator, model: Model, reader: Reader, cancel: *const Cancel
     };
     stream.receive() catch |err| {
         if (!stream.terminal) {
-            const aborted = cancel.stopped() or err == error.Aborted;
-            stream.message.stopReason = if (aborted) .aborted else .@"error";
-            stream.message.errorMessage = if (aborted) "Request aborted by user" else if (err == error.IncompleteProxyStream) "Connection closed by proxy server before the response completed" else @errorName(err);
+            const cancelled = cancel.stopped() or err == error.Aborted;
+            stream.message.stopReason = if (cancelled) .aborted else .@"error";
+            stream.message.errorMessage = if (cancelled) "Request aborted by user" else if (err == error.IncompleteProxyStream) "Connection closed by proxy server before the response completed" else @errorName(err);
             stream.message.content = stream.b.blocks.items;
         }
     };
@@ -190,6 +250,36 @@ const Fixture = struct {
         return run(a, .{ .id = "model", .provider = "mock", .api = "mock" }, .{ .ctx = self, .next = next, .close = close }, self.abort orelse &.{});
     }
 };
+
+test "proxy request serializes only remote options and never opens for local authorization headers" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const Mock = struct {
+        fn open(ctx: *anyopaque, request: https.Request, _: *const Cancel) !https.Reader {
+            try t.expectEqualStrings("https://proxy.invalid/api/stream", request.url);
+            try t.expect(request.method == .POST);
+            try t.expect(std.mem.find(u8, request.body, "\"context\":{\"messages\":[]}") != null);
+            try t.expect(std.mem.find(u8, request.body, "\"options\":{\"maxTokens\":8,\"disableContinuation\":false}") != null);
+            return .{ .ctx = ctx, .next = Fixture.next, .close = Fixture.close };
+        }
+    };
+    var f = Fixture{ .bytes = "data: {\"type\":\"done\",\"reason\":\"stop\"}" };
+    const transport = https.Transport{ .ctx = &f, .open = Mock.open };
+    const model = Model{ .id = "m", .provider = "mock", .api = "mock" };
+    const base = "https://proxy.invalid/";
+    const context = "{\"messages\":[]}";
+    var cancel = Cancel{};
+    cancel.stop();
+    try t.expect((try send(a, base, model, context, .{}, .{ .transport = transport, .cancel = &cancel })).stopReason == .aborted);
+    for ([_]Bytes{ "Authorization", "api-key", "X-Goog-Api-Key", "unknown" }) |key| {
+        const headers = try a.print("{{\"{s}\":\"not-sent\"}}", .{key});
+        try t.expectError(error.LocalProxyHeader, send(a, base, model, context, .{ .headers = .{ .bytes = headers } }, .{ .transport = transport }));
+    }
+    const m = try send(a, base, model, context, .{ .maxTokens = 8, .disableContinuation = false }, .{ .transport = transport });
+    try t.expect(m.stopReason == .stop and f.closed == 1);
+}
 
 test "one byte at a time: interleaved arguments, end-only namespace, terminal line without LF" {
     const t = std.testing;
