@@ -2,6 +2,12 @@
 
 Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig) 和调用方提供的请求 arena。端点选择、网络连接、凭据和实际工具权限仍归宿主，不会因模块存在而把这些 API 标为 CLI 可用。离线样本见 [responses_test.zig](../src/providers/responses_test.zig)；`zig build build-unit` 仅编译单元二进制。
 
+## 模型调用与代理流
+
+[`operations.Registry`](../src/providers/operations.zig) 按供应商分别创建，`replace` 整体替换声明（包括空列表），`list` 按模型类型过滤。`chat` 交付宿主已编码且带 `model` 的请求，`classify` 支持 Decisions 的布尔问题，`generateImages` 分开处理 OpenRouter 两种图像协议。三者先核对类型、ID 和协议，再调用宿主 `send`。不推断登录方式或共享凭据。当前只接受列出的 API，不支持的分类问题、适配器不回退到聊天。负用量、越界概率和非内联或格式不符的图片均拒绝。
+
+[`proxy.run`](../src/providers/proxy.zig) 接管已打开的代理读取器，不是 CLI RPC。宿主负责请求、鉴权、取消时唤醒阻塞的读取和在 `close` 中注销监听。每个 `data: ` 行独立解析，最后一行不用换行。`update` 借用原事件与 partial，按连续 `contentIndex` 开块，独立保留交错的工具参数；与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/agent/src/proxy.ts#L182) 不同，不公开未校验的参数预览。只有 `done` 且结果为 `toolUse` 才交付可执行参数。终态直接返回最终消息，取消为 `aborted`，缺终态的 EOF 为 `error`。
+
 ## Google 和 Vertex
 
 [`google.request`](../src/providers/google.zig) 生成 `contents` 与合并的 `systemInstruction`。宿主负责选择服务、授权、工具声明和 SDK 分帧。`google.Part` 每个原生 part 单独累积，后续分片省略签名不抹掉旧值；只有 `thought: true` 标记思考。可见文本与 `textSignature` 独立保存，包括签名承载的空文本；同一提供方、同模型且格式有效才回放签名，跨模型不转移到工具调用上。

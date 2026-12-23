@@ -9,10 +9,14 @@ pub const mistral = @import("providers/mistral.zig");
 pub const copilot = @import("providers/copilot.zig");
 pub const openrouter = @import("providers/openrouter.zig");
 pub const chat = @import("providers/chat.zig");
+pub const operations = @import("providers/operations.zig");
+pub const proxy = @import("providers/proxy.zig");
 pub const Cancel = @import("platform.zig").Cancel;
 pub const Clock = @import("runtime.zig").Clock;
 
 test {
+    _ = operations;
+    _ = proxy;
     _ = @import("providers/mistral_test.zig");
     _ = copilot;
     _ = openrouter;
