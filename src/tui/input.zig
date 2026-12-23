@@ -227,6 +227,15 @@ pub const Parser = struct {
         self.paste_mode = mode;
         self.paste.clearRetainingCapacity();
     }
+    fn canSuspendOsc(self: *const Parser) bool {
+        return self.osc and !self.full and self.palette != null and replies.possibleOsc(self.palette, self.sequence[0..self.len]);
+    }
+    fn suspendOsc(self: *Parser, state: State) void {
+        const len = self.len;
+        self.begin(state);
+        self.suspended_len = len;
+        @memcpy(self.suspended_osc[0..len], self.sequence[0..len]);
+    }
     fn resumeOsc(self: *Parser) void {
         self.len = self.suspended_len orelse return;
         self.state = .control;
@@ -258,6 +267,8 @@ pub const Parser = struct {
         try self.expireTerminator(now, sink);
         // A palette reply can outlive focus. Wait for ST or classify a non-ST suffix in feed.
         if (self.state == .control_esc and (self.stale or self.palette != null) and !self.expectsSt()) {
+            // Keep the OSC through the same grace period as a standalone Escape.
+            if (!self.stale and now - self.last < 150 and self.canSuspendOsc()) return;
             self.stale = false;
             self.begin(.esc);
         }
@@ -406,7 +417,12 @@ pub const Parser = struct {
             start += try self.afterGap(now, input[start..], sink);
         } else if (!self.stale and now - self.last >= 35) {
             if (self.palette != null and self.state == .control_esc and start < input.len and input[start] != 3) {
-                if (input[start] == '\\' and self.expectsSt()) try sink.key(.report_guard) else self.begin(.esc);
+                if (input[start] == '\\' and self.expectsSt()) {
+                    try sink.key(.report_guard);
+                } else if (input[start] == '[' and self.canSuspendOsc()) {
+                    // A delayed key must not submit an old draft or release a pending effect.
+                    try sink.key(.report_timeout);
+                } else self.begin(.esc);
             }
             if (self.possibleTerminator() and start < input.len and input[start] != '\\' and input[start] != 3) try self.replayLate(sink);
             if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
@@ -458,7 +474,7 @@ pub const Parser = struct {
                 }
                 self.reset();
                 if (byte == '[' or byte == 'O') {
-                    self.begin(.possible_key);
+                    if (byte == '[' and self.canSuspendOsc()) self.suspendOsc(.possible_key) else self.begin(.possible_key);
                     self.reject_stale_paste = true;
                     self.add(byte);
                     continue;
@@ -601,11 +617,8 @@ pub const Parser = struct {
                     try self.endControl(sink);
                     continue;
                 }
-                if (byte == '[' and self.osc and !self.full and self.palette != null and replies.possibleOsc(self.palette, self.sequence[0..self.len])) {
-                    const len = self.len;
-                    self.begin(.csi);
-                    self.suspended_len = len;
-                    @memcpy(self.suspended_osc[0..len], self.sequence[0..len]);
+                if (byte == '[' and self.canSuspendOsc()) {
+                    self.suspendOsc(.csi);
                     continue;
                 }
                 self.begin(.esc);
@@ -676,6 +689,7 @@ pub const Parser = struct {
     // non-keys (e.g. OK, [go] or [123]) as text, then parse the mismatching byte.
     fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
         defer if (self.state != .possible_key) {
+            self.suspended_len = null;
             self.reject_stale_paste = false;
         };
         const start = self.sequence[0];

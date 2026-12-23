@@ -509,12 +509,22 @@ class ThemeCases:
         self.env.pop('NO_COLOR')
         report=b'\x1b]11;rgb:f/f/f\x07'
         for key in (b'\x1b[99;5u',b'\x1b[27;5;99~',b'\x1b[99;5:1u\x1b[99;5:3u'):
-            for cut in (2,11):
+            for prefix,tail,delay in ((report[:2],report[2:],0),(report[:11],report[11:],0),
+                                      (report[:11],report[11:],.075),(b'\x1b]11;rgb:ffff/ffff/f',b'fff\x07',.075)):
                 with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-                    t.until(PROMPT);t.send(b'old'+report[:cut]);t.until(PROMPT+b'old')
-                    for b in key:t.send(bytes([b]))
-                    t.until(PROMPT);t.send(report[cut:]+DA+b'/tree private-id\r');t.until(b'InMemorySession',1);t.until(SUN+PROMPT);t.send(b'\x04')
+                    t.until(PROMPT);t.send(b'old'+prefix);t.until(PROMPT+b'old')
+                    t.send(key[:1]);time.sleep(delay)
+                    for b in key[1:]:t.send(bytes([b]))
+                    t.until(PROMPT);t.send(tail+DA+b'/tree private-id\r');t.until(b'InMemorySession',1);t.until(SUN+PROMPT);t.send(b'\x04')
                 self.assertFalse(sent(t))
+
+    def test_pty_theme_delayed_encoded_interrupt_stops_write_and_keeps_reply_out_of_draft(self):
+        self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
+        with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft\x1b]11;rgb:ffff/ffff/f\x1b')
+            time.sleep(.075);t.send(b'[99;5ufff\x07'+DA);t.until(b'\x1b[>4;2m');peer.release.set()
+            t.until(SUN+PROMPT+b'draft');t.send(b'x\x01');t.until(PROMPT+b'\x1b7draftx\x1b8');t.send(b'\x03\x04')
+        self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
 
     def test_pty_theme_ctrl_c_after_report_escape_leaves_history_and_keeps_draft(self):
         self.env.pop('NO_COLOR')
