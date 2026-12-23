@@ -214,6 +214,16 @@ pub const Runtime = struct {
         defer self.owner.leave(&job);
         return self.sync(&job);
     }
+    /// Permanent grants have no rotation. Queue the local check behind earlier writes.
+    pub fn recheck(self: Runtime, id: Provider, cancel: *os.Cancel) Receipt {
+        var job = Job{ .id = id, .writer = true, .cancel = cancel };
+        self.enter(&job) catch |err| return .{ .not_started = err };
+        defer self.owner.leave(&job);
+        if (job.review) return .review_required;
+        const view_now = self.sync(&job) catch |err| return .{ .unsynchronized = .{ .storage = .unchanged, .cause = err } };
+        if (view_now.stored == null) return .{ .not_committed = error.AccountNotLoggedIn };
+        return .{ .synchronized = .unchanged };
+    }
     /// Join the same FIFO as login/logout, without invalidating the availability view.
     pub fn use(self: Runtime, id: Provider, cancel: *os.Cancel, receiver: anytype) !void {
         var job = Job{ .id = id, .writer = true, .cancel = cancel };
@@ -253,7 +263,7 @@ pub const Runtime = struct {
                 error.RotationDeferred => .deferred,
                 error.WriteOutcomeUnknown => .unknown,
                 error.AppliedButCleanupFailed, error.AppliedButMarkerFailed, error.AppliedButCleanupAndMarkerFailed => .{ .unsynchronized = .{ .storage = .committed, .cause = err } },
-                error.RotationOutcomeUnknown, error.RotationNotSaved => .{ .rotation_unsaved = err },
+                error.RotationOutcomeUnknown, error.RotationNotSaved, error.AccountReauthorizationRequired => .{ .rotation_unsaved = err },
                 error.StagingCleanupFailed => if (action == .rotate) .{ .rotation_unsaved = err } else .{ .not_committed = err },
                 else => .{ .not_committed = err },
             };

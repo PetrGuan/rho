@@ -137,7 +137,7 @@ fn waitFor(owner: *Owner, len: usize, closed: bool) !void {
 }
 
 test "the order starts before login interaction, and retirement prevents its late result being saved" {
-    for ([_]Provider{ .openai, .anthropic, .google, .@"github-copilot" }) |id| {
+    for (std.enums.values(Provider)) |id| {
         for ([_]bool{ false, true }) |retire| try loginOrder(id, retire);
     }
 }

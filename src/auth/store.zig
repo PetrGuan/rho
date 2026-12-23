@@ -15,7 +15,7 @@ const private = @import("key.zig").private;
 pub const Key = @import("key.zig").Key;
 
 // Metadata is a closed vocabulary. A file key or a source string is never echoed as a label.
-pub const Provider = enum { openai, anthropic, google, @"github-copilot", openrouter };
+pub const Provider = enum { openai, anthropic, google, @"github-copilot", openrouter, @"kimi-coding", meta, xai };
 pub const Kind = enum { api_key, oauth };
 const count = std.enums.values(Provider).len;
 pub const lock_names = blk: {
@@ -645,9 +645,20 @@ pub const Store = struct {
             return err;
         };
         self.requireMarker(id, true);
-        const value = op.request(op.ctx, previous.oauth) catch {
+        const value = op.request(op.ctx, previous.oauth) catch |err| {
+            // A definitive refusal without issuance did not consume the old grant.
+            if ((err == error.AccountRateLimited and id == .@"kimi-coding") or
+                (err == error.MetaSetupRequired and id == .meta))
+            {
+                lane.clear() catch return error.RotationNeedsReview;
+                self.requireMarker(id, false);
+                return err;
+            }
             _ = self.trackOperation(id, previous, .uncertain, operation);
-            return error.RotationOutcomeUnknown;
+            return switch (err) {
+                error.AccountReauthorizationRequired => err,
+                else => error.RotationOutcomeUnknown,
+            };
         };
         const next = Credential{ .oauth = value };
         validate(next) catch {
