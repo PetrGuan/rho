@@ -44,6 +44,7 @@ pub const Session = struct {
     router: ?*const routing.Router = null,
     provider: Provider,
     registry: []const tools.Tool = &.{tools.read},
+    check_tool_frames: bool = false,
     credential_files: tools.CredentialFiles = .{},
     writes: ?*tools.WriteScope = null,
     hooks: Hooks = .{},
@@ -538,7 +539,13 @@ pub const Session = struct {
         var value = m;
         value.usage = msg.Usage.combine(null, m.usage);
         if (value.timestamp == 0) value.timestamp = os.nowMs(.REALTIME);
-        if (m.role != .assistant) try self.sink.emit(.{ .type = .message_start, .message = value });
+        if (m.role != .assistant) {
+            const start = events.Event{ .type = .message_start, .message = value };
+            if (self.check_tool_frames and m.role == .system and (m.toolsAdded != null or m.toolsRemoved != null)) {
+                _ = wire.frameCost(self.gpa, start) catch |err| return if (err == error.LimitExceeded) error.HistoryLimitExceeded else err;
+            }
+            try self.sink.emit(start);
+        }
         var replaced = false;
         var replacements = std.heap.ArenaAllocator.init(self.gpa);
         defer replacements.deinit();

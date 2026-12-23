@@ -4,6 +4,7 @@ const std = @import("std");
 const cli = @import("cli.zig");
 const os = @import("platform.zig");
 const modes = @import("modes.zig");
+const ext = @import("extensions.zig");
 const Session = @import("session.zig").Session;
 const msg = @import("protocol/message.zig");
 const events = @import("protocol/events.zig");
@@ -24,7 +25,8 @@ pub const Input = union(enum) { pass, handled, rewrite: Bytes, shutdown, confirm
 pub const Diagnostic = struct { type: Bytes, message: Bytes };
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
-    handlers: []const @import("extensions.zig").Handler = &.{},
+    handlers: []const ext.Handler = &.{},
+    factories: []const ext.Factory = &.{},
     input: ?*const fn (*anyopaque, Bytes) Input = null,
     answer: ?*const fn (*anyopaque, ?bool) void = null,
     beforeSwitch: ?*const fn (*anyopaque) bool = null,
@@ -104,7 +106,7 @@ fn userBlocks(a: Allocator, value: Value, text: Bytes) ![]msg.Block {
     return parts.items;
 }
 
-const Question = struct { reply: Reply, key: [32]u8, ticket: @import("extensions.zig").Ticket };
+const Question = struct { reply: Reply, key: [32]u8, ticket: ext.Ticket };
 const Replacement = struct {
     root: @import("platform/path.zig").Root,
     next: ?Journal,
@@ -113,8 +115,10 @@ const Replacement = struct {
     virtual: bool = false,
     thinking: Bytes,
     system: Bytes,
+    extensions: ext.Generation = .{},
 
     fn deinit(self: *Replacement, gpa: Allocator) void {
+        self.extensions.deinit(gpa);
         self.root.close();
         if (self.next) |*j| j.deinit();
         self.history.deinit(gpa);
@@ -154,6 +158,30 @@ const Controller = struct {
     change_abort: ?Reply = null,
     handoff: ?Handoff = null,
     reported: std.ArrayList(Diagnostic) = .empty,
+    base: ext.Registration,
+    loaded: ext.Generation = .{},
+
+    fn unload(self: *Controller) void {
+        self.out.extensions.invalidate();
+        self.out.extensions.handlers = &.{};
+        if (self.loaded.pool != null) self.s.registry = self.base.registry;
+        self.loaded.deinit(self.s.gpa);
+    }
+
+    fn stage(self: *Controller) !ext.Generation {
+        return ext.Generation.init(self.s.gpa, self.base, self.s.cwd, self.options.hooks.factories);
+    }
+
+    fn checkGeneration(self: *Controller, next: ext.Generation, system: Bytes, history: *const msg.History) !void {
+        try next.checkSystem(self.s.gpa, system);
+        try next.checkDelta(self.s.gpa, history.entries.items, .pin(&self.s.cwd, &self.s.writes));
+    }
+
+    fn activate(self: *Controller, next: *ext.Generation) void {
+        std.mem.swap(ext.Generation, &self.loaded, next);
+        if (self.loaded.pool != null) self.s.registry = self.loaded.registration.registry;
+        self.out.extensions.handlers = self.loaded.registration.handlers;
+    }
 
     fn bind(self: *Controller) !void {
         try self.out.bind();
@@ -221,7 +249,18 @@ const Controller = struct {
         if ((event.type == .compaction_start or event.type == .agent_start) and !self.s.cancel.stopped()) self.out.stream.?.draining = false;
         if (event.type == .agent_settled) try self.queueEvent(false);
         const sink: events.Sink = .{ .listeners = self.out.listeners };
-        try sink.emit(event);
+        var projected = event;
+        if (self.loaded.pool != null and event.type == .agent_end) {
+            // The per-message events already delivered the complete run.
+            _ = wire.frameCost(self.s.gpa, event) catch |err| switch (err) {
+                error.LimitExceeded => {
+                    projected.messages = &.{};
+                    projected.errorMessage = "Aggregate omitted: use message_end events";
+                },
+                else => return err,
+            };
+        }
+        try sink.emit(projected);
         if (event.type == .message_start) try self.queueEvent(false);
         if (event.type == .turn_end or event.type == .entry_appended or event.type == .compaction_end) {
             const io = self.out.stream.?;
@@ -475,7 +514,7 @@ const Controller = struct {
                 },
             }
         }
-        const intent: ?@import("extensions.zig").Behavior = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .followUp else if (kind == .steer or behavior != null) .steer else null;
+        const intent: ?ext.Behavior = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .followUp else if (kind == .steer or behavior != null) .steer else null;
         const input = try self.out.filter(a, text, parts[1..], intent) orelse return r.disposition(.handled);
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
         const start_now = kind == .prompt and (!self.job.active() or self.refreshing()) and r.busy_generation == null;
@@ -503,6 +542,7 @@ const Controller = struct {
 
     fn replace(self: *Controller, a: Allocator, r: *Reply, path: ?Bytes, selection: ?branch.Selection) !void {
         if (self.preflight != null) return error.Busy;
+        if (!try self.out.extensions.allowChange(if (selection != null) .fork else if (path != null) .switch_session else .new_session)) return r.success(.{ .cancelled = true });
         const hooks = self.options.hooks;
         if (selection) |target| {
             if (hooks.beforeFork) |before| if (!before(hooks.ctx.?, target)) return r.success(.{ .cancelled = true });
@@ -542,6 +582,8 @@ const Controller = struct {
             if (!eq(candidate.model, defaults.model)) candidate.system = try @import("resource_state.zig").instructions(j.pool.allocator(), sources.prefix, self.transport, candidate.model, self.s.cwd);
         }
         candidate.virtual = try @import("models/virtual.zig").selection(self.s.router, self.transport, candidate.model, if (candidate.next) |*j| j.saved else null, defaults.explicit_model);
+        candidate.extensions = try self.stage();
+        try self.checkGeneration(candidate.extensions, candidate.system, &candidate.history);
         if (os.signalStatus() != 0) return error.Aborted;
         if (self.refreshing()) {
             std.debug.assert(selection == null);
@@ -564,7 +606,7 @@ const Controller = struct {
         // From here on the old runtime cannot be used to recover a failed binding.
         self.fatal = true;
         if (hooks.shutdown) |f| f(hooks.ctx.?);
-        self.out.extensions.invalidate();
+        self.unload();
         self.s.sink = .{};
         if (hooks.detach) |f| f(hooks.ctx.?);
         try self.s.install(&candidate.history, if (candidate.next) |*j| j else null);
@@ -574,13 +616,31 @@ const Controller = struct {
         self.s.model.thinking = candidate.thinking;
         self.s.system = candidate.system;
         try self.queueEvent(false);
+        self.activate(&candidate.extensions);
         try self.bind();
         self.fatal = false;
         try r.success(.{ .cancelled = false, .text = forked.text });
     }
     fn reload(self: *Controller, r: *Reply) !void {
         const sources = self.out.sources.?;
-        try self.out.reload();
+        if (self.s.busy() or self.s.pendingCount() != 0) return error.Busy;
+        var next = self.stage() catch |err| {
+            sources.invalidate(self.s);
+            self.unload();
+            return err;
+        };
+        defer next.deinit(self.s.gpa);
+        sources.reload(self.s) catch |err| {
+            self.unload();
+            return err;
+        };
+        self.checkGeneration(next, self.s.system, &self.s.history) catch |err| {
+            sources.invalidate(self.s);
+            self.unload();
+            return err;
+        };
+        self.activate(&next);
+        self.out.extensions.bind();
         const catalog = sources.current.catalog;
         try r.success(.{ .count = catalog.invocations().len, .warnings = catalog.warnings });
     }
@@ -736,7 +796,7 @@ const Controller = struct {
                     if (!eq(entry.id, id)) continue;
                     const model = views.Model{ .provider = provider, .id = entry.id };
                     try r.checkData(model);
-                    try self.out.sources.?.switchModel(self.s, entry);
+                    try self.out.sources.?.switchWithExtensions(self.s, entry, self.loaded);
                     return r.success(model);
                 }
                 return error.ModelNotFound;
@@ -746,7 +806,7 @@ const Controller = struct {
                 const model = views.Model{ .provider = self.transport, .id = entry.id };
                 const data = .{ .model = model, .thinkingLevel = entry.thinking, .isScoped = self.options.scoped };
                 try r.checkData(data);
-                try self.out.sources.?.switchModel(self.s, entry);
+                try self.out.sources.?.switchWithExtensions(self.s, entry, self.loaded);
                 try r.success(data);
             },
             .get_available_thinking_levels => try r.success(.{ .levels = std.enums.values(cli.Thinking) }),
@@ -810,9 +870,10 @@ pub fn serve(out: *modes.Output, options: Options) !void {
         _ = std.c.fcntl(1, sys.F_SETFL, flags);
     };
     const s = out.session;
-    out.extensions.handlers = options.hooks.handlers;
-    defer out.extensions.invalidate();
-    var self: Controller = .{ .out = out, .s = s, .transport = s.model.provider, .job = .{ .session = s }, .options = options };
+    s.check_tool_frames = options.hooks.factories.len != 0;
+    defer s.check_tool_frames = false;
+    var self: Controller = .{ .out = out, .s = s, .transport = s.model.provider, .job = .{ .session = s }, .options = options, .base = .{ .handlers = options.hooks.handlers, .registry = s.registry } };
+    defer self.unload();
     defer self.reported.deinit(s.gpa);
     defer if (self.handoff) |*pending| pending.deinit();
     defer if (self.preflight) |r| r.release();
@@ -833,6 +894,10 @@ fn drive(self: *Controller) !void {
     defer io.deinit();
     self.out.stream = &io;
     defer self.out.stream = null;
+    var initial = try self.stage();
+    defer initial.deinit(self.s.gpa);
+    try self.checkGeneration(initial, self.s.system, &self.s.history);
+    self.activate(&initial);
     try self.bind();
     while (!self.closing or self.job.active() or self.question != null) {
         if (io.overloaded) {
