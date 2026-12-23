@@ -10,6 +10,8 @@ const eq = common.eq;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const Blocks = common.Blocks;
+pub const native = @import("google_native.zig");
+pub const Level = enum { off, minimal, low, medium, high, xhigh };
 
 pub const Options = struct {
     model: Bytes,
@@ -17,9 +19,34 @@ pub const Options = struct {
     vertex: bool = false,
     images: msg.ImageProjection = .enabled,
     resize: ?msg.ImageLimits = .{},
+    thinking: ?Level = null,
+    max_tokens: ?u32 = null,
+
+    pub fn api(self: Options) Bytes {
+        return if (self.vertex or eq(self.provider, "google-vertex")) "google-vertex" else "google-generative-ai";
+    }
 };
 
-fn major(model: Bytes) ?u32 {
+fn thinkingConfig(a: Allocator, opts: Options, level: Level) !wire.Raw {
+    if (level == .off) return raw(a, .{ .thinkingBudget = 0 });
+    const id = try std.ascii.allocLowerString(a, opts.model);
+    const generation = major(id) orelse 0;
+    if (generation >= 4 or (generation == 3 and (std.mem.find(u8, id, "-flash") != null or std.mem.find(u8, id, "-pro") != null)) or
+        eq(id, "gemini-flash-latest") or eq(id, "gemini-flash-lite-latest") or std.mem.find(u8, id, "gemma-4") != null or std.mem.find(u8, id, "gemma4") != null)
+        return raw(a, .{ .includeThoughts = true, .thinkingLevel = try std.ascii.allocUpperString(a, @tagName(level)) });
+    const pro = std.mem.find(u8, id, "2.5-pro") != null;
+    const flash = std.mem.find(u8, id, "2.5-flash") != null;
+    const budget: i32 = if (!pro and !flash) -1 else switch (level) {
+        .minimal => if (std.mem.find(u8, id, "2.5-flash-lite") != null) 512 else 128,
+        .low => 2048,
+        .medium => 8192,
+        .high, .xhigh => if (pro) 32768 else 24576,
+        .off => unreachable,
+    };
+    return raw(a, .{ .includeThoughts = true, .thinkingBudget = budget });
+}
+
+pub fn major(model: Bytes) ?u32 {
     for (model, 0..) |_, index| {
         var tail = model[index..];
         if (!std.ascii.startsWithIgnoreCase(tail, "gemini-")) continue;
@@ -32,7 +59,7 @@ fn major(model: Bytes) ?u32 {
     return null;
 }
 
-fn signature(same: bool, value: ?Bytes) ?Bytes {
+pub fn signature(same: bool, value: ?Bytes) ?Bytes {
     if (!same) return null;
     const s = value orelse return null;
     if (s.len == 0 or s.len % 4 != 0) return null;
@@ -129,7 +156,8 @@ const Projection = struct {
     }
     fn assistant(self: *Projection, m: msg.Message) !void {
         if (m.stopReason == .aborted or m.stopReason == .@"error") return;
-        const same = eq(m.model orelse "", self.opts.model) and eq(m.provider orelse "", self.opts.provider) and m.responseModel == null;
+        const same = eq(m.model orelse "", self.opts.model) and eq(m.provider orelse "", self.opts.provider) and
+            eq(m.api orelse self.opts.api(), self.opts.api()) and m.responseModel == null;
         var parts: Blocks = .empty;
         const a = self.a;
         for (m.content) |b| switch (b) {
@@ -151,7 +179,7 @@ const Projection = struct {
                 }
                 if (m.stopReason != .toolUse or c.argumentsError != null) return error.InvalidToolCall;
                 if (self.batch.calls.items.len == 0 and (major(self.opts.model) orelse 0) >= 3 and
-                    (!same or ((self.opts.vertex or eq(self.opts.provider, "google-vertex")) and signature(same, c.thoughtSignature) == null)))
+                    signature(same, c.thoughtSignature) == null)
                     self.incompatible_turn = true;
                 const id = try self.batch.add(a, c);
                 try parts.append(a, try raw(a, .{
@@ -206,7 +234,20 @@ pub fn request(a: Allocator, opts: Options, history: []const msg.Entry) !Bytes {
     try p.batch.boundary();
     if (p.incompatible_turn) return error.MissingThoughtSignature;
     try p.flush();
-    return (try raw(a, .{ .contents = p.contents.items, .systemInstruction = if (system.items.len == 0) null else try raw(a, .{ .parts = system.items }) })).bytes;
+    var tools: Blocks = .empty;
+    for ((try msg.replay(a, history)).items) |decl| {
+        try tools.append(a, try raw(a, .{ .name = decl.name, .description = decl.description, .parametersJsonSchema = try common.object(a, decl.parameters) }));
+    }
+    const config = if (opts.thinking == null and opts.max_tokens == null) null else try raw(a, .{
+        .thinkingConfig = if (opts.thinking) |level| try thinkingConfig(a, opts, level) else null,
+        .maxOutputTokens = opts.max_tokens,
+    });
+    return (try raw(a, .{
+        .contents = p.contents.items,
+        .systemInstruction = if (system.items.len == 0) null else try raw(a, .{ .parts = system.items }),
+        .generationConfig = config,
+        .tools = if (tools.items.len == 0) null else try raw(a, .{.{ .functionDeclarations = tools.items }}),
+    })).bytes;
 }
 
 test "thought is explicit and each part retains its last non-empty signature" {

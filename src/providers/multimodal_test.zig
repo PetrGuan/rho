@@ -73,6 +73,138 @@ test "Vertex batches all results before standalone images; a foreign tool turn n
     try t.expect(std.mem.find(u8, changed, "thoughtSignature") == null);
 }
 
+test "Google candidates and Vertex use distinct grants, token budgets, signatures and finish reasons" {
+    const native = google.native;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = "https://fixture.invalid/v1";
+    for ([_]native.Route{
+        .{ .api = .generative, .auth = .google_key, .base_url = base, .options = .{ .model = "gemini-2.5-flash", .thinking = .medium } },
+        .{ .api = .vertex, .auth = .{ .vertex_adc = .{ .project = "demo", .location = "global" } }, .base_url = base, .options = .{ .model = "gemini-3-pro", .thinking = .medium } },
+    }) |route| {
+        const request = try native.prepare(a, route, &.{});
+        if (route.api == .vertex) {
+            try t.expect(std.mem.find(u8, request.url, "/projects/demo/locations/global/publishers/google/") != null);
+            try t.expect(std.mem.find(u8, request.body, "\"thinkingLevel\":\"MEDIUM\"") != null);
+        } else try t.expect(std.mem.find(u8, request.body, "\"thinkingBudget\":8192") != null);
+        var empty = native.Decoder.init(a, request.decoder);
+        defer empty.deinit();
+        try t.expectError(error.EmptyGoogleStream, empty.finish());
+        var blocked = native.Decoder.init(a, request.decoder);
+        defer blocked.deinit();
+        try blocked.feed("data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n");
+        const denied = try blocked.finish();
+        try t.expect(denied.stopReason == .@"error" and std.mem.eql(u8, denied.rawStopReason.?, "SAFETY"));
+        var stop = native.Decoder.init(a, request.decoder);
+        defer stop.deinit();
+        try stop.feed("data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n");
+        try t.expect((try stop.finish()).stopReason == .stop);
+        var d = native.Decoder.init(a, request.decoder);
+        defer d.deinit();
+        try d.feed(
+            \\data: {"candidates":[{"content":{"parts":[{"text":"signed","thoughtSignature":"AQID"}]}}]}
+            \\
+            \\data: {"candidates":[{"content":{"parts":[{"text":" text"},{"functionCall":{"id":"a","name":"read","args":{"n":9007199254740993.0}},"thoughtSignature":"BAUG"}]},"finishReason":"STOP"}]}
+            \\
+            \\data: {"usageMetadata":{"promptTokenCount":8,"cachedContentTokenCount":3,"candidatesTokenCount":2,"thoughtsTokenCount":4}}
+            \\
+            \\
+        );
+        const m = try d.finish();
+        try t.expect(m.stopReason == .toolUse and m.content.len == 2 and m.usage.?.input == 5 and m.usage.?.output == 6);
+        try t.expectEqualStrings("signed text", m.content[0].signed_text.text);
+        try t.expectEqualStrings("{\"n\":9007199254740993.0}", m.content[1].call.arguments.bytes);
+        var h = msg.History{};
+        defer h.deinit(t.allocator);
+        _ = try h.append(t.allocator, m);
+        _ = try h.append(t.allocator, .{ .role = .toolResult, .toolCallId = "a", .content = &.{picture} });
+        const replay = try native.prepare(a, route, h.entries.items);
+        try t.expectEqual(2, std.mem.count(u8, replay.body, "thoughtSignature"));
+        var wrong = route;
+        wrong.auth = .ultra;
+        try t.expectError(error.WrongAccountRoute, native.prepare(a, wrong, &.{}));
+    }
+}
+
+test "Google keeps independent parts and refuses unsigned or misordered native calls" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const Decoder = google.native.Decoder;
+    for ([_]google.native.Api{ .vertex, .generative }) |kind| {
+        const opts = google.native.State.Options{ .api = kind, .model = "gemini-3-flash", .provider = "fixture" };
+        var text = Decoder.init(a, opts);
+        defer text.deinit();
+        try text.feed(
+            \\data: {"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"AQID"},{"text":"visible"}]},"finishReason":"STOP"}]}
+            \\
+            \\
+        );
+        const answer = try text.finish();
+        try t.expect(answer.content.len == 2 and answer.content[0].signed_text.text.len == 0 and answer.content[1] == .text);
+        var call_stream = Decoder.init(a, opts);
+        defer call_stream.deinit();
+        try call_stream.feed(
+            \\data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]},"finishReason":"STOP"}]}
+            \\
+            \\
+        );
+        try t.expectError(error.MissingThoughtSignature, call_stream.finish());
+    }
+    var steps = Decoder.init(a, .{ .api = .interactions, .model = "fixture", .provider = "fixture" });
+    defer steps.deinit();
+    try t.expectError(error.InvalidStepOrder, steps.feed(
+        \\data: {"event_type":"step.start","index":1,"step":{"type":"thought","signature":"signed"}}
+        \\
+        \\data: {"event_type":"step.start","index":0,"step":{"type":"function_call","name":"read","id":"a"}}
+        \\
+        \\
+    ));
+}
+
+test "Interactions requires a completed event and replays thought steps before function results" {
+    const native = google.native;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const route = native.Route{ .api = .interactions, .auth = .ultra, .base_url = "https://fixture.invalid/v1", .options = .{ .model = "gemini-3-pro", .thinking = .medium } };
+    const request = try native.prepare(a, route, &.{});
+    const start =
+        \\data: {"event_type":"step.start","index":0,"step":{"type":"thought","signature":"a"}}
+        \\
+        \\data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"b"}}
+        \\
+        \\data: {"event_type":"step.stop","index":0}
+        \\
+        \\data: {"event_type":"step.start","index":1,"step":{"type":"function_call","name":"read","id":"a"}}
+        \\
+        \\data: {"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{}"}}
+        \\
+        \\data: {"event_type":"step.stop","index":1}
+        \\
+        \\
+    ;
+    var cut = native.Decoder.init(a, request.decoder);
+    defer cut.deinit();
+    try cut.feed(start);
+    try t.expectError(error.MissingInteractionCompleted, cut.finish());
+    var d = native.Decoder.init(a, request.decoder);
+    defer d.deinit();
+    for (0..start.len) |i| try d.feed(start[i..][0..1]);
+    try d.feed("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\",\"id\":\"first\"}}\n\n");
+    var h = msg.History{};
+    defer h.deinit(t.allocator);
+    _ = try h.append(t.allocator, try d.finish());
+    _ = try h.append(t.allocator, .{ .role = .toolResult, .toolCallId = "a", .content = &.{picture} });
+    const replay = try wire.parse(a, (try native.prepare(a, route, h.entries.items)).body);
+    const steps = field(replay, "input").array.items;
+    try t.expectEqualStrings("medium", field(field(replay, "generation_config"), "thinking_level").string);
+    try t.expectEqualStrings("ab", field(steps[0], "signature").string);
+    try t.expectEqualStrings("function_call", field(steps[1], "type").string);
+    try t.expectEqualStrings("image", field(field(steps[2], "result").array.items[0], "type").string);
+}
+
 test "Bedrock groups parallel results, moves only Claude error images and appends cache points last" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();
