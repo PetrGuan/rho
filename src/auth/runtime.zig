@@ -214,6 +214,14 @@ pub const Runtime = struct {
         defer self.owner.leave(&job);
         return self.sync(&job);
     }
+    /// Join the same FIFO as login/logout, without invalidating the availability view.
+    pub fn use(self: Runtime, id: Provider, cancel: *os.Cancel, receiver: anytype) !void {
+        var job = Job{ .id = id, .writer = true, .cancel = cancel };
+        try self.enter(&job);
+        defer self.owner.leave(&job);
+        if (job.review) return error.RotationNeedsReview;
+        try receiver.run();
+    }
     /// Queue before prompting. A later logout must not slip ahead of an unfinished login.
     pub fn loginWith(self: Runtime, id: Provider, flow: Login, cancel: *os.Cancel) Receipt {
         var job = Job{ .id = id, .writer = true, .cancel = cancel };

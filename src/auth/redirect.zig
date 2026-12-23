@@ -21,6 +21,8 @@ pub const Redirect = struct {
     timeout_ms: u32 = 300_000,
     /// Borrow the URI and state only for notification. The adapter owns its own service URL.
     notify: *const fn (*anyopaque, Bytes, Bytes, Window) anyerror!void,
+    /// Dynamic registrations require an issued ID from the same state-checked callback.
+    issued_client: ?*const fn (*anyopaque, Bytes) anyerror!void = null,
     /// Exchange exactly once. Returned storage must belong to the adapter, not the input slices.
     complete: *const fn (*anyopaque, Bytes, Bytes, Window) anyerror!Credential,
 
@@ -39,6 +41,7 @@ pub const Redirect = struct {
         // No listener, spare connection or manual prompt survives into the exchange.
         errdefer if (claim.fd >= 0) reply(claim.fd, .failed);
         _ = try window.remaining();
+        if (self.issued_client) |issued| try issued(self.ctx, claim.client_id orelse return error.MissingClientId);
         const result = try self.complete(self.ctx, uri, claim.code, window);
         _ = try window.remaining();
         if (claim.fd >= 0) reply(claim.fd, .accepted);
@@ -224,9 +227,12 @@ const Claim = struct {
     fd: c_int = -1,
     buf: [capacity]u8 = undefined,
     code: Bytes = "",
+    client_buf: [1024]u8 = undefined,
+    client_id: ?Bytes = null,
     fn close(self: *Claim) void {
         if (self.fd >= 0) _ = c.close(self.fd);
         std.crypto.secureZero(u8, &self.buf);
+        std.crypto.secureZero(u8, &self.client_buf);
     }
     fn request(self: *Claim, raw: Bytes, host: Bytes, state: Bytes) Status {
         var lines = std.mem.splitSequence(u8, raw, "\r\n");
@@ -253,6 +259,7 @@ const Claim = struct {
         var matched = false;
         var denied = false;
         var code: ?Bytes = null;
+        var issued: ?Bytes = null;
         while (fields.next()) |field| {
             const pair = std.mem.cutScalar(u8, field, '=') orelse return .invalid;
             if (std.mem.findScalar(u8, pair[0], '%') != null) return .invalid;
@@ -262,18 +269,37 @@ const Claim = struct {
             } else if (eql(u8, pair[0], "code")) {
                 if (code != null) return .invalid;
                 code = pair[1];
+            } else if (eql(u8, pair[0], "client_id")) {
+                if (issued != null) return .invalid;
+                issued = pair[1];
             } else if (eql(u8, pair[0], "error")) denied = true;
         }
         if (!matched) return .invalid;
         if (denied) return .denied;
-        const raw = code orelse return .invalid;
-        if (raw.len == 0 or raw.len > self.buf.len) return .invalid;
-        for (raw, 0..) |ch, i| {
-            if (ch == '+' or (ch == '%' and (raw.len - i < 3 or !std.ascii.isHex(raw[i + 1]) or !std.ascii.isHex(raw[i + 2])))) return .invalid;
-        }
-        const decoded = std.Uri.percentDecodeBackwards(self.buf[0..raw.len], raw);
-        for (decoded) |ch| if (ch < 0x21 or ch > 0x7e) return .invalid;
+        const decoded = decode(&self.buf, code orelse return .invalid) orelse return .invalid;
+        self.client_id = if (issued) |id| decode(&self.client_buf, id) orelse return .invalid else null;
         self.code = decoded;
         return .accepted;
     }
+    fn decode(buf: []u8, raw: Bytes) ?Bytes {
+        if (raw.len == 0 or raw.len > buf.len) return null;
+        for (raw, 0..) |ch, i| {
+            if (ch == '+' or (ch == '%' and (raw.len - i < 3 or !std.ascii.isHex(raw[i + 1]) or !std.ascii.isHex(raw[i + 2])))) return null;
+        }
+        const decoded = std.Uri.percentDecodeBackwards(buf[0..raw.len], raw);
+        for (decoded) |ch| if (ch < 0x21 or ch > 0x7e) return null;
+        return decoded;
+    }
 };
+
+test "only the active authorization state can supply a decoded redirect code" {
+    var claim = Claim{};
+    defer claim.close();
+    try std.testing.expect(claim.parse("code=sample", "current") == .invalid);
+    try std.testing.expect(claim.parse("state=prior&code=sample", "current") == .invalid);
+    try std.testing.expect(claim.code.len == 0);
+    try std.testing.expect(claim.parse("state=current&code=one&client_id=a&client_id=b", "current") == .invalid);
+    try std.testing.expect(claim.parse("state=current&code=one%2Ftwo&client_id=issued", "current") == .accepted);
+    try std.testing.expect(std.mem.eql(u8, "issued", claim.client_id.?));
+    try std.testing.expect(std.mem.eql(u8, "one/two", claim.code));
+}

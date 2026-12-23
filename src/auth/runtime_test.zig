@@ -137,40 +137,45 @@ fn waitFor(owner: *Owner, len: usize, closed: bool) !void {
 }
 
 test "the order starts before login interaction, and retirement prevents its late result being saved" {
-    for ([_]bool{ false, true }) |retire| {
-        var fake = Fake{};
-        defer fake.gate.deinit();
-        var owner = fake.owner();
-        defer owner.deinit();
-        const r = try owner.replace(fake.local());
-        var pause = Pause{};
-        defer pause.gate.deinit();
-        var first = Task{ .runtime = r, .change = null, .prompt = &pause };
-        try first.start();
-        defer first.join();
-        defer pause.release();
-        try pause.wait();
-        var last = Task{ .runtime = r, .change = .logout };
-        try last.start();
-        defer last.join();
-        defer pause.release();
-        try waitFor(&owner, 2, false);
-        try t.expectEqual(0, fake.writes[0]);
-        if (retire) _ = try owner.replace(fake.local());
-        pause.release();
-        first.join();
-        last.join();
-        if (retire) {
-            try t.expectEqual(error.Aborted, first.receipt.not_committed);
-            try t.expect(last.receipt == .not_started);
-            try t.expectEqual(0, fake.writes[0]);
-        } else {
-            try t.expectEqual(.committed, first.receipt.synchronized);
-            try t.expectEqual(.committed, last.receipt.synchronized);
-            try t.expectEqual(2, fake.writes[0]);
-        }
-        try t.expect(!fake.saved[0]);
+    for ([_]Provider{ .openai, .anthropic, .google, .@"github-copilot" }) |id| {
+        for ([_]bool{ false, true }) |retire| try loginOrder(id, retire);
     }
+}
+
+fn loginOrder(id: Provider, retire: bool) !void {
+    const index = @backingInt(id);
+    var fake = Fake{};
+    defer fake.gate.deinit();
+    var owner = fake.owner();
+    defer owner.deinit();
+    const r = try owner.replace(fake.local());
+    var pause = Pause{};
+    defer pause.gate.deinit();
+    var first = Task{ .runtime = r, .id = id, .change = null, .prompt = &pause };
+    try first.start();
+    defer first.join();
+    defer pause.release();
+    try pause.wait();
+    var last = Task{ .runtime = r, .id = id, .change = .logout };
+    try last.start();
+    defer last.join();
+    defer pause.release();
+    try waitFor(&owner, 2, false);
+    try t.expectEqual(0, fake.writes[index]);
+    if (retire) _ = try owner.replace(fake.local());
+    pause.release();
+    first.join();
+    last.join();
+    if (retire) {
+        try t.expectEqual(error.Aborted, first.receipt.not_committed);
+        try t.expect(last.receipt == .not_started);
+        try t.expectEqual(0, fake.writes[index]);
+    } else {
+        try t.expectEqual(.committed, first.receipt.synchronized);
+        try t.expectEqual(.committed, last.receipt.synchronized);
+        try t.expectEqual(2, fake.writes[index]);
+    }
+    try t.expect(!fake.saved[index]);
 }
 
 test "a cancelled login prompt preserves the existing confirmed view" {
