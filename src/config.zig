@@ -281,7 +281,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
         },
         .project => {},
     };
-    const files = try @import("store/directory.zig").credentialFiles(owned, cwd, user, &@import("auth/store.zig").lock_names);
+    const files = try @import("store/directory.zig").credentialFiles(owned, cwd, user, &(@import("auth/store.zig").lock_names ++ [_][:0]const u8{".auth-mcp.lock"}));
     var result: Startup = .{ .user = user, .credential_files = files };
     errdefer result.close();
     var view: View = .{};

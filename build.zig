@@ -26,6 +26,13 @@ pub fn build(b: *std.Build) void {
         .strip = optimize == .small or optimize == .fast,
     });
     app.addImport("system", header);
+    const mcp = b.addModule("rho_mcp", .{
+        .root_source_file = b.path("src/mcp.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mcp.addImport("system", header);
     app.addOptions("features", options);
     app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const exe = b.addExecutable(.{ .name = "rho", .root_module = app });
@@ -111,7 +118,9 @@ pub fn build(b: *std.Build) void {
     login_probe.root_module.addImport("system", header);
     const install_login = b.addInstallArtifact(login_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("login-probe", "Build the isolated login lifecycle test host").dependOn(&install_login.step);
-    const tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
+    const unit = b.addTest(.{ .root_module = app });
+    b.step("build-unit", "Compile the Zig unit binary without executing it").dependOn(&unit.step);
+    const tests = b.addRunArtifact(unit);
     // Unit stores have their own temporary paths; never resolve the host's Pi aliases.
     tests.clearEnvironment();
     tests.setEnvironmentVariable("HOME", "/var/empty");

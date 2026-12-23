@@ -284,8 +284,12 @@ pub const CredentialFiles = struct {
                 const parent = Future.resolve(a, self.directory) catch |err| return self.failure(err);
                 if (parent.tail.len != 0 and !parent.overlaps(ours)) return false;
             }
-            for (0..sidecars.len + 1) |index| {
-                const leaf: [:0]const u8 = if (index == 0) "auth.json" else sidecars[index - 1];
+            for (0..sidecars.len + 2) |index| {
+                const leaf: [:0]const u8 = switch (index) {
+                    0 => "auth.json",
+                    1 => "mcp-auth.json",
+                    else => sidecars[index - 2],
+                };
                 const matched = self.matches(dir, leaf, arena, ours) catch |err| {
                     const problem = self.failure(err);
                     if (sidecars.len != 0 and problem == error.NoCredentialTarget) continue;
@@ -427,9 +431,10 @@ pub const CredentialFiles = struct {
         const ascii = asciiName(leaf);
         const sidecar = std.ascii.startsWithIgnoreCase(leaf, ".auth-") and std.ascii.endsWithIgnoreCase(leaf, ".lock");
         try self.exclude(info);
-        const auth = if (ascii) sidecar or std.ascii.eqlIgnoreCase(leaf, "auth.json") else blk: {
+        const auth = if (ascii) sidecar or std.ascii.eqlIgnoreCase(leaf, "auth.json") or std.ascii.eqlIgnoreCase(leaf, "mcp-auth.json") else blk: {
             // A backup outside the configured roots can use a volume-equivalent spelling.
             if (try lookup(dir, "auth.json")) |f| if (sameFile(info, f)) break :blk true;
+            if (try lookup(dir, "mcp-auth.json")) |f| if (sameFile(info, f)) break :blk true;
             if (self.policy) |policy| for (policy.sidecars) |name| {
                 if (try lookup(dir, name.ptr)) |f| if (sameFile(info, f)) break :blk true;
             };
