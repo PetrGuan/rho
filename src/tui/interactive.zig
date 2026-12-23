@@ -19,7 +19,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n      --use-theme NAME   Interactive only: system, light, dark, custom name or LIGHT/DARK for this run\n      --theme PATH.json  Load an additional theme; --no-themes skips default directories\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\n/sessions [--named] [--recent] [--all] [query]  ·  /tree-all includes context edits\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -103,7 +103,7 @@ const Ui = struct {
         if (self.run.active() or (!self.redraw and !changed)) return;
         if (t.color) {
             const choices = self.picker.choices();
-            const preview_text = if (choices.len != 0) choices[self.picker.selected].value else if (self.theme.dismissed == self.editor.version) "" else text;
+            const preview_text = if (choices.len != 0 and self.picker.sessionScope() == null) choices[self.picker.selected].value else if (self.theme.dismissed == self.editor.version) "" else text;
             const accent = self.theme.preview(preview_text, self.out.sources.?.current.catalog.themes);
             if (!self.redraw and std.meta.eql(t.accent, accent)) return;
             t.accent = accent;
@@ -131,6 +131,10 @@ const Ui = struct {
         try t.write("> ");
         if (t.color) try t.write("\x1b[0m");
         if (self.picker.choices().len != 0) return self.picker.draw(t, self.editor.gpa, cols - 3);
+        if (self.picker.sessionScope() != null) {
+            const label: Bytes = if (self.picker.waiting()) "Searching sessions..." else "No matching sessions";
+            return t.write(label[0..@min(label.len, cols - 3)]);
+        }
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
         try t.write(view.prefix);
@@ -162,12 +166,26 @@ const Ui = struct {
             .busy => try self.term.write("\r\n[Completion busy]\r\n"),
             .too_many => try self.term.write("\r\n[Too many completions · type a longer prefix]\r\n"),
             .large_directory => try self.term.write("\r\n[Directory too large · scan limit 4096 entries]\r\n"),
+            .invalid_query => try self.term.write("\r\n[Invalid session regex or query too long · nothing sent]\r\n"),
+            .search_limit => try self.term.write("\r\n[Session search limit reached · no results published]\r\n"),
             .unavailable => try self.term.write("\r\n[Completion unavailable]\r\n"),
             else => {},
         }
     }
     fn newline(self: *Ui) !void {
         try self.term.write("\r\n");
+    }
+    fn sessions(self: *Ui, command: Bytes, scope: ?bool) !void {
+        try self.newline();
+        if (!self.term.ansi or self.term.columns() < 4) return self.term.write("[Use --list-sessions on this terminal]\r\n");
+        const agent = self.out.sources.?.agent_path orelse return self.term.write("[No user state]\r\n");
+        var options = @import("../store/session_search.zig").Options.command(command["/sessions".len..]) catch
+            return self.term.write("[Use /sessions [--named] [--recent] [--all] [query]]\r\n");
+        if (scope) |all| options.all = all;
+        self.redraw = true;
+        try self.term.write(if (options.all) "[All projects" else "[Current project");
+        try self.term.write(" · Tab changes scope · ↑/↓ browse · Enter shows ID · Esc returns]\r\n");
+        try self.updatePicker(self.picker.startSessions(&self.editor, self.out.session.cwd, agent, options));
     }
     fn launch(self: *Ui, text: Bytes, images: []const msg.Block, draft: bool) !void {
         const a = self.out.session.gpa;
@@ -197,27 +215,13 @@ const Ui = struct {
         if (id.len == 0 and summarize) return error.EntryNotFound;
         return null;
     }
-    fn tree(self: *Ui, id: Bytes, summarize: bool) !void {
+    fn tree(self: *Ui, id: Bytes, summarize: bool, all: bool) !void {
         if (self.treeProblem(id, summarize)) |err| return err;
         const t = self.term;
         const j = self.out.session.journal.?;
         if (id.len == 0) {
             try j.check();
-            const nodes = j.index.nodes.items;
-            try t.write("Recent entries (* = current). /tree ID selects; user text returns as a draft.\r\n");
-            const start = nodes.len -| 48;
-            for (nodes[start..], start..) |node, i| {
-                try t.write(if (i == j.index.leaf()) "* " else "  ");
-                try t.display(node.id, false);
-                try t.write("  ");
-                try t.write(if (node.role) |role| @tagName(role) else @tagName(node.kind));
-                if (node.parent) |p| {
-                    try t.write("  <- ");
-                    try t.display(nodes[p].id, false);
-                }
-                try self.newline();
-            }
-            return;
+            return @import("tree_list.zig").draw(t, j, all);
         }
         self.warned = false;
         try self.run.startChange(.{ .tree = .{ .id = id, .summary = if (summarize) "" else null } });
@@ -300,7 +304,7 @@ const Ui = struct {
         }
         const action = try commands.builtin(command);
         // Entry IDs are opaque. Review and dispatch consume the same single separating space.
-        const target: ?Bytes = if (action == .tree or action == .@"tree-summary") blk: {
+        const target: ?Bytes = if (action == .@"tree-all") "" else if (action == .tree or action == .@"tree-summary") blk: {
             const argument = text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(action.?).len ..];
             break :blk std.mem.cutPrefix(u8, argument, " ") orelse "";
         } else null;
@@ -422,6 +426,7 @@ const Ui = struct {
             try self.reporter.set(.working);
             return self.term.write("[Reading session stats · Ctrl+C to cancel]\r\n");
         }
+        if (action == .sessions) return self.sessions(command, null);
         if (action == .compact) {
             try self.newline();
             self.warned = false;
@@ -432,7 +437,7 @@ const Ui = struct {
         }
         if (target) |id| {
             try self.newline();
-            self.tree(id, action == .@"tree-summary") catch |err| switch (err) {
+            self.tree(id, action == .@"tree-summary", action == .@"tree-all") catch |err| switch (err) {
                 error.OutOfMemory, error.TerminalLost, error.TerminalStalled, error.Aborted => return err,
                 else => {
                     try self.term.write("[Tree: ");
@@ -637,6 +642,26 @@ const Ui = struct {
         }
         if (k == .enter and confirming and self.picker.active == null) return;
         if (self.picker.active != null and k != .kitty and k != .attributes and k != .status) {
+            if (self.picker.sessionScope()) |all| {
+                if (k == .tab) {
+                    const expanded = try self.editor.expanded();
+                    defer if (expanded) |bytes| self.editor.gpa.free(bytes);
+                    return self.sessions(try cli.trimPipe(expanded orelse self.editor.text.items), !all);
+                }
+                if (k == .enter and !self.picker.waiting()) {
+                    if (self.redraw) return;
+                    if (self.picker.sessionLabel(&self.editor)) |label| {
+                        try self.newline();
+                        try self.term.display(label, false);
+                        try self.newline();
+                        self.editor.reset();
+                    }
+                    self.picker.dismiss();
+                    self.hold_enter = true;
+                    self.redraw = true;
+                    return;
+                }
+            }
             if (k == .escape or (k == .enter and self.picker.waiting())) {
                 if (k == .escape) {
                     self.parser.dismissedEscape();

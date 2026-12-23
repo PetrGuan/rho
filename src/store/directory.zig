@@ -47,10 +47,15 @@ pub const Location = struct {
     }
 
     pub fn sessions(self: Location, a: Allocator, cwd: Bytes) !Location {
-        if (self.project) return error.InvalidAgentDir;
         // Unlike a printable encoding this is bounded for deep paths. Always verify header.cwd too.
         const bucket = try a.print("{x:0>16}", .{std.hash.Wyhash.hash(0, cwd)});
-        const name = try std.fs.path.join(a, &.{ self.name, "sessions", bucket });
+        return self.sessionBucket(a, cwd, bucket);
+    }
+
+    pub fn sessionBucket(self: Location, a: Allocator, cwd: Bytes, bucket: Bytes) !Location {
+        if (self.project or (bucket.len != 0 and bucket.len != 16)) return error.InvalidAgentDir;
+        for (bucket) |b| if (!std.ascii.isHex(b) or std.ascii.isUpper(b)) return error.InvalidAgentDir;
+        const name = if (bucket.len == 0) try std.fs.path.join(a, &.{ self.name, "sessions" }) else try std.fs.path.join(a, &.{ self.name, "sessions", bucket });
         if (name.len >= std.posix.PATH_MAX) return error.NameTooLong;
         return .{ .name = name, .pi = try protectPi(a, cwd, name) };
     }

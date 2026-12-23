@@ -13,3 +13,4 @@
 #include <wchar.h>
 #include <xlocale.h>
 #include <unicode/uchar.h>
+#include <unicode/uregex.h>

@@ -62,6 +62,8 @@ pub const help =
     \\      --session-id ID    Create a new session with this ID (never overwrite)
     \\  -n, --name NAME        Session title; saved with the next prompt
     \\      --list-sessions    List saved IDs in this project and exit
+    \\      --search QUERY     With --list-sessions: tokens, "phrase", or re:PATTERN
+    \\      --named --recent --all-projects   Session list filters; all projects emits JSONL
     \\      --import-session PATH   Read source without changing it, save a copy, print ID
     \\      --use-current-cwd  Import only: use this project if the stored directory is missing
     \\      --block-images     Replace inline images with text in model requests only
@@ -141,6 +143,7 @@ pub const Options = struct {
     trust: ?bool = null,
     management: ?Management = null,
     session: ?SessionChoice = null,
+    session_search: ?@import("store/session_search.zig").Options = null,
     session_name: ?Bytes = null,
     context_edit: ?Bytes = null,
     export_name: ?Bytes = null,
@@ -376,6 +379,16 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             const name = try trimPipe(try take(argv, &i));
             if (name.len > 4096) return error.InvalidSessionName;
             o.session_name = name;
+        } else if (member(arg, &.{ "--search", "--named", "--recent", "--all-projects" })) {
+            if (o.session_search == null) o.session_search = .{};
+            const filter = &o.session_search.?;
+            if (eql(arg, "--search")) {
+                filter.query = try take(argv, &i);
+            } else if (eql(arg, "--named")) {
+                filter.named = true;
+            } else if (eql(arg, "--recent")) {
+                filter.recent = true;
+            } else filter.all = true;
         } else if (member(arg, &.{ "--no-session", "-c", "--continue", "--session", "--session-id", "--list-sessions", "--import-session" })) {
             if (o.session != null) return error.ConflictingSessionOptions;
             if (eql(arg, "--no-session")) o.session = .memory else if (eql(arg, "--list-sessions")) o.session = .list else if (eql(arg, "-c") or eql(arg, "--continue")) o.session = .recent else {
@@ -479,6 +492,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     try o.selectTools(defaults);
     if (o.list_models != null and (o.management != null or o.session != null or o.selected == .rpc or o.print or o.model != null or o.session_name != null or o.files.items.len != 0 or o.messages.items.len != 0 or o.explicit_thinking or o.invalid_thinking or o.system != null or o.append.items.len != 0 or o.allow_write or o.allow_shell or o.warming != null)) return error.InvalidManagementOptions;
     if (o.management != null and o.session != null) return error.InvalidManagementOptions;
+    if (o.session_search != null and (o.session == null or o.session.? != .list)) return error.InvalidManagementOptions;
     if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
     if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
     const admin = o.management != null or o.context_edit != null or o.export_name != null or (o.session != null and (o.session.? == .list or o.session.? == .import));

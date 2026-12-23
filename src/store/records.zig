@@ -36,7 +36,7 @@ pub const Header = struct {
     timestamp: ?Bytes,
     parent_session: ?Bytes,
     end: usize = 0,
-    fn parse(value: Value) !Header {
+    pub fn parse(value: Value) !Header {
         if (!std.mem.eql(u8, try string(value, "type"), "session")) return error.NotSession;
         const version = if (wire.field(value, "version") != null) try wire.number(value, "version") orelse return error.InvalidSessionVersion else 1;
         if (version < 1 or version > 3) return error.UnsupportedSessionVersion;
@@ -62,7 +62,7 @@ fn readAt(fd: c_int, buf: []u8, offset: usize) !usize {
     return error.Aborted;
 }
 
-const Reader = struct {
+pub const Reader = struct {
     fd: c_int,
     size: usize,
     gpa: Allocator,
@@ -70,6 +70,15 @@ const Reader = struct {
     window: [32768]u8 = undefined,
     rest: Bytes = "",
     pending: std.ArrayList(u8) = .empty,
+
+    pub fn nextValue(self: *Reader, pool: *std.heap.ArenaAllocator, cancel: *const os.Cancel) !?Value {
+        while (try self.next()) |row| {
+            try cancel.check();
+            _ = pool.reset(.free_all);
+            if (try parse(pool.allocator(), row)) |value| return value;
+        }
+        return null;
+    }
 
     fn next(self: *Reader) !?Row {
         if (self.pos == self.size) return null;

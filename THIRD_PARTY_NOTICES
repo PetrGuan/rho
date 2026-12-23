@@ -6,7 +6,8 @@ MIT License — see LICENSE for the complete permission and warranty notice.
 
 Rho adapts behavior and portions of Pi's argument and file handling (including
 path candidates, write queues, edit matching, diff formatting, directory listings
-and file search), session JSONL framing, migration and restoration, branch-local
+and file search), session JSONL framing, migration and restoration, session
+selector search and tree visibility, branch-local
 context edits, branch export and export-only record ordering, compaction cuts,
 summary preparation, nested file tracking and
 compaction/branch summary projection and branch summarization, settings
