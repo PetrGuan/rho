@@ -167,7 +167,7 @@ pub const Reports = struct {
             } else try excluded.append(a, @tagName(tool));
         }
         if (excluded.items.len > 0) try args.appendSlice(a, &.{ "--exclude-tools", try std.mem.join(a, ",", excluded.items) });
-        if (opts.block_images) {
+        if (opts.block_images or self.s.model.images != .enabled) {
             for (opts.resume_flags.items) |arg| {
                 if (std.mem.eql(u8, arg, "--block-images")) break;
             } else try args.append(a, "--block-images");

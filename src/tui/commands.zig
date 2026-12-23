@@ -3,7 +3,7 @@ const std = @import("std");
 const Catalog = @import("../resources.zig").Catalog;
 const Bytes = []const u8;
 
-pub const Builtin = enum { help, new, quit, exit, bug, share, @"export", reload, session, sessions, theme, compact, tree, @"tree-all", @"tree-summary" };
+pub const Builtin = enum { help, new, quit, exit, bug, share, @"export", reload, model, session, sessions, theme, compact, tree, @"tree-all", @"tree-summary" };
 
 /// Built-ins use trimmed text. Tree IDs and summary instructions require a literal space.
 pub fn builtin(command: Bytes) !?Builtin {
@@ -16,10 +16,19 @@ pub fn builtin(command: Bytes) !?Builtin {
 
 pub fn acceptsArguments(action: Builtin, separator: u8) bool {
     return switch (action) {
-        .bug, .share, .@"export", .theme, .sessions => true,
+        .bug, .share, .@"export", .theme, .sessions, .model => true,
         .compact, .tree, .@"tree-summary" => separator == ' ',
         else => false,
     };
+}
+
+/// Call only after recognizing /model. Consume one delimiter, not whitespace in an opaque ID.
+pub fn modelId(text: Bytes) Bytes {
+    const tail = text[std.mem.findScalar(u8, text, '/').? + "/model".len ..];
+    if (tail.len == 0) return "";
+    var it = std.unicode.Utf8View.initUnchecked(tail).iterator();
+    _ = it.nextCodepoint();
+    return tail[it.i..];
 }
 
 test "built-in command separators and exact names take precedence over resource expansion" {
@@ -28,6 +37,8 @@ test "built-in command separators and exact names take precedence over resource 
     try t.expectEqual(Builtin.bug, (try builtin("/bug\targ")).?);
     try t.expectEqual(Builtin.tree, (try builtin("/tree  opaque id")).?);
     try t.expectEqual(Builtin.@"tree-summary", (try builtin("/tree-summary id")).?);
+    try t.expectEqualStrings(" team/chat ", modelId("  /model  team/chat "));
+    try t.expectEqualStrings("team/chat ", modelId("/model　team/chat "));
     for ([_]Bytes{ "/new extra", "/tree\tid", "/compact\nfocus", "/share-other", "/help!", "/" }) |text| try t.expect(try builtin(text) == null);
 }
 

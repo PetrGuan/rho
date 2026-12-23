@@ -100,6 +100,7 @@ pub const Picker = struct {
     active: ?usize = null,
     sequence: u64 = 0,
     selected: usize = 0,
+    browsed: bool = false,
 
     /// Exit only: never wait indefinitely for an uninterruptible, read-only filesystem call.
     pub fn deinit(self: *Picker) bool {
@@ -163,7 +164,7 @@ pub const Picker = struct {
         try term.write(head);
         var label = Editor{ .gpa = gpa };
         defer label.deinit();
-        try label.loadDraft(std.mem.trimEnd(u8, items[index].value, " "));
+        try label.loadDraft(items[index].label orelse std.mem.trimEnd(u8, items[index].value, " "));
         label.cursor = 0;
         const room = width - head.len;
         var view = try label.window(room);
@@ -175,6 +176,7 @@ pub const Picker = struct {
     pub fn move(self: *Picker, up: bool) void {
         const n = self.choices().len;
         if (n == 0) return;
+        self.browsed = true;
         self.selected = (self.selected + if (up) n - 1 else 1) % n;
     }
     fn reserve(self: *Picker, editor: *Editor, token: candidates.Token, kind: enum { command, path, sessions }) !?*Job {
@@ -191,6 +193,7 @@ pub const Picker = struct {
         self.slots[i] = job;
         self.active = i;
         self.selected = 0;
+        self.browsed = false;
         errdefer self.dismiss();
         const a = job.pool.allocator();
         job.text = try a.dupe(u8, editor.text.items);
@@ -208,10 +211,18 @@ pub const Picker = struct {
         return .waiting;
     }
     pub fn start(self: *Picker, editor: *Editor, catalog: ?Catalog, cwd: Bytes, files: tree.CredentialFiles) !Update {
+        return self.startScoped(editor, catalog, cwd, files, &.{});
+    }
+    pub fn startScoped(self: *Picker, editor: *Editor, catalog: ?Catalog, cwd: Bytes, files: tree.CredentialFiles, scope: []const @import("../models/scope.zig").Member) !Update {
         const token = candidates.Token.parse(editor.text.items, editor.cursor) orelse return self.finish(.empty);
         const job = try self.reserve(editor, token, if (token.command) .command else .path) orelse return .busy;
         errdefer self.dismiss();
         const a = job.pool.allocator();
+        if (job.token.model) {
+            if (catalog == null or scope.len == 0) return self.finish(.unavailable);
+            job.items = candidates.models(a, job.token, scope) catch |err| return self.failed(err);
+            return self.publish(editor);
+        }
         if (job.token.command) {
             job.items = candidates.slash(a, job.token, catalog) catch |err| return self.failed(err);
             return self.publish(editor);
@@ -287,7 +298,32 @@ pub const Picker = struct {
         try editor.complete(job.token.start, job.token.end, item.value, item.inside_quote);
         return .applied;
     }
+    pub fn confirm(self: *Picker, editor: *Editor) !Update {
+        const job = self.slots[self.active orelse return .none].?;
+        if (job.token.model and !self.browsed and @import("../local_models.zig").repository(job.token.raw)) return self.finish(.applied);
+        return self.accept(editor);
+    }
 };
+
+test "model confirmation preserves a typed repository until the user browses" {
+    const t = std.testing;
+    var editor: Editor = .{ .gpa = t.allocator };
+    defer editor.deinit();
+    try editor.loadDraft("/model org/mo");
+    var picker: Picker = .{};
+    defer _ = picker.deinit();
+    const rows = [_]@import("../models/scope.zig").Member{
+        .{ .id = "org/model:Q4", .thinking = .off },
+        .{ .id = "org/model:Q8", .thinking = .off },
+    };
+    try t.expectEqual(Update.menu, try picker.startScoped(&editor, .{}, "/", .{}, &rows));
+    _ = try picker.confirm(&editor);
+    try t.expectEqualStrings("/model org/mo", editor.text.items);
+    try t.expectEqual(Update.menu, try picker.startScoped(&editor, .{}, "/", .{}, &rows));
+    picker.move(false);
+    _ = try picker.confirm(&editor);
+    try t.expectEqualStrings("/model org/model:Q8", editor.text.items);
+}
 
 test "a read that outlives teardown owns the last reference and frees it on completion" {
     const t = std.testing;

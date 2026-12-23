@@ -42,6 +42,7 @@ pub const Token = struct {
     raw: Bytes,
     command: bool = false,
     theme: bool = false,
+    model: bool = false,
     delimiter: ?u8 = null,
     arguments: bool = false,
     mention: bool = false,
@@ -74,6 +75,9 @@ pub const Token = struct {
         if (after.len == 0 and start == "/theme ".len and std.mem.startsWith(u8, before, "/theme ")) {
             return .{ .start = 0, .end = cursor, .command = true, .theme = true, .raw = prefix };
         }
+        if (after.len == 0 and std.mem.startsWith(u8, before, "/model ") and line == 0) {
+            return .{ .start = 0, .end = cursor, .command = true, .model = true, .raw = before["/model ".len..] };
+        }
         // Built-in arguments are opaque IDs, export names or summary instructions, not paths.
         if (start > 0) {
             const leading = cli.trimPipe(before[0..start]) catch return null;
@@ -90,6 +94,7 @@ pub const Token = struct {
 
 pub const Item = struct {
     value: Bytes,
+    label: ?Bytes = null,
     directory: bool = false,
     inside_quote: bool = false,
 
@@ -108,6 +113,20 @@ fn addCommand(a: Allocator, list: *std.ArrayList(Item), token: Token, name: Byte
     if (!safe(name)) return;
     if (list.items.len == max_choices) return error.TooManyChoices;
     try list.append(a, .{ .value = try a.print("/{s}{s}", .{ name, if (token.space) @as(Bytes, " ") else "" }) });
+}
+
+pub fn models(a: Allocator, token: Token, scope: []const @import("../models/scope.zig").Member) ![]const Item {
+    var list: std.ArrayList(Item) = .empty;
+    for (scope) |model| {
+        if (!safe(model.id) or !@import("../local_models.zig").matches(token.raw, model.id)) continue;
+        if (list.items.len == 1024) return error.TooManyChoices;
+        const item = Item{
+            .value = try a.print("/model {s}", .{model.id}),
+            .label = if ((try cli.trimPipe(model.id)).len == model.id.len) null else try a.print("/model \"{s}\"", .{model.id}),
+        };
+        if (std.mem.eql(u8, token.raw, model.id)) try list.insert(a, 0, item) else try list.append(a, item);
+    }
+    return list.items;
 }
 
 pub fn slash(a: Allocator, token: Token, catalog: ?Catalog) ![]const Item {

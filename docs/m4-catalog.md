@@ -32,6 +32,10 @@ Zig 宿主还可登记[虚拟模型](m4-virtual.md)。它只选择单次物理�
 
 ### 本地模型范围
 
+交互中 `/model` 显示当前 ID，`/model ` 后按 Tab 在本次 `--models` 本地范围内搜索。按 ↑/↓ 浏览后 Enter 填入高亮项；没有浏览时 Enter 优先保留直接输入的 `owner/repository[:tag]`，Tab 明确填入候选。再次回车才切换。只允许配置好回环端点的本地模型，必须匹配范围内完整 ID。这是本地的请求目标选择，不是加载、下载或服务探活；不改变端点，不回退到远程。
+
+原生宿主可用 [`rho_local_models`](../src/local_models.zig) 对接异步搜索和加载。按用户查询分配票据；旧搜索结果以及关闭后的回调无效。同一查询刷新按浏览过的 ID 保持位置，目标消失或未浏览时选首个匹配；只有最新加载返回同一 ID 的已加载聊天模型才更新活动项。固定量化标签按不区分大小写的完整名称匹配，未固定时只接受同一仓库；区分 preset 主模型和 draft。`probeTemplate` 只允许探查已加载或休眠的聊天模型。与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/extensions/llama/ui.ts#L234) 不同，内置 CLI 使用启动目录快照，不自动查询 Hugging Face。
+
 ```sh
 rho --mode rpc --base-url http://127.0.0.1:8080/v1 --models 'team/**:high,local/chat-?,small-[1-4]:off'
 ```

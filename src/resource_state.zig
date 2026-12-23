@@ -56,7 +56,7 @@ const Snapshot = struct {
         self.prefix = system.items;
         const provider = @tagName(options.provider.?);
         self.system = try instructions(a, self.prefix, provider, model, cwd);
-        self.default_system = if (options.selected != .rpc or std.mem.eql(u8, model, state.default_model)) self.system else try instructions(a, self.prefix, provider, state.default_model, cwd);
+        self.default_system = if (std.mem.eql(u8, model, state.default_model)) self.system else try instructions(a, self.prefix, provider, state.default_model, cwd);
         if (check_roots) try reserved.verify(roots.allocator(), cwd, startup.user);
         try startup.verify();
     }
