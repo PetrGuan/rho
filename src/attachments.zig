@@ -50,8 +50,16 @@ pub fn original(a: Allocator, bytes: Bytes, mime: Bytes) !msg.Image {
 
 const Projection = struct {
     profile: ?msg.ImageLimits,
+    validate_only: bool = false,
     hint: ?Bytes = null,
 };
+
+pub fn checkedEncoded(a: Allocator, data: Bytes, mime: Bytes) !msg.Image {
+    var projection = Projection{ .profile = null, .validate_only = true };
+    const image = try prepare(a, .{ .data = data, .mimeType = mime }, &projection);
+    if (!std.mem.eql(u8, image.mimeType, mime)) return error.InvalidImage;
+    return image;
+}
 
 /// Work on the final request, never on the queued message, journal or tool event.
 fn prepare(a: Allocator, item: msg.Image, projection: *Projection) !msg.Image {
@@ -137,7 +145,7 @@ fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes, projection: 
         if (orientation >= 5 and orientation <= 8) std.mem.swap(usize, &dimensions[0], &dimensions[1]);
         side = @max(1, @min(side, side * p.maxWidth / dimensions[0], side * p.maxHeight / dimensions[1]));
     }
-    if (!bmp and (profile == null or (side == @max(dimensions[0], dimensions[1]) and encoded.?.len <= profile.?.maxBytes))) {
+    if ((projection != null and projection.?.validate_only) or (!bmp and (profile == null or (side == @max(dimensions[0], dimensions[1]) and encoded.?.len <= profile.?.maxBytes)))) {
         if (encoded == null) return encode(a, bytes, mime);
         // Metadata alone may survive a truncated image. Force the first frame to decode.
         const decode = try symbol(&io, *const fn (Ref, usize, Ref) callconv(.c) ?Ref, "CGImageSourceCreateImageAtIndex");

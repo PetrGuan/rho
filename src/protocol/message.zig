@@ -21,6 +21,7 @@ pub const Call = struct {
     arguments: wire.Raw,
     argumentsError: ?Bytes = null,
     thoughtSignature: ?Bytes = null,
+    namespace: ?Bytes = null,
 };
 
 pub const Block = union(enum) {
@@ -196,6 +197,7 @@ pub const Message = struct {
     reasoningPrefix: ?Bytes = null,
     requestOutcomeUnknown: ?bool = null,
     thinkingLevel: ?Bytes = null,
+    providerThinkingLevel: ?Bytes = null,
     errorMessage: ?Bytes = null,
     summary: ?Bytes = null,
     tokensBefore: ?u64 = null,
@@ -212,7 +214,7 @@ pub const Message = struct {
     /// Promote borrowed request data into the recipient's arena, including all nested strings.
     pub fn owned(m: Message, a: Allocator) !Message {
         var copy = m;
-        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "reasoningPrefix", "thinkingLevel", "errorMessage", "summary", "fromId" }) |key| {
+        inline for (.{ "toolCallId", "toolName", "rawStopReason", "provider", "model", "api", "responseId", "responseModel", "reasoningPrefix", "thinkingLevel", "providerThinkingLevel", "errorMessage", "summary", "fromId" }) |key| {
             if (@field(m, key)) |v| @field(copy, key) = try a.dupe(u8, v);
         }
         if (m.details) |v| copy.details = .{ .bytes = try a.dupe(u8, v.bytes) };
@@ -237,6 +239,7 @@ pub const Message = struct {
                 c.arguments.bytes = try a.dupe(u8, c.arguments.bytes);
                 if (c.argumentsError) |err| c.argumentsError = try a.dupe(u8, err);
                 if (c.thoughtSignature) |signature| c.thoughtSignature = try a.dupe(u8, signature);
+                if (c.namespace) |name| c.namespace = try a.dupe(u8, name);
             },
         };
         copy.content = blocks;

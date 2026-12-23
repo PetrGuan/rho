@@ -44,7 +44,7 @@ fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, edited: bool, index
         if (index >= parts.*.?.len) return error.InvalidArguments;
         const bytes = (parts.*.?[index].arguments orelse return error.InvalidArguments).bytes;
         try limits.check(0, bytes.len, limits.max.frame);
-        return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError"), .thoughtSignature = try wire.str(v, "thoughtSignature") } };
+        return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError"), .thoughtSignature = try wire.str(v, "thoughtSignature"), .namespace = try wire.str(v, "namespace") } };
     }
     return error.UnsupportedSessionBlock;
 }
@@ -88,7 +88,7 @@ fn message(a: Allocator, v: Value, version: u64, raw: Bytes, originals: ?Value) 
     m.timestamp = std.math.cast(i64, time) orelse return error.InvalidTimestamp;
     if (try wire.number(v, "durationMs")) |ms| m.durationMs = std.math.cast(i64, ms) orelse return error.InvalidTimestamp;
     if (role == .assistant) {
-        inline for (.{ "model", "provider", "api", "thinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel", "reasoningPrefix" }) |key| @field(m, key) = try wire.str(v, key);
+        inline for (.{ "model", "provider", "api", "thinkingLevel", "providerThinkingLevel", "rawStopReason", "errorMessage", "responseId", "responseModel", "reasoningPrefix" }) |key| @field(m, key) = try wire.str(v, key);
         m.stopReason = std.meta.stringToEnum(msg.Stop, try string(v, "stopReason")) orelse return error.InvalidFinishReason;
         if (m.stopReason == .pending) return error.IncompleteSessionTurn;
         if (wire.field(v, "requestOutcomeUnknown")) |unknown| {
