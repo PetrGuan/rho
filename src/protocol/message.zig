@@ -164,6 +164,8 @@ test "usage splits stay optional and an unknown price never becomes a known zero
 }
 
 pub const ProviderId = enum { local, openai };
+/// Host-only recipients may appear in a log without becoming selectable CLI providers.
+pub const SavedProvider = enum { local, openai, @"github-copilot" };
 pub const Thinking = enum { off, minimal, low, medium, high, xhigh, max };
 
 pub fn validModel(id: Bytes) bool {

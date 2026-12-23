@@ -62,6 +62,14 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 
 ## Copilot 与 OpenRouter 账号目录
 
+[#49](https://github.com/PetrGuan/rho/issues/49) 的 [Copilot 授权派发](../src/accounts.zig) 由 `rho_accounts` 导出 `copilot` 和 `message` 类型。宿主给 `Host.copilot_host` 注册各协议的实现，`resolve` 每次根据当前短期授权返回账号、注册域、客户端、可信 HTTPS 基址、模型声明和权限元数据。快照仅借用到本次派发结束，不得把凭据写入元数据。账号不符、缺少适配器、目录不允许或授权过期均不发模型请求。宿主仍需核对服务来源和 TLS，不允许模型或项目指定鉴权地址。
+
+普通聊天与 `copilot_summary` 共用同一解析流程。宿主在 `Target.conversation` 提供本次实际投影的历史与图片策略，`Grant.copilot_plan` 给出基址、协议与动态头。按模型声明分别进入 Chat Completions、Responses 或 Anthropic Messages，不按模型名称推断。仅分类补 `/v1`；目录使用当前账号基址和宿主 `send`，不依赖模型权限列表。见[模拟授权与多协议派发](../src/auth/accounts_test.zig)。不提供账号默认端点或真实云端权限承诺。
+
+原生会话可把 `Account.sessionProvider()` 绑定到 `github-copilot` 模型。跨模型切换分支需在 `Session.explicit_route` 声明目标提供方与模型。普通轮传入变换后的历史及 `output_limit`，压缩和分支摘要仅传本次独立的 system 与 user 两条文本，不借用原始会话的图片标记。`CopilotHost.project` 在派发前按所选聊天协议编码，`copilot_plan.body` 就是应发送的正文；只在实际保留图片时发送视觉头，输出上限不得超过会话预算。`Grant.session` 非空时，Chat Completions 可使用 `completions_body` 和 `decoder`；其他协议按 `target.conversation` 编码，在 `decoder.arena` 中保存完整的 `answer`。只有普通轮可以直接交回 `toolUse`；会话先检查终态、唯一调用 ID 与完整 JSON 对象参数，再交既有工具权限与执行器。摘要不接受工具调用。
+
+解析后会在提供方文件锁内复核版本和到期时间。宿主实际提交请求后调用 `Grant.submitted()`，及时释放锁并标记已发送；未调用时锁保留至回调返回。授权、锁和请求计划不得带出回调。只有明确拒绝且尚未开始响应时才使用 `RateLimited` 或 `ContextLengthExceeded` 触发会话恢复；传输结果不明不得重发。会话记录可识别 Copilot，但 CLI 的提供方白名单不变，不根据日志自动选用其他提供方。
+
 与 Pi 的差异：工具能力只过滤聊天模型，分类器无需支持工具调用；账号报价中缺失或无效的单项沿用基础费率，显式零价仍生效。
 
 [`copilot.Account`](../src/providers/copilot.zig) 接收宿主提取的模型 ID 列表或合成 `/models` 响应，不读登录文件。缺失列表不限制相应类型，显式空列表禁止该类型。`route` 保留聊天模型的协议，只给分类路由补 `/v1`。`headers` 根据最后一轮设置发起方，并检查可见历史的用户与工具图片；禁图时不发视觉标记。

@@ -7,6 +7,8 @@ const flow = @import("auth/account_flow.zig");
 const dirs = @import("store/directory.zig");
 const tree = @import("platform/path.zig");
 const os = @import("platform.zig");
+const request = @import("providers/request.zig");
+const chat = @import("providers/chat.zig");
 const Bytes = []const u8;
 const private = keys.private;
 const eq = @import("providers/replay_common.zig").eq;
@@ -14,6 +16,8 @@ pub const Receipt = sync.Receipt;
 pub const Cancel = os.Cancel;
 pub const Clock = @import("runtime.zig").Clock;
 pub const Window = @import("auth/login.zig").Window;
+pub const copilot = @import("providers/copilot.zig");
+pub const message = @import("protocol/message.zig");
 pub const Method = enum { browser, manual, either, device, api_key };
 pub const Route = enum {
     chatgpt_responses,
@@ -21,6 +25,7 @@ pub const Route = enum {
     anthropic_messages,
     google_ultra,
     copilot_chat,
+    copilot_summary,
     copilot_classifier,
     copilot_catalog,
     openrouter_chat,
@@ -61,7 +66,7 @@ pub const Provider = enum {
             .codex => route == .codex_responses,
             .anthropic, .anthropic_key => route == .anthropic_messages,
             .google_ultra => route == .google_ultra,
-            .copilot => route == .copilot_chat or route == .copilot_classifier or route == .copilot_catalog,
+            .copilot => route == .copilot_chat or route == .copilot_summary or route == .copilot_classifier or route == .copilot_catalog,
             .openrouter, .openrouter_key => route == .openrouter_chat or route == .openrouter_images or route == .openrouter_catalog,
             .kimi_coding => route == .kimi_coding,
             .meta => route == .meta_model,
@@ -221,12 +226,44 @@ pub const Reply = union(enum) {
         @compileError("Authorization replies are private");
     }
 };
+const Send = *const fn (*anyopaque, Registration, Grant, *const Cancel) anyerror!void;
+pub const CopilotAuthorization = struct {
+    access: Bytes,
+    expires_ms: u64,
+    pub fn jsonStringify(_: CopilotAuthorization, _: *std.json.Stringify) !void {
+        @compileError("Copilot authorization is private");
+    }
+};
+pub const CopilotHost = struct {
+    /// Resolve only from this grant and the trusted host catalog. Return data valid through send.
+    resolve: *const fn (*anyopaque, Registration, CopilotAuthorization, std.mem.Allocator, *const Cancel) anyerror!copilot.Snapshot,
+    /// Serialize the selected protocol before the authorization is pinned for submission.
+    project: *const fn (*anyopaque, std.mem.Allocator, copilot.Api, Target, ?*SessionExchange) anyerror!Bytes,
+    completions: ?Send = null,
+    responses: ?Send = null,
+    messages: ?Send = null,
+    decisions: ?Send = null,
+    system_one: ?Send = null,
+
+    fn adapter(self: CopilotHost, protocol: copilot.Api) !Send {
+        const callback = switch (protocol) {
+            .@"openai-completions" => self.completions,
+            .@"openai-responses" => self.responses,
+            .@"anthropic-messages" => self.messages,
+            .@"openai-decisions" => self.decisions,
+            .@"typesafe-system-one" => self.system_one,
+        };
+        return callback orelse error.AdapterNotRegistered;
+    }
+};
+
 pub const Host = struct {
     ctx: *anyopaque,
     /// Own registration, PKCE and HTTPS. All reply slices live in the supplied private arena.
     exchange: *const fn (*anyopaque, Registration, std.mem.Allocator, Action, Window) anyerror!Reply,
     /// Borrow the grant only for this request; enforce this registration's route and HTTPS origin.
-    send: *const fn (*anyopaque, Registration, Grant, *const Cancel) anyerror!void,
+    send: Send,
+    copilot_host: ?CopilotHost = null,
     /// Local availability only. No requests or exchanges here.
     sync_local: ?*const fn (*anyopaque, Registration, bool, *const Cancel) anyerror!void = null,
     clock: Clock = .{},
@@ -241,11 +278,29 @@ pub const Host = struct {
     }
 };
 
-pub const Target = struct { route: Route, model: Bytes = "" };
+pub const Target = struct {
+    route: Route,
+    model: Bytes = "",
+    conversation: copilot.Conversation = .{},
+};
+pub const SessionExchange = struct {
+    decoder: *chat.Decoder,
+    completions_body: Bytes = "",
+    answer: ?message.Message = null,
+};
 pub const Grant = struct {
     target: Target,
     scheme: enum { bearer, api_key },
     value: Bytes,
+    copilot_plan: ?copilot.Plan = null,
+    session: ?*SessionExchange = null,
+    dispatch_lock: ?*auth.Store.DispatchLock = null,
+
+    /// Release the cross-process guard once the transport has submitted the request.
+    pub fn submitted(self: Grant) void {
+        if (self.dispatch_lock) |guard| guard.release();
+        if (self.session) |exchange| exchange.decoder.request_sent = true;
+    }
     pub fn jsonStringify(_: Grant, _: *std.json.Stringify) !void {
         @compileError("Do not serialize an account grant");
     }
@@ -338,6 +393,34 @@ pub const Account = opaque {
         return s.runtime.refresh(s.registration.provider.storeId(), cancel);
     }
     pub fn dispatch(self: *Account, target: Target, cancel: *Cancel) !void {
+        return self.dispatchWith(target, cancel, null);
+    }
+    /// Opt in on the session rather than passing account material to the generic HTTP client.
+    pub fn sessionProvider(self: *Account) !request.Provider {
+        const s = self.state();
+        if (s.registration.provider != .copilot or s.host.copilot_host == null) return error.AdapterNotRegistered;
+        return .{ .ctx = self, .send = sendSession, .check = checkSession, .projects_history = true, .native_calls = true };
+    }
+    fn checkSession(ctx: *anyopaque, model: chat.Model, cancel: *const Cancel) !void {
+        try cancel.check();
+        const self: *Account = @ptrCast(ctx);
+        if (!eq(model.provider, "github-copilot")) return error.WrongAccountRoute;
+        for (self.state().registration.models) |id| if (eq(id, model.id)) return;
+        return error.ModelNotAvailable;
+    }
+    fn sendSession(ctx: *anyopaque, input: request.Request, decoder: *chat.Decoder) !?message.Message {
+        const self: *Account = @ptrCast(ctx);
+        try checkSession(ctx, decoder.model, input.cancel);
+        if (input.dispatch != null or input.credential != null) return error.WrongAccountRoute;
+        var exchange = SessionExchange{ .decoder = decoder };
+        try self.dispatchWith(.{
+            .route = if (input.summary) .copilot_summary else .copilot_chat,
+            .model = decoder.model.id,
+            .conversation = .{ .history = input.history, .images = decoder.model.images, .output_limit = decoder.model.output_limit },
+        }, input.cancel, &exchange);
+        return exchange.answer;
+    }
+    fn dispatchWith(self: *Account, target: Target, cancel: *Cancel, session: ?*SessionExchange) !void {
         const s = self.state();
         const r = s.registration;
         if (!r.provider.allows(target.route)) return error.WrongAccountRoute;
@@ -348,8 +431,8 @@ pub const Account = opaque {
                 if (eq(target.model, model)) break;
             } else return error.ModelNotAvailable;
         }
-        var request = Delivery{ .state = s, .target = target, .cancel = cancel };
-        try s.runtime.use(r.provider.storeId(), cancel, &request);
+        var delivery = Delivery{ .state = s, .target = target, .cancel = cancel, .session = session };
+        try s.runtime.use(r.provider.storeId(), cancel, &delivery);
     }
 };
 
@@ -357,6 +440,8 @@ const Delivery = struct {
     state: *State,
     target: Target,
     cancel: *Cancel,
+    session: ?*SessionExchange,
+    revision: ?auth.Store.Check = null,
 
     pub fn run(self: *Delivery) !void {
         const s = self.state;
@@ -364,24 +449,93 @@ const Delivery = struct {
         if (s.registration.provider.storedKind() == .api_key) {
             const key = try s.store.readKey(id, self.cancel) orelse return error.AccountNotLoggedIn;
             defer key.deinit();
-            return self.deliver(key.bytes, if (s.registration.provider == .anthropic_key) .api_key else .bearer);
+            return self.deliver(key.bytes, if (s.registration.provider == .anthropic_key) .api_key else .bearer, null);
         }
         return s.store.withAccess(id, self.cancel, self);
     }
-    pub fn accept(self: *Delivery, access: Bytes, expires: u64, context: auth.OAuth.Context) !void {
+    pub fn accept(self: *Delivery, access: Bytes, expires: u64, context: auth.OAuth.Context, revision: auth.Store.Check) !void {
+        self.revision = revision;
         try flow.checkContext(self.state.registration, context);
         if (expires <= try self.state.host.now()) return error.AccountExpired;
-        try self.deliver(access, if (self.state.registration.provider == .meta) .api_key else .bearer);
+        try self.deliver(access, if (self.state.registration.provider == .meta) .api_key else .bearer, expires);
     }
-    fn deliver(self: *Delivery, value: Bytes, scheme: @FieldType(Grant, "scheme")) !void {
+    fn deliver(self: *Delivery, value: Bytes, scheme: @FieldType(Grant, "scheme"), expires: ?u64) !void {
         if (!validField(value, 16384)) return error.InvalidGrant;
         try self.cancel.check();
         const s = self.state;
-        s.host.send(s.host.ctx, s.registration, .{ .target = self.target, .scheme = scheme, .value = value }, self.cancel) catch |err| {
+        var pool = std.heap.ArenaAllocator.init(private);
+        defer pool.deinit();
+        var grant = Grant{ .target = self.target, .scheme = scheme, .value = value, .session = self.session };
+        var pin: ?auth.Store.DispatchLock = null;
+        defer if (pin) |*guard| guard.release();
+        var send = s.host.send;
+        if (s.registration.provider == .copilot) {
+            const binding = s.host.copilot_host orelse return error.AdapterNotRegistered;
+            const authorization = CopilotAuthorization{ .access = value, .expires_ms = expires orelse return error.InvalidGrant };
+            const snapshot = binding.resolve(s.host.ctx, s.registration, authorization, pool.allocator(), self.cancel) catch |err| {
+                if (request.fatal(err)) return err;
+                if (self.cancel.stopped() or err == error.Aborted) return error.Aborted;
+                if (err == error.CatalogRateLimited) return error.CatalogRateLimited;
+                return error.AccountResolutionFailed;
+            };
+            try self.cancel.check();
+            if (!eq(snapshot.subject, s.registration.account) or !eq(snapshot.domain, s.registration.domain) or
+                !eq(snapshot.client_id, s.registration.client_id)) return error.AccountChanged;
+            var plan = try snapshot.prepare(pool.allocator(), self.target.model, switch (self.target.route) {
+                .copilot_chat, .copilot_summary => .chat,
+                .copilot_classifier => .classifier,
+                .copilot_catalog => .catalog,
+                else => return error.WrongAccountRoute,
+            }, self.target.conversation);
+            if (plan.api) |protocol| {
+                send = try binding.adapter(protocol);
+                if (plan.dynamic_headers != null) {
+                    if (self.session) |exchange| if (protocol == .@"openai-completions") {
+                        const decoder = exchange.decoder;
+                        exchange.completions_body = try @import("providers/chat_context.zig").project(
+                            pool.allocator(),
+                            decoder.model,
+                            self.target.conversation.history,
+                            if (decoder.check_overflow) &decoder.usage else null,
+                        );
+                    };
+                    const body = binding.project(s.host.ctx, pool.allocator(), protocol, self.target, self.session) catch |err| {
+                        if (request.fatal(err)) return err;
+                        if (self.cancel.stopped() or err == error.Aborted) return error.Aborted;
+                        return error.AccountProjectionFailed;
+                    };
+                    try plan.attachBody(pool.allocator(), self.target.model, body, self.target.conversation.output_limit);
+                }
+            }
+            grant.copilot_plan = plan;
+            pin = try s.store.pinDispatch(pool.allocator(), .@"github-copilot", self.revision.?, self.cancel);
+            grant.dispatch_lock = &pin.?;
+            if (authorization.expires_ms <= try s.host.now()) return error.AccountExpired;
+            try self.cancel.check();
+        }
+        send(s.host.ctx, s.registration, grant, self.cancel) catch |err| {
+            if (self.session) |exchange| {
+                if (request.fatal(err) or err == error.HttpTransport) return err;
+                if (err == error.RateLimited or err == error.ContextLengthExceeded) {
+                    if (!exchange.decoder.started) exchange.decoder.request_sent = false;
+                    return err;
+                }
+            }
             if (self.cancel.stopped() or err == error.Aborted) return error.Aborted;
             if (self.target.route == .copilot_catalog and err == error.CatalogRateLimited) return error.CatalogRateLimited;
             return error.AccountRequestFailed;
         };
+        if (self.session) |exchange| {
+            const protocol = grant.copilot_plan.?.api.?;
+            if (exchange.answer) |*answer| {
+                if (!eq(answer.provider orelse "github-copilot", "github-copilot") or
+                    !eq(answer.api orelse @tagName(protocol), @tagName(protocol)) or
+                    !eq(answer.model orelse self.target.model, self.target.model)) return error.InvalidDirectResponse;
+                answer.provider = "github-copilot";
+                answer.api = @tagName(protocol);
+                answer.model = self.target.model;
+            } else if (protocol != .@"openai-completions") return error.InvalidDirectResponse;
+        }
     }
 };
 

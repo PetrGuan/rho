@@ -5,6 +5,7 @@ const Session = @import("session.zig").Session;
 const routing = @import("models/virtual.zig");
 const os = @import("platform.zig");
 const chat = @import("providers/chat.zig");
+const Payload = @import("providers/request.zig").Payload;
 const msg = @import("protocol/message.zig");
 const wire = @import("protocol/wire.zig");
 const limits = @import("limits.zig");
@@ -105,9 +106,9 @@ const Text = struct {
 
 // A potentially blocking direct route must run after compaction_start releases the RPC owner.
 const Segment = union(enum) {
-    prepared: Bytes,
+    prepared: Payload,
     prompt: Bytes,
-    fn payload(self: Segment, s: *Session, a: Allocator, model: chat.Model) !Bytes {
+    fn payload(self: Segment, s: *Session, a: Allocator, model: chat.Model) !Payload {
         return switch (self) {
             .prepared => |body| body,
             .prompt => |text| request(s, a, model, text),
@@ -144,7 +145,14 @@ fn promptText(tmp: Allocator, contents: Bytes, previous: ?Bytes, instructions: B
     if (instructions.len != 0) try prompt.part("Additional focus: ", instructions);
     return prompt.bytes.items;
 }
-fn request(s: *Session, a: Allocator, model: chat.Model, prompt: Bytes) !Bytes {
+fn request(s: *Session, a: Allocator, model: chat.Model, prompt: Bytes) !Payload {
+    if (s.provider.projects_history) {
+        // Only these standalone text messages belong to this request, not the source history.
+        var retained = msg.History{};
+        _ = try retained.append(a, try msg.Message.text(a, .system, summary_system));
+        _ = try retained.append(a, try msg.Message.text(a, .user, prompt));
+        return .{ .body = "", .history = retained.entries.items };
+    }
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     const tmp = scratch.allocator();
@@ -152,10 +160,10 @@ fn request(s: *Session, a: Allocator, model: chat.Model, prompt: Bytes) !Bytes {
     defer input.deinit(s.gpa);
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .system, summary_system));
     _ = try input.append(s.gpa, try msg.Message.text(tmp, .user, prompt));
-    return try a.dupe(u8, try chat.request(tmp, model, input.entries.items));
+    return .{ .body = try a.dupe(u8, try chat.request(tmp, model, input.entries.items)) };
 }
 
-fn generate(s: *Session, model: chat.Model, payload: Bytes, result: *Text, usage: *?msg.Usage) !void {
+fn generate(s: *Session, model: chat.Model, payload: Payload, result: *Text, usage: *?msg.Usage) !void {
     var pool = std.heap.ArenaAllocator.init(s.gpa);
     defer pool.deinit();
     const a = pool.allocator();
@@ -358,7 +366,7 @@ test "a second summary request rejected before submission cannot erase the first
     var usage: ?msg.Usage = .{ .totalTokens = 14, .cost = .{ .total = 6, .totalFromProvider = true } };
     var out = Text{ .a = t.allocator };
     defer out.bytes.deinit(t.allocator);
-    try t.expectError(error.RateLimited, generate(&s, s.model, "{}", &out, &usage));
+    try t.expectError(error.RateLimited, generate(&s, s.model, .{ .body = "{}" }, &out, &usage));
     try t.expect(!s.request_uncertain);
     try t.expectEqual(6, usage.?.cost.?.total);
     try t.expect(usage.?.cost.?.totalFromProvider == true);
@@ -391,7 +399,7 @@ test "late abort still observes final filtered usage only on clean transport EOF
         var usage: ?msg.Usage = .{ .totalTokens = 12 };
         var out = Text{ .a = t.allocator };
         defer out.bytes.deinit(t.allocator);
-        try t.expectError(error.Aborted, generate(&s, s.model, "{}", &out, &usage));
+        try t.expectError(error.Aborted, generate(&s, s.model, .{ .body = "{}" }, &out, &usage));
         try t.expectEqual(if (clean) @as(u64, 42) else 12, usage.?.totalTokens);
         try t.expectEqual(!clean, s.request_uncertain);
         var records: [1]trace.Record = undefined;

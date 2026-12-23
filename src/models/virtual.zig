@@ -137,7 +137,7 @@ fn memorySelection(s: *const Session) !@import("../store/transcript.zig").Saved 
     if (s.history.selection) |i| {
         if (i >= items.len or (items[i].memory != .model_change and items[i].memory != .thinking_level_change)) return error.InvalidSavedModel;
         const m = items[i].message;
-        const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "") orelse return error.InvalidSavedModel;
+        const provider = std.meta.stringToEnum(msg.SavedProvider, m.provider orelse "") orelse return error.InvalidSavedModel;
         return .{ .model = m.model, .provider = provider, .has_openai = provider == .openai, .virtual = std.mem.eql(u8, m.api orelse "", api) };
     }
     // A host may install an older history consisting only of messages.
@@ -145,7 +145,7 @@ fn memorySelection(s: *const Session) !@import("../store/transcript.zig").Saved 
         var cursor = std.mem.reverseIterator(items);
         while (cursor.next()) |entry| {
             if (entry.message.role != .assistant) continue;
-            const provider = std.meta.stringToEnum(msg.ProviderId, entry.message.provider orelse "");
+            const provider = std.meta.stringToEnum(msg.SavedProvider, entry.message.provider orelse "");
             return .{ .model = entry.message.model, .provider = provider, .has_openai = provider == .openai };
         }
     }
