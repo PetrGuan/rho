@@ -8,6 +8,7 @@ const Accent = colors.Accent;
 const Rgb = colors.Rgb;
 const Scheme = colors.Scheme;
 const Bytes = []const u8;
+const File = @import("theme_file.zig").File;
 
 fn env(name: [*:0]const u8) Bytes {
     return std.mem.span(std.c.getenv(name) orelse return "");
@@ -75,19 +76,39 @@ fn appearance(bg: Linear, fg: ?Rgb) Scheme {
     return if (white >= black) .dark else .light;
 }
 
-const Name = enum { system, light, dark };
+const Name = union(enum) {
+    system,
+    light,
+    dark,
+    custom: Accent,
+
+    fn lookup(text: Bytes, files: []const File) ?Name {
+        if (std.mem.eql(u8, text, "system")) return .system;
+        if (std.mem.eql(u8, text, "light")) return .light;
+        if (std.mem.eql(u8, text, "dark")) return .dark;
+        for (files) |file| if (std.mem.eql(u8, text, file.name)) return .{ .custom = file.accent };
+        return null;
+    }
+};
 const Setting = struct {
     light: Name = .system,
     dark: Name = .system,
 
-    fn parse(value: Bytes) ?Setting {
+    fn parse(value: Bytes, files: []const File) ?Setting {
         const names = cli.themeNames(value) catch return null;
-        return .{ .light = std.meta.stringToEnum(Name, names.light) orelse return null, .dark = std.meta.stringToEnum(Name, names.dark) orelse return null };
+        return .{ .light = Name.lookup(names.light, files) orelse return null, .dark = Name.lookup(names.dark, files) orelse return null };
     }
-    fn automatic(self: Setting) bool {
-        return self.light != self.dark or self.light == .system;
+    fn automatic(self: Setting, format: Mode) bool {
+        if (self.light == .system or !std.meta.eql(self.light, self.dark)) return true;
+        return format == .basic and self.light == .custom and basicAccent(self.light.custom) == null;
     }
 };
+
+fn basicAccent(accent: Accent) ?Accent {
+    if (accent == .foreground) return accent;
+    if (accent == .indexed and accent.indexed < 8) return .{ .ansi = accent.indexed };
+    return null;
+}
 
 // Rounded accent tokens from Pi light.json and dark.json; indexed RGB is the xterm cube color.
 const light_rgb = Rgb{ 116, 89, 180 };
@@ -117,49 +138,56 @@ fn system(format: Mode, reported: colors.Colors, scheme: Scheme) Accent {
 
 pub const Controller = struct {
     selection: Setting = .{},
-    manual: bool = false,
+    manual: [256]u8 = undefined,
+    manual_len: usize = 0,
     dismissed: ?u64 = null,
     format: Mode = .basic,
     fallback: Scheme = .dark,
     scheme: Scheme = .dark,
     generated: Accent = .{ .ansi = 5 },
 
-    pub fn configure(self: *Controller, t: *Terminal, name: Bytes, true_color: ?bool) !bool {
-        const setting = Setting.parse(name);
-        if (!self.manual) self.selection = setting orelse .{};
+    pub fn configure(self: *Controller, t: *Terminal, name: Bytes, true_color: ?bool, files: []const File) !bool {
+        const setting = Setting.parse(if (self.manual_len == 0) name else self.manual[0..self.manual_len], files);
+        self.selection = setting orelse .{};
         self.format = mode(true_color);
         self.fallback = hint(env("COLORFGBG"));
-        try t.watchColors(self.selection.automatic());
+        try t.watchColors(self.selection.automatic(self.format));
         self.rebuild(t.palette.current);
         t.accent = self.resolve(self.selection);
-        return self.manual or setting != null;
+        return setting != null;
     }
     pub fn rebuild(self: *Controller, reported: colors.Colors) void {
         self.scheme = if (reported.bg) |bg| appearance(Linear.of(bg), reported.fg) else reported.scheme orelse self.fallback;
         self.generated = system(self.format, reported, self.scheme);
     }
-    fn resolve(self: Controller, setting: Setting) Accent {
+    fn resolve(self: *const Controller, setting: Setting) Accent {
         const name = if (self.scheme == .light) setting.light else setting.dark;
         return switch (name) {
             .system => self.generated,
             .light => fixed(self.format, .light),
             .dark => fixed(self.format, .dark),
+            .custom => |accent| switch (self.format) {
+                .rgb => accent,
+                .indexed => if (accent == .rgb) .{ .indexed = @import("theme_color.zig").indexed(accent.rgb) } else accent,
+                .basic => basicAccent(accent) orelse fixed(.basic, self.scheme),
+            },
         };
     }
     // Never scan a large draft, follow a path or keep a borrowed candidate across frames.
-    pub fn preview(self: Controller, text: Bytes) Accent {
+    pub fn preview(self: *const Controller, text: Bytes, files: []const File) Accent {
         if (text.len <= 256 + "/theme ".len) if (std.mem.cutPrefix(u8, text, "/theme ")) |value| {
-            if (value.len != 0) return self.resolve(Setting.parse(value) orelse .{});
+            if (value.len != 0) return self.resolve(Setting.parse(value, files) orelse .{});
         };
         return self.resolve(self.selection);
     }
-    pub fn select(self: *Controller, t: *Terminal, command: Bytes) !void {
+    pub fn select(self: *Controller, t: *Terminal, command: Bytes, files: []const File) !void {
         const value = try cli.trimPipe(command["/theme".len..]);
         if (value.len == 0) return t.write("[Use /theme system, light, dark or LIGHT/DARK · Tab previews · Enter applies for this run]\r\n");
-        const next = Setting.parse(value) orelse return t.write("[Theme unavailable · previous selection kept]\r\n");
+        const next = Setting.parse(value, files) orelse return t.write("[Theme unavailable · previous selection kept]\r\n");
         self.selection = next;
-        self.manual = true;
-        try t.watchColors(next.automatic());
+        self.manual_len = value.len;
+        @memcpy(self.manual[0..value.len], value);
+        try t.watchColors(next.automatic(self.format));
         try t.write(if (t.color) "[Theme applied for this run]\r\n" else "[Theme selected for this run · terminal color disabled]\r\n");
     }
 };
@@ -169,12 +197,32 @@ test "appearance uses reported background before scheme and COLORFGBG; a preview
     try t.expectEqual(Scheme.dark, hint("1;xpm;8"));
     try t.expectEqual(Scheme.light, hint("0; 07"));
     try t.expectEqual(Scheme.dark, hint("0;16"));
-    var ui: Controller = .{ .format = .rgb, .selection = Setting.parse("light / dark").? };
+    var ui: Controller = .{ .format = .rgb, .selection = Setting.parse("light / dark", &.{}).? };
     ui.rebuild(.{ .scheme = .light });
-    try t.expectEqual(light_rgb, ui.preview("").rgb);
-    try t.expectEqual(dark_rgb, ui.preview("/theme dark").rgb);
+    try t.expectEqual(light_rgb, ui.preview("", &.{}).rgb);
+    try t.expectEqual(dark_rgb, ui.preview("/theme dark", &.{}).rgb);
     ui.rebuild(.{ .scheme = .light, .bg = .{ 0, 0, 0 } });
-    try t.expectEqual(light_rgb, ui.preview("/theme light").rgb);
-    try t.expectEqual(dark_rgb, ui.preview("").rgb);
+    try t.expectEqual(light_rgb, ui.preview("/theme light", &.{}).rgb);
+    try t.expectEqual(dark_rgb, ui.preview("", &.{}).rgb);
     for ([_]u8{ 0, 255 }) |fg| try t.expectEqual(if (fg == 0) Scheme.light else Scheme.dark, appearance(Linear.of(@splat(117)), @as(Rgb, @splat(fg))));
+}
+
+test "reload resolves a chosen name against the new snapshot and recovers after a missing file" {
+    const t = std.testing;
+    var terminal: Terminal = .{ .fd = -1, .ansi = true, .color = true };
+    var ui: Controller = .{};
+    var files = [_]File{.{ .name = "iris", .accent = .{ .rgb = .{ 116, 89, 180 } } }};
+    try t.expect(try ui.configure(&terminal, "iris", true, &files));
+    try t.expectEqual(light_rgb, terminal.accent.rgb);
+    try t.expect(ui.selection.automatic(.basic) and !ui.selection.automatic(.rgb));
+    ui.rebuild(.{ .scheme = .dark });
+    try t.expectEqual(dark_rgb, ui.preview("/theme iris/dark", &files).rgb);
+    try t.expectEqual(light_rgb, ui.preview("", &files).rgb);
+    @memcpy(ui.manual[0..4], "iris");
+    ui.manual_len = 4;
+    try t.expect(!try ui.configure(&terminal, "dark", true, &.{}));
+    try t.expect(terminal.palette.automatic and terminal.accent.indexed == 5);
+    files[0].accent = .{ .rgb = .{ 255, 0, 0 } };
+    try t.expect(try ui.configure(&terminal, "dark", false, &files));
+    try t.expect(!terminal.palette.automatic and terminal.accent.indexed == 196);
 }

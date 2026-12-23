@@ -33,7 +33,7 @@ const Snapshot = struct {
         self.true_color = options.true_color;
         if (@hasDecl(@import("root"), "settingsLoaded")) @import("root").settingsLoaded();
         try startup.verify();
-        const discover = !options.no_context_files or !options.no_skills or !options.no_templates;
+        const discover = !options.no_context_files or !options.no_skills or !options.no_templates or (options.load_themes and !options.no_themes);
         const check_roots = discover and (startup.project_root != null or startup.global.dir != null);
         var roots = std.heap.ArenaAllocator.init(state.gpa);
         defer roots.deinit();

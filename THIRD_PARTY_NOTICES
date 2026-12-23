@@ -39,7 +39,7 @@ terminal keyboard negotiation, input framing, history, editor word wrapping,
 visual navigation, folded paste rules and labels, undo snapshots, slash and
 file completion and stale-result handling, program status and
 resume reporting, alternate-screen scrolling and literal transcript search,
-row updates, terminal lifecycle, theme selection, dark/light accent tokens,
+row updates, terminal lifecycle, theme selection, theme validation and color tokens,
 terminal color reporting and appearance detection, and
 Kitty image sizing, cropping and graphics sequences. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
@@ -50,7 +50,7 @@ src/models/openai.generated.zon is a projection of OpenAI model data from
 copyright and license as Pi above). It contains metadata, not an OAuth client,
 account entitlement, or a bundled service.
 
-Oklab lightness (adapted via Pi packages/tui/src/oklab.ts)
+Oklab lightness and Okhsl conversion (adapted via Pi packages/tui/src/oklab.ts)
 https://bottosson.github.io/posts/colorpicker/
 Copyright (c) 2021 Björn Ottosson
 

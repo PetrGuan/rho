@@ -136,7 +136,8 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
     if (options.invalid_thinking) try os.write(2, "rho: warning: invalid thinking level\n");
     const tty = std.c.isatty(0) != 0;
     const mode = options.mode(tty, std.c.isatty(1) != 0);
-    if (options.theme != null and (headless or mode != .interactive)) return error.ThemeRequiresInteractiveMode;
+    options.load_themes = !headless and mode == .interactive;
+    if ((options.theme != null or options.theme_paths.items.len != 0) and !options.load_themes) return error.ThemeRequiresInteractiveMode;
     options.confirm_effects = !headless and mode == .interactive and @import("platform/tty.zig").canAsk();
     if (options.auth == .check) {
         const status = openai.Status.check(gpa, options.agent_dir);

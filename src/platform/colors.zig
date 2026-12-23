@@ -6,12 +6,14 @@ pub const Rgb = [3]u8;
 pub const Scheme = enum { light, dark };
 
 pub const Accent = union(enum) {
+    foreground,
     ansi: u8,
     indexed: u8,
     rgb: Rgb,
 
     pub fn bold(self: Accent, buf: *[24]u8) Bytes {
         return switch (self) {
+            .foreground => "\x1b[1;39m",
             .ansi => |index| std.fmt.bufPrint(buf, "\x1b[1;3{d}m", .{index}),
             .indexed => |index| std.fmt.bufPrint(buf, "\x1b[1;38;5;{d}m", .{index}),
             .rgb => |v| std.fmt.bufPrint(buf, "\x1b[1;38;2;{d};{d};{d}m", .{ v[0], v[1], v[2] }),
