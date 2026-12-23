@@ -51,7 +51,9 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 
 ## Anthropic Messages
 
-[anthropic.request](../src/providers/anthropic.zig) 将可见历史转为请求 JSON，不修改源消息。宿主负责供应商鉴权、版本和 beta 请求头、SSE 解码及超时，只有端点支持时才启用 `mid_system`、`inline_tools` 或 `threads`。参照 [Pi 工具回放](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/anthropic-messages.ts#L1547-L1709)：
+`anthropic.Decoder` 接收任意分块的原生 SSE。`run` 支持 `Open.sse` 或原有宿主解码的 `accepted`，两者都只在接受流之前处理 strict 和线程回退。`message_start` 的初始用量和内容块的初值不会被缺失字段覆盖；文本、推理、签名和工具参数按索引拼接，`message_delta.stop_reason` 与 `message_stop` 缺一不可，EOF 或 `[DONE]` 不能放行调用。`Options.aliases` 是按模型提供的双向名称表，不猜测工具别名。`cache=true` 只给本次请求加顶层 `ephemeral` 自动缓存标记，不写回历史，也不改变续接前缀。
+
+[anthropic.request](../src/providers/anthropic.zig) 将可见历史转为请求 JSON，不修改源消息。宿主负责供应商鉴权、版本和 beta 请求头及超时，只有端点支持时才启用 `mid_system`、`inline_tools` 或 `threads`。参照 [Pi 工具回放](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/anthropic-messages.ts#L1547-L1709)：
 
 - 中途 system 更新先暂存，到下条有效 assistant 消息之前或末尾才输出。并行调用的 `tool_result` 集中在紧随 `tool_use` 的 user 消息开头。错误图片在原位置用文字标注，实际图片按调用分组放在全部结果之后，成功结果的图片仍在结果内。纯文字结果以换行连接。重复、缺失和无法对应的结果以及 ID 规范化冲突直接报错，不伪造成功。图片沿用 Rho 的请求侧转换；模型不支持图片或禁图时只发送文字。
 - 仅当有初始活动工具且启用原生变更时，才在初始声明后追加延迟占位工具，并以 `tool_addition` / `tool_removal` 表达变化；否则提交当前活动工具。`strict` 按工具名选择 `prefer` 或 `require`。

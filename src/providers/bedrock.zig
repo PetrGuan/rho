@@ -353,6 +353,10 @@ pub fn run(a: Allocator, opts: Options, history: []const msg.Entry, transport: @
         const prepared = try request(scratch.allocator(), opts, history, downgrade);
         try cancel.check();
         switch (try transport.open(transport.ctx, prepared.body, cancel)) {
+            .sse => |reader| {
+                reader.close(reader.ctx);
+                return error.UnsupportedBedrockFraming;
+            },
             .accepted => |stream| {
                 defer stream.close(stream.ctx);
                 try cancel.check();
