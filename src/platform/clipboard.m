@@ -3,6 +3,20 @@
 // 0: requested representation absent, 1: delivered, -1: transfer failed.
 typedef int (*RhoPush)(void *, const void *, size_t);
 
+int rho_clipboard_copy(const void *bytes, size_t length) {
+    @autoreleasepool {
+        @try {
+            NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            if (!text || !board) return 0;
+            [board clearContents];
+            return [board setString:text forType:NSPasteboardTypeString] ? 1 : 0;
+        } @catch (NSException *exception) {
+            return 0;
+        }
+    }
+}
+
 int rho_clipboard_read(int kind, void *ctx, RhoPush push) {
     @autoreleasepool {
         @try {

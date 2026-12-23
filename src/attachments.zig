@@ -152,6 +152,10 @@ pub fn project(a: Allocator, content: []const msg.Block, profile: ?msg.ImageLimi
     return out.items;
 }
 
+fn displayDimensions(stored: [2]usize, orientation: i64) [2]usize {
+    return if (orientation >= 5 and orientation <= 8) .{ stored[1], stored[0] } else stored;
+}
+
 /// Query ImageIO lazily. The normal text path never loads the image frameworks.
 fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes, projection: ?*Projection) !msg.Image {
     var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
@@ -186,14 +190,16 @@ fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes, projection: 
     const yes = (try symbol(&cf, *const Ref, "kCFBooleanTrue")).*;
     const profile = if (projection) |p| p.profile else null;
     var side = @max(dimensions[0], dimensions[1]);
+    var orientation: i64 = 1;
     if (profile) |p| {
         if (p.maxWidth == 0 or p.maxHeight == 0) return error.InvalidImageSize;
-        var orientation: i64 = 1;
         if (get(props, (try symbol(&io, *const Ref, "kCGImagePropertyOrientation")).*)) |n| _ = number(n, 4, &orientation);
-        if (orientation >= 5 and orientation <= 8) std.mem.swap(usize, &dimensions[0], &dimensions[1]);
+        dimensions = displayDimensions(dimensions, orientation);
         side = @max(1, @min(side, side * p.maxWidth / dimensions[0], side * p.maxHeight / dimensions[1]));
     }
-    if ((projection != null and projection.?.validate_only) or (!bmp and (profile == null or (side == @max(dimensions[0], dimensions[1]) and encoded.?.len <= profile.?.maxBytes)))) {
+    // Consumers may ignore EXIF. Apply even a mirror-only transform to the request copy.
+    const transform = orientation >= 2 and orientation <= 8;
+    if ((projection != null and projection.?.validate_only) or (!bmp and !transform and (profile == null or (side == @max(dimensions[0], dimensions[1]) and encoded.?.len <= profile.?.maxBytes)))) {
         if (encoded == null) return encode(a, bytes, mime);
         // Metadata alone may survive a truncated image. Force the first frame to decode.
         const decode = try symbol(&io, *const fn (Ref, usize, Ref) callconv(.c) ?Ref, "CGImageSourceCreateImageAtIndex");
@@ -308,6 +314,13 @@ pub fn collect(a: Allocator, cwd: Bytes, files: []const Bytes) !Files {
         try limits.check(used, text.items.len, limits.max.frame);
     }
     return .{ .text = text.items, .images = images.items };
+}
+
+test "only EXIF transpose and quarter turns swap the axes used for the resize budget" {
+    for (1..9) |orientation| {
+        const dimensions = displayDimensions(.{ 4000, 1500 }, @intCast(orientation));
+        try std.testing.expectEqual(if (orientation >= 5) [2]usize{ 1500, 4000 } else [2]usize{ 4000, 1500 }, dimensions);
+    }
 }
 
 test "resize settlement ignores unrelated events, joins before fallback and keeps original bytes" {

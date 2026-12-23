@@ -17,7 +17,10 @@ pub fn enabled() bool {
     const term = env("TERM");
     if (term.len == 0 or std.ascii.eqlIgnoreCase(term, "dumb") or std.ascii.startsWithIgnoreCase(term, "screen") or std.ascii.startsWithIgnoreCase(term, "tmux")) return false;
     for ([_][*:0]const u8{ "TMUX", "STY", "ZELLIJ", "ITERM_SESSION_ID" }) |name| if (env(name).len != 0) return false;
-    const host = env("TERM_PROGRAM");
+    return supported(term, env("TERM_PROGRAM"));
+}
+
+fn supported(term: Bytes, host: Bytes) bool {
     if (host.len != 0) {
         for ([_]Bytes{ "kitty", "ghostty", "wezterm" }) |name| if (std.ascii.eqlIgnoreCase(name, host)) return true;
         return false; // An inherited KITTY_WINDOW_ID does not identify the inner terminal.
@@ -173,6 +176,13 @@ pub const Layer = struct {
 };
 
 const tiny = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+
+test "an unsupported inner host overrides inherited Kitty capability" {
+    try std.testing.expect(!supported("xterm-kitty", "iTerm.app"));
+    try std.testing.expect(!supported("xterm-256color", ""));
+    try std.testing.expect(supported("xterm-kitty", ""));
+    try std.testing.expect(supported("xterm-256color", "WezTerm"));
+}
 
 test "Kitty validates every chunk and rejects non-PNG, control bytes and over-budget data" {
     const t = std.testing;

@@ -1,4 +1,4 @@
-//! Opt-in clipboard reads. Pi tui/src/native-platform.ts and tui/native (MIT, Earendil Inc.).
+//! Opt-in clipboard transfers. Pi tui/src/native-platform.ts and tui/native (MIT, Earendil Inc.).
 const std = @import("std");
 const builtin = @import("builtin");
 const limits = @import("limits.zig");
@@ -50,6 +50,7 @@ const Darwin = struct {
     failure: ?anyerror = null,
 
     extern fn rho_clipboard_read(c_int, *anyopaque, *const fn (*anyopaque, ?[*]const u8, usize) callconv(.c) c_int) c_int;
+    extern fn rho_clipboard_copy([*]const u8, usize) c_int;
     fn append(self: *Darwin, bytes: Bytes) !void {
         try limits.check(self.total, bytes.len, limits.max.frame);
         self.total += bytes.len;
@@ -93,9 +94,30 @@ const Windows = struct {
     extern "user32" fn CloseClipboard() callconv(.winapi) i32;
     extern "user32" fn IsClipboardFormatAvailable(u32) callconv(.winapi) i32;
     extern "user32" fn GetClipboardData(u32) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn GlobalLock(*anyopaque) callconv(.winapi) ?[*]const u16;
+    extern "kernel32" fn GlobalLock(*anyopaque) callconv(.winapi) ?[*]u16;
     extern "kernel32" fn GlobalSize(*anyopaque) callconv(.winapi) usize;
     extern "kernel32" fn GlobalUnlock(*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GlobalFree(*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "user32" fn EmptyClipboard() callconv(.winapi) i32;
+    extern "user32" fn SetClipboardData(u32, *anyopaque) callconv(.winapi) ?*anyopaque;
+
+    fn copy(a: Allocator, owner: *anyopaque, text: Bytes) !void {
+        const utf16 = try windowsBuffer(a, text);
+        defer a.free(utf16);
+        const handle = GlobalAlloc(0x0002, (utf16.len + 1) * 2) orelse return error.OutOfMemory;
+        var transferred = false;
+        defer if (!transferred) {
+            _ = GlobalFree(handle);
+        };
+        const ptr = GlobalLock(handle) orelse return error.ClipboardTransfer;
+        @memcpy(ptr[0 .. utf16.len + 1], utf16[0 .. utf16.len + 1]);
+        _ = GlobalUnlock(handle);
+        if (OpenClipboard(owner) == 0) return error.ClipboardTransfer;
+        defer _ = CloseClipboard();
+        if (EmptyClipboard() == 0 or SetClipboardData(13, handle) == null) return error.ClipboardTransfer;
+        transferred = true;
+    }
 
     fn read(a: Allocator, kind: Kind) !Result {
         if (kind != .text) return .unsupported;
@@ -111,6 +133,60 @@ const Windows = struct {
         return windowsText(a, ptr[0 .. size / 2]);
     }
 };
+
+fn windowsBuffer(a: Allocator, text: Bytes) ![:0]u16 {
+    var units = try std.unicode.calcUtf16LeLen(text);
+    for (text, 0..) |ch, i| {
+        if (ch == '\n' and (i == 0 or text[i - 1] != '\r')) units += 1;
+    }
+    try limits.check(units, 1, limits.max.frame / 2);
+    const buf = try a.allocSentinel(u16, units, 0);
+    errdefer a.free(buf);
+    var end = try std.unicode.utf8ToUtf16Le(buf, text);
+    var dest = units;
+    while (dest > end) {
+        end -= 1;
+        dest -= 1;
+        buf[dest] = buf[end];
+        if (buf[end] == '\n' and (end == 0 or buf[end - 1] != '\r')) {
+            dest -= 1;
+            buf[dest] = '\r';
+        }
+    }
+    return buf;
+}
+
+pub const Copy = enum { unsupported, written };
+/// X11 requires a persistent selection owner; Windows requires a host-owned HWND.
+pub const CopyOptions = struct {
+    window: ?*anyopaque = null,
+    selection: ?struct {
+        display: Bytes,
+        ctx: *anyopaque,
+        retain: *const fn (*anyopaque, Bytes, Bytes) anyerror!Copy,
+    } = null,
+};
+
+fn validateText(text: Bytes) !void {
+    try limits.check(0, text.len, limits.max.frame);
+    if (text.len == 0 or !std.unicode.utf8ValidateSlice(text) or std.mem.findScalar(u8, text, 0) != null) return error.InvalidClipboardText;
+}
+
+/// Explicit host action only. Never substitute an empty write for a failed read.
+pub fn copyText(a: Allocator, text: Bytes, options: CopyOptions) !Copy {
+    try validateText(text);
+    switch (builtin.os.tag) {
+        .macos => if (Darwin.rho_clipboard_copy(text.ptr, text.len) != 1) return error.ClipboardTransfer,
+        .windows => try Windows.copy(a, options.window orelse return .unsupported, text),
+        .linux => {
+            const owner = options.selection orelse return .unsupported;
+            if (owner.display.len == 0) return .unsupported;
+            return owner.retain(owner.ctx, owner.display, text);
+        },
+        else => return .unsupported,
+    }
+    return .written;
+}
 
 /// Call from a host worker, never the terminal input loop. The result belongs to the request arena.
 pub fn read(a: Allocator, kind: Kind) !Result {
@@ -186,6 +262,17 @@ pub const X11 = struct {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "copy validates before opening a clipboard and bounds the Windows NUL-terminated payload" {
+    const t = std.testing;
+    for ([_]Bytes{ "", "a\x00b", "\xff" }) |bad| try t.expectError(error.InvalidClipboardText, copyText(t.allocator, bad, .{}));
+    const source = "\n中🌍\r\nline\n\n";
+    const units = try windowsBuffer(t.allocator, source);
+    defer t.allocator.free(units);
+    const result = try windowsText(t.allocator, units[0 .. units.len + 1]);
+    defer t.allocator.free(result.text);
+    try t.expectEqualStrings("\r\n中🌍\r\nline\r\n\r\n", result.text);
 }
 
 test "native file URLs preserve list boundaries and Windows text ends at UTF-16 NUL" {

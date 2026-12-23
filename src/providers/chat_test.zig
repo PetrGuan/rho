@@ -180,6 +180,9 @@ test "text-only requests replace runs of images without rewriting the mixed resu
     const text = try chat.request(a, .{ .id = "mock", .images = .text_only }, log.entries.items);
     try t.expectEqual(2, std.mem.count(u8, text, "model does not support images"));
     try t.expect(std.mem.find(u8, text, png) == null);
+    const blocked = try chat.request(a, .{ .id = "mock", .images = .blocked }, log.entries.items);
+    try t.expectEqual(2, std.mem.count(u8, blocked, "Image reading is disabled."));
+    try t.expect(std.mem.find(u8, blocked, png) == null);
     const visual = try chat.request(a, .{ .id = "mock" }, log.entries.items);
     try t.expectEqual(4, std.mem.count(u8, visual, png));
     try t.expect(std.mem.find(u8, visual, "No result provided").? < std.mem.find(u8, visual, "Attached image(s)").?);
