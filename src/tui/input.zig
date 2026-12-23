@@ -61,6 +61,11 @@ pub const Parser = struct {
     // A CSI-encoded Ctrl+C can interrupt a solicited OSC between any two bytes.
     suspended_osc: [128]u8 = undefined,
     suspended_len: ?usize = null,
+    suspended_st: bool = false,
+    suspended_at: ?i64 = null,
+    suspended_cancelled: bool = false,
+    osc_press: ?u21 = null,
+    literal_from: ?usize = null,
     paste: std.ArrayList(u8) = .empty,
     matched: usize = 0,
     paste_mode: PasteMode = .insert,
@@ -133,6 +138,8 @@ pub const Parser = struct {
     }
     pub fn reset(self: *Parser) void {
         self.suspended_len = null;
+        self.osc_press = null;
+        self.literal_from = null;
         self.pressed = null;
         self.stale = false;
         self.reject_stale_paste = false;
@@ -181,11 +188,18 @@ pub const Parser = struct {
             // a late ST, but on mismatch replay all text typed after that Escape.
             try self.cancelEscape(sink);
             if (self.state == .interrupted) self.signal_len = 0;
+            if (self.state == .cancelled_st) self.literal_from = 0;
             return sink.key(.report_guard);
         }
         if (self.state != .interrupted and self.state != .possible_key) return;
         if (self.sequence[self.len - 1] != 27) return;
         try sink.key(.report_guard);
+        if (self.state == .interrupted and self.sequence[0] == ']') {
+            self.restorePrefix();
+            self.state = .cancelled_st;
+            self.literal_from = self.signal_len;
+            return;
+        }
         self.state = .esc;
         self.restorePrefix();
         self.holdTerminator();
@@ -234,16 +248,22 @@ pub const Parser = struct {
         const len = self.len;
         self.begin(state);
         self.suspended_len = len;
+        self.suspended_st = state == .esc;
+        self.suspended_at = self.last;
+        self.suspended_cancelled = false;
         @memcpy(self.suspended_osc[0..len], self.sequence[0..len]);
     }
     fn resumeOsc(self: *Parser) void {
         self.len = self.suspended_len orelse return;
-        self.state = .control;
+        self.literal_from = null;
+        self.state = if (self.suspended_st) .cancelled_st else .control;
         @memcpy(self.sequence[0..self.len], self.suspended_osc[0..self.len]);
         self.suspended_len = null;
     }
     fn begin(self: *Parser, state: State) void {
         self.suspended_len = null;
+        self.literal_from = null;
+        if (state == .control) self.osc_press = null;
         self.state = state;
         self.len = 0;
         self.full = false;
@@ -258,20 +278,34 @@ pub const Parser = struct {
         const p = self.palette orelse return false;
         return self.osc and !self.full and p.expectsOsc(self.sequence[0..self.len]);
     }
+    fn pendingCsi(self: *const Parser) bool {
+        return self.state == .csi and self.suspended_len != null and self.suspended_at != null;
+    }
     pub fn waitingForEscape(self: *const Parser) bool {
-        return !self.stale and (self.state == .esc or (self.state == .control_esc and self.palette != null));
+        return !self.stale and (self.state == .esc or (self.state == .control_esc and self.palette != null) or self.pendingCsi());
+    }
+    pub fn consumedTimeout(self: *Parser) void {
+        if (self.state == .csi) self.suspended_cancelled = true else self.state = .cancelled_st;
+    }
+    fn expireCsi(self: *Parser, now: i64, sink: anytype) !void {
+        if (!self.stale and self.pendingCsi() and now - self.suspended_at.? >= 150) {
+            self.suspended_at = null;
+            try sink.key(.report_timeout);
+        }
     }
     /// The owner invokes expiry during poll. No asynchronous timer survives a handoff.
     pub fn expire(self: *Parser, now: i64, sink: anytype) !void {
+        try self.expireCsi(now, sink);
         if (now - self.last < 35) return;
         try self.expireTerminator(now, sink);
         // A palette reply can outlive focus. Wait for ST or classify a non-ST suffix in feed.
         if (self.state == .control_esc and (self.stale or self.palette != null) and !self.expectsSt()) {
             // Keep the OSC through the same grace period as a standalone Escape.
-            if (!self.stale and now - self.last < 150 and self.canSuspendOsc()) return;
+            if ((!self.stale or self.osc_press != null) and now - self.last < 150 and self.canSuspendOsc()) return;
             self.stale = false;
             self.begin(.esc);
         }
+        if (self.state == .esc and self.suspended_len != null and now - self.last < 150) return;
         if (!self.stale and (self.state == .esc or (self.state == .interrupted and self.len > self.signal_len))) _ = try self.afterGap(now, "", sink);
     }
     fn afterGap(self: *Parser, now: i64, input: Bytes, sink: anytype) !usize {
@@ -283,9 +317,21 @@ pub const Parser = struct {
             if (interrupted and answer.taken != 0) self.last = now;
             return answer.taken;
         }
-        if (answer.decision == .literal and answer.taken < input.len and input[answer.taken] == 3) {
-            self.restorePrefix(); // Deliver Ctrl+C inside the frame, not between replayed pieces.
-            return answer.taken;
+        if (answer.decision == .literal and answer.taken < input.len) {
+            const next = input[answer.taken];
+            if (next == 3) {
+                self.restorePrefix();
+                return answer.taken;
+            }
+            if (next == '[' and self.len >= 2 and self.sequence[0] == ']' and self.sequence[self.len - 1] == 27) {
+                // Defer literal replay until the CSI distinguishes Ctrl+C from e.g. Enter.
+                self.restorePrefix();
+                self.last = now;
+                self.suspendOsc(.csi);
+                self.literal_from = if (interrupted) self.signal_len else 0;
+                if (!interrupted) try sink.key(.escape);
+                return answer.taken + 1;
+            }
         }
         const saved = self.sequence;
         const len = self.len;
@@ -366,16 +412,31 @@ pub const Parser = struct {
     };
 
     pub fn feed(self: *Parser, input: Bytes, now: i64, sink: anytype) !void {
+        try self.expireCsi(now, sink);
         try self.expireTerminator(now, sink);
         if (self.state == .expired_st and input.len != 0) self.state = .control_esc;
         var start: usize = 0;
         while (self.stale and start < input.len) : (start += 1) {
             const byte = input[start];
             if (self.state == .old_st) {
-                if (byte == '\\' and self.palette != null) {
+                if (byte == 27 and self.osc_press != null and self.expectsSt()) {
+                    self.stale = false;
+                    self.state = .cancelled_st;
+                    break;
+                }
+                if (byte == '[' and self.canSuspendOsc()) {
+                    self.suspendOsc(.csi);
+                    continue;
+                }
+                if (byte == '\\' and self.expectsSt()) {
+                    try sink.key(.report_guard);
                     try self.endControl(sink);
                     self.trackStale();
                     continue;
+                }
+                if (byte == '\\' and self.palette != null) {
+                    self.reset();
+                    break;
                 }
                 self.begin(.esc);
             }
@@ -388,6 +449,11 @@ pub const Parser = struct {
             // A new ESC or editing control delimits a fresh key, not a suffix
             // of the old key. Never break an unfinished bracketed paste here.
             if (self.state == .control_esc) {
+                // A fresh CSI can be the release of the key that ended the old view.
+                if (byte == '[' and self.osc_press != null and self.canSuspendOsc()) {
+                    self.stale = false;
+                    break;
+                }
                 if (byte == '\\' and self.expectsSt() and now - self.last >= 35) try sink.key(.report_guard);
                 try self.expire(now, sink);
                 if (!self.stale) break;
@@ -417,7 +483,7 @@ pub const Parser = struct {
             start += try self.afterGap(now, input[start..], sink);
         } else if (!self.stale and now - self.last >= 35) {
             if (self.palette != null and self.state == .control_esc and start < input.len and input[start] != 3) {
-                if (input[start] == '\\' and self.expectsSt()) {
+                if ((input[start] == '\\' or input[start] == 27) and self.expectsSt()) {
                     try sink.key(.report_guard);
                 } else if (input[start] == '[' and self.canSuspendOsc()) {
                     // A delayed key must not submit an old draft or release a pending effect.
@@ -425,7 +491,11 @@ pub const Parser = struct {
                 } else self.begin(.esc);
             }
             if (self.possibleTerminator() and start < input.len and input[start] != '\\' and input[start] != 3) try self.replayLate(sink);
-            if (self.palette != null and self.state == .esc) start += try self.afterGap(now, input[start..], sink);
+            if (self.palette != null and self.state == .esc) {
+                if (self.suspended_len != null and start < input.len and input[start] == '[') {
+                    try sink.key(.report_guard);
+                } else start += try self.afterGap(now, input[start..], sink);
+            }
         }
         if (start < input.len) try self.parse(input[start..], now, sink);
     }
@@ -455,6 +525,7 @@ pub const Parser = struct {
         for (input) |byte| {
             // Raw Ctrl+C cancels the action, never turns a framed reply's tail into keys.
             if (byte == 3 and !self.stale and self.palette != null and self.state != .normal and self.state != .pasting) {
+                self.literal_from = null;
                 self.restorePrefix();
                 if (self.state == .control_esc) self.state = .cancelled_st;
                 if (self.state == .esc and self.handoff == .none) {
@@ -466,11 +537,24 @@ pub const Parser = struct {
                     continue;
                 }
             }
+            // The first ESC belongs to ST; the second may introduce a whole key, including release.
+            if (byte == 27 and (self.state == .control_esc or self.state == .cancelled_st) and self.expectsSt()) {
+                self.suspendOsc(.esc);
+                try sink.key(.report_guard);
+                continue;
+            }
             if (self.state == .cancelled_st) {
                 if (byte == '\\' and self.expectsSt()) {
                     try sink.key(.report_guard);
                     try self.endControl(sink);
                     continue;
+                }
+                if (self.literal_from) |from| {
+                    self.suspendOsc(.csi);
+                    self.literal_from = from;
+                    self.suspended_cancelled = true;
+                    if (byte == '[') continue;
+                    try self.replayLiteral(sink);
                 }
                 self.reset();
                 if (byte == '[' or byte == 'O') {
@@ -638,7 +722,7 @@ pub const Parser = struct {
             }
             switch (self.state) {
                 .esc => switch (byte) {
-                    '[' => self.begin(.csi),
+                    '[' => self.state = .csi,
                     'O' => self.begin(.ss3),
                     ']', 'P', '_', '^', 'X' => {
                         self.osc = byte == ']';
@@ -760,13 +844,24 @@ pub const Parser = struct {
     }
     fn endControl(self: *Parser, sink: anytype) !void {
         self.state = .normal;
+        self.osc_press = null;
+        self.literal_from = null;
         if (!self.osc) return;
         const body = self.sequence[0..self.len];
         if (std.mem.startsWith(u8, body, status_prefix)) return sink.key(.status);
         if (!self.full) if (self.palette) |reports| reports.osc(body);
     }
+    fn replayLiteral(self: *Parser, sink: anytype) !void {
+        const from = self.literal_from orelse return;
+        self.literal_from = null;
+        const len = self.suspended_len orelse return;
+        if (from == 0) try sink.key(.{ .text = "]" }) else try sink.key(.report_guard);
+        const start = from -| 1;
+        if (start < len) try sink.key(.{ .text = self.suspended_osc[start..len] });
+    }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
         defer self.suspended_len = null;
+        if (std.mem.startsWith(u8, params, "?") or (final != 'u' and !(final == '~' and std.mem.startsWith(u8, params, "27;")))) try self.replayLiteral(sink);
         if (std.mem.startsWith(u8, params, "?")) switch (replies.csi(params, final) orelse return self.lostPress()) {
             .attributes => {
                 if (self.palette) |reports| reports.fence();
@@ -776,7 +871,7 @@ pub const Parser = struct {
             .dark, .light => |scheme| return if (self.palette) |reports| reports.appearance(if (scheme == .dark) .dark else .light),
         };
         if (final == '~' and std.mem.eql(u8, params, "200")) {
-            self.beginPaste(.insert);
+            self.beginPaste(if (self.suspended_len != null and self.suspended_cancelled) .reject else .insert);
             return;
         }
         if (final == 'u') return kitty(self, params, sink);
@@ -864,8 +959,10 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
     var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
-    const ch = if (cp > 127) base orelse cp else cp;
-    if ((event == 2 or event == 3) and parser.pressed == cp and (physical(ch) == 'c' or ch == 3)) parser.resumeOsc();
+    if ((event == 2 or event == 3) and parser.osc_press == cp and parser.suspended_len != null) {
+        parser.resumeOsc();
+        if (event == 3) parser.osc_press = null;
+    } else if (event != 1) try parser.replayLiteral(sink);
     switch (event) {
         1 => if (!parser.stale) {
             parser.pressed = cp;
@@ -903,6 +1000,7 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     }
     const flags = (encoded - 1) & ~@as(u21, 192);
     const ch = if (cp > 127) base orelse cp else cp;
+    if (flags != 4 or (physical(ch) != 'c' and ch != 3)) try parser.replayLiteral(sink);
     if (parser.in_view and !parser.stale) {
         if (flags == 5 and physical(ch) == 'f') return keyEvent(.search, repeated, sink);
         parser.endSearchHold();
@@ -936,8 +1034,9 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         if (flags == 4) {
             if (action != null and action.? == .interrupt and parser.suspended_len != null) {
                 // A timed-out press is ignored by the UI, but its release still interrupts the OSC.
-                if (parser.encoding == .event) parser.pressed = cp;
+                if (parser.encoding == .event) parser.osc_press = cp;
                 parser.resumeOsc();
+                if (parser.suspended_cancelled) return;
             }
             return keyEvent(action, repeated, sink);
         }

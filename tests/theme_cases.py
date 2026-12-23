@@ -520,10 +520,16 @@ class ThemeCases:
 
     def test_pty_theme_delayed_encoded_interrupt_stops_write_and_keeps_reply_out_of_draft(self):
         self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
-        for suffix in (b'[99;5u',b'[27;5;99~',b'[99;5:1u\x1b[99;5:3u'):
+        kitty=b'\x1b[99;5:1u\x1b[99;5:3u'
+        for key in (b'\x1b[99;5u',b'\x1b[27;5;99~',kitty):
             with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
-                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft\x1b]11;rgb:ffff/ffff/f\x1b')
-                time.sleep(.075);t.send(suffix+b'fff\x07'+DA);t.until(b'\x1b[>4;2m');peer.release.set()
+                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft\x1b]11;rgb:ffff/ffff/f'+key[:1])
+                time.sleep(.075);t.send(key[1:]+b'fff\x07'+DA);t.until(b'\x1b[>4;2m');peer.release.set()
+                t.until(SUN+PROMPT+b'draft');t.send(b'x\x01');t.until(PROMPT+b'\x1b7draftx\x1b8');t.send(b'\x03\x04')
+            self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
+            with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft'+WHITE[:-1]+key+WHITE[-1:]+DA)
+                t.until(b'\x1b[>4;2m');peer.release.set()
                 t.until(SUN+PROMPT+b'draft');t.send(b'x\x01');t.until(PROMPT+b'\x1b7draftx\x1b8');t.send(b'\x03\x04')
             self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
 

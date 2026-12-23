@@ -5,6 +5,114 @@ const Parser = @import("input.zig").Parser;
 const Probe = @import("color_reply.zig").Probe;
 const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
+const Reports = @import("../platform/colors.zig").Reports;
+
+test "an unfinished CSI inside a reply holds work until cancellation or a bounded timeout" {
+    for ([_]bool{ false, true }) |timeout| {
+        var reports: Reports = .{};
+        reports.start();
+        try std.testing.expect(reports.request(0));
+        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = if (timeout) &.{} else &.{.interrupt} };
+        try p.feed("\x1b]11;rgb:f/\x1b[99;5", 0, &q);
+        try p.expire(149, &q);
+        try std.testing.expect(p.waitingForEscape());
+        if (timeout) {
+            try p.expire(150, &q);
+            try std.testing.expectEqual(1, q.guards);
+            p.consumedTimeout();
+            try std.testing.expect(!p.waitingForEscape());
+        }
+        try p.feed("uf/f\x07", if (timeout) 200 else 149, &q);
+        try std.testing.expect(!p.waitingForEscape() and q.index == q.wanted.len);
+        reports.fence();
+        try std.testing.expect(reports.current.bg != null);
+    }
+}
+
+test "a Kitty release across a view handoff belongs to the interrupted OSC" {
+    const release = "\x1b[99;5:3u";
+    for (0..release.len + 1) |cut| {
+        var reports: Reports = .{};
+        reports.start();
+        try std.testing.expect(reports.request(0));
+        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports, .in_view = true };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{ .interrupt, .{ .text = "/" } } };
+        try p.feed("\x1b]11;rgb:f/\x1b[99;5:1u", 0, &q);
+        p.in_view = false;
+        p.handoff = .view;
+        try p.feed(release[0..cut], 1, &q);
+        p.discardPartial();
+        p.handoff = .none;
+        try p.feed(release[cut..], 2, &q);
+        try p.feed("f/f\x07/", 3, &q);
+        reports.fence();
+        try std.testing.expect(reports.current.bg != null and q.index == q.wanted.len);
+    }
+}
+
+test "keyboard negotiation does not drop literal text after a delayed Escape" {
+    for ([_]i64{ 75, 151, 400 }) |arrival| {
+        var reports: Reports = .{};
+        reports.start();
+        try std.testing.expect(reports.request(0));
+        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{ .escape, .{ .text = "]" }, .{ .text = "11;abc" }, .kitty } };
+        try p.feed("\x1b", 0, &q);
+        try p.feed("]11;abc\x1b", 75, &q);
+        if (arrival == 400) try p.expire(160, &q);
+        try p.feed("[?7u", arrival, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
+}
+
+test "Ctrl+C drops pre-cancel literal replay without abandoning a valid ST" {
+    for ([_]bool{ false, true }) |complete| {
+        var reports: Reports = .{};
+        reports.start();
+        try std.testing.expect(reports.request(0));
+        var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
+        defer p.deinit();
+        var q: Probe = .{ .wanted = &.{ .escape, .interrupt, .{ .text = "/" } } };
+        try p.feed("\x1b", 0, &q);
+        try p.feed(if (complete) "]11;#ffffff\x1b" else "]11;abc\x1b", 75, &q);
+        try p.feed("\x03", 151, &q);
+        try p.feed(if (complete) "\\/" else "/", 200, &q);
+        reports.fence();
+        try std.testing.expectEqual(complete, reports.current.bg != null);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
+}
+
+test "encoded interruption preserves a tentative OSC body and both halves of ST" {
+    for ([_][]const u8{ "\x1b[99;5u", "\x1b[27;5;99~", "\x1b[99;5:1u\x1b[99;5:3u" }) |key| {
+        for ([_]bool{ false, true }) |inside_st| {
+            var reports: Reports = .{};
+            reports.start();
+            try std.testing.expect(reports.request(0));
+            var p: Parser = .{ .gpa = std.testing.allocator, .palette = &reports };
+            defer p.deinit();
+            var q: Probe = .{ .wanted = if (inside_st)
+                &.{ .interrupt, .{ .text = "/" } }
+            else
+                &.{ .escape, .interrupt, .{ .text = "/" } } };
+            if (inside_st) {
+                try p.feed("\x1b]11;#ffffff\x1b", 0, &q);
+            } else {
+                try p.feed("\x1b", 0, &q);
+                try p.feed("]11;rgb:f/", 75, &q);
+            }
+            for (key) |b| try p.feed(&.{b}, 76, &q);
+            try p.feed(if (inside_st) "\\/" else "f/f\x07/", 77, &q);
+            reports.fence();
+            try std.testing.expectEqual([3]u8{ 255, 255, 255 }, reports.current.bg.?);
+            try std.testing.expectEqual(q.wanted.len, q.index);
+        }
+    }
+}
 
 test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
     var p: Parser = .{ .gpa = std.testing.allocator };

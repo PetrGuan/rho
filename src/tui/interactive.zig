@@ -560,7 +560,7 @@ const Ui = struct {
         if (self.stopping or self.pause) return;
         if (k == .report_guard or k == .report_timeout) {
             if (k == .report_timeout and self.run.active()) {
-                self.parser.state = .cancelled_st; // Do not apply this cancellation again to the next draft.
+                self.parser.consumedTimeout();
                 try self.cancel();
             }
             if (self.dialog) |*d| d.invalid = true;
