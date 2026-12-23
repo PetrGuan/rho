@@ -13,7 +13,8 @@ summary preparation, nested file tracking and
 compaction/branch summary projection and branch summarization, settings
 migration, project trust decisions, AGENTS.md and CLAUDE.md discovery,
 worktree shadowing, instruction rendering, skill and prompt template discovery,
-resource exclusions, ancestor skill directories and reload ordering,
+resource exclusions, data package discovery and scope precedence, extension
+input handling, ancestor skill directories and reload ordering,
 frontmatter handling, command argument parsing and substitutions, Bash process
 handling, output accumulation and truncation, event and
 message streams, agent loop, session event boundaries, retry delays and recovery

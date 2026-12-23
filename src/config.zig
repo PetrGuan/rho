@@ -216,6 +216,7 @@ fn save(a: Allocator, location: Location, raw: Bytes) !void {
     try migrate(a, &transaction.data, true);
     check = .{};
     try check.apply(a, transaction.data, location.project);
+    try @import("packages.zig").preserveFilters(a, transaction.data, patch);
     try merge(a, &transaction.data, patch);
     check = .{};
     try check.apply(a, transaction.data, location.project);

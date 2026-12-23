@@ -2,6 +2,22 @@
 
 [资源 #34](https://github.com/PetrGuan/rho/issues/34) · [项目指令 #106](https://github.com/PetrGuan/rho/issues/106) · [输入展开 #107](https://github.com/PetrGuan/rho/issues/107)
 
+## 原生扩展与数据包
+
+原生宿主可以向 [输入链](../src/extensions.zig) 注册有序处理器。命令拦截先于输入链，之后才展开技能和模板。处理器依次收到当前文本、图片、来源、排队方式和本次绑定的票据；省略图片保留原图，空数组清空，`handled` 直接消费输入而不发请求。普通处理器异常通知宿主后继续，取消和内存不足向上传递。`userBash` 是独立的宿主路由契约，异常或拒绝不能回退执行，`pass` 也不能绕过工具授权。CLI 不新增用户 Shell 快捷方式。异步通知携带旧票据回到 owner 后丢弃。没有加载项目 JS、TS 或动态库的入口。
+
+用户设置或受信任的项目设置可声明 `packages`，例如：
+
+```json
+{"packages":[{"source":"./review-kit","skills":[],"prompts":["!prompts/**","+prompts/review.md"]}]}
+```
+
+本地来源相对当前设置目录，不越过根或跟随链接。没有 `package.json`、没有 `pi` 或 `pi` 仅含元数据时发现标准 `skills/`、`prompts/`、`themes/`。一旦清单声明任一资源字段，仅发现明确列出的文件或目录，始终忽略可执行扩展。设置里的每类过滤器省略表示不额外过滤，`[]` 禁用，包含路径、`!` 排除、`+` 精确强制包含、`-` 精确强制排除依次生效。只支持下文的相对路径子集，不执行 glob 或 Shell。`--no-skills`、`--no-prompt-templates` 和 `--no-themes` 同样生效。
+
+`git:host/org/repo@ref`、`npm:name@version` 及 `npm:@scope/name@version` 使用设置目录 `packages/` 下以完整来源的 SHA-256 十六进制命名的独立缓存。相同远程来源忽略版本去重，项目优先；本地路径按各自根区分。更新设置时，同一来源改写为字符串保留已有过滤器；显式对象可替换过滤器。内置和顶层命令优先。缺包和单包失败按设置层与数组下标警告，不阻断其他包。CLI 只读缓存，不启动 git、npm 或安装脚本。[原生安装接口](../src/packages.zig) 由显式宿主填充私有暂存目录，成功后原子发布；失败只清理本次暂存，旧缓存继续可用。与 Pi 不同，不自动下载、更新或运行第三方代码。
+
+发布后若旧目录无法清理，安装接口单独返回 `AppliedButCleanupFailed`，此时新版本已生效，不应重试安装。每层最多 64 项；全批包扫描另限 32768 个目录项、32 MiB 资源工作量。单包失败回滚已注册条目与保留额度，不重置已消耗的工作量。
+
 ## 使用
 
 在[用户目录](m2-settings.md)的 `prompts/review.md` 写入：

@@ -189,12 +189,10 @@ const Ui = struct {
     }
     fn launch(self: *Ui, text: Bytes, images: []const msg.Block, draft: bool) !void {
         const a = self.out.session.gpa;
-        const blocks = try a.alloc(msg.Block, images.len + 1);
-        defer a.free(blocks);
         var input_pool = std.heap.ArenaAllocator.init(a);
         defer input_pool.deinit();
-        @memcpy(blocks[1..], images);
-        const message = try self.out.prepareInput(input_pool.allocator(), text, blocks, true);
+        const value = try self.out.filter(input_pool.allocator(), text, images, null) orelse return;
+        const message = try self.out.prepareInput(input_pool.allocator(), value, true);
         if (self.term.ansi) try self.term.write("\r\x1b[2K");
         try self.term.write("> ");
         const shown = if (draft) self.editor.text.items else text;
@@ -387,7 +385,7 @@ const Ui = struct {
             self.editor.reset();
             try self.newline();
             const sources = self.out.sources.?;
-            sources.reload(self.out.session) catch |err| {
+            self.out.reload() catch |err| {
                 if (!sources.ready) {
                     self.reporter.resources_ok = false;
                     try self.reporter.clear();
@@ -453,6 +451,7 @@ const Ui = struct {
             try self.term.write(guide);
         } else if (action == .new) {
             try self.out.session.reset();
+            self.out.extensions.invalidate();
             try self.reporter.clear();
             try self.reporter.set(.idle);
             try self.out.bind();
@@ -864,13 +863,17 @@ const Ui = struct {
             self.rest = &.{};
             try self.term.write("[Ambiguous Escape · remaining command-line prompts not sent · review and re-enter manually]\r\n");
         }
-        if (self.rest.len > 0 and !self.stopping and !self.pause) {
-            const next = self.rest[0];
-            self.rest = self.rest[1..];
-            return self.launch(next, &.{}, false);
-        }
+        try self.launchRemaining();
+        if (self.run.active()) return;
         if (self.held and self.editor.text.items.len > 0) try self.term.write("[Draft kept · Enter to send]\r\n");
         self.redraw = true;
+    }
+    fn launchRemaining(self: *Ui) !void {
+        while (!self.run.active() and self.rest.len != 0 and !self.stopping and !self.pause) {
+            const text = self.rest[0];
+            self.rest = self.rest[1..];
+            try self.launch(text, &.{}, false);
+        }
     }
     fn loop(self: *Ui, initial: Bytes, images: []const msg.Block) !void {
         const source = &self.out.sources.?.current;
@@ -884,13 +887,8 @@ const Ui = struct {
         try self.out.bind();
         try self.reporter.refresh();
         try self.banner();
-        if (initial.len > 0 or images.len > 0) {
-            try self.launch(initial, images, false);
-        } else if (self.rest.len > 0) {
-            const text = self.rest[0];
-            self.rest = self.rest[1..];
-            try self.launch(text, &.{}, false);
-        }
+        if (initial.len > 0 or images.len > 0) try self.launch(initial, images, false);
+        try self.launchRemaining();
         var buf: [16384]u8 = undefined;
         while (os.signalStatus() == 0 and (!self.stopping or self.run.active())) {
             if (tty.interrupted.swap(false, .acq_rel) and self.parser.handoff != .view) {

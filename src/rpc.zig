@@ -24,6 +24,7 @@ pub const Input = union(enum) { pass, handled, rewrite: Bytes, shutdown, confirm
 pub const Diagnostic = struct { type: Bytes, message: Bytes };
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
+    handlers: []const @import("extensions.zig").Handler = &.{},
     input: ?*const fn (*anyopaque, Bytes) Input = null,
     answer: ?*const fn (*anyopaque, ?bool) void = null,
     beforeSwitch: ?*const fn (*anyopaque) bool = null,
@@ -103,7 +104,7 @@ fn userBlocks(a: Allocator, value: Value, text: Bytes) ![]msg.Block {
     return parts.items;
 }
 
-const Question = struct { reply: Reply, key: [32]u8 };
+const Question = struct { reply: Reply, key: [32]u8, ticket: @import("extensions.zig").Ticket };
 const Replacement = struct {
     root: @import("platform/path.zig").Root,
     next: ?Journal,
@@ -422,13 +423,18 @@ const Controller = struct {
         var bytes: [16]u8 = undefined;
         std.c.arc4random_buf(&bytes, bytes.len);
         const key = std.fmt.bytesToHex(bytes, .lower);
-        self.question = .{ .reply = try r.hold(), .key = key };
+        const ticket = self.out.extensions.ticket orelse return error.SessionChanged;
+        self.question = .{ .reply = try r.hold(), .key = key, .ticket = ticket };
         try self.out.line(.{ .type = .extension_ui_request, .id = &key, .method = .confirm, .title = request.confirm.title, .message = request.confirm.message });
     }
     fn finishQuestion(self: *Controller, answer: ?bool, respond: bool) !void {
         var pending = self.question orelse return;
         self.question = null;
         defer pending.reply.release();
+        if (!self.out.extensions.current(pending.ticket)) {
+            if (respond) try pending.reply.fail("SessionChanged");
+            return;
+        }
         const hooks = self.options.hooks;
         if (hooks.answer) |f| f(hooks.ctx.?, answer);
         if (!respond) return;
@@ -453,6 +459,7 @@ const Controller = struct {
         if (behavior) |b| if (kind != .prompt or (!eq(b, "steer") and !eq(b, "followUp"))) return error.InvalidStreamingBehavior;
         // started and handled tie for the largest disposition. Check before any input side effect.
         try r.checkData(.{ .disposition = .started });
+        if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
         const hooks = self.options.hooks;
         if (hooks.input) |f| {
             const action = f(hooks.ctx.?, text);
@@ -468,10 +475,12 @@ const Controller = struct {
                 },
             }
         }
+        const intent: ?@import("extensions.zig").Behavior = if (kind == .follow_up or eq(behavior orelse "", "followUp")) .followUp else if (kind == .steer or behavior != null) .steer else null;
+        const input = try self.out.filter(a, text, parts[1..], intent) orelse return r.disposition(.handled);
         if (r.busy_generation) |generation| if (generation != self.s.generation) return error.SessionChanged;
         const start_now = kind == .prompt and (!self.job.active() or self.refreshing()) and r.busy_generation == null;
         if (kind == .prompt and !start_now and behavior == null) return error.Busy;
-        const m = try self.out.prepareInput(a, text, parts, expand.bool);
+        const m = try self.out.prepareInput(a, input, expand.bool);
         const delivery: ?Session.Delivery = if (start_now) null else if (kind == .follow_up or eq(behavior orelse "", "followUp")) .follow_up else .steer;
         if (self.refreshing()) {
             const entry = try msg.Entry.init(self.s.gpa, m);
@@ -555,6 +564,7 @@ const Controller = struct {
         // From here on the old runtime cannot be used to recover a failed binding.
         self.fatal = true;
         if (hooks.shutdown) |f| f(hooks.ctx.?);
+        self.out.extensions.invalidate();
         self.s.sink = .{};
         if (hooks.detach) |f| f(hooks.ctx.?);
         try self.s.install(&candidate.history, if (candidate.next) |*j| j else null);
@@ -570,7 +580,7 @@ const Controller = struct {
     }
     fn reload(self: *Controller, r: *Reply) !void {
         const sources = self.out.sources.?;
-        try sources.reload(self.s);
+        try self.out.reload();
         const catalog = sources.current.catalog;
         try r.success(.{ .count = catalog.invocations().len, .warnings = catalog.warnings });
     }
@@ -800,6 +810,8 @@ pub fn serve(out: *modes.Output, options: Options) !void {
         _ = std.c.fcntl(1, sys.F_SETFL, flags);
     };
     const s = out.session;
+    out.extensions.handlers = options.hooks.handlers;
+    defer out.extensions.invalidate();
     var self: Controller = .{ .out = out, .s = s, .transport = s.model.provider, .job = .{ .session = s }, .options = options };
     defer self.reported.deinit(s.gpa);
     defer if (self.handoff) |*pending| pending.deinit();
