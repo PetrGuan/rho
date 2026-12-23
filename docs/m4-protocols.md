@@ -10,6 +10,12 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 
 [`proxy.send`](../src/providers/proxy.zig) 向宿主的 HTTPS 传输提交一次 `POST /api/stream`。只编码模型标识、已投影的 `context`（含 `messages`）与白名单 `Options`；本地 `Local` 中的取消、回调、传输及其认证状态不序列化。`headers` 只允许 `X-Title`、`Openai-Intent`、`Copilot-Vision-Request`、`X-Initiator`、`anthropic-version` 和 `anthropic-beta`。宿主负责检查响应状态、禁止跨源转发凭据、在打开失败时清理并在成功后交出读取器。输入和输出使用请求 arena，回调借用的数据必须在回调返回前复制。
 
+### 非文本能力与失败通道
+
+[`operations.Runtime.init`](../src/providers/operations.zig) 按 API 绑定宿主传输，认证在对应传输中处理。`replace` 只有在全部条目都有匹配绑定时才替换目录；不因注册聊天协议而获得分类或图片能力。分类图片和生成参考图都需要显式声明 `image_input`。直接图像 API 将参考图放入 `input_references`，聊天图像 API 将其放在用户内容中，只有后者支持 `image_with_text`。这两个标记变更后旧模型句柄不再有效。
+
+`Runtime.classify` 和 `Runtime.generateImages` 将参数、类型、能力等派发前错误作为 Zig 错误返回；派发后返回 `Outcome`，失败区分传输、取消、供应商拒绝和响应解析错误，已解析的用量不因拒绝或输出无效而丢失。不能据此自动重发。原有低层 `Registry` 的直接调用仍返回 Zig 错误，不需要该兼容接口的宿主应使用 `Runtime`。相较 Pi，仅开放已经实现的协议，未知扩展 API 不回退到内置实现。
+
 ## Cloudflare 桌面接口
 
 [`cloudflare.dispatch`](../src/providers/cloudflare.zig) 支持 `api.cloudflare.com` 和 `gateway.ai.cloudflare.com` 的 HTTPS 模型地址，不使用 Workers `AI` 对象或绑定，也不启用新的 CLI 登录入口。宿主提供账号和网关 ID，只有模板引用的值才必需。与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/providers/cloudflare-stream.ts#L6) 不同，缺失、未知或不合法的路径占位符在打开传输前即失败。解析不修改原模型，不把 ID 作为凭据。宿主负责鉴权与 TLS；已转义的目标路径及查询、请求方法、正文和返回分块均不重复编码。调用者负责关闭返回的读取器。
