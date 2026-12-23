@@ -54,6 +54,16 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     protocols.addImport("system", header);
+    const clipboard = b.addModule("rho_clipboard", .{
+        .root_source_file = b.path("src/clipboard.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (target.result.os.tag == .macos) {
+        clipboard.addCSourceFile(.{ .file = b.path("src/platform/clipboard.m"), .flags = &.{"-fobjc-arc"} });
+        clipboard.linkFramework("AppKit", .{});
+    }
     app.addOptions("features", options);
     app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const exe = b.addExecutable(.{ .name = "rho", .root_module = app });
@@ -140,13 +150,20 @@ pub fn build(b: *std.Build) void {
     const install_login = b.addInstallArtifact(login_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("login-probe", "Build the isolated login lifecycle test host").dependOn(&install_login.step);
     const unit = b.addTest(.{ .root_module = app });
-    b.step("build-unit", "Compile the Zig unit binary without executing it").dependOn(&unit.step);
+    const clipboard_unit = b.addTest(.{ .root_module = clipboard });
+    const build_unit = b.step("build-unit", "Compile the Zig unit binaries without executing them");
+    build_unit.dependOn(&unit.step);
+    build_unit.dependOn(&clipboard_unit.step);
+    const clipboard_tests = b.addRunArtifact(clipboard_unit);
+    clipboard_tests.clearEnvironment();
     const tests = b.addRunArtifact(unit);
     // Unit stores have their own temporary paths; never resolve the host's Pi aliases.
     tests.clearEnvironment();
     tests.setEnvironmentVariable("HOME", "/var/empty");
     tests.setEnvironmentVariable("PATH", "/usr/bin:/bin");
-    b.step("unit", "Run Zig unit and failure-injection tests").dependOn(&tests.step);
+    const unit_step = b.step("unit", "Run Zig unit and failure-injection tests");
+    unit_step.dependOn(&tests.step);
+    unit_step.dependOn(&clipboard_tests.step);
     const e2e = b.addSystemCommand(&.{ "python3", "-B" });
     e2e.addFileArg(b.path("tests/e2e.py"));
     e2e.addArtifactArg(exe);
@@ -157,7 +174,7 @@ pub fn build(b: *std.Build) void {
     e2e.addArtifactArg(client_probe);
     if (headless) e2e.addArg("--headless");
     const test_step = b.step("test", "Run unit, offline replay and loopback process tests");
-    test_step.dependOn(&tests.step);
+    test_step.dependOn(unit_step);
     test_step.dependOn(&e2e.step);
     test_step.dependOn(&catalog_tests.step);
     const store_tests = b.addSystemCommand(&.{ "python3", "-B" });

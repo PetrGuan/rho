@@ -71,6 +71,54 @@ fn prepare(a: Allocator, item: msg.Image, projection: *Projection) !msg.Image {
     return attach(a, raw, mime, item.data, projection);
 }
 
+const ResizeJob = struct {
+    input: msg.Image,
+    projection: Projection,
+    pool: std.heap.ArenaAllocator = .init(std.heap.c_allocator),
+    outcome: union(enum) { pending, failed, result: msg.Image } = .pending,
+
+    const Event = union(enum) { unrelated, failed, exited, result: msg.Image };
+
+    // Only the worker writes before join. Exit is observed by the owner after join.
+    fn receive(self: *ResizeJob, event: Event) void {
+        if (self.outcome != .pending) return;
+        switch (event) {
+            .unrelated => {},
+            .failed, .exited => self.outcome = .failed,
+            .result => |image| self.outcome = .{ .result = image },
+        }
+    }
+    fn work(self: *ResizeJob) void {
+        const image = prepare(self.pool.allocator(), self.input, &self.projection) catch return self.receive(.failed);
+        self.receive(.{ .result = image });
+    }
+    fn launch(self: *ResizeJob) !void {
+        const thread = try std.Thread.spawn(.{}, work, .{self});
+        thread.join();
+    }
+};
+
+fn isolated(a: Allocator, item: msg.Image, projection: *Projection, comptime launch: anytype) !?msg.Image {
+    var job = ResizeJob{ .input = item, .projection = .{ .profile = projection.profile } };
+    defer job.pool.deinit();
+    job.input.data = job.pool.allocator().dupe(u8, item.data) catch return null;
+    launch(&job) catch return null;
+    job.receive(.exited);
+    if (job.outcome != .result) return null;
+    var result = job.outcome.result;
+    result.data = if (result.data.ptr == job.input.data.ptr) item.data else try a.dupe(u8, result.data);
+    if (job.projection.hint) |hint| projection.hint = try a.dupe(u8, hint);
+    return result;
+}
+
+fn resize(a: Allocator, item: msg.Image, projection: *Projection, comptime launch: anytype) !msg.Image {
+    try limits.check(0, item.data.len, limits.max.frame);
+    if (projection.profile != null) {
+        if (try isolated(a, item, projection, launch)) |result| return result;
+    }
+    return prepare(a, item, projection);
+}
+
 pub fn project(a: Allocator, content: []const msg.Block, profile: ?msg.ImageLimits, budget: *usize) ![]const msg.Block {
     var out: std.ArrayList(msg.Block) = .empty;
     var start: usize = 0;
@@ -80,7 +128,7 @@ pub fn project(a: Allocator, content: []const msg.Block, profile: ?msg.ImageLimi
         var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer scratch.deinit();
         var projection = Projection{ .profile = profile };
-        const prepared: ?msg.Image = if (budget.* == 0) null else prepare(scratch.allocator(), item, &projection) catch |err| switch (err) {
+        const prepared: ?msg.Image = if (budget.* == 0) null else resize(scratch.allocator(), item, &projection, ResizeJob.launch) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
         };
@@ -260,6 +308,37 @@ pub fn collect(a: Allocator, cwd: Bytes, files: []const Bytes) !Files {
         try limits.check(used, text.items.len, limits.max.frame);
     }
     return .{ .text = text.items, .images = images.items };
+}
+
+test "resize settlement ignores unrelated events, joins before fallback and keeps original bytes" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const pic = msg.Image{ .mimeType = "image/png", .data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC" };
+    const Fake = struct {
+        fn earlyExit(job: *ResizeJob) !void {
+            @constCast(job.input.data)[0] = '!';
+            job.receive(.unrelated);
+            job.receive(.exited);
+            job.receive(.{ .result = job.input });
+        }
+        fn unavailable(_: *ResizeJob) !void {
+            return error.WorkerUnavailable;
+        }
+    };
+    var job = ResizeJob{ .input = pic, .projection = .{ .profile = .{} } };
+    defer job.pool.deinit();
+    job.receive(.unrelated);
+    try t.expect(job.outcome == .pending);
+    job.receive(.{ .result = pic });
+    job.receive(.failed);
+    job.receive(.exited);
+    try t.expect(job.outcome == .result);
+    inline for (.{ Fake.earlyExit, Fake.unavailable }) |launch| {
+        var p = Projection{ .profile = .{} };
+        const image = try resize(pool.allocator(), pic, &p, launch);
+        try t.expect(image.data.ptr == pic.data.ptr and image.data[0] == 'i' and p.hint == null);
+    }
 }
 
 test "mixed tool images convert at delivery without changing the original blocks" {

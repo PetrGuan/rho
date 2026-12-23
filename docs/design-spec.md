@@ -219,6 +219,10 @@ RPC 是 Pi 的 JSONL 字段协议，不是 MCP 的 JSON-RPC 2.0。接收 LF、CR
 
 TUI 先交付多轮、取消、工具状态和恢复；后续按终端能力实现主屏/备用屏、差分、CJK 与组合字形、IME、粘贴、选择器、主题与图片。按显示列而非 UTF-8 字节定位，旧补全带输入版本。主屏宽变可全绘，普通增量只重绘受影响区域。渲染不执行来自模型、文件或工具的任意终端控制串。终端能力不足降级为纯文本，不以错误的宽度覆盖历史。
 
+[#136](https://github.com/PetrGuan/rho/issues/136) 的 [`rho_clipboard`](../src/clipboard.zig) 是独立、只读的宿主模块，CLI 不主动访问剪贴板。宿主在工作线程调用 `read`，用单次请求 arena 接收结果。`unsupported` 才表示平台能力不可用，`empty` 表示没有对应内容，传输错误必须上报，不能当作空值覆盖现有输入。macOS 通过 [AppKit 桥](../src/platform/clipboard.m) 读取文本、PNG 和本地文件 URL，Windows 只提供原生 Unicode 文本。Linux 使用 `X11.begin`，每次传当前 DISPLAY，由宿主提供 XCB 连接与非阻塞事件；没有内置显示连接器。未连接返回 `null`，已连接后读取失败返回错误。每次 `poll` 处理一个事件，宿主须在单调时钟截止点唤醒，取消调用 `deinit`。无论超时还是失败都释放增量缓存和连接。平台样本是离线数据，不代表在真实桌面上验证。
+
+[#137](https://github.com/PetrGuan/rho/issues/137) 的[图片投影](../src/attachments.zig)在已开启自动缩放时按张启动原生线程，输入为独立副本。与 Pi 的消息式 worker 不同，线程只写自己的结果槽，调用方 `join` 后取结果并释放任务内存，启动或执行失败才用原始输入在本线程重试。串行投影不会重叠，纯转码不产生坐标缩放说明。
+
 <a id="s12"></a>
 ## 12. 扩展、MCP 与可选执行环境
 
