@@ -33,7 +33,8 @@ OpenAI credential selection, offline readiness checks, hidden API key input,
 local credential removal, lazy login dispatch,
 loopback and manual sign-in lifecycles, device authorization timing,
 tool and validation
-pipelines, Responses stream validation and tool replay, Codex transport boundaries, Chat Completions
+pipelines, Responses stream validation and tool replay, Codex transport boundaries,
+Anthropic tool result grouping, strict fallback and thread continuation, Chat Completions
 adapter, request-only transcript projection and shortHash for tool IDs,
 RPC command, client and session replacement contracts, fork paths, tree navigation,
 label resolution, output modes, crash classification, bug-report diagnostic

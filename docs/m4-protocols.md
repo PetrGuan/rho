@@ -14,3 +14,12 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 [codex.run](../src/providers/codex.zig) 接收宿主传输：`open` 根据 `Attempt` 发送完整请求或续接请求；`next` 交付一个完整 WebSocket 消息或任意 SSE 分块，`null` 表示 EOF。宿主须遵守 `Wait` 的取消和单调时钟截止，打开失败自行清理，成功打开的 reader 由模块在每次尝试结束时关闭。无需额外定时器或信号订阅。SSE 在 EOF 冲刷没有尾空行的事件；已有完整终态时不等 socket 关闭。
 
 仅 `auto` 模式可在首事件前因传输中断、握手或空闲超时回退 SSE。连接数受限一次重连、续接点丢失一次改用完整输入，二者独立。与 [Pi 的传输选择](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/openai-codex-responses.ts#L310-L394) 相比，显式 WebSocket 不切 SSE；内部重试的拒绝事件不对外重复发布。进入首个回调前即锁定传输，回调异常、取消、普通 API 拒绝和开始后的失败均不重发。`response.done` 按内层状态收尾，保留 `end_turn`。
+
+## Anthropic Messages
+
+[anthropic.request](../src/providers/anthropic.zig) 将可见历史转为请求 JSON，不修改源消息。宿主负责供应商鉴权、版本和 beta 请求头、SSE 解码及超时，只有端点支持时才启用 `mid_system`、`inline_tools` 或 `threads`。参照 [Pi 工具回放](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/anthropic-messages.ts#L1547-L1709)：
+
+- 中途 system 更新先暂存，到下条有效 assistant 消息之前或末尾才输出。并行调用的 `tool_result` 集中在紧随 `tool_use` 的 user 消息开头。错误图片在原位置用文字标注，实际图片按调用分组放在全部结果之后，成功结果的图片仍在结果内。纯文字结果以换行连接。重复、缺失和无法对应的结果以及 ID 规范化冲突直接报错，不伪造成功。图片沿用 Rho 的请求侧转换；模型不支持图片或禁图时只发送文字。
+- 仅当有初始活动工具且启用原生变更时，才在初始声明后追加延迟占位工具，并以 `tool_addition` / `tool_removal` 表达变化；否则提交当前活动工具。`strict` 按工具名选择 `prefer` 或 `require`。
+- `anthropic.run` 只对开始前的 HTTP 400 `invalid_request_error` 且命中已知 strict 限制的拒绝降级一次；`require` 不降级。已接受的流只读一次，读失败、取消和宿主回调抛错不重发。宿主把最终消息分配在传入的结果 arena，不借用临时请求体。
+- `Session` 限同一会话、端点和账户，结束后释放。可选线程续接先核对模型、工具、系统提示和历史前缀，使用前消费句柄，只有最新请求的正常回复可登记。缺回复 ID、实际回退模型、错误或截断均不登记。已知线程拒绝与 strict 降级分别限制次数。见[本地假传输用例](../src/providers/anthropic_test.zig)。
