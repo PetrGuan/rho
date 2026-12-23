@@ -19,7 +19,7 @@ const reports = @import("reports.zig");
 const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n      --use-theme NAME   Interactive only: system, light, dark, custom name or LIGHT/DARK for this run\n      --theme PATH.json  Load an additional theme; --no-themes skips default directories\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\n/sessions [--named] [--recent] [--all] [query]  ·  /tree-all includes context edits\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\n/sessions [--named] [--recent] [--all] [query]  ·  /tree-all includes context edits\r\n/model [ID]  ·  Tab searches the local --models scope\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -375,6 +375,32 @@ const Ui = struct {
             self.editor.reset();
             return self.term.write("\r\n[Sharing unavailable · use /export for a local copy · nothing sent]\r\n");
         }
+        if (action == .model) {
+            try self.newline();
+            const s = self.out.session;
+            const id = commands.modelId(text);
+            if (id.len == 0) {
+                try self.term.write("[Current model: ");
+                try self.term.display(s.model.id, false);
+                self.editor.reset();
+                return self.term.write(" · /model ID selects from --models]\r\n");
+            }
+            const opts = self.reporter.options;
+            if (opts.base_url == null or !std.mem.eql(u8, s.model.provider, "local")) return self.term.write("[Local endpoint required · model unchanged]\r\n");
+            for (opts.scoped_models) |entry| {
+                if (!std.mem.eql(u8, entry.id, id)) continue;
+                self.out.sources.?.switchModel(s, entry) catch |err| {
+                    if (err == error.OutOfMemory or err == error.Aborted) return err;
+                    return self.term.write("[Model switch failed · model unchanged]\r\n");
+                };
+                self.editor.reset();
+                try self.reporter.sync(true);
+                try self.term.write("[Selected local model: ");
+                try self.term.display(entry.id, false);
+                return self.term.write("]\r\n");
+            }
+            return self.term.write("[Not in --models · model unchanged]\r\n");
+        }
         if (action == .theme) {
             try self.newline();
             try self.theme.select(self.term, command, self.out.sources.?.current.catalog.themes);
@@ -674,7 +700,7 @@ const Ui = struct {
             }
             if (k == .tab or k == .enter) {
                 if (self.picker.waiting() or self.redraw) return;
-                return self.updatePicker(self.picker.accept(&self.editor));
+                return self.updatePicker(if (k == .enter) self.picker.confirm(&self.editor) else self.picker.accept(&self.editor));
             }
             if (k == .up or k == .down) {
                 // A pending picker owns its navigation keys too; never recall and send history.
@@ -694,7 +720,7 @@ const Ui = struct {
                 const s = self.out.session;
                 const sources = self.out.sources orelse return;
                 const catalog = if (sources.ready) sources.current.catalog else null;
-                return self.updatePicker(self.picker.start(&self.editor, catalog, s.cwd, s.credential_files));
+                return self.updatePicker(self.picker.startScoped(&self.editor, catalog, s.cwd, s.credential_files, self.reporter.options.scoped_models));
             },
             .interrupt, .escape => return self.cancel(),
             .pause => {

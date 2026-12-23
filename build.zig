@@ -40,6 +40,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     sandbox.addImport("system", header);
+    const local_models = b.addModule("rho_local_models", .{
+        .root_source_file = b.path("src/local_models.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    local_models.addImport("system", header);
     app.addOptions("features", options);
     app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const exe = b.addExecutable(.{ .name = "rho", .root_module = app });
