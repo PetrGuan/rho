@@ -71,7 +71,10 @@ const Fake = struct {
                 if (self.opens == 1 and self.behavior == .reject) return error.McpConnectionClosed;
                 return ok;
             },
-            .operation => |op| if (std.mem.eql(u8, op.params, "{\"slow\":true}")) {
+            .operation => |op| if (op.method == .@"tools/call" and std.mem.eql(u8, op.params, "{\"name\":\"a-b\",\"arguments\":{}}")) {
+                self.calls += 1;
+                return .{ .result = "{\"content\":[{\"type\":\"text\",\"text\":\"mapped\"}]}" };
+            } else if (std.mem.eql(u8, op.params, "{\"slow\":true}")) {
                 self.slow = true;
                 self.gate.wake();
                 while (!self.release) try self.gate.waitCancellable(stop.caller);
@@ -117,6 +120,23 @@ const Fake = struct {
         return .{ .access = "second", .refresh = "replacement", .scope = scope };
     }
 };
+
+test "mapped tool resolves the remote name only on its own server" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fake = Fake{};
+    defer fake.gate.deinit();
+    var client = fake.client();
+    defer client.deinit();
+    var names = try mcp.tools.Names.init(a, &.{ "one", "two" });
+    const id = try names.add("one", "a-b");
+    try t.expectError(error.WrongMcpServer, client.callTool(a, &names, "two", id, "{}", null, &.{}));
+    try t.expectEqual(0, fake.opens);
+    const result = try client.callTool(a, &names, "one", id, "{}", null, &.{});
+    try t.expectEqualStrings("mapped", result.content[0].text);
+    try t.expectEqual(1, fake.calls);
+}
 
 test "read-only HTTP has one retry; no tool replay on timeout, 503 or plain 404" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
