@@ -5,10 +5,15 @@ pub const codex = @import("providers/codex.zig");
 pub const anthropic = @import("providers/anthropic.zig");
 pub const google = @import("providers/google.zig");
 pub const bedrock = @import("providers/bedrock.zig");
+pub const copilot = @import("providers/copilot.zig");
+pub const openrouter = @import("providers/openrouter.zig");
+pub const chat = @import("providers/chat.zig");
 pub const Cancel = @import("platform.zig").Cancel;
 pub const Clock = @import("runtime.zig").Clock;
 
 test {
+    _ = copilot;
+    _ = openrouter;
     _ = google;
     _ = @import("providers/multimodal_test.zig");
     _ = responses;

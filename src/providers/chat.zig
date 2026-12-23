@@ -11,6 +11,7 @@ const Bytes = []const u8;
 const Value = std.json.Value;
 
 const context = @import("chat_context.zig");
+const openrouter = @import("openrouter.zig");
 pub const Model = context.Model;
 pub const request = context.request;
 
@@ -34,12 +35,15 @@ pub const Decoder = struct {
     clean_eof: bool = false,
     accepted_done: bool = false,
     usage: msg.Usage = .{},
+    estimate: ?msg.Cost = null,
     has_usage: bool = false,
     input_known: bool = false,
     output_known: bool = false,
     reported_total: bool = false,
     check_overflow: bool = false,
     raw: ?Bytes = null,
+    native: ?Bytes = null,
+    is_openrouter: bool,
     response_id: ?Bytes = null,
     response_model: ?Bytes = null,
     request_sent: bool = false,
@@ -54,7 +58,7 @@ pub const Decoder = struct {
     reasoning_details: @import("reasoning.zig").Stream = .{},
 
     pub fn init(arena: Allocator, scratch: Allocator, sink: events.Sink, model: Model) Decoder {
-        return .{ .arena = arena, .scratch = scratch, .sink = sink, .model = model, .framer = .{ .allocator = scratch, .kind = .sse }, .timestamp = os.nowMs(.REALTIME) };
+        return .{ .arena = arena, .scratch = scratch, .sink = sink, .model = model, .is_openrouter = openrouter.matches(model.provider, model.base_url), .framer = .{ .allocator = scratch, .kind = .sse }, .timestamp = os.nowMs(.REALTIME) };
     }
     pub fn deinit(self: *Decoder) void {
         self.framer.deinit();
@@ -151,18 +155,34 @@ pub const Decoder = struct {
         }
     }
 
+    fn providerError(self: *Decoder, packet: Value) !void {
+        if (self.is_openrouter) {
+            const choices = wire.field(packet, "choices") orelse Value.null;
+            const choice = if (choices == .array and choices.array.items.len == 1) choices.array.items[0] else Value.null;
+            const normalized = (wire.str(choice, "finish_reason") catch null) orelse self.raw orelse "error";
+            const supplied = (wire.str(choice, "native_finish_reason") catch null) orelse "";
+            const native = if (supplied.len != 0) supplied else self.native orelse "";
+            self.raw = if (native.len > 0 and !std.mem.eql(u8, normalized, native))
+                try self.arena.print("{s}.{s}", .{ normalized, native })
+            else
+                try self.arena.dupe(u8, normalized);
+        }
+        return error.ProviderError;
+    }
+
     pub fn onFrame(self: *Decoder, event: Bytes, data: Bytes) !void {
         if (self.closed) return error.DataAfterDone;
-        if (std.mem.eql(u8, event, "error")) return error.ProviderError;
+        const failed = std.mem.eql(u8, event, "error");
+        if (failed and (!self.is_openrouter or data.len == 0)) return self.providerError(.null);
         if (data.len == 0) return;
-        if (std.mem.eql(u8, data, "[DONE]")) {
+        if (!failed and std.mem.eql(u8, data, "[DONE]")) {
             self.closed = true;
             return;
         }
         var pool = std.heap.ArenaAllocator.init(self.scratch);
         defer pool.deinit();
-        const packet = try wire.parse(pool.allocator(), data);
-        if (wire.field(packet, "error")) |err| if (err != .null) return error.ProviderError;
+        const packet = wire.parse(pool.allocator(), data) catch |err| return if (failed) self.providerError(.null) else err;
+        if (failed or (wire.field(packet, "error") orelse Value.null) != .null) return self.providerError(packet);
         try self.start();
         if (self.response_id == null) if (try wire.str(packet, "id")) |v| {
             self.response_id = try self.arena.dupe(u8, v);
@@ -206,12 +226,14 @@ pub const Decoder = struct {
             }
             // A local relay may speak OpenRouter accounting. A new cumulative meter
             // without a matching charge cannot reuse the previous partial bill.
-            if (std.mem.eql(u8, self.model.provider, "local")) {
-                if (wire.field(u, "cost") != null or wire.field(u, "is_byok") != null or wire.field(u, "cost_details") != null) {
-                    self.usage.cost = msg.Cost.reported(u);
+            if (self.is_openrouter or std.mem.eql(u8, self.model.provider, "local")) {
+                const accounting = wire.field(u, "cost") != null or wire.field(u, "is_byok") != null or wire.field(u, "cost_details") != null;
+                const changed = self.usage.totalTokens != previous.totalTokens or self.usage.output != previous.output or self.usage.input != previous.input or self.usage.cacheRead != previous.cacheRead or self.usage.cacheWrite != previous.cacheWrite;
+                if (previous.cost == null or previous.cost.?.totalFromProvider != true) self.estimate = previous.cost;
+                if (accounting or changed) self.usage.cost = self.estimate;
+                if (accounting) {
+                    openrouter.applyBill(&self.usage, u);
                     if (self.usage.cost != null) self.has_usage = true;
-                } else if (self.usage.totalTokens != previous.totalTokens or self.usage.output != previous.output or self.usage.input != previous.input or self.usage.cacheRead != previous.cacheRead or self.usage.cacheWrite != previous.cacheWrite) {
-                    self.usage.cost = null;
                 }
             }
         };
@@ -243,6 +265,11 @@ pub const Decoder = struct {
                 for (calls.array.items) |c| try self.tool(c);
             };
         }
+        if (self.is_openrouter) {
+            if (wire.str(choice, "native_finish_reason") catch null) |native| {
+                if (native.len > 0) self.native = try self.arena.dupe(u8, native);
+            }
+        }
         if (try wire.str(choice, "finish_reason")) |reason| self.raw = try self.arena.dupe(u8, reason);
     }
 
@@ -271,8 +298,13 @@ pub const Decoder = struct {
             .toolUse
         else if (std.mem.eql(u8, reason, "stop") and self.tool_count == 0)
             .stop
-        else
-            return error.InvalidFinishReason;
+        else if (self.is_openrouter and (std.mem.eql(u8, reason, "error") or std.mem.eql(u8, reason, "content_filter"))) {
+            try self.endBlocks(false);
+            var failed = self.snapshot(.@"error");
+            failed.errorMessage = try self.arena.print("OpenRouter finish_reason: {s}", .{reason});
+            if (self.native) |native| try openrouter.finish(self.arena, &failed, reason, native);
+            return failed;
+        } else return error.InvalidFinishReason;
         // Never turn a salvaged preview into executable input. Validate every slot first.
         var positions: [limits.max.blocks]usize = undefined;
         var n: usize = 0;
@@ -310,7 +342,9 @@ pub const Decoder = struct {
         }
         // Compatibility [DONE] without finish_reason only counts after successful validation.
         self.accepted_done = self.raw == null;
-        return self.snapshot(stop);
+        var message = self.snapshot(stop);
+        if (self.native) |native| try openrouter.finish(self.arena, &message, reason, native);
+        return message;
     }
 
     fn endBlocks(self: *Decoder, include_calls: bool) !void {

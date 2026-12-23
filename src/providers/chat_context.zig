@@ -21,6 +21,7 @@ pub fn summaryFrame(role: msg.Role) struct { prefix: Bytes, suffix: Bytes } {
 pub const Model = struct {
     id: Bytes,
     provider: Bytes = "local",
+    base_url: ?Bytes = null,
     thinking: Bytes = "off",
     require_finish: bool = true,
     virtual: bool = false,
