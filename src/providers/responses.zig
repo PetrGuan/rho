@@ -6,6 +6,7 @@ const limits = @import("../limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
+pub const routes = @import("responses_request.zig");
 
 fn eq(x: Bytes, y: Bytes) bool {
     return std.mem.eql(u8, x, y);
@@ -25,6 +26,7 @@ pub const Options = struct {
     api: Bytes = "openai-responses",
     grammar: []const Grammar = &.{},
     codex: bool = false,
+    route_key: ?Bytes = null,
 };
 const Kind = enum { message, reasoning, function_call, custom_tool_call };
 const Slot = struct {
@@ -38,6 +40,7 @@ const Slot = struct {
     input_seen: bool = false,
     input_done: bool = false,
     done: bool = false,
+    truncated: bool = false,
 
     fn tool(self: *const Slot) bool {
         return self.kind == .function_call or self.kind == .custom_tool_call;
@@ -166,7 +169,7 @@ pub const Decoder = struct {
         } else try self.newSlot(index, kind, item);
         if (slot.tool()) {
             if (done) if (try wire.str(item, "status")) |status| {
-                if (!eq(status, "completed")) return error.UnfinishedToolCall;
+                if (eq(status, "incomplete")) slot.truncated = true else if (!eq(status, "completed")) return error.UnfinishedToolCall;
             };
             if (wire.field(item, slot.inputKey()) != null) {
                 const input = try required(item, slot.inputKey());
@@ -189,9 +192,10 @@ pub const Decoder = struct {
         slot.done = done;
     }
     fn toolCall(self: *Decoder, slot: Slot) !msg.Call {
-        if (!slot.done or !slot.input_seen) return error.UnfinishedToolCall;
+        if (!slot.done or slot.truncated or !slot.input_seen) return error.UnfinishedToolCall;
         const a = self.arena;
         const input = slot.data.items;
+        var property: ?Bytes = null;
         const args = if (slot.kind == .function_call) blk: {
             var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             defer scratch.deinit();
@@ -201,18 +205,20 @@ pub const Decoder = struct {
             const key = for (self.options.grammar) |mapping| {
                 if (eq(mapping.name, slot.name)) break mapping.property;
             } else "input";
+            property = try a.dupe(u8, key);
             var object: Value = .{ .object = .empty };
             try object.object.put(a, key, .{ .string = input });
             break :blk try wire.encode(a, object);
         };
         try limits.check(0, args.len, limits.max.frame);
-        return .{ .id = try a.print("{s}|{s}", .{ slot.call_id, slot.id }), .name = slot.name, .arguments = .{ .bytes = args } };
+        return .{ .id = try a.print("{s}|{s}", .{ slot.call_id, slot.id }), .name = slot.name, .arguments = .{ .bytes = args }, .customInputProperty = property };
     }
     fn finalize(self: *Decoder, status: Bytes, response: Value) !void {
         const a = self.arena;
         var out = msg.Message{
             .role = .assistant,
             .api = self.options.api,
+            .reasoningPrefix = self.options.route_key,
             .provider = self.options.provider,
             .model = self.options.model,
             .responseId = self.response_id,
@@ -252,12 +258,32 @@ pub const Decoder = struct {
                 .totalTokens = try wire.number(usage, "total_tokens") orelse 0,
             };
         };
-        if (out.stopReason == .stop) if (wire.field(response, "output")) |items| {
+        if (out.stopReason == .stop or out.stopReason == .length) if (wire.field(response, "output")) |items| {
             if (items != .array) return error.InvalidResponseEvent;
             var matched: [limits.max.blocks]bool = @splat(false);
             for (items.array.items) |item| {
                 const kind = try required(item, "type");
-                if (!eq(kind, "function_call") and !eq(kind, "custom_tool_call")) continue;
+                if (eq(kind, "reasoning")) {
+                    const encrypted = try wire.str(item, "encrypted_content") orelse continue;
+                    if (encrypted.len == 0) continue;
+                    const id = try identifier(item, "id");
+                    for (self.slots.items, 0..) |*slot, i| {
+                        if (slot.kind != .reasoning or !slot.done or !eq(slot.id, id)) continue;
+                        if (matched[i]) return error.DuplicateOutputItem;
+                        matched[i] = true;
+                        var stored = try wire.parse(a, slot.signature orelse break);
+                        const previous: Bytes = try wire.str(stored, "encrypted_content") orelse "";
+                        if (previous.len == 0) {
+                            try stored.object.put(a, "encrypted_content", .{ .string = encrypted });
+                            const updated = try wire.encode(a, stored);
+                            try limits.check(0, updated.len, limits.max.frame);
+                            slot.signature = updated;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                if (out.stopReason != .stop or (!eq(kind, "function_call") and !eq(kind, "custom_tool_call"))) continue;
                 const id = try identifier(item, "id");
                 for (self.slots.items, 0..) |*slot, i| {
                     if (!slot.done or !eq(id, slot.id)) continue;
@@ -277,7 +303,7 @@ pub const Decoder = struct {
                     break;
                 } else return error.UnfinishedToolCall;
             }
-            for (self.slots.items, 0..) |slot, i| if (slot.tool() and !matched[i]) return error.UnfinishedToolCall;
+            for (self.slots.items, 0..) |slot, i| if (out.stopReason == .stop and slot.tool() and !matched[i]) return error.UnfinishedToolCall;
         };
         std.mem.sort(Slot, self.slots.items, {}, struct {
             fn less(_: void, l: Slot, r: Slot) bool {

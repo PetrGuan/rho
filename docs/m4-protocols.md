@@ -34,6 +34,10 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 
 ## Responses
 
+`account_scope` 是宿主提供的稳定非秘密账号标识，不传入请求正文。未提供或切换账号时不重放密文与供应商项目 ID。自定义调用的 `customInputProperty` 随历史持久化，修改当前工具声明不会重新解释旧输入。
+
+[`responses.routes.prepare`](../src/providers/responses_request.zig) 在发送前校验独立授权类型，生成 HTTPS 地址、请求正文与匹配的 `decoder` 选项。OpenAI API key 或 ChatGPT 专属路由使用 `/responses`；Codex 只接受其独立账号，补 `/codex/responses`，使用 `codex.run` 时传入 `decoder.route_key`。Azure 仅接受 Azure key 或 Entra，标准资源地址规范为 `/openai/v1/responses?api-version=v1`，正文模型依次取显式部署、映射、原 ID。宿主负责绑定可信来源、发送对应鉴权头和提供传输。相较 Pi，旧记录没有路由标识时不重放私有推理和项目 ID。加密推理优先取 `output_item.done`，只用最终响应中同 ID 的值补缺。
+
 向 [Decoder](../src/providers/responses.zig) 的 `feed` 逐条交付 JSON 事件，返回 `true` 即终止读取。仅将 `finish()` 返回的 `toolUse` 消息交给工具调度器。单事件至多 8 MiB，全流累计 32 MiB JSON、131072 个事件、256 个输出槽。模型、提供方和自定义工具参数映射随请求保持有效。
 
 - EOF、`[DONE]`、`final_answer`、参数可解析、参数 `done` 都不是响应完成。只有完整的响应终态和每个调用各自的 `output_item.done` 才可放行。比 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/openai-responses-shared.ts#L545) 更严格：工具必须提供索引，身份冲突、重复槽位和无效函数参数直接失败，不猜测。文本允许没有索引。流解析错误后不可继续使用该解码器。

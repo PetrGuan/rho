@@ -29,6 +29,94 @@ fn decoder(a: std.mem.Allocator) responses.Decoder {
     return .{ .arena = a, .options = .{ .model = "model", .grammar = &.{.{ .name = "code", .property = "source" }} } };
 }
 
+test "Responses, Codex and Azure routes replay completed tools and bind reasoning to the original route" {
+    const msg = @import("../protocol/message.zig");
+    const routes = responses.routes;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cases = [_]routes.Options{
+        .{ .model = "m", .endpoint = .{ .openai = "https://mock.invalid/v1/" }, .auth = .openai_key },
+        .{ .model = "m", .endpoint = .{ .codex = "https://mock.invalid/codex" }, .auth = .codex_account },
+        .{ .model = "m", .endpoint = .{ .azure = .{ .base_url = "https://mock.openai.azure.com/openai/", .mapping = &.{.{ .model = "m", .deployment = "mapped" }} } }, .auth = .azure_key },
+    };
+    const urls = [_]Bytes{ "https://mock.invalid/v1/responses", "https://mock.invalid/codex/responses", "https://mock.openai.azure.com/openai/v1/responses?api-version=v1" };
+    for (cases, urls, 0..) |config, url, i| {
+        var opts = config;
+        opts.account_scope = "first";
+        const first = try routes.prepare(a, opts, &.{});
+        try t.expectEqualStrings(url, first.url);
+        var d = responses.Decoder{ .arena = a, .options = first.decoder };
+        _ = try d.feed(if (i == 0)
+            \\{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"original"}}
+        else
+            \\{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_1","summary":[]}}
+        );
+        _ = try d.feed(done);
+        _ = try d.feed(
+            \\{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","name":"read","call_id":"call_1","arguments":"{}"},{"type":"reasoning","id":"rs_1","encrypted_content":"terminal"}]}}
+        );
+        var h = msg.History{};
+        defer h.deinit(t.allocator);
+        _ = try h.append(t.allocator, try d.finish());
+        _ = try h.append(t.allocator, .{ .role = .toolResult, .toolCallId = "call_1|fc_1", .content = &.{.{ .text = "ok" }} });
+        const replay = try routes.prepare(a, opts, h.entries.items);
+        try t.expect(std.mem.find(u8, replay.body, "function_call_output") != null);
+        try t.expect(std.mem.find(u8, replay.body, if (i == 0) "\"original\"" else "\"terminal\"") != null);
+        var wrong = opts;
+        wrong.account_scope = "second";
+        for ([_]routes.Options{ wrong, config }) |other| {
+            const foreign = (try routes.prepare(a, other, h.entries.items)).body;
+            try t.expect(std.mem.find(u8, foreign, "rs_1") == null and std.mem.find(u8, foreign, "fc_1") == null);
+        }
+        wrong.auth = if (i == 0) .codex_account else .openai_key;
+        try t.expectError(error.WrongAccountRoute, routes.prepare(a, wrong, h.entries.items));
+        if (i == 2) {
+            try t.expectEqualStrings("mapped", (try wire.str(try wire.parse(a, replay.body), "model")).?);
+            var changed = opts;
+            changed.endpoint.azure.deployment = "override";
+            const body = (try routes.prepare(a, changed, h.entries.items)).body;
+            try t.expectEqualStrings("override", (try wire.str(try wire.parse(a, body), "model")).?);
+            try t.expect(std.mem.find(u8, body, "encrypted_content\":\"terminal") == null and std.mem.find(u8, body, "fc_1") == null);
+        }
+    }
+}
+
+test "length backfills reasoning without dispatching tools; historical grammar survives replacement" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var d = decoder(a);
+    _ = try d.feed(added);
+    const cut =
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"incomplete","arguments":"{}"}}
+    ;
+    _ = try d.feed(cut);
+    _ = try d.feed(
+        \\{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_a","summary":[]}}
+    );
+    _ = try d.feed(
+        \\{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","id":"rs_a","encrypted_content":"late"}]}}
+    );
+    const partial = try d.finish();
+    try t.expect(partial.stopReason == .length and partial.content.len == 1);
+    try t.expect(std.mem.find(u8, partial.content[0].thinking.thinkingSignature.?, "late") != null);
+    d = decoder(a);
+    _ = try d.feed(cut);
+    try t.expectError(error.UnfinishedToolCall, d.feed(completed));
+    d = decoder(a);
+    _ = try d.feed(
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_b","call_id":"b","name":"code","input":"original"}}
+    );
+    _ = try d.feed(completed);
+    var h = @import("../protocol/message.zig").History{};
+    defer h.deinit(t.allocator);
+    _ = try h.append(t.allocator, try d.finish());
+    _ = try h.append(t.allocator, .{ .role = .toolResult, .toolCallId = "b|ctc_b", .content = &.{.{ .text = "ok" }} });
+    const body = (try responses.routes.prepare(a, .{ .model = "model", .auth = .openai_key, .endpoint = .{ .openai = "https://fake.invalid" }, .grammar = &.{.{ .name = "code", .property = "body" }} }, h.entries.items)).body;
+    try t.expect(std.mem.find(u8, body, "custom_tool_call_output") != null and std.mem.find(u8, body, "\"input\":\"original\"") != null);
+}
+
 test "argument completion, item completion and terminal events are separate gates" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
     defer pool.deinit();

@@ -44,7 +44,7 @@ fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, edited: bool, index
         if (index >= parts.*.?.len) return error.InvalidArguments;
         const bytes = (parts.*.?[index].arguments orelse return error.InvalidArguments).bytes;
         try limits.check(0, bytes.len, limits.max.frame);
-        return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError"), .thoughtSignature = try wire.str(v, "thoughtSignature"), .namespace = try wire.str(v, "namespace") } };
+        return .{ .call = .{ .id = try string(v, "id"), .name = try string(v, "name"), .arguments = .{ .bytes = bytes }, .argumentsError = try wire.str(v, "argumentsError"), .thoughtSignature = try wire.str(v, "thoughtSignature"), .namespace = try wire.str(v, "namespace"), .customInputProperty = try wire.str(v, "customInputProperty") } };
     }
     return error.UnsupportedSessionBlock;
 }

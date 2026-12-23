@@ -37,6 +37,7 @@ pub const Listener = struct {
 };
 pub const Options = struct {
     model: Bytes,
+    route_key: ?Bytes = null,
     mode: Mode = .auto,
     continuation: bool = false,
     grammar: []const responses.Grammar = &.{},
@@ -158,7 +159,7 @@ pub fn run(arena: std.mem.Allocator, options: Options, transport: Transport) !Re
         var stream = Stream{
             .options = options,
             .attempt = attempt,
-            .decoder = .{ .arena = arena, .options = .{ .model = options.model, .provider = "openai-codex", .api = "openai-codex-responses", .codex = true, .grammar = options.grammar } },
+            .decoder = .{ .arena = arena, .options = .{ .model = options.model, .provider = "openai-codex", .api = "openai-codex-responses", .codex = true, .grammar = options.grammar, .route_key = options.route_key } },
         };
         requests += 1;
         const message = stream.consume(transport) catch |err| {

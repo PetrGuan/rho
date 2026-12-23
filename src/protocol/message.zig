@@ -22,6 +22,7 @@ pub const Call = struct {
     argumentsError: ?Bytes = null,
     thoughtSignature: ?Bytes = null,
     namespace: ?Bytes = null,
+    customInputProperty: ?Bytes = null,
 };
 
 pub const Block = union(enum) {
@@ -242,6 +243,7 @@ pub const Message = struct {
                 if (c.argumentsError) |err| c.argumentsError = try a.dupe(u8, err);
                 if (c.thoughtSignature) |signature| c.thoughtSignature = try a.dupe(u8, signature);
                 if (c.namespace) |name| c.namespace = try a.dupe(u8, name);
+                if (c.customInputProperty) |key| c.customInputProperty = try a.dupe(u8, key);
             },
         };
         copy.content = blocks;
