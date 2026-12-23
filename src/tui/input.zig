@@ -864,7 +864,8 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
     var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
-    if ((event == 2 or event == 3) and parser.pressed == cp and physical(base orelse cp) == 'c') parser.resumeOsc();
+    const ch = if (cp > 127) base orelse cp else cp;
+    if ((event == 2 or event == 3) and parser.pressed == cp and (physical(ch) == 'c' or ch == 3)) parser.resumeOsc();
     switch (event) {
         1 => if (!parser.stale) {
             parser.pressed = cp;
@@ -933,7 +934,11 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         const code: u8 = @intCast(ch);
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
         if (flags == 4) {
-            if (action != null and action.? == .interrupt) parser.resumeOsc();
+            if (action != null and action.? == .interrupt and parser.suspended_len != null) {
+                // A timed-out press is ignored by the UI, but its release still interrupts the OSC.
+                if (parser.encoding == .event) parser.pressed = cp;
+                parser.resumeOsc();
+            }
             return keyEvent(action, repeated, sink);
         }
         // Dropping Shift/Option can change both the binding and its wire encoding.

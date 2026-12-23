@@ -520,11 +520,12 @@ class ThemeCases:
 
     def test_pty_theme_delayed_encoded_interrupt_stops_write_and_keeps_reply_out_of_draft(self):
         self.env.pop('NO_COLOR');request=batch(('write',dict(path='cancelled',content='unexpected')))
-        with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
-            t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft\x1b]11;rgb:ffff/ffff/f\x1b')
-            time.sleep(.075);t.send(b'[99;5ufff\x07'+DA);t.until(b'\x1b[>4;2m');peer.release.set()
-            t.until(SUN+PROMPT+b'draft');t.send(b'x\x01');t.until(PROMPT+b'\x1b7draftx\x1b8');t.send(b'\x03\x04')
-        self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
+        for suffix in (b'[99;5u',b'[27;5;99~',b'[99;5:1u\x1b[99;5:3u'):
+            with held_response(request) as peer,terminal(self,'--no-session','--allow-effects','write','--base-url',peer.url,'--model','m','go') as t:
+                t.until(b'[working');self.assertTrue(peer.entered.wait(3));t.send(b'draft\x1b]11;rgb:ffff/ffff/f\x1b')
+                time.sleep(.075);t.send(suffix+b'fff\x07'+DA);t.until(b'\x1b[>4;2m');peer.release.set()
+                t.until(SUN+PROMPT+b'draft');t.send(b'x\x01');t.until(PROMPT+b'\x1b7draftx\x1b8');t.send(b'\x03\x04')
+            self.assertFalse((self.wd/'cancelled').exists());self.assertEqual(len(peer.requests),1)
 
     def test_pty_theme_ctrl_c_after_report_escape_leaves_history_and_keeps_draft(self):
         self.env.pop('NO_COLOR')
