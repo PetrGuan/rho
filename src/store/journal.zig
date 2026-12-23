@@ -99,21 +99,41 @@ pub const Listing = struct {
     }
 };
 
-fn inspect(dir: dirs.Directory, row: Listing, cwd: Bytes, gpa: Allocator, selecting: bool) !bool {
+pub const ListedFile = struct {
+    fd: c_int,
+    info: c.Stat,
+
+    pub fn verify(self: ListedFile, dir: dirs.Directory, row: Listing) !void {
+        try dir.root.verify();
+        if ((try os.requireWriteDirectory(dir.root.fd)).mode & 0o077 != 0) return error.UnsafeStateDirectory;
+        const info = try tree.lookup(dir.root.fd, row.name.ptr) orelse return error.SessionChanged;
+        if (!dirs.Directory.sameVersion(self.info, info)) return error.SessionChanged;
+        try dir.validate(info);
+        try os.requireNoAcl(self.fd);
+    }
+};
+
+pub fn openListed(dir: dirs.Directory, row: Listing, selecting: bool) !ListedFile {
     const item = try tree.lookup(dir.root.fd, row.name.ptr) orelse return error.SessionChanged;
     try dir.validate(item);
     if (!std.meta.eql(item.mtime(), row.modified)) return error.SessionChanged;
     // An exclusive creator can own a visible, still-empty log. Do not skip it as non-session.
     const fd = std.posix.openatZ(dir.root.fd, row.name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true, .SHLOCK = selecting }, 0) catch |err| return if (err == error.WouldBlock) error.SessionBusy else err;
-    defer _ = c.close(fd);
+    errdefer _ = c.close(fd);
     const now = try tree.stat(fd);
     if (!tree.sameFile(item, now) or item.size != now.size or !std.meta.eql(item.mtime(), now.mtime())) return error.SessionChanged;
     try dir.validate(now);
     try os.requireNoAcl(fd);
-    if (now.size <= 0) return false;
+    return .{ .fd = fd, .info = now };
+}
+
+fn inspect(dir: dirs.Directory, row: Listing, cwd: Bytes, gpa: Allocator, selecting: bool) !bool {
+    const file = try openListed(dir, row, selecting);
+    defer _ = c.close(file.fd);
+    if (file.info.size <= 0) return false;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
-    const header = try records.discover(pool.allocator(), gpa, fd, @intCast(item.size)) orelse return false;
+    const header = try records.discover(pool.allocator(), gpa, file.fd, @intCast(file.info.size)) orelse return false;
     if (!std.mem.eql(u8, cwd, header.cwd)) return error.SessionProjectMismatch;
     if (!std.mem.eql(u8, header.id, row.id)) return error.SessionIdentityMismatch;
     return true;
@@ -138,6 +158,10 @@ pub fn list(a: Allocator, gpa: Allocator, location: dirs.Location, cwd: Bytes) !
 
 // Order by metadata first; -c need not read any header older than the selected one.
 fn candidates(a: Allocator, dir: dirs.Directory, prefix: Bytes) ![]Listing {
+    return candidatesLimited(a, dir, prefix, limits.max.tokens, &.{});
+}
+
+pub fn candidatesLimited(a: Allocator, dir: dirs.Directory, prefix: Bytes, maximum: usize, cancel: *const os.Cancel) ![]Listing {
     const fd = c.dup(dir.root.fd);
     if (fd < 0) return error.SessionDiscoveryFailed;
     const handle = c.fdopendir(fd) orelse {
@@ -147,7 +171,7 @@ fn candidates(a: Allocator, dir: dirs.Directory, prefix: Bytes) ![]Listing {
     defer _ = c.closedir(handle);
     var found: std.ArrayList(Listing) = .empty;
     while (true) {
-        if (os.signalStatus() != 0) return error.Aborted;
+        try cancel.check();
         c._errno().* = 0;
         const entry = c.readdir(handle) orelse {
             if (c._errno().* != 0) return error.SessionDiscoveryFailed;
@@ -159,7 +183,7 @@ fn candidates(a: Allocator, dir: dirs.Directory, prefix: Bytes) ![]Listing {
         if (!records.idValid(id)) continue;
         if (!std.mem.startsWith(u8, id, prefix)) continue;
         const info = try tree.lookup(dir.root.fd, name.ptr) orelse continue;
-        try limits.check(found.items.len, 1, limits.max.tokens);
+        try limits.check(found.items.len, 1, maximum);
         const copy = try a.dupeSentinel(u8, name, 0);
         try found.append(a, .{ .name = copy, .id = copy[0..id.len], .modified = info.mtime() });
     }

@@ -206,6 +206,17 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
             const location = try user.sessions(a, cwd);
             if (choice) |selected| switch (selected) {
                 .list => {
+                    if (options.session_search) |filter| {
+                        const hits = try @import("store/session_search.zig").search(a, gpa, user, cwd, filter, &.{});
+                        var output: std.ArrayList(u8) = .empty;
+                        for (hits) |hit| {
+                            const line = if (filter.all) try std.json.Stringify.valueAlloc(a, .{ .cwd = hit.cwd, .id = hit.id, .name = hit.name }, .{ .escape_unicode = true }) else hit.id;
+                            try limits.append(a, &output, line, limits.max.frame - 1);
+                            try output.append(a, '\n');
+                        }
+                        try @import("platform/listing.zig").send(1, &.{output.items}, 5000);
+                        return 0;
+                    }
                     for (try store.list(a, gpa, location, cwd)) |row| {
                         try os.write(1, row.id);
                         try os.write(1, "\n");

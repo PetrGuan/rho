@@ -3,7 +3,7 @@ const std = @import("std");
 const Catalog = @import("../resources.zig").Catalog;
 const Bytes = []const u8;
 
-pub const Builtin = enum { help, new, quit, exit, bug, share, @"export", reload, session, theme, compact, tree, @"tree-summary" };
+pub const Builtin = enum { help, new, quit, exit, bug, share, @"export", reload, session, sessions, theme, compact, tree, @"tree-all", @"tree-summary" };
 
 /// Built-ins use trimmed text. Tree IDs and summary instructions require a literal space.
 pub fn builtin(command: Bytes) !?Builtin {
@@ -16,7 +16,7 @@ pub fn builtin(command: Bytes) !?Builtin {
 
 pub fn acceptsArguments(action: Builtin, separator: u8) bool {
     return switch (action) {
-        .bug, .share, .@"export", .theme => true,
+        .bug, .share, .@"export", .theme, .sessions => true,
         .compact, .tree, .@"tree-summary" => separator == ' ',
         else => false,
     };
