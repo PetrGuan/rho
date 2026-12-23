@@ -8,6 +8,12 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 
 [`proxy.run`](../src/providers/proxy.zig) 接管已打开的代理读取器，不是 CLI RPC。宿主负责请求、鉴权、取消时唤醒阻塞的读取和在 `close` 中注销监听。每个 `data: ` 行独立解析，最后一行不用换行。`update` 借用原事件与 partial，按连续 `contentIndex` 开块，独立保留交错的工具参数；与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/agent/src/proxy.ts#L182) 不同，不公开未校验的参数预览。只有 `done` 且结果为 `toolUse` 才交付可执行参数。终态直接返回最终消息，取消为 `aborted`，缺终态的 EOF 为 `error`。
 
+[`proxy.send`](../src/providers/proxy.zig) 向宿主的 HTTPS 传输提交一次 `POST /api/stream`。只编码模型标识、已投影的 `context`（含 `messages`）与白名单 `Options`；本地 `Local` 中的取消、回调、传输及其认证状态不序列化。`headers` 只允许 `X-Title`、`Openai-Intent`、`Copilot-Vision-Request`、`X-Initiator`、`anthropic-version` 和 `anthropic-beta`。宿主负责检查响应状态、禁止跨源转发凭据、在打开失败时清理并在成功后交出读取器。输入和输出使用请求 arena，回调借用的数据必须在回调返回前复制。
+
+## Cloudflare 桌面接口
+
+[`cloudflare.dispatch`](../src/providers/cloudflare.zig) 支持 `api.cloudflare.com` 和 `gateway.ai.cloudflare.com` 的 HTTPS 模型地址，不使用 Workers `AI` 对象或绑定，也不启用新的 CLI 登录入口。宿主提供账号和网关 ID，只有模板引用的值才必需。与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/providers/cloudflare-stream.ts#L6) 不同，缺失、未知或不合法的路径占位符在打开传输前即失败。解析不修改原模型，不把 ID 作为凭据。宿主负责鉴权与 TLS；已转义的目标路径及查询、请求方法、正文和返回分块均不重复编码。调用者负责关闭返回的读取器。
+
 ## Google 和 Vertex
 
 [`google.request`](../src/providers/google.zig) 生成 `contents` 与合并的 `systemInstruction`。宿主负责选择服务、授权、工具声明和 SDK 分帧。`google.Part` 每个原生 part 单独累积，后续分片省略签名不抹掉旧值；只有 `thought: true` 标记思考。可见文本与 `textSignature` 独立保存，包括签名承载的空文本；同一提供方、同模型且格式有效才回放签名，跨模型不转移到工具调用上。
