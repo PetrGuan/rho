@@ -18,6 +18,7 @@ const Kind = rules.Kind;
 const Scope = enum { user, project, temporary };
 const Source = struct { path: Bytes, source: enum { local } = .local, scope: Scope, origin: enum { @"top-level" } = .@"top-level", baseDir: Bytes };
 const skill_prefix = "skill:";
+const themes = @import("tui/theme_file.zig");
 
 fn eq(left: Bytes, right: Bytes) bool {
     return std.mem.eql(u8, left, right);
@@ -37,6 +38,7 @@ pub const Command = struct {
 
 pub const Catalog = struct {
     commands: []const Command = &.{},
+    themes: []const themes.File = &.{},
     warnings: Bytes = "",
     skill_commands: bool = true,
 
@@ -127,6 +129,10 @@ const Scan = struct {
     reserved: *const Reserved,
     credential_files: tree.CredentialFiles,
     commands: std.ArrayList(Command) = .empty,
+    theme_files: std.ArrayList(themes.File) = .empty,
+    theme_bytes: usize = 0,
+    theme_count: usize = 0,
+    theme_visited: usize = 0,
     warnings: std.ArrayList(u8) = .empty,
     muted: bool = false,
     visited: usize = 0,
@@ -151,10 +157,30 @@ const Scan = struct {
         return rules.enabled(self.filters, key, directory);
     }
 
+    fn addTheme(self: *Scan, dir: tree.Root, name: [:0]const u8, info: c.Stat) !void {
+        if (@import("features").headless) unreachable;
+        if (self.theme_count >= 128 or info.size < 0 or info.size > 64 * 1024) return error.ThemeLimitExceeded;
+        self.theme_count += 1;
+        try limits.check(self.theme_bytes, @intCast(info.size), 1024 * 1024);
+        self.theme_bytes += @intCast(info.size);
+        try self.credential_files.exclude(info);
+        var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer temp.deinit();
+        const tmp = temp.allocator();
+        const raw = try instructions.readMarkdown(tmp, dir.fd, name, info, 64 * 1024);
+        const file = try themes.parse(tmp, raw);
+        for (self.theme_files.items) |existing| if (eq(existing.name, file.name)) return error.ResourceCollision;
+        try self.theme_files.append(self.a, .{ .name = try self.a.dupe(u8, file.name), .accent = file.accent });
+    }
+
     fn add(self: *Scan, kind: Kind, scope: Scope, dir: tree.Root, name: [:0]const u8, info: c.Stat) !void {
         const path = try std.fs.path.join(self.scratch, &.{ dir.cwd, name });
         if (!try self.selected(path, false)) return;
         if (!c.S.ISREG(info.mode)) return self.warn(error.UnsafeResource, path);
+        if (kind == .theme) return self.addTheme(dir, name, info) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory => return err,
+            else => return self.warn(err, path),
+        };
         for (self.commands.items) |cmd| if (cmd.source == kind and tree.sameFile(cmd.file, info)) return;
         if (info.size < 0 or info.size > 1024 * 1024) return error.ResourceTooLarge;
         const n: usize = @intCast(info.size);
@@ -241,8 +267,9 @@ const Scan = struct {
                 };
                 if (row.namlen == 0 or row.namlen >= row.name.len or row.name[row.namlen] != 0) return error.InvalidDirectoryEntry;
                 const name = row.name[0..row.namlen];
-                try limits.check(self.visited, 1, 8192);
-                self.visited += 1;
+                const visited = if (kind == .theme) &self.theme_visited else &self.visited;
+                try limits.check(visited.*, 1, 8192);
+                visited.* += 1;
                 if (name[0] == '.' or eq(name, "node_modules")) continue;
                 if (!std.unicode.utf8ValidateSlice(name)) continue;
                 try entries.append(self.scratch, try self.scratch.dupeSentinel(u8, name, 0));
@@ -260,6 +287,8 @@ const Scan = struct {
             const info = try tree.lookup(dir.fd, name.ptr) orelse return error.FileChanged;
             if (kind == .skill and c.S.ISDIR(info.mode)) {
                 try self.subdir(kind, scope, dir, name, info, depth + 1);
+            } else if (kind == .theme) {
+                if (std.mem.endsWith(u8, name, ".json")) try self.add(kind, scope, dir, name, info);
             } else if ((kind == .prompt or (if (self.shared) depth == 1 else depth == 0)) and std.mem.endsWith(u8, name, ".md")) try self.add(kind, scope, dir, name, info);
         }
         try dir.verify();
@@ -303,8 +332,14 @@ const Scan = struct {
     }
 
     fn layer(self: *Scan, dir: tree.Root, scope: Scope, kind: Kind, paths: []const Bytes) !void {
+        const before = self.theme_files.items.len;
+        errdefer self.theme_files.shrinkRetainingCapacity(before);
         if (scope == .project and try self.reserved.excluded(dir.cwd, try tree.stat(dir.fd))) return;
-        const name: [:0]const u8 = if (kind == .skill) "skills" else "prompts";
+        const name: [:0]const u8 = switch (kind) {
+            .skill => "skills",
+            .prompt => "prompts",
+            .theme => "themes",
+        };
         const info = try tree.lookup(dir.fd, name);
         if (info == null and paths.len == 0) return;
         if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
@@ -330,6 +365,10 @@ const Scan = struct {
         try dir.verify();
         if (!options.no_templates) try self.layer(dir, scope, .prompt, paths.prompts);
         if (!options.no_skills) try self.layer(dir, scope, .skill, paths.skills);
+        if (options.load_themes and !options.no_themes) self.layer(dir, scope, .theme, &.{}) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory, error.ResourceRootsChanged, error.FileChanged => return err,
+            else => try self.warn(err, try std.fs.path.join(self.scratch, &.{ dir.cwd, "themes" })),
+        };
     }
 
     fn ancestors(self: *Scan, bound: Bytes, paths: rules.Layer) !void {
@@ -368,12 +407,15 @@ const Scan = struct {
     }
 
     fn explicit(self: *Scan, kind: Kind, raw: Bytes) !void {
+        const before = self.theme_files.items.len;
+        errdefer self.theme_files.shrinkRetainingCapacity(before);
         const a = self.scratch;
         const tail = std.mem.cutPrefix(u8, raw, "~/");
         const base = if (tail != null) std.mem.span(c.getenv("HOME") orelse return error.NoHome) else self.cwd;
         if (!std.fs.path.isAbsolute(base)) return error.NoHome;
         const path = instructions.localPath(a, base, if (tail) |s| std.mem.trimStart(u8, s, "/") else raw) catch |err| {
             if (err != error.InvalidContextFile) return err;
+            if (kind == .theme) return error.InvalidResourcePath;
             try self.warn(error.InvalidResourcePath, raw);
             return if (kind == .skill) error.InvalidSkillFile else error.InvalidTemplateFile;
         };
@@ -386,8 +428,9 @@ const Scan = struct {
         try dir.verify();
         const name = try a.dupeSentinel(u8, parent.leaf, 0);
         const info = try tree.lookup(dir.fd, name) orelse return error.ResourceNotFound;
+        if (kind == .theme and !c.S.ISREG(info.mode)) return error.InvalidResourcePath;
         if (c.S.ISDIR(info.mode)) return self.subdir(kind, .temporary, dir, name, info, 0);
-        if (!c.S.ISREG(info.mode) or !std.mem.endsWith(u8, name, ".md")) return error.InvalidResourcePath;
+        if (!c.S.ISREG(info.mode) or !std.mem.endsWith(u8, name, if (kind == .theme) ".json" else ".md")) return error.InvalidResourcePath;
         if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
         try self.add(kind, .temporary, dir, name, info);
         try dir.verify();
@@ -404,7 +447,13 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
     errdefer out.warnings = scan.warnings.items;
     for (options.prompt_paths.items) |path| try scan.explicit(.prompt, path);
     for (options.skill_paths.items) |path| try scan.explicit(.skill, path);
-    if (!options.no_templates or !options.no_skills) {
+    if (options.load_themes) for (options.theme_paths.items) |path| {
+        scan.explicit(.theme, path) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory => return err,
+            else => try scan.warn(err, path),
+        };
+    };
+    if (!options.no_templates or !options.no_skills or (options.load_themes and !options.no_themes)) {
         if (@hasDecl(@import("root"), "resourceScanStarted")) @import("root").resourceScanStarted();
         if (startup.global.root()) |dir| try scan.defaults(dir, .user, options, paths.user);
         if (@hasDecl(@import("root"), "userResourcesLoaded")) @import("root").userResourcesLoaded();
@@ -421,5 +470,5 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
             return l.source == .prompt and r.source == .skill;
         }
     }.before);
-    out.* = .{ .commands = scan.commands.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
+    out.* = .{ .commands = scan.commands.items, .themes = scan.theme_files.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
 }

@@ -18,7 +18,7 @@ const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
-pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n      --use-theme NAME   Interactive only: system, light, dark or LIGHT/DARK for this run\n";
+pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n      --use-theme NAME   Interactive only: system, light, dark, custom name or LIGHT/DARK for this run\n      --theme PATH.json  Load an additional theme; --no-themes skips default directories\n";
 const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
@@ -104,7 +104,7 @@ const Ui = struct {
         if (t.color) {
             const choices = self.picker.choices();
             const preview_text = if (choices.len != 0) choices[self.picker.selected].value else if (self.theme.dismissed == self.editor.version) "" else text;
-            const accent = self.theme.preview(preview_text);
+            const accent = self.theme.preview(preview_text, self.out.sources.?.current.catalog.themes);
             if (!self.redraw and std.meta.eql(t.accent, accent)) return;
             t.accent = accent;
         }
@@ -375,7 +375,7 @@ const Ui = struct {
         }
         if (action == .theme) {
             try self.newline();
-            try self.theme.select(self.term, command);
+            try self.theme.select(self.term, command, self.out.sources.?.current.catalog.themes);
             self.editor.reset();
             return;
         }
@@ -393,8 +393,8 @@ const Ui = struct {
                 try self.term.write(@errorName(err));
                 return self.term.write("]\r\n");
             };
-            if (!try self.theme.configure(self.term, sources.current.theme, sources.current.true_color)) try self.term.write("[Theme unavailable · using system]\r\n");
             const catalog = sources.current.catalog;
+            if (!try self.theme.configure(self.term, sources.current.theme, sources.current.true_color, catalog.themes)) try self.term.write("[Theme unavailable · using system]\r\n");
             self.reporter.resources_ok = catalog.skill_commands or self.reporter.options.no_skills;
             try self.reporter.sync(true);
             try self.term.display(catalog.warnings, true);
@@ -849,7 +849,7 @@ const Ui = struct {
     }
     fn loop(self: *Ui, initial: Bytes, images: []const msg.Block) !void {
         const source = &self.out.sources.?.current;
-        const available = try self.theme.configure(self.term, source.theme, source.true_color);
+        const available = try self.theme.configure(self.term, source.theme, source.true_color, source.catalog.themes);
         try self.term.start();
         if (self.term.color) self.parser.palette = &self.term.palette;
         if (!available) try self.term.write("[Theme unavailable · using system]\r\n");

@@ -116,6 +116,9 @@ pub fn slash(a: Allocator, token: Token, catalog: ?Catalog) ![]const Item {
         if (catalog != null) for ([_]Bytes{ "system", "light", "dark", "light/dark" }) |name| {
             if (std.ascii.startsWithIgnoreCase(name, token.raw)) try list.append(a, .{ .value = try a.print("/theme {s}", .{name}) });
         };
+        if (catalog) |current| for (current.themes) |file| {
+            if (std.ascii.startsWithIgnoreCase(file.name, token.raw)) try list.append(a, .{ .value = try a.print("/theme {s}", .{file.name}) });
+        };
         return list.items;
     }
     for (std.enums.values(commands.Builtin)) |action| {

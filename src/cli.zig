@@ -149,6 +149,9 @@ pub const Options = struct {
     steering: QueueMode = .@"one-at-a-time",
     follow_up: QueueMode = .@"one-at-a-time",
     theme: ?Bytes = null,
+    theme_paths: Args = .empty,
+    load_themes: bool = false,
+    no_themes: bool = false,
     true_color: ?bool = null,
     needs_resources: bool = false,
     no_context_files: bool = false,
@@ -394,7 +397,12 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             const value = try take(argv, &i);
             _ = try themeNames(value);
             o.theme = value;
-        } else if (member(arg, &.{ "--extension", "-e", "--theme" })) {
+        } else if (eql(arg, "--theme")) {
+            const path = try take(argv, &i);
+            if (!std.mem.endsWith(u8, path, ".json")) return error.ResourceLoadingNotAvailable;
+            if (o.theme_paths.items.len >= 64) return error.LimitExceeded;
+            try o.theme_paths.append(arena, path);
+        } else if (member(arg, &.{ "--extension", "-e" })) {
             // Recognize Pi resume arguments without pretending to run the requested resources.
             _ = try take(argv, &i);
             o.needs_resources = true;
@@ -414,6 +422,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             o.no_templates = true;
             remember = true;
         } else if (member(arg, &.{ "--no-extensions", "-ne", "--no-mcp", "--no-themes" })) {
+            if (eql(arg, "--no-themes")) o.no_themes = true;
             remember = true;
         } else if (eql(arg, "--allow-effects")) {
             // Never persist this in resume_flags or accept it through extension options.
@@ -473,7 +482,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
     if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
     const admin = o.management != null or o.context_edit != null or o.export_name != null or (o.session != null and (o.session.? == .list or o.session.? == .import));
-    if (o.theme != null and (admin or o.list_models != null or o.refresh_models)) return error.InvalidManagementOptions;
+    if ((o.theme != null or o.theme_paths.items.len != 0) and (admin or o.list_models != null or o.refresh_models)) return error.InvalidManagementOptions;
     if (o.scope != null and (admin or o.list_models != null or o.expected_model != null)) return error.InvalidManagementOptions;
     if (o.import_here and (o.session == null or o.session.? != .import)) return error.InvalidManagementOptions;
     if (admin and (o.session_name != null or o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;

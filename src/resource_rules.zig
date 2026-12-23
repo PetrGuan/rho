@@ -6,7 +6,7 @@ const limits = @import("limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-pub const Kind = enum { prompt, skill };
+pub const Kind = enum { prompt, skill, theme };
 pub const Layer = struct {
     prompts: []const Bytes = &.{},
     skills: []const Bytes = &.{},

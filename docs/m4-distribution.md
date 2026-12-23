@@ -47,7 +47,7 @@ zig build dist -Doptimize=ReleaseSmall -Dheadless=true
 ### 实际采用
 
 - **移植与行为对照**：Pi，`Copyright (c) 2026 Earendil Inc.`，MIT。保留出处与许可；[LICENSE](../LICENSE) 和[固定版本的原文](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/LICENSE) 一致。[THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) 列出移植范围。离线测试的合成对照数据只在源码中，链接到上游文件不代表分发该文件。
-- **标准版主题**：使用 Pi 内置深浅主题的强调色与[Oklab 亮度转换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/oklab.ts#L1-L39)。后者另有 `Copyright (c) 2021 Björn Ottosson`，随包保留上游 MIT 声明，打包测试逐字核对（空白规范化）。不随包复制 Pi 主题文件。
+- **标准版主题**：使用 Pi 内置深浅主题的强调色与 [Oklab、Okhsl 颜色转换](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/tui/src/oklab.ts)。后者另有 `Copyright (c) 2021 Björn Ottosson`，随包保留上游 MIT 声明，打包测试逐字核对（空白规范化）。不随包复制 Pi 主题文件。
 - **编入可执行文件**：Zig 标准库和编译器提供的运行时代码，随包声明包含固定工具链 `LICENSE`（`Copyright (c) Zig contributors`，MIT/Expat）。不分发编译器、SDK 或整套 libc。Rho 自有 Zig 工具参数校验、JSONL 解析和系统桥接没有复制 TypeBox 或 MCP SDK 实现。
 - **系统提供，不复制**：`otool -L` 直接依赖 `libSystem.B.dylib`、`libcurl.4.dylib`。`src/platform/system.h` 是调用系统 API 的头文件入口，不包含第三方 C 实现。`src/platform/unicode.zig` 和 `src/attachments.zig` 按需打开系统 CoreFoundation、ImageIO；标准版还可用系统 `libicucore.A.dylib` 的 Unicode 属性查询（编辑器远跳）与简单大小写折叠（历史查找），不复制 ICU 数据或代码。Shell 工具依赖 `/bin/bash`。`find`、`grep` 选用外部 `fd`、`rg`，不随包分发或下载。Python、OpenSSL 测试工具、Node 与固定 Pi 差分依赖不进入包。
 
