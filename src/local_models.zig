@@ -5,13 +5,23 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const limits = @import("limits.zig");
 const validModel = @import("protocol/message.zig").validModel;
+pub const service = @import("models/llama.zig");
+pub const Cancel = @import("platform.zig").Cancel;
+
+test {
+    _ = service;
+}
 
 pub const Model = struct {
     id: Bytes,
     source: enum { preset, models_dir, cache, unknown } = .unknown,
     args: []const Bytes = &.{},
-    status: enum { loaded, sleeping, loading, unloaded } = .unloaded,
+    status: enum { loaded, sleeping, loading, unloading, downloading, unloaded } = .unloaded,
     chat: bool = true,
+    decision: bool = false,
+    failed: bool = false,
+    context_window: u64 = 0,
+    thinking: bool = false,
 
     pub fn probeTemplate(self: Model) bool {
         return self.chat and (self.status == .loaded or self.status == .sleeping);
@@ -175,7 +185,7 @@ pub const Selector = struct {
         if (self.phase != .loading or self.version != ticket) return false;
         self.phase = .idle;
         defer self.loading = "";
-        if (loaded) |model| if (model.chat and model.status == .loaded and std.mem.eql(u8, model.id, self.loading)) {
+        if (loaded) |model| if (model.chat and !model.failed and model.status == .loaded and std.mem.eql(u8, model.id, self.loading)) {
             self.gpa.free(self.active);
             self.active = self.loading;
             return true;

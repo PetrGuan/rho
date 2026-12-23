@@ -189,3 +189,9 @@ python3 -B tests/compare_catalog.py /path/to/pinned-pi zig-out/tools/rho-catalog
 ```
 
 `zig build test` 包含前者，使用隔离临时目录和合成模型。macOS 下用文件大小限额制造短写，再用 `/usr/bin/sandbox-exec` 只拒绝换出旧快照，核对文件字节、inode、时间及暂存清理。`zig build test` 还构建一个不安装的测试入口，在输入关闭后用同步信号验证三个命令的 TERM 和 HUP 退出码。后者用 Node 在临时包根目录运行上游生成、校验代码，逐字节比较合成分片，比较清单各字段。不测线上目录是否最新。
+
+## 本地 llama.cpp 路由服务
+
+`rho_local_models` 的 [`service.Service`](../src/models/llama.zig) 只接受带端口的回环服务器根地址（不带 `/v1`）。宿主提供不跟随重定向、不用代理的传输。目录先使用同地址缓存；禁网不发请求，联网刷新失败或取消时由宿主保留旧目录。`GET /models` 不触发下载或加载；仅有未加载候选时才查询路由器 `/props`。自动加载不可用时不列未加载项；已加载与休眠的聊天模型才探测 `autoload=false` 的模板，纯分类模型不探测也不能聊天。窗口按运行值、启动参数、缓存、训练值回退。
+
+显式 `start(.download)` 和 `start(.load)` 分别提交一次；`poll` 仅查询进度，使用独立的短期 arena。宿主控制轮询间隔、取消与总截止，不能因响应丢失重发变更。只有观察到下载状态转为可用，或服务明确确认本次下载完成且目录出现目标，才报告下载完成；单纯接受请求不算完成。下载完成后重新刷新目录，只有加载完成的票据交给 `Selector.finishLoad`。`infer` 只向同一本地服务发送匹配的聊天请求，失败直接返回，不转到其他模型。与 Pi 不同，不自动开 SSE 观察器或下载仓库；目录、任务和返回内容的 arena 由宿主管理。见[离线服务用例](../src/models/llama_test.zig)。

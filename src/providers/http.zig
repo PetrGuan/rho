@@ -29,6 +29,16 @@ pub fn loopback(a: Allocator, supplied: Bytes) ![:0]const u8 {
 }
 
 pub fn localUrl(a: Allocator, supplied: Bytes, purpose: enum { chat, catalog }) ![:0]const u8 {
+    const route: Bytes = if (purpose == .chat) "/chat/completions" else "/models?types=chat%2Cimage%2Cclassifier";
+    return localEndpoint(a, supplied, route);
+}
+
+pub fn localBase(a: Allocator, supplied: Bytes) !Bytes {
+    if (supplied.len > 8192) return error.InvalidBaseUrl;
+    return localEndpoint(a, try a.print("{s}/", .{supplied}), "");
+}
+
+fn localEndpoint(a: Allocator, supplied: Bytes, route: Bytes) ![:0]const u8 {
     const tls = std.mem.startsWith(u8, supplied, "https://");
     const scheme: Bytes = if (tls) "https://" else "http://";
     const rest = std.mem.cutPrefix(u8, supplied, scheme) orelse return error.LoopbackOnly;
@@ -41,7 +51,6 @@ pub fn localUrl(a: Allocator, supplied: Bytes, purpose: enum { chat, catalog }) 
     for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_/.", ch) == null) return error.InvalidBaseUrl;
     if (std.mem.find(u8, path, "..") != null) return error.InvalidBaseUrl;
     const slash: Bytes = if (path.len == 0) "" else "/";
-    const route: Bytes = if (purpose == .chat) "/chat/completions" else "/models?types=chat%2Cimage%2Cclassifier";
     return a.printSentinel("{s}127.0.0.1:{d}{s}{s}{s}", .{ scheme, port, slash, path, route }, 0);
 }
 
