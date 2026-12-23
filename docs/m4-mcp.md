@@ -9,6 +9,12 @@
 - 自动模式先 `initialize`，明确拒绝才在原连接 `server/discover`。仅当 stdio 的发现也明确被拒或连接已断开时，才重启一次，改走无状态发现。遇到静默超时不重启，显式协议绝不自动更换。参考 [Pi client](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/mcp/src/client.ts#L371)。
 - 按 [Pi runtime](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/coding-agent/src/extensions/mcp/runtime.ts#L295) 区分只读和工具调用。只读方法的 HTTP 408、429、5xx（501 除外）最多再试一次；`tools/call` 超时或普通连接错误不重发。只有明确未执行的会话失效（包括有状态请求实际携带会话 ID 时的 HTTP 404）允许换连接再试一次。迟到的失效不能移除新连接，旧连接最后一项请求退出后才关闭。
 
+## 工具名与结果
+
+在连接前用 [`tools.Names.init`](../src/mcp/tools.zig) 一次传入所有服务器名，拒绝 `-` 与 `_` 归一化后的重复命名空间。按发现顺序 `add`，保留先注册的短名，过长或冲突时追加服务器名和原工具名的稳定哈希，最多 64 字符；若哈希名也冲突则拒绝注册。`Client.callTool` 检查宿主绑定的服务器名，将模型侧 ID 还原为原工具名调用。宿主保持名称表和客户端绑定有效，返回结果由请求 arena 持有。
+
+仅 MCP 使用 [Pi 的中间截断规则](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/mcp/src/output-limit.ts#L28)。合并文本超过 20 KiB 时保留首尾各至多 10 KiB，提示、码点数和可选保存路径另计，图片随后原样保留。保存由宿主负责；失败只提示未保存，不回显内部错误或虚假路径。当前映射只接受文本与图片块，不改变 `read` 的上限。
+
 ## 授权
 
 `auth.Store.init` 使用 Rho 的用户目录、服务器名和精确 URL；后两项共同区分账户命名空间。可信宿主将明确登录取得的授权交给 `Store.set`，传 `null` 表示注销。HTTP 的 `authorization` 提供有时间限制的轮换回调，不用于 stdio。凭据文件是私有明文，最多 1 MiB、128 项，使用与模型凭据相同的临时内存清零、私有目录检查和原子文件替换机制。不要把它提交到仓库或附在问题报告中。

@@ -8,6 +8,7 @@ const limits = @import("limits.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 pub const auth = @import("mcp/authorization.zig");
+pub const tools = @import("mcp/tools.zig");
 pub const Stop = auth.Stop;
 pub const Cancel = os.Cancel;
 pub const Protocol = enum { auto, handshake, stateless };
@@ -214,6 +215,14 @@ pub const Client = struct {
         unreachable;
     }
 
+    pub fn callTool(self: *Client, a: Allocator, names: *const tools.Names, server: Bytes, id: Bytes, arguments: Bytes, saver: ?tools.Saver, cancel: *const Cancel) !tools.Result {
+        const tool = names.tools.get(id) orelse return error.UnknownTool;
+        if (!std.mem.eql(u8, server, tool.server)) return error.WrongMcpServer;
+        if (try wire.parse(a, arguments) != .object) return error.InvalidMcpParams;
+        const params = try wire.encode(a, .{ .name = tool.name, .arguments = wire.Raw{ .bytes = arguments } });
+        return tools.parseResult(a, try self.request(a, .@"tools/call", params, cancel), saver);
+    }
+
     /// Stop new work, then drain every lease, including any already answered rotation.
     pub fn close(self: *Client) void {
         self.gate.lock();
@@ -242,6 +251,7 @@ pub const Client = struct {
 };
 
 test {
+    _ = tools;
     _ = auth;
     _ = @import("mcp/client_test.zig");
 }
