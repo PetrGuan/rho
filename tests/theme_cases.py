@@ -486,6 +486,34 @@ class ThemeCases:
             t.until(PROMPT);t.send(DA+b'\x1b]0;\x1b\x03');t.until(PROMPT);t.send(b'\\/compact\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
         self.assertEqual(sent(t),[r'\/compact'])
 
+    def test_pty_theme_external_interrupt_in_st_does_not_convert_a_literal_into_compaction(self):
+        from compaction_cases import split,summary
+        self.env.pop('NO_COLOR');log=self.prepare_summary(split());before=log.read_bytes()
+        with terminal(self,'--session','context',script=dict(responses=[summary('memo')]*2)) as t:
+            t.until(PROMPT);t.send(b'old'+WHITE[:-1]);t.until(PROMPT+b'old');t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
+            t.send(b'\\/compact\r');t.until(b'Ctrl+Y to confirm: summary',2);t.until(b'\x1b[?25h');t.send(b'\x03\x04')
+        self.assertFalse(sent(t));self.assertEqual(log.read_bytes(),before)
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(DA+b'old\x1b]0;\x1b');t.until(PROMPT+b'old');t.proc.send_signal(signal.SIGINT);t.until(PROMPT)
+            t.send(b'\\/compact\r');t.until('done:月'.encode());t.until(PROMPT);t.send(b'\x04')
+        self.assertEqual(sent(t),[r'\/compact'])
+
+    def test_pty_theme_raw_interrupt_in_st_discards_the_split_arrow_not_the_command(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+            t.until(PROMPT);t.send(WHITE[:-1]+b'\x03');t.until(PROMPT);t.send(b'[D/tree private-id\r')
+            t.until(b'InMemorySession',1);t.until(PROMPT);t.send(b'\x04')
+        self.assertFalse(sent(t))
+
+    def test_pty_theme_encoded_ctrl_c_never_releases_a_color_reply_as_a_prompt_prefix(self):
+        self.env.pop('NO_COLOR')
+        for key in (b'\x1b[99;5u',b'\x1b[27;5;99~',b'\x1b[99;5:1u\x1b[99;5:3u'):
+            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                t.until(PROMPT);t.send(b'old\x1b]11;rgb:f/');t.until(PROMPT+b'old')
+                for b in key:t.send(bytes([b]))
+                t.until(PROMPT);t.send(b'f/f\x07'+DA+b'/tree private-id\r');t.until(b'InMemorySession',1);t.until(SUN+PROMPT);t.send(b'\x04')
+            self.assertFalse(sent(t))
+
     def test_pty_theme_ctrl_c_does_not_turn_an_osc_body_into_editor_actions(self):
         self.env.pop('NO_COLOR')
         for prefix in (b'\x1b]0;',b'\x1b]11;#ff',b'\x1b]4;99;'):

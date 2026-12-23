@@ -58,6 +58,9 @@ pub const Parser = struct {
     len: usize = 0,
     full: bool = false,
     osc: bool = false,
+    // A CSI-encoded Ctrl+C can interrupt a solicited OSC between any two bytes.
+    suspended_osc: [128]u8 = undefined,
+    suspended_len: usize = 0,
     paste: std.ArrayList(u8) = .empty,
     matched: usize = 0,
     paste_mode: PasteMode = .insert,
@@ -129,6 +132,7 @@ pub const Parser = struct {
         self.paste.deinit(self.gpa);
     }
     pub fn reset(self: *Parser) void {
+        self.suspended_len = 0;
         self.pressed = null;
         self.stale = false;
         self.reject_stale_paste = false;
@@ -192,7 +196,11 @@ pub const Parser = struct {
             if (self.paste_mode == .insert) self.paste_mode = .reject;
             return;
         }
-        if (self.palette != null and (self.state == .control_esc or self.state == .old_st)) return self.holdTerminator();
+        if (self.palette != null and (self.state == .control_esc or self.state == .old_st)) {
+            self.reset();
+            self.state = .cancelled_st;
+            return;
+        }
         const osc = self.state == .control and self.osc;
         if (!self.full and (osc or self.state == .csi)) {
             if (replies.interrupted(self.palette, &self.sequence, self.len, osc)) |count| {
@@ -219,7 +227,15 @@ pub const Parser = struct {
         self.paste_mode = mode;
         self.paste.clearRetainingCapacity();
     }
+    fn resumeOsc(self: *Parser) void {
+        if (self.suspended_len == 0) return;
+        self.state = .control;
+        self.len = self.suspended_len;
+        @memcpy(self.sequence[0..self.len], self.suspended_osc[0..self.len]);
+        self.suspended_len = 0;
+    }
     fn begin(self: *Parser, state: State) void {
+        self.suspended_len = 0;
         self.state = state;
         self.len = 0;
         self.full = false;
@@ -439,8 +455,12 @@ pub const Parser = struct {
                     continue;
                 }
                 self.reset();
-                self.prefix = 1;
-                self.cut = 1;
+                if (byte == '[' or byte == 'O') {
+                    self.begin(.possible_key);
+                    self.reject_stale_paste = true;
+                    self.add(byte);
+                    continue;
+                }
             }
             if (self.deferred_cancel and self.ambiguous_return and byte != '[' and byte != 'O' and byte != ']') {
                 self.deferred_cancel = false;
@@ -579,6 +599,13 @@ pub const Parser = struct {
                     try self.endControl(sink);
                     continue;
                 }
+                if (byte == '[' and self.osc and !self.full and self.len != 0 and replies.possibleOsc(self.palette, self.sequence[0..self.len])) {
+                    const len = self.len;
+                    self.begin(.csi);
+                    self.suspended_len = len;
+                    @memcpy(self.suspended_osc[0..len], self.sequence[0..len]);
+                    continue;
+                }
                 self.begin(.esc);
             }
             if (self.state == .control) {
@@ -646,6 +673,9 @@ pub const Parser = struct {
     // A late suffix must not turn a local slash command into model input. Replay
     // non-keys (e.g. OK, [go] or [123]) as text, then parse the mismatching byte.
     fn lateKey(self: *Parser, byte: u8, sink: anytype) !bool {
+        defer if (self.state != .possible_key) {
+            self.reject_stale_paste = false;
+        };
         const start = self.sequence[0];
         if (start == ']' or (start == '[' and (if (self.len == 1) byte else self.sequence[1]) == '?')) {
             if (self.len < self.sequence.len) {
@@ -682,7 +712,7 @@ pub const Parser = struct {
             if (std.mem.findScalar(u8, if (start == '[') "EIOPQRSZ" else "EMPQRS", byte) != null) return true;
             if (navigation(byte) != null or (params.len != 0 and (byte == 'u' or byte == '~'))) {
                 if (byte == '~' and std.mem.eql(u8, params, "200")) {
-                    self.beginPaste(.ignore);
+                    self.beginPaste(if (self.reject_stale_paste) .reject else .ignore);
                 } else {
                     // Decode exactly as for a stale CSI split after the introducer.
                     const stale = self.stale;
@@ -720,6 +750,7 @@ pub const Parser = struct {
         if (!self.full) if (self.palette) |reports| reports.osc(body);
     }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
+        defer self.suspended_len = 0;
         if (std.mem.startsWith(u8, params, "?")) switch (replies.csi(params, final) orelse return self.lostPress()) {
             .attributes => {
                 if (self.palette) |reports| reports.fence();
@@ -817,6 +848,7 @@ fn kittyEvent(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, attributes: B
     var mods = std.mem.splitScalar(u8, attributes, ':');
     const encoded = decimal(mods.next().?) orelse return;
     const event = decimal(mods.next() orelse "1") orelse return;
+    if ((event == 2 or event == 3) and parser.pressed == cp and physical(base orelse cp) == 'c') parser.resumeOsc();
     switch (event) {
         1 => if (!parser.stale) {
             parser.pressed = cp;
@@ -884,7 +916,10 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
         if (ch > 127) return;
         const code: u8 = @intCast(ch);
         const action = if (std.ascii.isAlphabetic(code)) control(std.ascii.toLower(code) - 'a' + 1) else if (code == '_' or code == '-') Key.undo else if (code < 32) control(code) else null;
-        if (flags == 4) return keyEvent(action, repeated, sink);
+        if (flags == 4) {
+            if (action != null and action.? == .interrupt) parser.resumeOsc();
+            return keyEvent(action, repeated, sink);
+        }
         // Dropping Shift/Option can change both the binding and its wire encoding.
         if (parser.encoding != .event and (parser.in_view or parser.handoff != .none or parser.stale)) {
             if (action) |key| if (key != .enter) {
@@ -904,91 +939,7 @@ fn modified(parser: *Parser, cp: u21, shifted: ?u21, base: ?u21, encoded: u21, r
     try sink.key(.{ .text = buf[0..n] });
 }
 
-const Probe = replies.Probe;
-
-test "Kitty repeats still edit and scroll but cannot confirm or switch focus" {
-    var p: Parser = .{ .gpa = std.testing.allocator };
-    defer p.deinit();
-    var sink: Probe = .{ .wanted = &.{ .enter, .{ .text = "x" }, .{ .text = "x" }, .page_up, .page_up, .enter } };
-    try p.feed("\x1b[13;1:1u\x1b[13;1:2u\x1b[13;1:3u\x1b[57414;1:2u\x1b[109;5:2u\x1b[9;1:2u\x1b[57369;1:2u\x1b[27;1:2u", 0, &sink);
-    try p.feed("x\x1b[120;1:2u\x1b[120;1:3u\x1b[120;1:2u\x1b[5~\x1b[57354;1:2u\x1b[13;1:1u", 1, &sink);
-    try std.testing.expectEqual(sink.wanted.len, sink.index);
-}
-
-test "split viewport keys stay distinct from releases and from bracketed paste text" {
-    const bytes = "\x1b[17~\x1b[5~\x1b[6~\x1b[57369u\x1b[57369;1:3u\x1b[200~\x1b[17~\x1b[201~";
-    for (0..bytes.len + 1) |cut| {
-        var p = Parser{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var sink = Probe{ .wanted = &.{ .transcript, .page_up, .page_down, .transcript, .{ .paste = "\x1b[17~" } } };
-        try p.feed(bytes[0..cut], 0, &sink);
-        try p.feed(bytes[cut..], 1, &sink);
-        try std.testing.expectEqual(sink.wanted.len, sink.index);
-    }
-}
-
 test {
     _ = replies;
-}
-
-test "modifyOtherKeys and CSI-u agree on cancellation, EOF and Alt+Enter" {
-    var p: Parser = .{ .gpa = std.testing.allocator };
-    defer p.deinit();
-    var q: Probe = .{ .wanted = &.{ .interrupt, .eof, .newline, .newline, .eof, .interrupt } };
-    try p.feed("\x1b[27;5;99~\x1b[27;5;100~\x1b[27;3;13~\x1b[13;3u\x1b[100;5u\x1b[99;5u", 10, &q);
-    try std.testing.expectEqual(q.wanted.len, q.index);
-}
-
-test "oversized paste discards even control characters through a fragmented terminator" {
-    var p: Parser = .{ .gpa = std.testing.allocator };
-    defer p.deinit();
-    var q: Probe = .{ .wanted = &.{ .bad_paste, .{ .text = "x" } } };
-    try p.feed("\x1b[200~", 0, &q);
-    const part: [65536]u8 = @splat('a');
-    for (0..limits.max.frame / part.len) |_| try p.feed(&part, 1, &q);
-    try p.feed("x\r\n\x03\x04\x1b[20", 2, &q);
-    try p.feed("1~x", 3, &q);
-    try std.testing.expectEqual(q.wanted.len, q.index);
-}
-
-test "an interrupt while pasting never turns a pending suffix into commands" {
-    for (1..paste_start.len) |cut| {
-        var p: Parser = .{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var q: Probe = .{ .wanted = &.{ .bad_paste, .{ .text = "x" } } };
-        try p.feed(paste_start[0..cut], 0, &q);
-        p.interrupt();
-        try p.expire(100, &q);
-        try p.feed(paste_start[cut..], 101, &q);
-        try p.feed("do not submit\r\n\x1b[201~x", 102, &q);
-        try std.testing.expectEqual(q.wanted.len, q.index);
-    }
-    for (0..paste_end.len) |cut| {
-        var p: Parser = .{ .gpa = std.testing.allocator };
-        defer p.deinit();
-        var q: Probe = .{ .wanted = &.{ .bad_paste, .{ .text = "y" } } };
-        try p.feed("\x1b[200~", 0, &q);
-        try p.feed(paste_end[0..cut], 1, &q);
-        p.interrupt();
-        if (cut == 0) try p.feed("do not submit\r\n", 2, &q);
-        try p.feed(paste_end[cut..], 3, &q);
-        try p.feed("y", 4, &q);
-        try std.testing.expectEqual(q.wanted.len, q.index);
-    }
-}
-
-test "a lone escape expires once; resetting cancels the pending key and unterminated paste" {
-    var p: Parser = .{ .gpa = std.testing.allocator };
-    defer p.deinit();
-    var q: Probe = .{ .wanted = &.{ .escape, .{ .text = "a" } } };
-    try p.feed("\x1b", 10, &q);
-    try p.expire(44, &q);
-    try std.testing.expectEqual(0, q.index);
-    try p.expire(45, &q);
-    try p.feed("\x1b[200~\na", 100, &q);
-    p.reset();
-    try p.feed("a\x1b", 120, &q);
-    p.reset();
-    try p.expire(300, &q);
-    try std.testing.expectEqual(2, q.index);
+    _ = @import("input_test.zig");
 }
