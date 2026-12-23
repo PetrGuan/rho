@@ -507,12 +507,22 @@ class ThemeCases:
 
     def test_pty_theme_encoded_ctrl_c_never_releases_a_color_reply_as_a_prompt_prefix(self):
         self.env.pop('NO_COLOR')
+        report=b'\x1b]11;rgb:f/f/f\x07'
         for key in (b'\x1b[99;5u',b'\x1b[27;5;99~',b'\x1b[99;5:1u\x1b[99;5:3u'):
-            with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
-                t.until(PROMPT);t.send(b'old\x1b]11;rgb:f/');t.until(PROMPT+b'old')
-                for b in key:t.send(bytes([b]))
-                t.until(PROMPT);t.send(b'f/f\x07'+DA+b'/tree private-id\r');t.until(b'InMemorySession',1);t.until(SUN+PROMPT);t.send(b'\x04')
-            self.assertFalse(sent(t))
+            for cut in (2,11):
+                with terminal(self,'--no-session',script=dict(responses=[CASES['read'][1]])) as t:
+                    t.until(PROMPT);t.send(b'old'+report[:cut]);t.until(PROMPT+b'old')
+                    for b in key:t.send(bytes([b]))
+                    t.until(PROMPT);t.send(report[cut:]+DA+b'/tree private-id\r');t.until(b'InMemorySession',1);t.until(SUN+PROMPT);t.send(b'\x04')
+                self.assertFalse(sent(t))
+
+    def test_pty_theme_ctrl_c_after_report_escape_leaves_history_and_keeps_draft(self):
+        self.env.pop('NO_COLOR')
+        with terminal(self,'--no-session',script={}) as t:
+            t.until(PROMPT);t.send(b'private');t.until(PROMPT+b'private');frame(t,F6)
+            t.send(b'\x1b');time.sleep(.075);t.send(b'\x03');returned(t)
+            t.send(WHITE[1:]+DA);t.until(SUN+PROMPT+b'private');t.send(b'x\x03\x04')
+        self.assertFalse(sent(t))
 
     def test_pty_theme_ctrl_c_does_not_turn_an_osc_body_into_editor_actions(self):
         self.env.pop('NO_COLOR')

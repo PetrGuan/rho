@@ -60,7 +60,7 @@ pub const Parser = struct {
     osc: bool = false,
     // A CSI-encoded Ctrl+C can interrupt a solicited OSC between any two bytes.
     suspended_osc: [128]u8 = undefined,
-    suspended_len: usize = 0,
+    suspended_len: ?usize = null,
     paste: std.ArrayList(u8) = .empty,
     matched: usize = 0,
     paste_mode: PasteMode = .insert,
@@ -132,7 +132,7 @@ pub const Parser = struct {
         self.paste.deinit(self.gpa);
     }
     pub fn reset(self: *Parser) void {
-        self.suspended_len = 0;
+        self.suspended_len = null;
         self.pressed = null;
         self.stale = false;
         self.reject_stale_paste = false;
@@ -228,14 +228,13 @@ pub const Parser = struct {
         self.paste.clearRetainingCapacity();
     }
     fn resumeOsc(self: *Parser) void {
-        if (self.suspended_len == 0) return;
+        self.len = self.suspended_len orelse return;
         self.state = .control;
-        self.len = self.suspended_len;
         @memcpy(self.sequence[0..self.len], self.suspended_osc[0..self.len]);
-        self.suspended_len = 0;
+        self.suspended_len = null;
     }
     fn begin(self: *Parser, state: State) void {
-        self.suspended_len = 0;
+        self.suspended_len = null;
         self.state = state;
         self.len = 0;
         self.full = false;
@@ -442,7 +441,10 @@ pub const Parser = struct {
             if (byte == 3 and !self.stale and self.palette != null and self.state != .normal and self.state != .pasting) {
                 self.restorePrefix();
                 if (self.state == .control_esc) self.state = .cancelled_st;
-                if ((self.state == .esc and !self.in_view and self.handoff == .none) or (self.state == .csi and !std.mem.startsWith(u8, self.sequence[0..self.len], "?"))) self.interrupt();
+                if (self.state == .esc and self.handoff == .none) {
+                    self.interrupt();
+                    if (self.in_view) self.dismissedEscape();
+                } else if (self.state == .csi and !std.mem.startsWith(u8, self.sequence[0..self.len], "?")) self.interrupt();
                 if (self.state == .normal or self.state == .control or self.state == .cancelled_st or self.state == .csi) {
                     try sink.key(.interrupt);
                     continue;
@@ -599,7 +601,7 @@ pub const Parser = struct {
                     try self.endControl(sink);
                     continue;
                 }
-                if (byte == '[' and self.osc and !self.full and self.len != 0 and replies.possibleOsc(self.palette, self.sequence[0..self.len])) {
+                if (byte == '[' and self.osc and !self.full and self.palette != null and replies.possibleOsc(self.palette, self.sequence[0..self.len])) {
                     const len = self.len;
                     self.begin(.csi);
                     self.suspended_len = len;
@@ -750,7 +752,7 @@ pub const Parser = struct {
         if (!self.full) if (self.palette) |reports| reports.osc(body);
     }
     fn dispatch(self: *Parser, params: Bytes, final: u8, sink: anytype) !void {
-        defer self.suspended_len = 0;
+        defer self.suspended_len = null;
         if (std.mem.startsWith(u8, params, "?")) switch (replies.csi(params, final) orelse return self.lostPress()) {
             .attributes => {
                 if (self.palette) |reports| reports.fence();
