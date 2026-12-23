@@ -2,6 +2,48 @@
 
 Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig) 和调用方提供的请求 arena。端点选择、网络连接、凭据和实际工具权限仍归宿主，不会因模块存在而把这些 API 标为 CLI 可用。离线样本见 [responses_test.zig](../src/providers/responses_test.zig)；`zig build build-unit` 仅编译单元二进制。
 
+## 其余供应商兼容矩阵 · #50
+
+依据 [Pi 固定版本的提供方注册](https://github.com/earendil-works/pi/tree/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/providers) 与 [#50 的 35 个模型目录](https://github.com/PetrGuan/rho/issues/50)。[`compatibility.profile`](../src/providers/compatibility.zig) 列出注册的协议族；`codec` 核对宿主已选中的 `type`、`id` 和 `api`，不猜协议、不授予模型权限。模型 ID 沿用宿主目录，具体某个 ID 是否支持工具还须由宿主确认。**以下全部未联调**，不包含可直接启用的云端地址、密钥、公开目录下载、供应商限流保证或实时价格。
+
+[逐项离线样本](../src/providers/compatibility_test.zig) 遍历每个供应商和声明的协议。表中相同代号共用同一组合成事件，保留各自的提供方标识；不对真实服务发送工具调用。
+
+| 代号 | 模型 API、工具约束与离线回放 |
+|---|---|
+| C | `openai-completions`：分槽函数参数，`tool_calls` 终态，见 [Chat](../src/providers/chat_test.zig)。 |
+| R | `openai-responses`：工具项和最终响应分别完成，见 [Responses](../src/providers/responses_test.zig)。复用解码器不意味着复用 OpenAI 账号或端点。 |
+| A | `anthropic-messages`：工具块关闭、停止原因与 `message_stop` 都到达，见 [Messages](../src/providers/anthropic_test.zig)。 |
+| G | `google-generative-ai`：候选函数调用与 STOP，签名规则按模型代际，见 [Gemini](../src/providers/multimodal_test.zig)。 |
+| B | `bedrock-converse-stream`：宿主解帧；调用与结果按批次，strict 和缓存看模型能力，见 [Bedrock](../src/providers/multimodal_test.zig)。 |
+| M | `mistral-conversations`：参数按调用隔离，strict 需显式启用，响应头截止不截断正文，见 [Mistral](../src/providers/mistral_test.zig)。 |
+| I | `openrouter-images`、`openrouter-chat-images`：独立图像操作，不执行工具；分别回放无图、过滤和[有效图片](../src/providers/operations.zig)。 |
+| S / W | `typesafe-system-one` / `cloudflare-workers-ai-system-one`：分类专用，矩阵仅有拒绝样本。此处没有原生分类编解码器，返回 `UnsupportedModelAdapter`，不转聊天。 |
+
+| 提供方（同组每个 ID 分别回放） | 身份来源 | 协议与额外边界 |
+|---|---|---|
+| `amazon-bedrock` | 宿主 AWS 身份及签名 | B；二进制事件流由宿主解帧 |
+| `mistral` | Mistral key | M |
+| `openrouter` | 字面 key 或一次授权签发的长期 key | C、A、I、S；[账号目录、账单和原生原因](../src/providers/openrouter.zig)独立于映射 |
+| `cloudflare-ai-gateway` | Cloudflare key、账号和网关 ID | C、A、R；[地址解析](../src/providers/cloudflare.zig)先于 HTTPS 发送 |
+| `cloudflare-workers-ai` | Cloudflare key、账号 ID | C、W；无 Workers 专用绑定 |
+| `kimi-coding` | Kimi key 或独立设备授权 | C |
+| `meta` | 模型 API key 或设备身份换取的短期 key | R；设备身份不交给模型 |
+| `xai` | xAI key 或设备授权 | R |
+| `opencode`、`opencode-go` | OpenCode key | C、R、A、G、S；供应商附加头由宿主提供 |
+| `vercel-ai-gateway` | 网关 key | A、S |
+| `baseten` | Baseten key | C、S |
+| `typesafe` | TypeSafe key | S；仅拒绝样本 |
+| `fireworks` | Fireworks key | C、A |
+| `minimax`、`minimax-cn` | 对应区域的 key | A |
+| `huggingface` | Hugging Face token | C |
+| `moonshotai`、`moonshotai-cn` | Moonshot key | C |
+| `ant-ling`、`cerebras`、`deepseek`、`groq`、`nvidia`、`together` | 各自提供方 key | C |
+| `qwen-token-plan`、`qwen-token-plan-cn`、`qwen-token-plan-individual`、`qwen-token-plan-individual-cn` | 各套餐及区域对应 key | C |
+| `xiaomi`、`xiaomi-token-plan-ams`、`xiaomi-token-plan-cn`、`xiaomi-token-plan-sgp` | 对应产品及区域 key | C |
+| `zai`、`zai-coding-cn` | 各自产品 key | C |
+
+以上 key 由可信宿主按提供方选择，不由矩阵读取环境。设备流程见[独立注册说明](m4-login.md)。不同网关即使共用相同协议也不共享授权、会话或私有推理。`zig build build-unit -Doptimize=ReleaseSmall` 只编译这些回放，不执行。
+
 ## 模型调用与代理流
 
 [`operations.Registry`](../src/providers/operations.zig) 按供应商分别创建，`replace` 整体替换声明（包括空列表），`list` 按模型类型过滤。`chat` 交付宿主已编码且带 `model` 的请求，`classify` 支持 Decisions 的布尔问题，`generateImages` 分开处理 OpenRouter 两种图像协议。三者先核对类型、ID 和协议，再调用宿主 `send`。不推断登录方式或共享凭据。当前只接受列出的 API，不支持的分类问题、适配器不回退到聊天。负用量、越界概率和非内联或格式不符的图片均拒绝。

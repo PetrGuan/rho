@@ -13,10 +13,12 @@ pub const operations = @import("providers/operations.zig");
 pub const proxy = @import("providers/proxy.zig");
 pub const https = @import("providers/https.zig");
 pub const cloudflare = @import("providers/cloudflare.zig");
+pub const compatibility = @import("providers/compatibility.zig");
 pub const Cancel = @import("platform.zig").Cancel;
 pub const Clock = @import("runtime.zig").Clock;
 
 test {
+    _ = @import("providers/compatibility_test.zig");
     _ = cloudflare;
     _ = operations;
     _ = proxy;
