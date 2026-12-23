@@ -246,6 +246,8 @@ TUI 先交付多轮、取消、工具状态和恢复；后续按终端能力实�
 
 [#112 的原生生命周期接口](../src/sandbox.zig) `rho_sandbox` 只做调度，不自带 VM，CLI 默认不启用。可信宿主提供 `Launcher`，在单一 owner 上串行处理事件，不在回调中重入。`spawn` 必须同步复制输入，失败不得留下 worker，成功后必须在真正退出时通知 `exited`。默认并行 2 个，等待、运行和待取回结果合计至多 256 项，共享 8 MiB 数据预算。owner 依据 `nextDeadline` 唤醒并 `poll`，排队也计时。终态先锁定再取消工具、丢弃未发送回复、移除截止时间并请求停止。只有成功携带可提交写入。`resultOf` 不释放名额；`release` 需等退出，`close` 后仍有 worker 时 `deinit` 会拒绝销毁。与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/codemode/src/runtime/execution.ts#L426-L463) 不同，无后台计时线程，启动和停止都通过宿主接口，永不在本进程执行脚本。
 
+[#38](https://github.com/PetrGuan/rho/issues/38) 的 [`rho_sandbox.discovery`](../src/tool_discovery.zig) 由宿主传入本轮允许的工具元数据，不能据搜索结果授予执行权限。`Catalog.search` 只在未激活且可声明的 deferred/codemode 工具中检索。名称完整匹配优先，其余按名称、命名空间、说明与参数的词频和逆文档频率排序，同分按名称排序。不同于 Pi，不依赖脚本生成类型，`next` 生成 JSON Schema 描述和调用指引，成功后才提交待激活集合。`only` 只隐藏直接声明，不删除脚本可调用项。没有隔离器时只允许 `off`。宿主须为每个任务保留其 `Loadout`，用 `beginTool` 检查脚本可见范围，再走原工具权限检查；`codemode` 和 `tool_search` 不能由脚本调用。元数据和请求 arena 的寿命须覆盖相应任务。
+
 <a id="s13"></a>
 ## 13. 权限、错误与退出保证
 

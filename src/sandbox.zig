@@ -6,6 +6,11 @@ const Bytes = []const u8;
 pub const Cancel = @import("platform.zig").Cancel;
 pub const Clock = @import("runtime.zig").Clock;
 pub const Id = u64;
+pub const discovery = @import("tool_discovery.zig");
+
+test {
+    _ = discovery;
+}
 
 /// Enqueue callbacks on the owner; never re-enter Pool. Spawn either returns
 /// with a worker that will report exited(), or fails with no live worker.
