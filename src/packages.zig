@@ -2,6 +2,8 @@
 const std = @import("std");
 const wire = @import("protocol/wire.zig");
 const rules = @import("resource_rules.zig");
+const instructions = @import("instructions.zig");
+const limits = @import("limits.zig");
 const tree = @import("platform/path.zig");
 const os = @import("platform.zig");
 const c = std.c;
@@ -13,9 +15,10 @@ pub const Source = struct {
     raw: Bytes,
     kind: enum { local, git, npm },
     identity: Bytes,
+    ref: ?Bytes = null,
 
     pub fn parse(raw: Bytes) !Source {
-        if (raw.len == 0 or raw.len > 1024) return error.InvalidPackageSource;
+        if (raw.len == 0 or raw.len > 1024 or !std.unicode.utf8ValidateSlice(raw)) return error.InvalidPackageSource;
         for (raw) |b| if (b < 32 or b == 127) return error.InvalidPackageSource;
         const git = std.mem.startsWith(u8, raw, "git:");
         if (!git and !std.mem.startsWith(u8, raw, "npm:")) {
@@ -26,12 +29,75 @@ pub const Source = struct {
         }
         const spec = raw[4..];
         if (spec.len == 0 or std.mem.findAny(u8, spec, " \t?#\\") != null) return error.InvalidPackageSource;
-        const version = std.mem.findScalarPos(u8, spec, 1, '@') orelse spec.len;
-        if (version + 1 == spec.len or version == 1 and spec[0] == '@') return error.InvalidPackageSource;
+        const start = if (git) try repositoryStart(spec) else @as(usize, @intFromBool(spec[0] == '@'));
+        const version = std.mem.findScalarPos(u8, spec, start, '@') orelse spec.len;
         const name = spec[0..version];
-        if (git and std.mem.findScalar(u8, name, '/') == null) return error.InvalidPackageSource;
-        if (!git and (std.mem.countScalar(u8, name, '/') != @as(usize, @intFromBool(name[0] == '@')))) return error.InvalidPackageSource;
-        return .{ .raw = raw, .kind = if (git) .git else .npm, .identity = raw[0 .. 4 + version] };
+        if (!git and std.mem.countScalar(u8, name, '/') != start) return error.InvalidPackageSource;
+        // Repeated or trailing Git separators are transport spelling, not local path traversal.
+        const path = name[start..];
+        if (path.len == 0 or std.mem.trim(u8, path, "/").len == 0) return error.InvalidPackageSource;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            if (std.mem.findScalar(u8, part, ':') != null) return error.InvalidPackageSource;
+            if (git) {
+                if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPackageSource;
+            } else if (part.len == 0 or part[0] == '-' or part[0] == '.') return error.InvalidPackageSource;
+        }
+        const ref = if (version == spec.len) null else spec[version + 1 ..];
+        if (ref) |value| {
+            if (value.len == 0 or value[0] == '-' or std.mem.findAny(u8, value, "@:") != null or (!git and std.mem.findScalar(u8, value, '/') != null)) return error.InvalidPackageSource;
+        }
+        return .{ .raw = raw, .kind = if (git) .git else .npm, .identity = raw[0 .. 4 + version], .ref = ref };
+    }
+
+    fn repositoryStart(spec: Bytes) !usize {
+        // The SSH user separator belongs to the authority, not the revision.
+        const ssh = std.mem.cutPrefix(u8, spec, "ssh://");
+        const https = std.mem.cutPrefix(u8, spec, "https://");
+        const rest = ssh orelse https orelse spec;
+        const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
+        const scp = if (ssh == null and https == null) blk: {
+            const prefix = rest[0..slash];
+            const offset = if (std.mem.findScalar(u8, prefix, ']')) |end| end + 1 else 0;
+            break :blk std.mem.findScalarPos(u8, prefix, offset, ':');
+        } else null;
+        const separator = scp orelse slash;
+        var authority = rest[0..separator];
+        if (std.mem.findScalar(u8, authority, '@')) |at| {
+            if ((ssh == null and scp == null) or at == 0 or authority[0] == '-' or std.mem.findScalar(u8, authority[0..at], ':') != null) return error.InvalidPackageSource;
+            authority = authority[at + 1 ..];
+        }
+        if (separator == rest.len or authority.len == 0) return error.InvalidPackageSource;
+        const host_len = if (authority[0] == '[') blk: {
+            const end = std.mem.findScalar(u8, authority, ']') orelse return error.InvalidPackageSource;
+            _ = std.Io.net.Ip6Address.parse(authority[1..end], 0) catch return error.InvalidPackageSource;
+            break :blk end + 1;
+        } else blk: {
+            const host = std.mem.sliceTo(authority, ':');
+            if (host.len == 0 or host[0] == '-' or host[0] == '.') return error.InvalidPackageSource;
+            for (host) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '.' and ch != '_') return error.InvalidPackageSource;
+            break :blk host.len;
+        };
+        if (host_len < authority.len) {
+            if (authority[host_len] != ':') return error.InvalidPackageSource;
+            const port = std.fmt.parseInt(u16, authority[host_len + 1 ..], 10) catch return error.InvalidPackageSource;
+            if (port == 0) return error.InvalidPackageSource;
+        }
+        const absolute = scp != null and separator + 1 < rest.len and rest[separator + 1] == '/';
+        return spec.len - rest.len + separator + 1 + @as(usize, @intFromBool(absolute));
+    }
+
+    pub const Mode = enum { ensure, temporary, update };
+    pub const Action = enum { local, cached, install, refresh };
+
+    pub fn plan(self: Source, mode: Mode, cached: bool) Action {
+        if (self.kind == .local) return .local;
+        if (!cached) return .install;
+        return switch (mode) {
+            .ensure => .cached,
+            .temporary => if (self.ref != null) .cached else .refresh,
+            .update => .refresh,
+        };
     }
 
     pub fn cacheKey(self: Source) [64]u8 {
@@ -138,8 +204,14 @@ pub fn enabled(filters: ?[]const Bytes, path: Bytes) bool {
 pub const Installer = struct {
     ctx: *anyopaque,
     populate: *const fn (*anyopaque, Source, std.Io.Dir) anyerror!void,
+    pub const Outcome = enum { cached, stale, published };
 
     pub fn install(self: Installer, io: std.Io, parent: std.Io.Dir, source: Source) !void {
+        _ = try self.resolve(io, parent, source, .update);
+    }
+
+    /// Only a temporary, floating source may fall back on an explicit transport outage.
+    pub fn resolve(self: Installer, io: std.Io, parent: std.Io.Dir, source: Source, mode: Source.Mode) !Outcome {
         if (source.kind == .local) return error.LocalPackage;
         const meta = try os.requireWriteDirectory(parent.handle);
         if (meta.mode & 0o077 != 0) return error.UnsafeStateDirectory;
@@ -148,6 +220,11 @@ pub const Installer = struct {
         const key = try std.posix.toPosixPath(&source.cacheKey());
         const previous = try tree.lookup(parent.handle, &key);
         if (previous) |info| if (!c.S.ISDIR(info.mode) or info.uid != c.geteuid() or info.mode & 0o077 != 0) return error.UnsafePackageCache;
+        const action = source.plan(mode, previous != null);
+        if (action == .cached) {
+            try checkCache(parent, &key, previous.?);
+            return .cached;
+        }
         var salt: [16]u8 = undefined;
         c.arc4random_buf(&salt, salt.len);
         var buf: [64]u8 = undefined;
@@ -160,6 +237,14 @@ pub const Installer = struct {
         defer _ = c.close(fd);
         const stage = try tree.stat(fd);
         self.populate(self.ctx, source, .{ .handle = fd }) catch |err| {
+            try clean(io, parent, name, stage);
+            if (err == error.PackageUnavailable and mode == .temporary and action == .refresh) {
+                try checkCache(parent, &key, previous.?);
+                return .stale;
+            }
+            return err;
+        };
+        checkData(fd) catch |err| {
             try clean(io, parent, name, stage);
             return err;
         };
@@ -174,6 +259,61 @@ pub const Installer = struct {
             return error.PackagePublishFailed;
         }
         if (previous) |old| clean(io, parent, name, old) catch return error.AppliedButCleanupFailed;
+        return .published;
+    }
+
+    fn checkCache(parent: std.Io.Dir, key: [*:0]const u8, expected: c.Stat) !void {
+        const fd = try std.posix.openatZ(parent.handle, key, os.search_dir, 0);
+        defer _ = c.close(fd);
+        if (!tree.sameFile(expected, try tree.stat(fd))) return error.PackageCacheChanged;
+        try checkData(fd);
+        if (!tree.sameFile(expected, try tree.lookup(parent.handle, key) orelse return error.PackageCacheChanged)) return error.PackageCacheChanged;
+    }
+
+    fn checkData(fd: c_int) !void {
+        const dir = try os.requireWriteDirectory(fd);
+        if (dir.mode & 0o077 != 0) return error.UnsafePackageCache;
+        const info = try tree.lookup(fd, "package.json") orelse return;
+        var pool = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var bytes: usize = 0;
+        const data = try instructions.readMetered(a, fd, "package.json", info, 64 * 1024, &bytes);
+        const pi = try manifest(try @import("store/document.zig").object(a, data)) orelse return;
+        for ([_]Bytes{ "skills", "prompts", "themes" }) |field| {
+            const paths = try entries(a, pi, field) orelse continue;
+            for (paths) |path| {
+                if (rules.pattern(path)) return error.InvalidPackageManifest;
+                try checkEntry(fd, path, std.mem.eql(u8, field, "themes"), &bytes);
+            }
+        }
+    }
+
+    fn checkEntry(root: c_int, path: Bytes, theme: bool, bytes: *usize) !void {
+        var pool = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var fd = root;
+        defer if (fd != root) {
+            _ = c.close(fd);
+        };
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |part| {
+            const name = try a.dupeSentinel(u8, part, 0);
+            const info = try tree.lookup(fd, name) orelse return error.MissingPackageResource;
+            if (it.index == null and c.S.ISREG(info.mode)) {
+                if (!std.mem.endsWith(u8, part, if (theme) ".json" else ".md")) return error.InvalidPackageManifest;
+                if (info.size > limits.max.record - bytes.*) return error.PackageWorkLimit;
+                _ = try instructions.readMetered(a, fd, name, info, if (theme) 64 * 1024 else 1024 * 1024, bytes);
+                return;
+            }
+            if (!c.S.ISDIR(info.mode)) return error.InvalidPackageManifest;
+            const flags: c.O = if (it.index == null) .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true } else os.search_dir;
+            const next = try std.posix.openatZ(fd, name, flags, 0);
+            if (fd != root) _ = c.close(fd);
+            fd = next;
+            if (!tree.sameFile(info, try tree.stat(fd)) or !instructions.trustedDirectory(fd, info)) return error.UnsafePackageCache;
+        }
     }
 
     fn clean(io: std.Io, parent: std.Io.Dir, name: [:0]const u8, expected: c.Stat) !void {
@@ -182,6 +322,74 @@ pub const Installer = struct {
         try parent.deleteTree(io, name);
     }
 };
+
+test "local paths, npm scopes and SSH users stay distinct from revision separators" {
+    const t = std.testing;
+    const local = try Source.parse("./my kit@home");
+    try t.expectEqualStrings("my kit@home", local.identity);
+    try t.expectEqual(.local, local.plan(.temporary, false));
+    for ([_]Bytes{
+        "git:forge.example:team/repo.git",
+        "git:forge.example:/srv/team/repo.git",
+        "git:forge.example:/srv/project/.git",
+        "git:forge.example:/srv/project/.git/",
+        "git:git@host:org/repo",
+        "git:ssh://git@host:2222/org/repo",
+        "git:https://host/org/repo",
+        "git:https://[2001:db8::1]:2222/team/repo.git",
+        "npm:@org/pkg",
+    }) |raw| {
+        const floating = try Source.parse(raw);
+        try t.expectEqualStrings(raw, floating.identity);
+        const pinned = try t.allocator.print("{s}@v1", .{raw});
+        defer t.allocator.free(pinned);
+        const src = try Source.parse(pinned);
+        try t.expectEqualStrings(raw, src.identity);
+        try t.expectEqualStrings("v1", src.ref.?);
+        try t.expectEqual(.cached, src.plan(.temporary, true));
+        try t.expectEqual(.refresh, floating.plan(.temporary, true));
+    }
+    try t.expectEqualStrings("release/next", (try Source.parse("git:git@host:repo@release/next")).ref.?);
+    for ([_]Bytes{ "npm:@org/", "npm:@/pkg", "npm:pkg@1@2", "git:host/org/../repo", "git:ssh://git@:22/repo", "git:https://user@host/org/repo", "git:host/repo@" }) |bad| try t.expectError(error.InvalidPackageSource, Source.parse(bad));
+}
+
+test "temporary outage can use a verified cache; missing, explicit and malformed updates fail" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try t.expectEqual(0, c.fchmod(tmp.dir.handle, 0o700));
+    const Fake = struct {
+        data: ?Bytes = null,
+        resource: ?Bytes = null,
+        calls: usize = 0,
+        fn populate(ctx: *anyopaque, source: Source, stage: std.Io.Dir) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            try t.expectEqualStrings("npm:@org/pkg", source.raw);
+            const data = self.data orelse return error.PackageUnavailable;
+            try stage.writeFile(t.io, .{ .sub_path = "package.json", .data = data });
+            if (self.resource) |text| try stage.writeFile(t.io, .{ .sub_path = "missing.md", .data = text });
+        }
+    };
+    var fake: Fake = .{};
+    const host = Installer{ .ctx = &fake, .populate = Fake.populate };
+    const src = try Source.parse("npm:@org/pkg");
+    try t.expectError(error.PackageUnavailable, host.resolve(t.io, tmp.dir, src, .temporary));
+    fake.data = "{\"pi\":{\"prompts\":[]}}";
+    try t.expectEqual(.published, try host.resolve(t.io, tmp.dir, src, .ensure));
+    fake.data = null;
+    try t.expectEqual(.cached, try host.resolve(t.io, tmp.dir, src, .ensure));
+    try t.expectEqual(2, fake.calls);
+    try t.expectEqual(.stale, try host.resolve(t.io, tmp.dir, src, .temporary));
+    try t.expectError(error.PackageUnavailable, host.resolve(t.io, tmp.dir, src, .update));
+    fake.data = "{\"pi\":{\"prompts\":[\"missing.md\"]}}";
+    try t.expectError(error.MissingPackageResource, host.resolve(t.io, tmp.dir, src, .update));
+    fake.resource = "\xff";
+    try t.expectError(error.InvalidContextFile, host.resolve(t.io, tmp.dir, src, .update));
+    try t.expectEqual(.cached, try host.resolve(t.io, tmp.dir, src, .ensure));
+    fake.resource = "valid";
+    try t.expectEqual(.published, try host.resolve(t.io, tmp.dir, src, .update));
+}
 
 test "metadata discovers defaults; source ref updates preserve explicit empties and forced filters" {
     const t = std.testing;
