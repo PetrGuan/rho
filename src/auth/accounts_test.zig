@@ -34,9 +34,139 @@ const Fake = struct {
     mode: enum { normal, pending, deny, timeout, cancel, bad_exchange, bad_domain, throttle, busy, suspended, invalid_grant, lost, missing_key, bad_complete } = .normal,
     setup: usize = 0,
     stop: ?*api.Cancel = null,
+    endpoint: Bytes = "https://first.invalid/",
+    permissions: Bytes = "{}",
+    resolutions: usize = 0,
+    wrong_account: bool = false,
+    expire_on_resolve: bool = false,
+    logout_peer: ?*api.Account = null,
+    summaries: usize = 0,
+    request_tool: bool = false,
+    limit: ?u32 = null,
+    protocol: ?api.copilot.Api = null,
+    initiator_agent: bool = false,
+    vision: bool = false,
 
     fn host(self: *Fake) api.Host {
-        return .{ .ctx = self, .exchange = exchange, .send = send, .sync_local = syncLocal, .clock = .{ .ctx = self, .get = now, .sleep = sleep }, .wall_ms = wallMs };
+        return .{
+            .ctx = self,
+            .exchange = exchange,
+            .send = send,
+            .sync_local = syncLocal,
+            .clock = .{ .ctx = self, .get = now, .sleep = sleep },
+            .wall_ms = wallMs,
+            .copilot_host = .{
+                .resolve = resolveCopilot,
+                .project = project,
+                .completions = adapter(.@"openai-completions"),
+                .responses = adapter(.@"openai-responses"),
+                .messages = adapter(.@"anthropic-messages"),
+                .decisions = adapter(.@"openai-decisions"),
+            },
+        };
+    }
+    fn resolveCopilot(ctx: *anyopaque, r: api.Registration, authorization: api.CopilotAuthorization, _: std.mem.Allocator, _: *const api.Cancel) !api.copilot.Snapshot {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        if (!eq(authorization.access, "synthetic-access")) return error.WrongIdentity;
+        self.resolutions += 1;
+        if (self.logout_peer) |peer| {
+            var cancel = api.Cancel{};
+            const result = peer.logout(&cancel);
+            if (result != .synchronized or result.synchronized != .committed) return error.LogoutFailed;
+        }
+        if (self.expire_on_resolve) self.wall = @intCast(authorization.expires_ms);
+        return .{
+            .subject = if (self.wrong_account) "different" else r.account,
+            .client_id = r.client_id,
+            .domain = r.domain,
+            .base_url = self.endpoint,
+            .metadata = self.permissions,
+            .models = &.{
+                .{ .id = "allowed", .api = "openai-completions" },
+                .{ .id = "alternate", .api = "openai-responses" },
+                .{ .id = "summary", .api = "anthropic-messages" },
+                .{ .id = "prior", .api = "anthropic-messages" },
+                .{ .id = "allowed", .type = .classifier, .api = "openai-decisions" },
+                .{ .id = "alternate", .type = .classifier, .api = "typesafe-system-one" },
+            },
+        };
+    }
+    fn project(_: *anyopaque, a: std.mem.Allocator, protocol: api.copilot.Api, target: api.Target, session: ?*api.SessionExchange) !Bytes {
+        const input = target.conversation;
+        switch (protocol) {
+            .@"openai-completions" => {
+                if (session) |s| return s.completions_body;
+                return @import("../providers/chat.zig").request(a, .{ .provider = "github-copilot", .id = target.model, .images = input.images }, input.history);
+            },
+            .@"anthropic-messages" => return @import("../providers/anthropic.zig").request(a, .{
+                .provider = "github-copilot",
+                .model = target.model,
+                .images = input.images,
+                .max_tokens = input.output_limit orelse 4096,
+            }, input.history),
+            .@"openai-responses" => {
+                const last = input.history[input.history.len - 1].message;
+                var budget: usize = @import("../limits.zig").max.frame;
+                const blocks = try @import("../attachments.zig").project(a, last.content, .{}, &budget);
+                if (blocks.len != 1 or blocks[0] != .image) return error.ExpectedImage;
+                const image = blocks[0].image;
+                const url = try a.print("data:{s};base64,{s}", .{ image.mimeType, image.data });
+                return @import("../protocol/wire.zig").encode(a, .{ .model = target.model, .input = .{.{
+                    .type = "function_call_output",
+                    .call_id = last.toolCallId,
+                    .output = .{.{ .type = "input_image", .image_url = url }},
+                }} });
+            },
+            else => return error.UnexpectedProtocol,
+        }
+    }
+    fn adapter(comptime protocol: api.copilot.Api) @FieldType(api.Host, "send") {
+        return struct {
+            fn receive(ctx: *anyopaque, r: api.Registration, grant: api.Grant, cancel: *const api.Cancel) !void {
+                const self: *Fake = @ptrCast(@alignCast(ctx));
+                const plan = grant.copilot_plan orelse return error.MissingRoute;
+                const base = std.mem.trimEnd(u8, self.endpoint, "/");
+                if (plan.api != protocol) return error.WrongAdapter;
+                if (grant.target.route == .copilot_classifier) {
+                    if (plan.dynamic_headers != null or !eq(std.mem.cutSuffix(u8, plan.base_url, "/v1") orelse "", base)) return error.WrongClassifierBase;
+                } else {
+                    if (!eq(plan.base_url, base)) return error.WrongChatBase;
+                    const headers = plan.dynamic_headers orelse return error.MissingHeaders;
+                    self.initiator_agent = headers.@"X-Initiator" == .agent;
+                    self.vision = headers.@"Copilot-Vision-Request" != null;
+                    if (protocol == .@"anthropic-messages") {
+                        const input = grant.target.conversation;
+                        const body = plan.body orelse return error.MissingRequestBody;
+                        try t.expect(self.vision == (std.mem.find(u8, body, "\"type\":\"image\"") != null));
+                        if (grant.session) |session| {
+                            const summary = grant.target.route == .copilot_summary;
+                            if (!summary) self.limit = input.output_limit;
+                            if (summary) {
+                                try t.expect(eq(plan.base_url, "https://summary.invalid/active"));
+                                try t.expect(input.history.len == 2 and input.history[0].message.role == .system and input.history[1].message.role == .user);
+                                try t.expect(!self.initiator_agent and !self.vision and std.mem.find(u8, body, "<conversation>") != null);
+                                self.summaries += 1;
+                            }
+                            const long: [2000]u8 = @splat('A');
+                            var answer = try api.message.Message.text(session.decoder.arena, .assistant, if (summary) "checkpoint" else try session.decoder.arena.dupe(u8, &long));
+                            answer.stopReason = .stop;
+                            answer.api = "anthropic-messages";
+                            answer.provider = "github-copilot";
+                            answer.model = grant.target.model;
+                            if (self.request_tool and !summary) {
+                                self.request_tool = false;
+                                answer.content = &.{.{ .call = .{ .id = "test-call", .name = "fixture_only", .arguments = .{ .bytes = "{}" } } }};
+                                answer.stopReason = .toolUse;
+                            }
+                            session.answer = answer;
+                        }
+                    }
+                }
+                self.protocol = protocol;
+                grant.submitted();
+                try send(ctx, r, grant, cancel);
+            }
+        }.receive;
     }
     fn now(ctx: ?*anyopaque) i64 {
         const self: *Fake = @ptrCast(@alignCast(ctx.?));
@@ -324,6 +454,219 @@ test "logout is confined to the account, registration and provider" {
     try t.expectError(error.ModelNotAvailable, other.dispatch(.{ .route = .anthropic_messages, .model = "other" }, &cancel));
     other.close();
     try t.expectEqual(error.RuntimeClosed, other.logout(&cancel).not_started);
+}
+
+test "Copilot resolves each chat, summary and classifier against the current authorization" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var r = registration(.copilot);
+    r.models = &.{ "allowed", "alternate", "summary" };
+    var f = Fake{};
+    var cancel = api.Cancel{};
+    const account = try api.Account.open(path, r, f.host());
+    defer account.deinit();
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    const chat = api.Target{ .route = .copilot_chat, .model = "allowed" };
+    try account.dispatch(chat, &cancel);
+    try t.expect(f.protocol == .@"openai-completions" and !f.initiator_agent and !f.vision);
+    var history = api.message.History{};
+    defer history.deinit(t.allocator);
+    _ = try history.append(t.allocator, .{ .role = .user, .content = &.{.{ .text = "read image" }} });
+    _ = try history.append(t.allocator, .{
+        .role = .assistant,
+        .stopReason = .toolUse,
+        .content = &.{.{ .call = .{ .id = "a", .name = "read", .arguments = .{ .bytes = "{}" } } }},
+    });
+    _ = try history.append(t.allocator, .{
+        .role = .toolResult,
+        .toolCallId = "a",
+        .toolName = "read",
+        .content = &.{.{ .image = .{ .mimeType = "image/png", .data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC" } }},
+    });
+    const conversation = api.copilot.Conversation{ .history = history.entries.items };
+    try account.dispatch(.{ .route = .copilot_chat, .model = "alternate", .conversation = conversation }, &cancel);
+    try t.expect(f.protocol == .@"openai-responses" and f.initiator_agent and f.vision);
+    f.endpoint = "https://second.invalid/custom/";
+    f.permissions = "{\"availableModelIds\":[\"summary\"],\"availableClassifierModelIds\":[]}";
+    const summary = api.Target{ .route = .copilot_summary, .model = "summary", .conversation = conversation };
+    try account.dispatch(summary, &cancel);
+    try t.expect(f.protocol == .@"anthropic-messages" and f.initiator_agent and f.vision);
+    var invalid = history.entries.items[2];
+    invalid.message.content = &.{.{ .image = .{ .mimeType = "image/png", .data = "AA==" } }};
+    try account.dispatch(.{
+        .route = .copilot_chat,
+        .model = "summary",
+        .conversation = .{ .history = &.{ history.entries.items[0], history.entries.items[1], invalid } },
+    }, &cancel);
+    try t.expect(f.initiator_agent and !f.vision);
+    const classifier = api.Target{ .route = .copilot_classifier, .model = "allowed" };
+    try t.expectError(error.ModelNotAvailable, account.dispatch(chat, &cancel));
+    try t.expectError(error.ModelNotAvailable, account.dispatch(classifier, &cancel));
+    f.permissions = "{\"availableModelIds\":[]}";
+    try t.expectError(error.ModelNotAvailable, account.dispatch(summary, &cancel));
+    try account.dispatch(classifier, &cancel);
+    try t.expect(f.protocol == .@"openai-decisions");
+    try t.expectError(error.AdapterNotRegistered, account.dispatch(.{ .route = .copilot_classifier, .model = "alternate" }, &cancel));
+    f.wrong_account = true;
+    try t.expectError(error.AccountChanged, account.dispatch(classifier, &cancel));
+    f.wrong_account = false;
+    f.expire_on_resolve = true;
+    try t.expectError(error.AccountExpired, account.dispatch(classifier, &cancel));
+    try t.expect(f.sends == 5 and f.resolutions == 11);
+    try t.expectError(error.AccountExpired, account.dispatch(classifier, &cancel));
+    try t.expectEqual(11, f.resolutions);
+}
+
+test "Copilot session compaction resolves again with the standalone summary history" {
+    const Session = @import("../session.zig").Session;
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var r = registration(.copilot);
+    r.models = &.{"summary"};
+    var f = Fake{};
+    var cancel = api.Cancel{};
+    const account = try api.Account.open(path, r, f.host());
+    defer account.deinit();
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    var s = Session{
+        .gpa = t.allocator,
+        .cwd = "/",
+        .system = "s",
+        .model = .{ .id = "summary", .provider = "github-copilot" },
+        .provider = try account.sessionProvider(),
+        .compaction = .{ .enabled = true, .keepRecentTokens = 1 },
+    };
+    defer s.deinit();
+    const answer = try s.prompt(.{ .role = .user, .content = &.{.{ .text = "test" }} });
+    try t.expect(answer.stopReason == .stop and f.sends == 1);
+    f.endpoint = "https://summary.invalid/active/";
+    var job = try Session.Change.init(&s, .{ .compact = "" });
+    defer job.deinit();
+    try job.prepare();
+    const result = try job.apply();
+    defer result.deinit(s.gpa);
+    try t.expect(f.summaries != 0 and f.resolutions == 1 + f.summaries and f.sends == f.resolutions);
+}
+
+test "Copilot ordinary native calls reach the session dispatcher with the effective output cap" {
+    const Session = @import("../session.zig").Session;
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var r = registration(.copilot);
+    r.models = &.{"summary"};
+    var f = Fake{ .request_tool = true };
+    var cancel = api.Cancel{};
+    const account = try api.Account.open(path, r, f.host());
+    defer account.deinit();
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    var s = Session{
+        .gpa = t.allocator,
+        .cwd = "/",
+        .system = "s",
+        .registry = &.{},
+        .model = .{ .id = "summary", .provider = "github-copilot" },
+        .provider = try account.sessionProvider(),
+        .compaction = .{ .enabled = true, .maxTokens = 128 },
+    };
+    defer s.deinit();
+    _ = try s.prompt(.{ .role = .user, .content = &.{.{ .text = "test" }} });
+    try t.expectEqual(128, f.limit.?);
+    for (s.history.entries.items) |entry| {
+        if (entry.message.role != .toolResult) continue;
+        try t.expect(entry.message.isError == true and eq(entry.message.toolCallId.?, "test-call"));
+        return;
+    }
+    return error.MissingToolResult;
+}
+
+test "a native continuation is not blocked by a collision in an unused Completions projection" {
+    const Session = @import("../session.zig").Session;
+    const Peer = struct {
+        calls: usize = 0,
+        fn send(ctx: *anyopaque, input: @import("../session.zig").Request, _: *@import("../providers/chat.zig").Decoder) !?api.message.Message {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            try t.expect(input.body.len == 0 and input.history.len != 0);
+            if (self.calls == 1) return .{
+                .role = .assistant,
+                .stopReason = .toolUse,
+                .api = "openai-responses",
+                .provider = "github-copilot",
+                .model = "alternate",
+                .content = &.{
+                    .{ .call = .{ .id = "call_a|fc_fc_x", .name = "fixture_only", .arguments = .{ .bytes = "{}" } } },
+                    .{ .call = .{ .id = "call_a_fc|fc_x", .name = "fixture_only", .arguments = .{ .bytes = "{}" } } },
+                },
+            };
+            return .{ .role = .assistant, .stopReason = .stop, .content = &.{.{ .text = "done" }} };
+        }
+    };
+    var peer = Peer{};
+    var s = Session{
+        .gpa = t.allocator,
+        .cwd = "/",
+        .system = "s",
+        .registry = &.{},
+        .model = .{ .id = "alternate", .provider = "github-copilot" },
+        .provider = .{ .ctx = &peer, .send = Peer.send, .projects_history = true, .native_calls = true },
+    };
+    defer s.deinit();
+    const answer = try s.prompt(.{ .role = .user, .content = &.{.{ .text = "test" }} });
+    try t.expect(peer.calls == 2 and answer.stopReason == .stop);
+}
+
+test "a journal branch summary uses the explicitly bound Copilot model instead of the old branch model" {
+    const Session = @import("../session.zig").Session;
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var r = registration(.copilot);
+    r.models = &.{ "prior", "summary" };
+    var f = Fake{};
+    var cancel = api.Cancel{};
+    const account = try api.Account.open(path, r, f.host());
+    defer account.deinit();
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    var j = try @import("../store/journal.zig").Journal.init(t.allocator, .{ .name = path }, "/", "branch");
+    defer j.deinit();
+    var s = Session{
+        .gpa = t.allocator,
+        .cwd = "/",
+        .system = "s",
+        .registry = &.{},
+        .journal = &j,
+        .model = .{ .id = "prior", .provider = "github-copilot" },
+        .provider = try account.sessionProvider(),
+    };
+    defer s.deinit();
+    const input = api.message.Message{ .role = .user, .content = &.{.{ .text = "test" }} };
+    _ = try s.prompt(input);
+    const prior = j.index.nodes.items[j.index.leaf().?].id;
+    s.model.id = "summary";
+    s.explicit_route = .{ .provider = .@"github-copilot", .id = "summary" };
+    _ = try s.prompt(input);
+    f.permissions = "{\"availableModelIds\":[\"summary\"]}";
+    f.endpoint = "https://summary.invalid/active/";
+    var job = try Session.Change.init(&s, .{ .tree = .{ .id = prior, .summary = "focus" } });
+    defer job.deinit();
+    try job.prepare();
+    const result = try job.apply();
+    defer result.deinit(s.gpa);
+    try t.expect(f.summaries == 1 and f.sends == 3);
+}
+
+test "a second owner logging out during Copilot resolution prevents submission" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var f = Fake{};
+    var cancel = api.Cancel{};
+    const account = try api.Account.open(path, registration(.copilot), f.host());
+    defer account.deinit();
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    const peer = try api.Account.open(path, registration(.copilot), f.host());
+    defer peer.deinit();
+    f.logout_peer = peer;
+    try t.expectError(error.CredentialChanged, account.dispatch(.{ .route = .copilot_chat, .model = "allowed" }, &cancel));
+    try t.expect(f.resolutions == 1 and f.sends == 0);
 }
 
 test "Copilot public and enterprise stores stay separate; failed renewal cannot be replayed" {

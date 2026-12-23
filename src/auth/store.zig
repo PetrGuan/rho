@@ -483,7 +483,30 @@ pub const Store = struct {
         const current = lease.data.values[@backingInt(id)] orelse return error.AccountNotLoggedIn;
         if (current != .oauth or current.oauth.context == null) return error.UnsupportedCredentialSource;
         try state.verify(self, id, .oauth, cancel);
-        try receiver.accept(current.oauth.access, current.oauth.expires, current.oauth.context.?);
+        try receiver.accept(current.oauth.access, current.oauth.expires, current.oauth.context.?, state);
+    }
+    pub const DispatchLock = struct {
+        dir: dirs.Directory,
+        lane: Lane,
+        held: bool = true,
+
+        pub fn release(self: *DispatchLock) void {
+            if (!self.held) return;
+            self.held = false;
+            self.lane.close();
+            self.dir.close();
+        }
+    };
+    /// Resolution may have blocked without a lock. Serialize final verification with other writers.
+    pub fn pinDispatch(self: *Store, a: Allocator, id: Provider, revision: Check, cancel: *const os.Cancel) !DispatchLock {
+        const dir = try self.reader.observeRoot() orelse return error.CredentialChanged;
+        errdefer dir.close();
+        const lane = try Lane.acquire(a, dir, &self.reader, lock_names[@backingInt(id)], .inspect, cancel);
+        errdefer lane.close();
+        if (lane.pending() or self.needsMarker(id)) return error.RotationNeedsReview;
+        try self.reader.verifyTarget(dir.root);
+        try revision.verify(self, id, .oauth, cancel);
+        return .{ .dir = dir, .lane = lane };
     }
     // A literal-only transport cannot reconcile a pending exchange, even if its marker disappears.
     fn needReview(self: *Store, id: Provider) error{RotationNeedsReview} {

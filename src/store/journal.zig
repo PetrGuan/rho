@@ -751,9 +751,9 @@ pub const Journal = struct {
     }
 
     const Model = @import("../providers/chat.zig").Model;
-    const Changes = struct { provider: ?msg.ProviderId, level: ?msg.Thinking, title: bool };
+    const Changes = struct { provider: ?msg.SavedProvider, level: ?msg.Thinking, title: bool };
     fn changes(self: *const Journal, model: Model, title: ?Bytes) !Changes {
-        const provider = std.meta.stringToEnum(msg.ProviderId, model.provider) orelse return error.UnsupportedProvider;
+        const provider = std.meta.stringToEnum(msg.SavedProvider, model.provider) orelse return error.UnsupportedProvider;
         const level = std.meta.stringToEnum(msg.Thinking, model.thinking) orelse return error.InvalidSavedThinking;
         const switched = self.saved.provider != provider or self.saved.virtual != model.virtual;
         return .{

@@ -33,7 +33,7 @@ fn changes(history: *const msg.History, model: Model) ![2]?msg.Message {
     const pending = pendingSelection(history, model);
     if (pending == .none) return .{ null, null };
     if (!msg.validModel(model.id) or !std.unicode.utf8ValidateSlice(model.id)) return error.InvalidSavedModel;
-    if (std.meta.stringToEnum(msg.ProviderId, model.provider) == null) return error.UnsupportedProvider;
+    if (std.meta.stringToEnum(msg.SavedProvider, model.provider) == null) return error.UnsupportedProvider;
     if (std.meta.stringToEnum(msg.Thinking, model.thinking) == null) return error.InvalidSavedThinking;
     const row = msg.Message{ .role = .custom, .model = model.id, .provider = model.provider, .api = selectionApi(model) };
     var level = row;

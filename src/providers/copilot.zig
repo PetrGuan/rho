@@ -103,6 +103,93 @@ pub fn route(a: Allocator, account: *const Account, base_url: Bytes, model: Mode
     return .{ .api = api, .base_url = if (classifier and !std.mem.endsWith(u8, base, "/v1")) try a.print("{s}/v1", .{base}) else base };
 }
 
+pub const Conversation = struct {
+    history: []const msg.Entry = &.{},
+    images: msg.ImageProjection = .enabled,
+    output_limit: ?u32 = null,
+};
+pub const Plan = struct {
+    base_url: Bytes,
+    api: ?Api = null,
+    dynamic_headers: ?Headers = null,
+    body: ?Bytes = null,
+
+    pub fn attachBody(self: *Plan, a: Allocator, model: Bytes, body: Bytes, limit: ?u32) !void {
+        const protocol = self.api orelse return error.WrongApiType;
+        const h = if (self.dynamic_headers) |*dynamic| dynamic else return error.WrongApiType;
+        const doc = try wire.parseLimited(a, body, limits.max.record);
+        if (!eq(try wire.str(doc, "model") orelse "", model)) return error.WrongModel;
+        if (limit) |maximum| {
+            const field: Bytes = switch (protocol) {
+                .@"openai-completions" => "max_completion_tokens",
+                .@"openai-responses" => "max_output_tokens",
+                .@"anthropic-messages" => "max_tokens",
+                else => return error.WrongApiType,
+            };
+            const supplied = try wire.number(doc, field) orelse return error.MissingOutputLimit;
+            if (supplied == 0 or supplied > maximum) return error.InvalidOutputLimit;
+        }
+        const input = wire.field(doc, if (protocol == .@"openai-responses") "input" else "messages") orelse return error.InvalidCopilotBody;
+        if (input != .array and !(protocol == .@"openai-responses" and input == .string)) return error.InvalidCopilotBody;
+        const vision = input == .array and try hasImages(protocol, input);
+        if (vision and h.@"Copilot-Vision-Request" == null) return error.UnexpectedImageInput;
+        if (!vision) h.@"Copilot-Vision-Request" = null;
+        self.body = body;
+    }
+
+    fn hasImages(protocol: Api, input: Value) !bool {
+        for (input.array.items) |item| {
+            const role = try wire.str(item, "role") orelse "";
+            const kind = try wire.str(item, "type") orelse "";
+            const tool = protocol == .@"openai-responses" and (eq(kind, "function_call_output") or eq(kind, "custom_tool_call_output"));
+            if (!tool and !eq(role, "user") and !eq(role, "tool")) continue;
+            const content = wire.field(item, if (tool) "output" else "content") orelse continue;
+            if (content != .array) continue;
+            for (content.array.items) |part| {
+                const tag = try wire.str(part, "type") orelse "";
+                if (eq(tag, "input_image") or eq(tag, "image_url") or eq(tag, "image")) return true;
+                if (eq(tag, "tool_result")) {
+                    const results = wire.field(part, "content") orelse continue;
+                    if (results != .array) continue;
+                    for (results.array.items) |result| if (eq(try wire.str(result, "type") orelse "", "image")) return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+/// Resolved by the host for one live authorization, never from the conversation.
+pub const Snapshot = struct {
+    subject: Bytes,
+    domain: Bytes,
+    client_id: Bytes,
+    base_url: Bytes,
+    models: []const Model = &.{},
+    metadata: Bytes = "{}",
+
+    pub fn prepare(self: Snapshot, a: Allocator, id: Bytes, purpose: enum { catalog, chat, classifier }, input: Conversation) !Plan {
+        const base = try @import("https.zig").base(self.base_url);
+        if (purpose == .catalog) return .{ .base_url = base };
+        try limits.check(0, self.models.len, 4096);
+        const account = try Account.fromMetadata(a, self.metadata);
+        var selected: ?Model = null;
+        for (self.models) |model| {
+            if (!eq(model.id, id)) continue;
+            if (purpose == .classifier and model.type != .classifier) continue;
+            if (purpose == .chat and model.type != .chat) continue;
+            if (selected != null) return error.AmbiguousCopilotModel;
+            selected = model;
+        }
+        const target = try route(a, &account, base, selected orelse return error.ModelNotAvailable);
+        return .{
+            .base_url = target.base_url,
+            .api = target.api,
+            .dynamic_headers = if (purpose == .chat) headers(input.history, input.images) else null,
+        };
+    }
+};
+
 test "absent lists, empty lists and picker policy never merge chat and decisions" {
     const t = std.testing;
     var pool = std.heap.ArenaAllocator.init(t.allocator);

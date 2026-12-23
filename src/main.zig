@@ -256,7 +256,7 @@ fn run(init: std.process.Init.Minimal, comptime replay: bool, parsing: *bool) !u
                     options.model = try a.dupe(u8, name);
                     options.thinking = configured.thinking;
                 }
-                if (!options.explicit_thinking and prior.provider == options.provider) if (prior.thinking) |level| {
+                if (!options.explicit_thinking and prior.provider != null and std.mem.eql(u8, @tagName(prior.provider.?), @tagName(options.provider.?))) if (prior.thinking) |level| {
                     options.thinking = level;
                 };
             }
@@ -353,7 +353,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .history = history.*,
         .journal = journal,
         .title = options.session_name,
-        .explicit_route = if (defaults.explicit_model) .{ .provider = provider_id, .id = defaults.model } else null,
+        .explicit_route = if (defaults.explicit_model) .{ .provider = std.meta.stringToEnum(msg.SavedProvider, @tagName(provider_id)).?, .id = defaults.model } else null,
         .compaction = options.compaction,
         .retry_policy = options.retry,
         .warming = if (options.warming != null) &warming else null,

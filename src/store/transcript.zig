@@ -123,12 +123,13 @@ pub const Saved = struct {
     // A later local turn, edit or checkpoint doesn't authorize a different local recipient.
     has_openai: bool = false,
     virtual: bool = false,
-    provider: ?msg.ProviderId = null,
+    provider: ?msg.SavedProvider = null,
     model: ?Bytes = null,
     thinking: ?msg.Thinking = null,
     title: ?Bytes = null,
 
     pub fn checkRouting(self: Saved, target: Bytes, id: Bytes, virtual_model: bool, explicit: bool) !void {
+        if (self.provider == .@"github-copilot" and !std.mem.eql(u8, target, "github-copilot") and !explicit) return error.ExplicitModelRequired;
         if (virtual_model and self.has_openai) return error.ExplicitModelRequired;
         if (self.provider != .local or !std.mem.eql(u8, target, "local") or !std.mem.eql(u8, self.model orelse "", id)) return;
         if (self.virtual and !virtual_model) return error.VirtualModelUnavailable;
@@ -147,6 +148,11 @@ pub const Saved = struct {
 
     /// A log never selects a remote route, a paid model or a different provider.
     pub fn resumeModel(self: Saved, target: Bytes, configured: Bytes) !Bytes {
+        if (self.provider == .@"github-copilot" or std.mem.eql(u8, target, "github-copilot")) {
+            if (self.provider != .@"github-copilot" or !std.mem.eql(u8, target, "github-copilot") or
+                !std.mem.eql(u8, self.model orelse return error.ExplicitModelRequired, configured)) return error.ExplicitModelRequired;
+            return configured;
+        }
         if (std.mem.eql(u8, target, "openai")) {
             if (self.provider != .openai or self.model == null or !std.mem.eql(u8, self.model.?, configured)) return error.ExplicitModelRequired;
             return configured;
@@ -379,7 +385,7 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
             const id = try string(value, "modelId");
             if (!msg.validModel(id)) return error.InvalidSavedModel;
             @memcpy(model_buf[0..id.len], id);
-            const provider = std.meta.stringToEnum(msg.ProviderId, try string(value, "provider"));
+            const provider = std.meta.stringToEnum(msg.SavedProvider, try string(value, "provider"));
             const flag = wire.field(value, "rhoVirtual") orelse Value{ .bool = false };
             if (flag != .bool or (flag.bool and provider != .local)) return error.InvalidSavedModel;
             selected.virtual = flag.bool;
@@ -396,7 +402,7 @@ fn project(a: Allocator, selected: *Saved, model_buf: *[4096]u8, kind: records.K
         .session_info, .usage, .custom, .label, .branch_summary, .compaction, .context_edit => return null,
     };
     if (m.role != .assistant) return m;
-    const provider = std.meta.stringToEnum(msg.ProviderId, m.provider orelse "");
+    const provider = std.meta.stringToEnum(msg.SavedProvider, m.provider orelse "");
     if (provider == .openai) selected.has_openai = true;
     // Only a later model_change can replace a virtual selection. Still validate the reply.
     const preserve = selected.virtual or std.mem.eql(u8, m.api orelse "", @import("../models/virtual.zig").api);

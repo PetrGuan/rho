@@ -23,9 +23,20 @@ pub const Dispatch = struct {
 };
 
 pub const Grant = @import("../auth/key.zig").Grant;
-pub const Request = struct { body: Bytes, credential: ?Bytes, cancel: *const os.Cancel, dispatch: ?Dispatch = null };
+pub const Payload = struct { body: Bytes, history: []const msg.Entry = &.{} };
+pub const Request = struct {
+    body: Bytes,
+    credential: ?Bytes,
+    cancel: *os.Cancel,
+    dispatch: ?Dispatch = null,
+    history: []const msg.Entry = &.{},
+    summary: bool = false,
+};
 pub const Provider = struct {
     ctx: *anyopaque,
+    /// The host chooses the wire protocol after resolving the current account.
+    projects_history: bool = false,
+    native_calls: bool = false,
     /// Borrow request data for the duration of this call. Null means finish the SSE stream.
     send: *const fn (*anyopaque, Request, *chat.Decoder) anyerror!?msg.Message,
     /// Verify availability without issuing a request; resolve request credentials later.
@@ -55,7 +66,7 @@ pub fn check(s: *Session, model: chat.Model) !void {
 }
 
 const recovery = @import("../recovery.zig");
-const Source = union(enum) { request: recovery.Policy, summary: Bytes, warm: struct { body: Bytes, window: Dispatch } };
+const Source = union(enum) { request: recovery.Policy, summary: Payload, warm: struct { body: Bytes, window: Dispatch } };
 const Receipt = struct { usage: ?msg.Usage, uncertain: bool };
 
 pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Source) !msg.Message {
@@ -68,8 +79,8 @@ pub fn send(s: *Session, arena: Allocator, decoder: *chat.Decoder, source: Sourc
     var direct: ?Receipt = null;
     const delivered = switch (source) {
         .request => |policy| turn(s, arena, decoder, policy, &direct),
-        .summary => |body| deliver(s, decoder, body, null, &direct),
-        .warm => |w| deliver(s, decoder, w.body, w.window, &direct),
+        .summary => |payload| deliver(s, decoder, payload, true, null, &direct),
+        .warm => |w| deliver(s, decoder, .{ .body = w.body }, false, w.window, &direct),
     };
     // Resolve cancellation once for both the caller and the span. A failed refresh always
     // reports the transport error; a turn also preserves a broken output stream.
@@ -96,15 +107,16 @@ fn turn(s: *Session, arena: Allocator, decoder: *chat.Decoder, policy: recovery.
     const transformed = if (s.hooks.transform) |f| try f(s.hooks.ctx, arena, history) else history;
     var model = decoder.model;
     if (policy.enabled and policy.maxTokens != null) model.output_limit = policy.limit((try recovery.contextEstimate(s, arena, transformed, model)).tokens);
-    const body = try @import("chat_context.zig").project(arena, model, transformed, if (policy.enabled) &decoder.usage else null);
+    decoder.model.output_limit = model.output_limit;
+    const body = if (s.provider.projects_history) "" else try @import("chat_context.zig").project(arena, model, transformed, if (policy.enabled) &decoder.usage else null);
     const start = if (s.warming != null) s.clock.now() else 0;
-    const answer = try deliver(s, decoder, body, null, receipt);
+    const answer = try deliver(s, decoder, .{ .body = body, .history = transformed }, false, null, receipt);
     try s.cancel.check();
-    if (s.warming) |w| if (decoder.input_known) w.remember(s, start, model, history, body, answer);
+    if (s.warming) |w| if (decoder.input_known and !s.provider.projects_history) w.remember(s, start, model, history, body, answer);
     return answer;
 }
 
-fn deliver(s: *Session, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch, receipt: *?Receipt) !msg.Message {
+fn deliver(s: *Session, decoder: *chat.Decoder, payload: Payload, summary: bool, dispatch: ?Dispatch, receipt: *?Receipt) !msg.Message {
     try s.cancel.check();
     if (decoder.model.virtual or routing.registered(s.router, decoder.model.provider, decoder.model.id)) return error.UnroutedVirtualModel;
     const grant = if (s.provider.credential) |get| try get(s.provider.ctx, decoder.model, &s.cancel) else null;
@@ -119,11 +131,21 @@ fn deliver(s: *Session, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch
     }
     // A successful transport return must flush the final SSE frame even if
     // cancellation races it. Callers check cancellation before using content.
-    const direct = try s.provider.send(s.provider.ctx, .{ .body = body, .credential = credential, .cancel = &s.cancel, .dispatch = dispatch }, decoder);
+    const direct = try s.provider.send(s.provider.ctx, .{
+        .body = payload.body,
+        .credential = credential,
+        .cancel = &s.cancel,
+        .dispatch = dispatch,
+        .history = if (s.provider.projects_history) payload.history else &.{},
+        .summary = summary,
+    }, decoder);
     if (direct) |response| {
         var answer = response;
-        if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending or answer.stopReason == .toolUse) return error.InvalidDirectResponse;
-        for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
+        if (answer.role != .assistant or answer.stopReason == null or answer.stopReason == .pending) return error.InvalidDirectResponse;
+        if (answer.stopReason == .toolUse) {
+            if (!s.provider.native_calls or summary or dispatch != null or s.model.virtual or decoder.started or answer.requestOutcomeUnknown == true) return error.InvalidDirectResponse;
+            try validateCalls(decoder.scratch, answer.content);
+        } else for (answer.content) |b| if (b == .call) return error.InvalidDirectResponse;
         if (routing.enabled and s.model.virtual) {
             const model = decoder.model;
             const api = @import("chat_context.zig").api;
@@ -140,4 +162,26 @@ fn deliver(s: *Session, decoder: *chat.Decoder, body: Bytes, dispatch: ?Dispatch
         return answer;
     }
     return decoder.finish();
+}
+
+fn validateCalls(gpa: Allocator, content: []const msg.Block) !void {
+    const limits = @import("../limits.zig");
+    const wire = @import("../protocol/wire.zig");
+    try limits.check(0, content.len, limits.max.blocks);
+    var bytes: usize = 0;
+    var found = false;
+    for (content, 0..) |block, i| {
+        if (block != .call) continue;
+        const call = block.call;
+        if (call.argumentsError != null or call.id.len == 0 or call.id.len > 1024 or call.name.len == 0 or call.name.len > 1024 or
+            !std.unicode.utf8ValidateSlice(call.id) or !std.unicode.utf8ValidateSlice(call.name)) return error.InvalidToolCall;
+        for (content[0..i]) |previous| if (previous == .call and std.mem.eql(u8, previous.call.id, call.id)) return error.DuplicateToolId;
+        try limits.check(bytes, call.arguments.bytes.len, limits.max.record);
+        bytes += call.arguments.bytes.len;
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        if (try wire.parse(scratch.allocator(), call.arguments.bytes) != .object) return error.InvalidToolArguments;
+        found = true;
+    }
+    if (!found) return error.MissingToolCall;
 }
