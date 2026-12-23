@@ -373,7 +373,7 @@ class SessionCases:
         self.assertEqual(restored[0]['messages'][2]['reasoning_opaque'],'latest')
 
     def test_jsonl_mixed_tool_images_and_signed_empty_thought_are_request_only(self):
-        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC'
         picture=dict(type='image',data=png,mimeType='image/png')
         mixed=[dict(type='text',text='start'),picture,picture,dict(type='text',text='end')]
         details=[dict(type='reasoning.encrypted',id='r1',data='opaque-detail',meta=[{'a':1,'b':2}])]

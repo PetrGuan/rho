@@ -695,9 +695,10 @@ pub const Session = struct {
         for (assistant.content) |block| if (block == .call) try calls.append(a, block.call);
         if (calls.items.len == 0) return false;
         if (self.journal) |journal| try journal.check();
+        runner.content_room = try self.history.resultRoom(assistant);
         const outcomes = try runner.dispatch(a, calls.items, null);
         for (calls.items, outcomes) |call, result| {
-            var m = try msg.Message.text(a, .toolResult, result.text);
+            var m = if (result.content) |content| msg.Message{ .role = .toolResult, .content = content } else try msg.Message.text(a, .toolResult, result.text);
             m.toolCallId = call.id;
             m.toolName = call.name;
             m.isError = result.is_error;

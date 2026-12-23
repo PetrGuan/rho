@@ -34,6 +34,7 @@ pub const Model = struct {
     name: Bytes,
     api: Bytes,
     input: []const Modality = &.{.text},
+    inputLimits: ?struct { images: struct { resize: msg.ImageLimits } } = null,
     output: ?[]const Modality = null,
     contextWindow: ?u64 = null,
     maxTokens: ?u64 = null,
@@ -149,7 +150,7 @@ const Layer = enum { cache, user, override };
 fn patch(model: *Model, info: Value, layer: Layer) !void {
     if (info != .object) return error.InvalidModel;
     for (info.object.keys(), info.object.values()) |key, v| {
-        const prop = std.meta.stringToEnum(enum { type, id, api, name, input, output, reasoning, contextWindow, maxTokens, cost, compat }, key) orelse {
+        const prop = std.meta.stringToEnum(enum { type, id, api, name, input, inputLimits, output, reasoning, contextWindow, maxTokens, cost, compat }, key) orelse {
             if (layer != .cache) return error.UnknownModelField;
             continue;
         };
@@ -157,6 +158,23 @@ fn patch(model: *Model, info: Value, layer: Layer) !void {
             .id, .type, .api => if (layer == .override) return error.IdentityOverride,
             .name => model.name = try text(v),
             .input => model.input = try modalities(v, false),
+            .inputLimits => {
+                if (layer == .cache) continue;
+                if (model.type != .chat or v != .object or v.object.count() != 1) return error.InvalidModelLimit;
+                const images = wire.field(v, "images") orelse return error.InvalidModelLimit;
+                const resize = wire.field(images, "resize") orelse return error.InvalidModelLimit;
+                if (images.object.count() != 1 or resize != .object) return error.InvalidModelLimit;
+                var profile: msg.ImageLimits = .{};
+                for (resize.object.keys(), resize.object.values()) |k, n| {
+                    const field_name = std.meta.stringToEnum(std.meta.FieldEnum(msg.ImageLimits), k) orelse return error.InvalidModelLimit;
+                    const limit = try positive(n);
+                    if (limit > @import("../limits.zig").max.frame) return error.InvalidModelLimit;
+                    switch (field_name) {
+                        inline else => |key_name| @field(profile, @tagName(key_name)) = @intCast(limit),
+                    }
+                }
+                model.inputLimits = .{ .images = .{ .resize = profile } };
+            },
             .output => model.output = if (model.type == .image) try modalities(v, true) else return error.InvalidModalities,
             .contextWindow => model.contextWindow = if (model.type != .image) try positive(v) else return error.InvalidModelLimit,
             .maxTokens => model.maxTokens = if (model.type == .chat) try positive(v) else return error.InvalidModelLimit,

@@ -69,7 +69,7 @@ fn same(left: ?Bytes, right: ?Bytes) bool {
 
 fn checkBinding(old: *const cli.Options, new: *const cli.Options) !void {
     if (!same(old.model, new.model) or !same(old.base_url, new.base_url)) return error.RestartRequired;
-    inline for (.{ "provider", "thinking", "tools", "block_images", "retry", "compaction", "steering", "follow_up" }) |field| {
+    inline for (.{ "provider", "thinking", "tools", "block_images", "auto_resize", "retry", "compaction", "steering", "follow_up" }) |field| {
         if (!std.meta.eql(@field(old, field), @field(new, field))) return error.RestartRequired;
     }
 }
@@ -125,7 +125,8 @@ pub const State = struct {
         if (custom) self.switched_system = system;
         s.history.invalidateSystem(s.history.entries.items.len);
         s.system = system;
-        s.model = .{ .id = item.id, .thinking = @tagName(item.thinking), .images = s.model.images, .require_finish = s.model.require_finish };
+        s.model = .{ .id = item.id, .thinking = @tagName(item.thinking), .images = s.model.images, .require_finish = s.model.require_finish, .auto_resize = s.model.auto_resize };
+        item.configure(&s.model);
         if (s.warming) |w| w.plan = null;
         s.generation = next;
     }

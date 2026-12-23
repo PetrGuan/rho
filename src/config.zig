@@ -102,6 +102,7 @@ const View = struct {
     base_url: ?Bytes = null,
     thinking: cli.Thinking = .off,
     block_images: bool = false,
+    auto_resize: bool = true,
     skill_commands: bool = true,
     theme: ?Bytes = null,
     true_color: ?bool = null,
@@ -151,6 +152,10 @@ const View = struct {
             if (flag != .bool) return error.InvalidSetting;
             self.skill_commands = self.skill_commands and flag.bool;
         }
+        if (!project) if (wire.field(try child(data, "images"), "autoResize")) |value| {
+            if (value != .bool) return error.InvalidSetting;
+            self.auto_resize = value.bool;
+        };
         if (wire.field(try child(data, "images"), "blockImages")) |value| {
             if (value != .bool) return error.InvalidSetting;
             // A project may restrict image transmission, never relax the user's restriction.
@@ -316,6 +321,7 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     };
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
+    options.auto_resize = view.auto_resize;
     options.skill_commands = view.skill_commands;
     if (options.theme == null) if (view.theme) |name| {
         options.theme = try owned.dupe(u8, name);

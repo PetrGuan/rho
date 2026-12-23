@@ -68,7 +68,7 @@ if sys.argv[1:2]==['--client-probe']:
 HEADLESS='--headless' in sys.argv[1:]
 if HEADLESS: sys.argv.remove('--headless')
 PROMPT = ['--no-session', '--system-prompt', SYSTEM, '-p', 'inspect']
-READ = dict(name='read', description='Read a text file within the working directory. Returns at most 2000 lines or 50KB. Use offset (1-based) and limit to continue.',
+READ = dict(name='read', description='Read a text file or image within the working directory. Text returns at most 2000 lines or 50KB. Use offset (1-based) and limit to continue.',
             parameters=dict(type='object', required=['path'], properties=dict(path=dict(type='string'),
                 offset=dict(type='integer', minimum=1), limit=dict(type='integer', minimum=0)), additionalProperties=False))
 MISSING = "ENOENT: no such file or directory, access '$WORK/missing.txt'"
@@ -280,7 +280,7 @@ class Case(ConfigCases, InstructionCases, ResourceCases, ReloadCases, ReportCase
         self.assertEqual((p.returncode,p.stdout,req), (1,b'',[]))
 
     def test_images_retain_bytes_or_only_a_hint(self):
-        data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC'
         (self.wd/'one.bin').write_bytes(base64.b64decode(data))
         (self.wd/'bad.png').write_bytes(b'\x89PNG\r\n\x1a\nbroken')
         p, req, _ = self.replay([stream([dict(content='ok')])]*2, ['-p','@one.bin','@bad.png','check','second'])

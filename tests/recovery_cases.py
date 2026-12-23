@@ -238,7 +238,7 @@ class RecoveryCases:
 
     def test_auto_recovery_cannot_summarize_away_a_new_image_and_prompt(self):
         self.auto_settings();self.recovery_log()
-        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC')
         for args,count in ((['--session','context'],3),(['--session-id','empty'],1)):
             def respond(p,i):
                 if i==0:p.reply(REFUSED,400)
@@ -315,7 +315,7 @@ class RecoveryCases:
 
     def test_auto_blocked_images_cost_one_placeholder_not_four_attachments(self):
         self.auto_settings(contextWindow=4096,reserveTokens=512,keepRecentTokens=8,maxTokens=1024);self.recovery_log()
-        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC')
         with self.rpc('--session','context','--model','m','--block-images',script=dict(responses=[completion('part',60,12,'length'),summary('memo'),summary('done')])) as c:
             c.call('prompt',message='photo',images=[image]*4);c.until('agent_settled')
             end,=events(c,'compaction_end');self.assertTrue(end['willRetry'])
@@ -327,7 +327,7 @@ class RecoveryCases:
 
     def test_auto_old_image_usage_cannot_erase_newly_visible_attachments(self):
         self.auto_settings(contextWindow=4096,reserveTokens=512,keepRecentTokens=8,maxTokens=1024);log=self.recovery_log()
-        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC')
         with self.rpc('--session','context','--model','m','--block-images',script=dict(responses=[completion('answer',100)])) as c:
             c.call('prompt',message='photo',images=[image]*4);c.until('agent_settled')
             self.assertFalse(events(c,'compaction_start'))

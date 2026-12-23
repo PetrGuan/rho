@@ -367,6 +367,8 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         .steering = .{ .mode = if (options.steering == .all) .all else .one },
         .follow_up = .{ .mode = if (options.follow_up == .all) .all else .one },
     };
+    agent.model.auto_resize = options.auto_resize;
+    @import("models/scope.zig").configureImages(options.scoped_models, &agent.model);
     history.* = .{};
     defer agent.deinit();
     // RPC has joined its worker here. Never attempt to repair a broken protocol stream.

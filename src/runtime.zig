@@ -83,6 +83,7 @@ pub const Timing = struct {
 /// Final data borrows the job's arena through join and drain. Updates own independent bytes.
 pub const Result = struct {
     text: Bytes,
+    content: ?[]const @import("protocol/message.zig").Block = null,
     structured: ?@import("protocol/wire.zig").Structured = null,
     details: ?@import("protocol/wire.zig").Raw = null,
     is_error: bool = false,

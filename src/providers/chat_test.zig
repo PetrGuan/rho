@@ -171,18 +171,22 @@ test "text-only requests replace runs of images without rewriting the mixed resu
     const a = pool.allocator();
     var log: msg.History = .{};
     defer log.deinit(t.allocator);
-    const image: msg.Block = .{ .image = .{ .mimeType = "image/png", .data = "YWJj" } };
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
+    const image: msg.Block = .{ .image = .{ .mimeType = "image/png", .data = png } };
     const mixed = [_]msg.Block{ .{ .text = "start" }, image, image, .{ .text = "end" } };
     _ = try log.append(t.allocator, .{ .role = .user, .content = &mixed });
     _ = try log.append(t.allocator, .{ .role = .assistant, .stopReason = .toolUse, .content = &.{ call("a"), call("b") } });
     _ = try log.append(t.allocator, .{ .role = .toolResult, .toolCallId = "a", .content = &mixed });
     const text = try chat.request(a, .{ .id = "mock", .images = .text_only }, log.entries.items);
     try t.expectEqual(2, std.mem.count(u8, text, "model does not support images"));
-    try t.expect(std.mem.find(u8, text, "YWJj") == null);
+    try t.expect(std.mem.find(u8, text, png) == null);
     const visual = try chat.request(a, .{ .id = "mock" }, log.entries.items);
-    try t.expectEqual(4, std.mem.count(u8, visual, "YWJj"));
+    try t.expectEqual(4, std.mem.count(u8, visual, png));
     try t.expect(std.mem.find(u8, visual, "No result provided").? < std.mem.find(u8, visual, "Attached image(s)").?);
     try t.expectEqualDeep(@as([]const msg.Block, &mixed), log.entries.items[2].message.content);
+    _ = try log.append(t.allocator, .{ .role = .user, .content = &.{ .{ .text = "keep" }, .{ .image = .{ .data = "YWJj", .mimeType = "image/png" } } } });
+    const repaired = try chat.request(a, .{ .id = "mock" }, log.entries.items);
+    try t.expect(std.mem.find(u8, repaired, "YWJj") == null and std.mem.find(u8, repaired, "keep") != null);
 }
 
 test "missing finish reason requires explicit compatibility and a transport terminator" {

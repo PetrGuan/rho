@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const Image = struct { data: Bytes, mimeType: Bytes };
+pub const ImageLimits = struct { maxWidth: u32 = 2000, maxHeight: u32 = 2000, maxBytes: u32 = 4608 * 1024 };
 pub const Thought = struct {
     type: enum { thinking } = .thinking,
     thinking: Bytes,
@@ -382,7 +383,10 @@ pub const History = struct {
     }
     /// Bound the entire batch before dispatch. The owner appends only its results until turn_end.
     pub fn checkResults(self: *const History, assistant: Message) !void {
-        if (assistant.stopReason != .toolUse and assistant.stopReason != .length) return;
+        _ = try self.resultRoom(assistant);
+    }
+    pub fn resultRoom(self: *const History, assistant: Message) !usize {
+        if (assistant.stopReason != .toolUse and assistant.stopReason != .length) return 0;
         var used = self.bytes;
         for (assistant.content) |b| {
             if (b != .call) continue;
@@ -395,6 +399,7 @@ pub const History = struct {
             if (payload > limits.max.record / 6 or cost > limits.max.history - used) return error.ToolResultsExceedHistoryBudget;
             used += cost;
         }
+        return limits.max.history - used;
     }
 
     pub fn undoAppend(self: *History) void {
