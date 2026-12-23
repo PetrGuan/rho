@@ -35,3 +35,11 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 - 仅当有初始活动工具且启用原生变更时，才在初始声明后追加延迟占位工具，并以 `tool_addition` / `tool_removal` 表达变化；否则提交当前活动工具。`strict` 按工具名选择 `prefer` 或 `require`。
 - `anthropic.run` 只对开始前的 HTTP 400 `invalid_request_error` 且命中已知 strict 限制的拒绝降级一次；`require` 不降级。已接受的流只读一次，读失败、取消和宿主回调抛错不重发。宿主把最终消息分配在传入的结果 arena，不借用临时请求体。
 - `Session` 限同一会话、端点和账户，结束后释放。可选线程续接先核对模型、工具、系统提示和历史前缀，使用前消费句柄，只有最新请求的正常回复可登记。缺回复 ID、实际回退模型、错误或截断均不登记。已知线程拒绝与 strict 降级分别限制次数。见[本地假传输用例](../src/providers/anthropic_test.zig)。
+
+## Copilot 与 OpenRouter 账号目录
+
+与 Pi 的差异：工具能力只过滤聊天模型，分类器无需支持工具调用；账号报价中缺失或无效的单项沿用基础费率，显式零价仍生效。
+
+[`copilot.Account`](../src/providers/copilot.zig) 接收宿主提取的模型 ID 列表或合成 `/models` 响应，不读登录文件。缺失列表不限制相应类型，显式空列表禁止该类型。`route` 保留聊天模型的协议，只给分类路由补 `/v1`。`headers` 根据最后一轮设置发起方，并检查可见历史的用户与工具图片；禁图时不发视觉标记。
+
+[`openrouter.personalize`](../src/providers/openrouter.zig) 只覆盖聊天模型，宿主按 `userModelsUrl` 自行获取目录；没有账号时直接用原目录。与 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/providers/openrouter-user-models.ts#L25) 不同，宿主负责超时和鉴权。`chat.Decoder` 按供应商 ID 或 HTTPS 主机识别 OpenRouter，保留原生终止原因；仅无可见输出的 `stop.MALFORMED_RESPONSE` 转成错误。`applyBill` 仅用完整的报告总价覆盖估计总价，BYOK 只加一次上游费用。以上均为离线接口，不代表真实账号权限。
