@@ -33,6 +33,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mcp.addImport("system", header);
+    const sandbox = b.addModule("rho_sandbox", .{
+        .root_source_file = b.path("src/sandbox.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sandbox.addImport("system", header);
     app.addOptions("features", options);
     app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const exe = b.addExecutable(.{ .name = "rho", .root_module = app });

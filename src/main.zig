@@ -422,6 +422,7 @@ test {
     _ = @import("auth/runtime_test.zig");
     _ = @import("auth/rotation_test.zig");
     _ = @import("mcp.zig");
+    _ = @import("sandbox.zig");
     _ = @import("models/store_test.zig");
     _ = @import("models/compose.zig");
     _ = @import("models/refresh_test.zig");
