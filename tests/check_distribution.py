@@ -54,6 +54,11 @@ def source(pi):
         texts={n:archive.extractfile(n).read() for n in NOTICES}
     assert texts['LICENSE']==upstream('LICENSE')
     notices=texts['THIRD_PARTY_NOTICES'];assert PI_SHA.encode() in notices
+    oklab=upstream('packages/tui/src/oklab.ts').split(b'*/',1)[0]
+    copyright='Copyright (c) 2021 Björn Ottosson'.encode()
+    assert copyright in oklab and copyright in notices
+    permission=oklab[oklab.index(b'Permission is hereby granted'):].replace(b'\n *',b' ')
+    assert b' '.join(permission.split()) in b' '.join(notices.split())
     assert sha256(notices[notices.index(b'The MIT License (Expat)'):])==ZIG_LICENSE_SHA256
     return commit,texts
 

@@ -99,6 +99,19 @@ pub const TrustCommand = enum { status, yes, no, clear };
 pub const Management = union(enum) { trust: TrustCommand, user: Bytes, project: Bytes };
 pub const QueueMode = enum { @"one-at-a-time", all };
 
+// Check the setting before resource discovery. A well-formed name may still be unavailable.
+pub fn themeNames(value: Bytes) !struct { light: Bytes, dark: Bytes } {
+    if (value.len > 256) return error.InvalidTheme;
+    const pair = std.mem.cutScalar(u8, value, '/') orelse .{ value, value };
+    const light = try trimPipe(pair[0]);
+    const dark = try trimPipe(pair[1]);
+    for ([_]Bytes{ light, dark }) |name| {
+        if (name.len == 0 or name[0] == '-' or std.mem.findAny(u8, name, "/\\") != null) return error.InvalidTheme;
+    }
+    for (value) |b| if (b < 32 or b == 127) return error.InvalidTheme;
+    return .{ .light = light, .dark = dark };
+}
+
 pub const Options = struct {
     show_help: bool = false,
     show_version: bool = false,
@@ -135,6 +148,8 @@ pub const Options = struct {
     import_here: bool = false,
     steering: QueueMode = .@"one-at-a-time",
     follow_up: QueueMode = .@"one-at-a-time",
+    theme: ?Bytes = null,
+    true_color: ?bool = null,
     needs_resources: bool = false,
     no_context_files: bool = false,
     no_skills: bool = false,
@@ -375,6 +390,10 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
             const value = try take(argv, &i);
             if (value.len == 0 or value.len > 8192 or starts(value, "--")) return error.InvalidModelScope;
             o.scope = value;
+        } else if (eql(arg, "--use-theme")) {
+            const value = try take(argv, &i);
+            _ = try themeNames(value);
+            o.theme = value;
         } else if (member(arg, &.{ "--extension", "-e", "--theme" })) {
             // Recognize Pi resume arguments without pretending to run the requested resources.
             _ = try take(argv, &i);
@@ -454,6 +473,7 @@ pub fn parse(arena: Allocator, argv: []const Bytes) !Options {
     if ((o.presentation or o.export_name != null) and (o.export_name == null or o.context_edit != null)) return error.InvalidManagementOptions;
     if ((o.context_edit != null or o.export_name != null) and (o.session == null or o.session.? != .open or o.expected_model != null or o.provider != null or o.explicit_thinking or o.system != null or o.append.items.len != 0)) return error.InvalidManagementOptions;
     const admin = o.management != null or o.context_edit != null or o.export_name != null or (o.session != null and (o.session.? == .list or o.session.? == .import));
+    if (o.theme != null and (admin or o.list_models != null or o.refresh_models)) return error.InvalidManagementOptions;
     if (o.scope != null and (admin or o.list_models != null or o.expected_model != null)) return error.InvalidManagementOptions;
     if (o.import_here and (o.session == null or o.session.? != .import)) return error.InvalidManagementOptions;
     if (admin and (o.session_name != null or o.print or o.selected != null or o.messages.items.len != 0 or o.files.items.len != 0 or o.allow_write or o.allow_shell)) return error.InvalidManagementOptions;

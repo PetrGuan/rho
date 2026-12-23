@@ -126,8 +126,8 @@ pub const Reports = struct {
         self.last = state;
     }
     pub fn negotiated(self: *Reports) !void {
-        if (!self.term.status_pending) return;
-        self.term.status_pending = false;
+        if (!self.term.palette.status_pending) return;
+        self.term.palette.status_pending = false;
         self.term.status_supported = true;
         try self.set(self.state);
     }

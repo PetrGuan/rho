@@ -103,6 +103,8 @@ const View = struct {
     thinking: cli.Thinking = .off,
     block_images: bool = false,
     skill_commands: bool = true,
+    theme: ?Bytes = null,
+    true_color: ?bool = null,
     resources: rules.Settings = .{},
     compaction: @import("recovery.zig").Policy = .{},
     retry: @import("retry.zig").Policy = .{},
@@ -132,6 +134,13 @@ const View = struct {
         if (!project) if (try field(data, "defaultProvider")) |name| {
             self.provider = std.meta.stringToEnum(ProviderId, name) orelse return error.UnsupportedProvider;
         };
+        if (try field(data, "theme")) |setting| {
+            _ = try cli.themeNames(setting);
+            self.theme = setting;
+        }
+        if (wire.field(try child(data, "terminal"), "trueColor")) |v| {
+            self.true_color = if (v == .bool) v.bool else if (v == .string and std.mem.eql(u8, v.string, "auto")) null else return error.InvalidSetting;
+        }
         if (try field(data, "defaultModel")) |name| self.model = name;
         if (try field(data, "defaultThinkingLevel")) |level| self.thinking = std.meta.stringToEnum(cli.Thinking, level) orelse return error.InvalidSetting;
         if (try field(data, "steeringMode")) |mode| self.steering = std.meta.stringToEnum(cli.QueueMode, mode) orelse return error.InvalidSetting;
@@ -308,6 +317,10 @@ pub fn start(owned: Allocator, gpa: Allocator, cwd: Bytes, options: *cli.Options
     if (!options.explicit_thinking) options.thinking = chosen.thinking;
     options.block_images = options.block_images or view.block_images;
     options.skill_commands = view.skill_commands;
+    if (options.theme == null) if (view.theme) |name| {
+        options.theme = try owned.dupe(u8, name);
+    };
+    options.true_color = view.true_color;
     options.compaction = user_view.compaction;
     if (options.compaction.enabled) options.compaction.validate() catch return error.InvalidUserSettings;
     options.retry = user_view.retry;

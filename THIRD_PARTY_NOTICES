@@ -39,7 +39,8 @@ terminal keyboard negotiation, input framing, history, editor word wrapping,
 visual navigation, folded paste rules and labels, undo snapshots, slash and
 file completion and stale-result handling, program status and
 resume reporting, alternate-screen scrolling and literal transcript search,
-row updates, terminal lifecycle and
+row updates, terminal lifecycle, theme selection, dark/light accent tokens,
+terminal color reporting and appearance detection, and
 Kitty image sizing, cropping and graphics sequences. tests/fixtures contains normalized output from the
 pinned Pi CLI using synthetic input, not user session logs. docs/pi-files.md
 indexes the upstream repository; an index entry does not imply redistribution.
@@ -48,6 +49,20 @@ src/models/openai.generated.zon is a projection of OpenAI model data from
 @earendil-works/pi-ai 1.10.0, dist/providers/data/openai.json (MIT, same
 copyright and license as Pi above). It contains metadata, not an OAuth client,
 account entitlement, or a bundled service.
+
+Oklab lightness (adapted via Pi packages/tui/src/oklab.ts)
+https://bottosson.github.io/posts/colorpicker/
+Copyright (c) 2021 Björn Ottosson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions: The above copyright
+notice and this permission notice shall be included in all copies or
+substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
 
 Zig 0.17.1 (standard library and compiler-provided runtime code)
 https://ziglang.org/download/

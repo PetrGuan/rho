@@ -41,6 +41,7 @@ pub const Token = struct {
     end: usize,
     raw: Bytes,
     command: bool = false,
+    theme: bool = false,
     delimiter: ?u8 = null,
     arguments: bool = false,
     mention: bool = false,
@@ -69,6 +70,9 @@ pub const Token = struct {
             if (after.len != 0 and !startsSpace(after)) return null;
             const rest = cli.trimPipe(after) catch return null;
             return .{ .start = 0, .end = cursor, .command = true, .raw = prefix[1..], .space = after.len == 0, .delimiter = if (after.len == 0) null else after[0], .arguments = rest.len != 0 };
+        }
+        if (after.len == 0 and start == "/theme ".len and std.mem.startsWith(u8, before, "/theme ")) {
+            return .{ .start = 0, .end = cursor, .command = true, .theme = true, .raw = prefix };
         }
         // Built-in arguments are opaque IDs, export names or summary instructions, not paths.
         if (start > 0) {
@@ -108,6 +112,12 @@ fn addCommand(a: Allocator, list: *std.ArrayList(Item), token: Token, name: Byte
 
 pub fn slash(a: Allocator, token: Token, catalog: ?Catalog) ![]const Item {
     var list: std.ArrayList(Item) = .empty;
+    if (token.theme) {
+        if (catalog != null) for ([_]Bytes{ "system", "light", "dark", "light/dark" }) |name| {
+            if (std.ascii.startsWithIgnoreCase(name, token.raw)) try list.append(a, .{ .value = try a.print("/theme {s}", .{name}) });
+        };
+        return list.items;
+    }
     for (std.enums.values(commands.Builtin)) |action| {
         if (token.arguments and !commands.acceptsArguments(action, token.delimiter.?)) continue;
         if (catalog != null or commands.offline(action)) try addCommand(a, &list, token, @tagName(action));

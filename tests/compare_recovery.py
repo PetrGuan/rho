@@ -4,9 +4,8 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
-import tempfile
 from context_cases import message
-from contract import PI_SHA,Server,isolated,pack
+from contract import PI_SHA,Server,isolated,pack,temporary_home
 from recovery_cases import completion
 
 
@@ -31,11 +30,16 @@ def main(pi,app):
       const threshold=shouldCompact(used+output,contextWindow,{enabled:true,reserveTokens:1000});
       return [limit,overflow?'overflow':threshold?'threshold':null,overflow&&reason!=='stop'];
     })));'''
-    with tempfile.TemporaryDirectory() as tmp,Server([]) as peer:
+    with temporary_home() as tmp,Server([]) as peer:
         home=Path(tmp).resolve();work=home/'work';work.mkdir(mode=0o700);env=isolated(home)
         ref=json.loads(sp.check_output([shutil.which('node'),'--input-type=module','-e',source],input=pack(cases).encode(),cwd=pi,env=env,timeout=30))
         assert len(ref)==len(cases)
-        def run(*args):return sp.run([app,*args],cwd=work,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=6,check=True).stdout
+        def run(*args):
+            result=sp.run([app,*args],cwd=work,env=env,stdin=sp.DEVNULL,capture_output=True,timeout=6)
+            if result.returncode:
+                print('rho exit',result.returncode,'stdout bytes',len(result.stdout),'ResourceRootsChanged',b'ResourceRootsChanged' in result.stderr,file=sys.stderr)
+                result.check_returncode()
+            return result.stdout
         policy=dict(enabled=True,contextWindow=10000,reserveTokens=1000,keepRecentTokens=2)
         run('--set-settings',pack(dict(compaction=policy)))
         peer.script.append(completion('sample'))

@@ -638,7 +638,7 @@ class TranscriptCases:
         self.env.pop('NO_COLOR',None);self.context_log(conversation(2))
         with terminal(self,'--session','context',script={}) as t:
             t.until(READY);t.send(F6);t.until(ALT);start=t.mark;t.until(END);frame=t.data[start:t.mark]
-            self.assertIn(b'\x1b[1;36mHistory 4/4 (read only)\x1b[0m',frame)
+            self.assertIn(b'\x1b[1;38;5;5mHistory 4/4 (read only)\x1b[0m',frame)
             self.assertEqual(frame.count(b'\x1b[7m'),1);self.assertIn(b'\x1b[7m>A answer-001\x1b[0m',frame)
             t.send(UP);t.until(END);t.send(F6);returned(t);t.send(b'\x04')
         alt,main=t.data.split(MAIN);self.assertIn(b'\x1b[7m>U question-001\x1b[0m',alt)

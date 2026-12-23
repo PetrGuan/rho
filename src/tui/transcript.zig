@@ -44,6 +44,10 @@ const Paint = union(enum) {
     blank,
     entry: struct { index: usize, selected: bool, hit: ?search.Hit },
     detail: usize,
+
+    fn headingStyle(self: Paint) bool {
+        return self == .heading or self == .find_heading or (self == .help and self.help == 0);
+    }
 };
 const Frame = struct {
     size: tty.Size,
@@ -87,6 +91,7 @@ pub const View = struct {
     scroll: usize = 0,
     wrapped: usize = 0,
     last: ?Frame = null,
+    last_accent: @import("../platform/colors.zig").Accent = .{ .ansi = 5 },
 
     pub fn deinit(self: *View) void {
         self.endFind();
@@ -363,28 +368,33 @@ pub const View = struct {
             .hit = self.hit,
         };
         const full = self.last == null or !std.meta.eql(self.last.?.size, size) or self.last.?.detail != frame.detail;
-        if (!full and std.meta.eql(self.last.?, frame)) return;
+        const recolor = term.color and !std.meta.eql(term.accent, self.last_accent);
+        const unchanged = !full and std.meta.eql(self.last.?, frame);
+        if (unchanged and (!recolor or !frame.row(0).headingStyle())) return;
         var next: kitty.Slots = undefined;
-        if (self.pictures.count != 0) next = self.placements(frame);
+        if (!unchanged and self.pictures.count != 0) next = self.placements(frame);
         try term.write("\x1b[?2026h");
         // ED 2 can evict unplaced Kitty data; only reuse an upload on incremental frames.
-        try term.graphics.erase(term, if (full or self.pictures.count == 0) null else &next);
+        if (!unchanged) try term.graphics.erase(term, if (full or self.pictures.count == 0) null else &next);
         if (full) try term.write("\x1b[2J\x1b[H");
         for (0..size.rows) |y| {
             const item = frame.row(y);
             if (full and item == .blank) continue;
-            if (!full and std.meta.eql(item, self.last.?.row(y))) continue;
+            if (!full and !(recolor and item.headingStyle()) and std.meta.eql(item, self.last.?.row(y))) continue;
             var buf: [32]u8 = undefined;
             try term.write(try std.fmt.bufPrint(&buf, "\x1b[{d};1H\x1b[2K", .{y + 1}));
-            const highlight = term.color and (item == .heading or (item == .entry and item.entry.selected));
-            if (highlight) try term.write(if (item == .heading) "\x1b[1;36m" else "\x1b[7m");
+            const highlight = term.color and (item.headingStyle() or (item == .entry and item.entry.selected));
+            if (highlight) {
+                if (item.headingStyle()) try term.highlight() else try term.write("\x1b[7m");
+            }
             try self.drawRow(term, s, frame, item);
             if (highlight) try term.write("\x1b[0m");
         }
         // Cell-backed terminals lose any image row touched by a later line clear.
-        if (self.pictures.count != 0) try term.graphics.draw(term, self.scratch.gpa, &next);
+        if (!unchanged and self.pictures.count != 0) try term.graphics.draw(term, self.scratch.gpa, &next);
         try term.write("\x1b[?2026l");
         self.last = frame;
+        self.last_accent = term.accent;
     }
     fn drawRow(self: *View, t: *tty.Terminal, s: *const Session, frame: Frame, item: Paint) !void {
         const width = @max(1, frame.size.columns -| 1);

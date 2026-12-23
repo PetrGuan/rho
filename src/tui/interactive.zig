@@ -18,8 +18,8 @@ const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
 const Bytes = []const u8;
 
-pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n";
-const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /session  /bug  /export [NAME]  /quit\r\n";
+pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n      --use-theme NAME   Interactive only: system, light, dark or LIGHT/DARK for this run\n";
+const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -41,6 +41,7 @@ const Ui = struct {
     out: *modes.Output,
     term: *tty.Terminal,
     reporter: reports.Reports,
+    theme: @import("theme.zig").Controller = .{},
     run: Run,
     parser: input.Parser,
     editor: Editor,
@@ -63,7 +64,7 @@ const Ui = struct {
     fn banner(self: *Ui) !void {
         const t = self.term;
         const model = self.out.session.model;
-        if (t.color) try t.write("\x1b[1;36m");
+        try t.highlight();
         try t.write("ρ Rho");
         if (t.color) try t.write("\x1b[0m");
         try t.write("  ·  ");
@@ -94,12 +95,23 @@ const Ui = struct {
         try self.term.draft(text[start..to], multiline);
     }
     fn draw(self: *Ui) !void {
-        if (!self.redraw or self.run.active() or self.stopping) return;
-        self.redraw = false;
-        if (self.parser.in_view) return self.view.paint(self.term, self.out.session);
+        if (self.stopping or self.pause) return;
         const t = self.term;
         const text = self.editor.text.items;
+        const changed = try t.updateColors();
+        if (changed) self.theme.rebuild(t.palette.current);
+        if (self.run.active() or (!self.redraw and !changed)) return;
+        if (t.color) {
+            const choices = self.picker.choices();
+            const preview_text = if (choices.len != 0) choices[self.picker.selected].value else if (self.theme.dismissed == self.editor.version) "" else text;
+            const accent = self.theme.preview(preview_text);
+            if (!self.redraw and std.meta.eql(t.accent, accent)) return;
+            t.accent = accent;
+        }
+        self.redraw = false;
+        if (self.parser.in_view) return self.view.paint(t, self.out.session);
         if (t.ansi) {
+            try t.highlight();
             try t.write("\r\x1b[2K");
         } else {
             if (text.len > 0) try self.newline();
@@ -112,10 +124,13 @@ const Ui = struct {
         if (cols < 4) {
             if (self.picker.active != null) self.hold_enter = true;
             self.picker.dismiss();
-            return t.write(">");
+            try t.write(">");
+            if (t.color) try t.write("\x1b[0m");
+            return;
         }
         try t.write("> ");
-        if (self.picker.choices().len != 0) return self.drawChoice(cols - 3);
+        if (t.color) try t.write("\x1b[0m");
+        if (self.picker.choices().len != 0) return self.picker.draw(t, self.editor.gpa, cols - 3);
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
         try t.write(view.prefix);
@@ -128,24 +143,6 @@ const Ui = struct {
             try t.write(view.suffix);
             if (t.ansi) try t.write("\x1b8");
         }
-    }
-    fn drawChoice(self: *Ui, width: usize) !void {
-        const items = self.picker.choices();
-        const index = self.picker.selected;
-        var buf: [32]u8 = undefined;
-        const counter = try std.fmt.bufPrint(&buf, "[{d}/{d}] ", .{ index + 1, items.len });
-        const head = if (counter.len + 4 <= width) counter else "";
-        try self.term.write(head);
-        var label = Editor{ .gpa = self.editor.gpa };
-        defer label.deinit();
-        try label.loadDraft(std.mem.trimEnd(u8, items[index].value, " "));
-        label.cursor = 0;
-        const room = width - head.len;
-        var view = try label.window(room);
-        if (view.end == label.text.items.len) return self.term.display(label.text.items, false);
-        view = try label.window(room -| 1);
-        try self.term.display(label.text.items[0..view.end], false);
-        try self.term.write(">");
     }
     fn updatePicker(self: *Ui, result: anyerror!completion.Update) !void {
         const update = result catch |err| switch (err) {
@@ -285,6 +282,7 @@ const Ui = struct {
         try self.reporter.set(.idle);
         if (result.data != null) try self.term.write("[Branch summary saved]\r\n");
         if (result.draft) |text| try self.editor.loadDraft(text);
+        if (@hasDecl(@import("root"), "barrier") and self.parser.state == .esc) @import("root").barrier("RHO_TEST_DRAFT_FD");
         try self.term.write(if (result.draft == null) "[Branch selected]\r\n" else "[Draft restored, not sent. Review before Enter.]\r\n");
     }
     fn submit(self: *Ui) !void {
@@ -375,6 +373,12 @@ const Ui = struct {
             self.editor.reset();
             return self.term.write("\r\n[Sharing unavailable · use /export for a local copy · nothing sent]\r\n");
         }
+        if (action == .theme) {
+            try self.newline();
+            try self.theme.select(self.term, command);
+            self.editor.reset();
+            return;
+        }
         if (action == .reload) {
             self.editor.reset();
             try self.newline();
@@ -389,6 +393,7 @@ const Ui = struct {
                 try self.term.write(@errorName(err));
                 return self.term.write("]\r\n");
             };
+            if (!try self.theme.configure(self.term, sources.current.theme, sources.current.true_color)) try self.term.write("[Theme unavailable · using system]\r\n");
             const catalog = sources.current.catalog;
             self.reporter.resources_ok = catalog.skill_commands or self.reporter.options.no_skills;
             try self.reporter.sync(true);
@@ -553,6 +558,17 @@ const Ui = struct {
     }
     pub fn key(self: *Ui, k: input.Key) !void {
         if (self.stopping or self.pause) return;
+        if (k == .report_guard or k == .report_timeout) {
+            if (k == .report_timeout and self.run.active()) {
+                self.parser.consumedTimeout();
+                try self.cancel();
+            }
+            if (self.dialog) |*d| d.invalid = true;
+            // Even an empty line can recover an old command through undo or recall.
+            self.review_on_submit = true;
+            self.editor.reviewed = .pending;
+            return;
+        }
         if (self.dialog != null) return self.answer(k);
         // A recall can replace a guarded draft with an older, even empty snapshot.
         if (!self.parser.in_view and (self.parser.check_submission or k == .review_restored or
@@ -624,6 +640,7 @@ const Ui = struct {
             if (k == .escape or (k == .enter and self.picker.waiting())) {
                 if (k == .escape) {
                     self.parser.dismissedEscape();
+                    self.theme.dismissed = self.editor.version;
                     self.editor.guardCommand(null);
                 }
                 self.hold_enter = true;
@@ -786,6 +803,12 @@ const Ui = struct {
             else => {},
         }
     }
+    // Releasing a borrowed event can start tools or a second positional prompt. Resolve
+    // a possible cancel first, without spinning on a readable worker pipe.
+    fn waitingForEscape(self: *const Ui) bool {
+        // A finished projection has no next action. Its draft handoff must own the suffix.
+        return self.run.change == null and self.parser.waitingForEscape() and !self.stopping and !self.pause and !self.out.session.cancel.stopped();
+    }
     fn event(self: *Ui) !void {
         if (self.run.change != null) return self.finishChange();
         const e = self.run.next() catch |err| blk: {
@@ -812,6 +835,10 @@ const Ui = struct {
         }
         self.out.session.request_uncertain = false;
         if (!self.completed) self.rest = &.{};
+        if (self.rest.len > 0 and self.review_on_submit) {
+            self.rest = &.{};
+            try self.term.write("[Ambiguous Escape · remaining command-line prompts not sent · review and re-enter manually]\r\n");
+        }
         if (self.rest.len > 0 and !self.stopping and !self.pause) {
             const next = self.rest[0];
             self.rest = self.rest[1..];
@@ -821,7 +848,11 @@ const Ui = struct {
         self.redraw = true;
     }
     fn loop(self: *Ui, initial: Bytes, images: []const msg.Block) !void {
+        const source = &self.out.sources.?.current;
+        const available = try self.theme.configure(self.term, source.theme, source.true_color);
         try self.term.start();
+        if (self.term.color) self.parser.palette = &self.term.palette;
+        if (!available) try self.term.write("[Theme unavailable · using system]\r\n");
         if (self.out.session.writes) |scope| if (scope.policy.files or scope.policy.shell) {
             scope.policy.host = .{ .ctx = self, .ask = ask, .alive = live };
         };
@@ -873,6 +904,8 @@ const Ui = struct {
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
             if ((self.parser.handoff != .none or self.hold_enter) and !self.stopping and !self.pause) {
+                // An old Alt+Enter may already finish in the first drain read, before EAGAIN.
+                if (self.parser.handoff == .draft and self.parser.partial()) self.parser.discardPartial();
                 const got = c.read(self.term.fd, &buf, buf.len);
                 if (got > 0) {
                     try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
@@ -895,7 +928,7 @@ const Ui = struct {
             }
             var fds = [_]c.pollfd{
                 .{ .fd = if (self.stopping or self.pause) -1 else self.term.fd, .events = c.POLL.IN, .revents = 0 },
-                .{ .fd = if (self.run.active()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = if (self.run.active() and !self.waitingForEscape()) self.run.fds[0] else -1, .events = c.POLL.IN, .revents = 0 },
                 .{ .fd = self.picker.watch(0, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
                 .{ .fd = self.picker.watch(1, self.parser.partial()), .events = c.POLL.IN, .revents = 0 },
             };
@@ -913,7 +946,7 @@ const Ui = struct {
                     if (c.errno(got) != .AGAIN and c.errno(got) != .INTR) return error.TerminalLost;
                 } else try self.parser.feed(buf[0..@intCast(got)], os.nowMs(.MONOTONIC), self);
             } else try self.parser.expire(os.nowMs(.MONOTONIC), self);
-            if (fds[1].revents != 0) try self.event();
+            if (fds[1].revents != 0 and !self.waitingForEscape()) try self.event();
             // A split escape sequence or paste may already be moving or replacing the draft.
             try self.updatePicker(self.picker.poll(&self.editor, !self.parser.partial() and fds[0].revents == 0));
         }
@@ -956,4 +989,5 @@ test {
     _ = input;
     _ = Editor;
     _ = reports;
+    _ = @import("theme.zig");
 }
