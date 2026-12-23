@@ -80,7 +80,9 @@ pub const Device = struct {
     pub const Result = union(enum) { pending, slow_down: ?u32, complete: auth.Credential };
 
     pub fn run(self: Device, clock: Clock, cancel: *const os.Cancel) !auth.Credential {
-        const window = try Window.start(clock, cancel, self.expires_ms);
+        return self.runWithin(try Window.start(clock, cancel, self.expires_ms));
+    }
+    pub fn runWithin(self: Device, window: Window) !auth.Credential {
         var interval = @max(1000, self.interval_ms orelse 5000);
         if (self.wait_first) try window.wait(interval);
         while (true) {

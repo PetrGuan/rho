@@ -160,6 +160,13 @@ pub fn lookup(dir: c_int, name: [*:0]const u8) !?c.Stat {
     };
 }
 
+pub const account_prefix = ".rho-account-";
+fn accountDirectory(part: Bytes) bool {
+    if (part.len != account_prefix.len + 64 or !std.ascii.startsWithIgnoreCase(part, account_prefix)) return false;
+    for (part[account_prefix.len..]) |c1| if (!std.ascii.isHex(c1)) return false;
+    return true;
+}
+
 /// These components remain reserved even with an overridden or missing HOME.
 pub fn checkModelWrite(name: Bytes) !void {
     var parts = std.mem.tokenizeScalar(u8, name, '/');
@@ -167,6 +174,7 @@ pub fn checkModelWrite(name: Bytes) !void {
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, ".")) continue;
         if (std.ascii.eqlIgnoreCase(part, ".pi")) return error.PiStateIsReadOnly;
+        if (accountDirectory(part)) return error.ProtectedCredential;
         if (rho and std.ascii.eqlIgnoreCase(part, "agent")) return error.AgentDirInProject;
         rho = std.ascii.eqlIgnoreCase(part, ".rho");
     }
@@ -444,6 +452,7 @@ pub const CredentialFiles = struct {
         if (auth or data) {
             var buf: os.DirectoryName = undefined;
             const parent = try buf.get(dir);
+            if (auth and accountDirectory(parent)) return error.ProtectedCredential;
             // The displaced copy can survive an interrupted cleanup after RENAME_SWAP.
             if (data and parent.len == ".rho-".len + 32 and std.ascii.startsWithIgnoreCase(parent, ".rho-")) return error.ProtectedCredential;
             if (auth and std.ascii.eqlIgnoreCase(parent, "agent")) {

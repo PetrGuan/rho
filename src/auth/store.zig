@@ -27,6 +27,19 @@ pub const OAuth = struct {
     access: Bytes,
     refresh: Bytes,
     expires: u64,
+    context: ?Context = null,
+
+    pub const Context = struct {
+        client_id: Bytes,
+        scope: Bytes,
+        nonce: ?Bytes = null,
+
+        fn same(left: ?Context, right: ?Context) bool {
+            if (left == null or right == null) return left == null and right == null;
+            return std.mem.eql(u8, left.?.client_id, right.?.client_id) and std.mem.eql(u8, left.?.scope, right.?.scope) and
+                std.mem.eql(u8, left.?.nonce orelse "", right.?.nonce orelse "");
+        }
+    };
     pub fn jsonStringify(_: OAuth, _: *std.json.Stringify) !void {
         @compileError("OAuth credentials are not output values");
     }
@@ -38,7 +51,7 @@ pub const Credential = union(Kind) {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
         return switch (self) {
             .api_key => |key| std.mem.eql(u8, key, other.api_key),
-            .oauth => |v| v.expires == other.oauth.expires and std.mem.eql(u8, v.access, other.oauth.access) and std.mem.eql(u8, v.refresh, other.oauth.refresh),
+            .oauth => |v| v.expires == other.oauth.expires and OAuth.Context.same(v.context, other.oauth.context) and std.mem.eql(u8, v.access, other.oauth.access) and std.mem.eql(u8, v.refresh, other.oauth.refresh),
         };
     }
     pub fn jsonStringify(_: Credential, _: *std.json.Stringify) !void {
@@ -66,6 +79,11 @@ fn validate(value: Credential) !void {
         .oauth => |oauth| {
             try bounded(oauth.access, 16384);
             try bounded(oauth.refresh, 16384);
+            if (oauth.context) |info| {
+                try bounded(info.client_id, 1024);
+                try bounded(info.scope, 4096);
+                if (info.nonce) |nonce| try bounded(nonce, 1024);
+            }
             if (oauth.expires > std.math.maxInt(i64)) return error.InvalidCredentialStore;
         },
     }
@@ -77,7 +95,15 @@ fn parseCredential(v: Value) !Credential {
     const kind = std.meta.stringToEnum(Kind, try required(v, "type")) orelse return error.InvalidCredentialStore;
     const result: Credential = switch (kind) {
         .api_key => if (v.object.count() == 2) .{ .api_key = try required(v, "key") } else return error.InvalidCredentialStore,
-        .oauth => if (v.object.count() == 4) .{ .oauth = .{ .access = try required(v, "access"), .refresh = try required(v, "refresh"), .expires = try wire.number(v, "expires") orelse return error.InvalidCredentialStore } } else return error.InvalidCredentialStore,
+        .oauth => blk: {
+            var context: ?OAuth.Context = null;
+            if (wire.field(v, "context")) |info| {
+                if (info != .object or info.object.count() != (if (wire.field(info, "nonce") != null) @as(usize, 3) else 2)) return error.InvalidCredentialStore;
+                context = .{ .client_id = try required(info, "client_id"), .scope = try required(info, "scope"), .nonce = try wire.str(info, "nonce") };
+            }
+            if (v.object.count() != (if (context != null) @as(usize, 5) else 4)) return error.InvalidCredentialStore;
+            break :blk .{ .oauth = .{ .access = try required(v, "access"), .refresh = try required(v, "refresh"), .expires = try wire.number(v, "expires") orelse return error.InvalidCredentialStore, .context = context } };
+        },
     };
     try validate(result);
     return result;
@@ -120,7 +146,7 @@ const Disk = struct {
             try w.objectField(@tagName(info.providerId));
             switch (value) {
                 .api_key => |key| try w.write(.{ .type = Kind.api_key, .key = key }),
-                .oauth => |oauth| try w.write(.{ .type = Kind.oauth, .access = oauth.access, .refresh = oauth.refresh, .expires = oauth.expires }),
+                .oauth => |oauth| try w.write(.{ .type = Kind.oauth, .access = oauth.access, .refresh = oauth.refresh, .expires = oauth.expires, .context = oauth.context }),
             }
         }
         try w.endObject();
@@ -155,10 +181,11 @@ const Deferred = struct {
     access: Bytes,
     refresh: Bytes,
     expires: u64,
+    context: ?OAuth.Context = null,
 
     fn fingerprint(a: Allocator, old: OAuth) ![32]u8 {
         var digest: [32]u8 = undefined;
-        const bytes = try wire.encode(a, .{ .access = old.access, .refresh = old.refresh, .expires = old.expires });
+        const bytes = try wire.encode(a, .{ .access = old.access, .refresh = old.refresh, .expires = old.expires, .context = old.context });
         defer a.free(bytes);
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         return digest;
@@ -169,11 +196,11 @@ const Deferred = struct {
         return digest;
     }
     fn save(lane: *Lane, id: Provider, previous: OAuth, value: OAuth) !void {
-        const record = Deferred{ .operation = lane.active orelse return error.InvalidCredentialLock, .provider = id, .before = try fingerprint(lane.arena, previous), .before_token = token(previous), .access = value.access, .refresh = value.refresh, .expires = value.expires };
+        const record = Deferred{ .operation = lane.active orelse return error.InvalidCredentialLock, .provider = id, .before = try fingerprint(lane.arena, previous), .before_token = token(previous), .access = value.access, .refresh = value.refresh, .expires = value.expires, .context = value.context };
         try lane.preserve(try wire.encode(lane.arena, record));
     }
     fn credential(self: Deferred) Credential {
-        return .{ .oauth = .{ .access = self.access, .refresh = self.refresh, .expires = self.expires } };
+        return .{ .oauth = .{ .access = self.access, .refresh = self.refresh, .expires = self.expires, .context = self.context } };
     }
     fn read(lane: *const Lane, id: Provider) !Deferred {
         const raw = try lane.saved();
@@ -443,6 +470,20 @@ pub const Store = struct {
     }
     pub fn check(self: *Store, id: Provider, cancel: *const os.Cancel) !Check {
         return self.inspect(id, .availability, cancel);
+    }
+    /// Borrow only the short-lived access value. The refresh credential stays in the store.
+    pub fn withAccess(self: *Store, id: Provider, cancel: *const os.Cancel, receiver: anytype) !void {
+        defer self.reader.forgetSecrets();
+        const state = try self.check(id, cancel);
+        if (state.pending == true) return error.RotationNeedsReview;
+        const lease = try self.reader.borrow(cancel, false) orelse return error.AccountNotLoggedIn;
+        defer lease.close();
+        try lease.check(cancel);
+        if (!Check.same(state.credentials, lease.version())) return error.CredentialChanged;
+        const current = lease.data.values[@backingInt(id)] orelse return error.AccountNotLoggedIn;
+        if (current != .oauth or current.oauth.context == null) return error.UnsupportedCredentialSource;
+        try state.verify(self, id, .oauth, cancel);
+        try receiver.accept(current.oauth.access, current.oauth.expires, current.oauth.context.?);
     }
     // A literal-only transport cannot reconcile a pending exchange, even if its marker disappears.
     fn needReview(self: *Store, id: Provider) error{RotationNeedsReview} {

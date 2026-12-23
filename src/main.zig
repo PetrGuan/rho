@@ -418,6 +418,7 @@ test {
     _ = @import("models/scope.zig");
     _ = @import("models/virtual_test.zig");
     _ = @import("auth/login.zig");
+    _ = @import("accounts.zig");
     _ = @import("auth/store_test.zig");
     _ = @import("auth/runtime_test.zig");
     _ = @import("auth/rotation_test.zig");
