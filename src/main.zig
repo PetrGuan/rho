@@ -424,6 +424,7 @@ test {
     _ = @import("mcp.zig");
     _ = @import("sandbox.zig");
     _ = @import("local_models.zig");
+    _ = @import("provider_protocols.zig");
     _ = @import("models/store_test.zig");
     _ = @import("models/compose.zig");
     _ = @import("models/refresh_test.zig");
