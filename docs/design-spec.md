@@ -83,6 +83,18 @@ argv / stdin / tty / signals
 
 **互调实测（非性能结论）**：macOS arm64、Zig 0.17.1 的临时样本中，Zig 通过 `extern fn rho_scan_lf(bytes: [*]const u8, len: usize) usize;` 调用按长度查找首个 LF 的 C 函数，和 Zig 逐字节参考实现对照。空输入、首字节 LF、内嵌 NUL、中文和无 LF 五个向量均一致。命令 `zig test bridge.zig -cflags -std=c23 -- scan.c -O ReleaseSmall` 及 ReleaseSafe、ReleaseFast 均退出 0。样本不属于 Rho 发行代码。
 
+### Z13 决策：保留 Zig，不引入 C 热点实现
+
+[#156](https://github.com/PetrGuan/rho/issues/156) 评审截至 `987aca1`。现有数据未将可重复的用户路径开销归因到单个叶函数，因此不增加第二套实现、ABI 或发行依赖。下面是 Apple M5、macOS 27.3、Zig 0.17.1 的**历史样本**，不是当前提交的性能结果，也不是 Zig 与 C 的对照。
+
+| 路径与原始数据 | 观察 | 不能据此推断 |
+|---|---|---|
+| [`ecdfe22` 标准版，恢复 1,000 条](measurements/m4-distribution-macos-arm64.json) | 50 次，ReleaseSmall P50/P95 为 9.5828/10.2957 ms、签名文件 923,728 B；ReleaseFast 为 7.7101/8.1387 ms、1,460,736 B。两档直接依赖均为 libSystem 和 libcurl。 | 改变的是整个程序的优化档，无法分离[日志读取](../src/store/reader.zig)、解析、分配与进程启动成本。 |
+| [`133ed85` 与 `ecdfe22` 的 RPC 首次 get_state](measurements/m4-distribution-ab-macos-arm64.json) | ReleaseSmall 三批交错，两个文件的 SHA-256 相同，合并 P50 仍为 3.3771 与 3.4125 ms。 | 同一二进制也有波动。这不是两种实现的 A/B，更不能把这次差值设为所有路径的噪声阈值。 |
+| [`54a5738` 已启动的离线 RPC 会话](measurements/m4-virtual-loop-macos-arm64.json) | ReleaseSmall，物理与虚拟路由各 50 次，P50/P95 分别为 0.2434/0.2572 和 0.2704/0.2828 ms。 | 虚拟路径另有路由决策和状态记录，不能把差值归给 [SSE 分帧](../src/protocol/wire.zig)或 UTF-8 扫描。 |
+
+重新评审的起点是同一功能档、合成输入和目标平台下的调用栈采样，能将主要成本定位到一个可替换函数。先排除等待、复制与算法问题。例如分帧须保留跨块 CRLF、无换行末帧与长度上限；[输出截断](../src/tools/command_output.zig)须保留跨块字符与尾部预算。若有证据再按本节固定借用、错误和释放契约，做空输入、NUL、多字节、边界和随机分块差分及适用的 ASan/UBSan 检查，按[§14](#s14)做至少三批同档交错比较。只提升微基准则撤回候选，保留 Zig 路径。系统 ABI 和可选 AppKit 桥属于平台能力，不是热点替换。
+
 <a id="s4"></a>
 ## 4. 内存所有权与资源上限
 
