@@ -61,6 +61,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     accounts.addImport("system", header);
+    const packages = b.addModule("rho_packages", .{
+        .root_source_file = b.path("src/packages.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    packages.addImport("system", header);
     const clipboard = b.addModule("rho_clipboard", .{
         .root_source_file = b.path("src/clipboard.zig"),
         .target = target,
