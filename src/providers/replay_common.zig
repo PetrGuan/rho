@@ -56,7 +56,9 @@ pub const Batch = struct {
     remaining: usize = 0,
 
     pub fn add(self: *Batch, a: Allocator, call: msg.Call) !Bytes {
-        const id = try mapId(a, call.id);
+        return self.addMapped(a, call, try mapId(a, call.id));
+    }
+    pub fn addMapped(self: *Batch, a: Allocator, call: msg.Call, id: Bytes) !Bytes {
         for (self.calls.items) |prior| if (eq(prior.id, id)) return error.ToolIdCollision;
         try limits.check(self.calls.items.len, 1, limits.max.blocks);
         try self.calls.append(a, .{ .source = call.id, .id = id, .name = call.name, .position = self.calls.items.len });

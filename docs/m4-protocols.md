@@ -36,6 +36,12 @@ Zig 模块 `rho_protocols` 使用 [Rho 消息类型](../src/protocol/message.zig
 - `anthropic.run` 只对开始前的 HTTP 400 `invalid_request_error` 且命中已知 strict 限制的拒绝降级一次；`require` 不降级。已接受的流只读一次，读失败、取消和宿主回调抛错不重发。宿主把最终消息分配在传入的结果 arena，不借用临时请求体。
 - `Session` 限同一会话、端点和账户，结束后释放。可选线程续接先核对模型、工具、系统提示和历史前缀，使用前消费句柄，只有最新请求的正常回复可登记。缺回复 ID、实际回退模型、错误或截断均不登记。已知线程拒绝与 strict 降级分别限制次数。见[本地假传输用例](../src/providers/anthropic_test.zig)。
 
+## Mistral Conversations
+
+[`mistral.run`](../src/providers/mistral.zig) 把请求体交给宿主的 `open`，宿主负责端点、鉴权和 HTTP 状态。只在等待响应头时使用 `Wait` 的单调时钟截止时间（默认 60 秒），打开失败由宿主清理。读正文时只传取消信号，宿主可另设空闲超时。也可直接向 `Decoder.feed` 传任意 SSE 字节分块。
+
+空字符串和空文本项不改变当前块。`partial` 只借出已生成内容，不包含工具解析缓冲；必须等 `finish` 成功且为 `toolUse` 才能执行。相较 [Pi](https://github.com/earendil-works/pi/blob/fae62104252ec8ff765fcac8ee16b9692033d66e/packages/ai/src/api/mistral-conversations.ts#L551)，缺失终态、调用身份冲突或参数不完整时拒绝执行，不靠 `[DONE]` 猜测。只重放同模型的非隐藏思考，非原生工具 ID 成对映射。模型显式支持且工具选择 strict 才启用；不支持时 `prefer` 关闭、`require` 报错。见[合成流与假时钟用例](../src/providers/mistral_test.zig)。
+
 ## Copilot 与 OpenRouter 账号目录
 
 与 Pi 的差异：工具能力只过滤聊天模型，分类器无需支持工具调用；账号报价中缺失或无效的单项沿用基础费率，显式零价仍生效。
