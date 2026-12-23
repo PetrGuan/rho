@@ -22,6 +22,7 @@ pub const Target = struct {
     maxTokens: ?u32 = null,
     maxThinking: msg.Thinking = .max,
     images: bool = true,
+    image_limits: msg.ImageLimits = .{},
     available: bool = true,
     virtual: bool = false,
 };
@@ -93,6 +94,8 @@ pub const Binding = struct {
             .thinking = @tagName(if (@backingInt(level) <= @backingInt(target.maxThinking)) level else target.maxThinking),
             .require_finish = s.model.require_finish,
             .images = if (target.images) s.model.images else .blocked,
+            .image_limits = target.image_limits,
+            .auto_resize = s.model.auto_resize,
             .output_limit = limit,
         }, .policy = policy };
     }

@@ -7,7 +7,23 @@ const suffix = @import("resolve.zig").suffix;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-pub const Member = struct { id: Bytes, thinking: msg.Thinking };
+pub const Member = struct {
+    id: Bytes,
+    thinking: msg.Thinking,
+    images: bool = true,
+    resize: msg.ImageLimits = .{},
+
+    pub fn configure(self: Member, model: *@import("../providers/chat_context.zig").Model) void {
+        if (model.images != .blocked) model.images = if (self.images) .enabled else .text_only;
+        model.image_limits = self.resize;
+    }
+};
+
+pub fn configureImages(items: []const Member, model: *@import("../providers/chat_context.zig").Model) void {
+    for (items) |item| if (std.mem.eql(u8, item.id, model.id)) return item.configure(model);
+    if (model.images != .blocked) model.images = .enabled;
+    model.image_limits = .{};
+}
 pub const List = struct {
     members: std.ArrayList(Member) = .empty,
     seen: std.StringHashMapUnmanaged(void) = .empty,

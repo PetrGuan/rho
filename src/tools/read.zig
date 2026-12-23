@@ -82,6 +82,7 @@ pub const File = struct {
 pub const Range = struct { offset: u64 = 1, limit: ?u64 = null };
 pub const Result = struct {
     text: Bytes,
+    image: ?@import("../protocol/message.zig").Image = null,
     file_lines: u64,
     selected_bytes: u64,
     first_line_bytes: u64,
@@ -173,6 +174,17 @@ pub fn read(arena: Allocator, cwd: Bytes, path: Bytes, range: Range, credentials
     try cancel.check();
     var file = try File.find(arena, cwd, path, credentials, cancel);
     defer file.close();
+    if (range.offset == 0) return error.InvalidOffset;
+    const images = @import("../attachments.zig");
+    var prefix: [32]u8 = undefined;
+    const n = std.c.pread(file.fd, &prefix, prefix.len, 0);
+    if (n > 0) if (images.imageType(prefix[0..@intCast(n)])) |mime| {
+        const bytes = try file.all(arena, 4 * 1024 * 1024);
+        try cancel.check();
+        if (!std.mem.eql(u8, images.imageType(bytes) orelse return error.InvalidImage, mime)) return error.InvalidImage;
+        const image = try images.original(arena, bytes, mime);
+        return .{ .text = try arena.print("Read image file [{s}]", .{mime}), .image = image, .file_lines = 0, .selected_bytes = bytes.len, .first_line_bytes = 0 };
+    };
     return select(arena, &file, range, cancel);
 }
 

@@ -539,7 +539,7 @@ class TerminalCases:
         self.env['OSC7577_TOKEN']=token
         self.manage('--approve','--set-project-settings',pack(dict(images=dict(blockImages=True),defaultTools=['read'])))
         (self.wd/'AGENTS.md').write_text('one-time instructions')
-        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC'
         (self.wd/'one.png').write_bytes(base64.b64decode(png))
         limits=['--request-timeout-ms','5000','--header-timeout-ms','3500','--idle-timeout-ms','2000']
         with terminal(self,'--base-url','http://127.0.0.1:8001/v1','--approve',*limits,

@@ -140,7 +140,7 @@ class InstructionCases:
 
     def test_instructions_overridden_shared_paths_cannot_disable_a_project_image_restriction(self):
         agent=self.user_home();agent.mkdir(parents=True,mode=0o700)
-        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC'
         with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
             work=Path(tmp)/'repo';put(work/'.rho/settings.json',pack(dict(images=dict(blockImages=True))))
             put(work/'photo',base64.b64decode(png));put(work/'AGENTS.md','approved instructions');Path(tmp).chmod(0o755)

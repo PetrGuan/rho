@@ -49,7 +49,7 @@ class ResourceCases:
         put(agent/'skills'/'declared'/'notes.md','DO NOT INFER')
         for name,body in [('handled','do not send'),('wrap','<$1> $@'),('refer','/skill:declared $1'),('rewrite','should not expand twice')]:
             put(agent/'prompts'/(name+'.md'),body)
-        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC')
         script=dict(rpc_hooks=True,responses=[stream([dict(content='ok')])]*4)
         with self.rpc('--no-session',script=script,stderr=b'SkillDirectoryNameMismatch') as c:
             self.assertEqual(c.call('prompt',message='/handled'),dict(disposition='handled'))
@@ -218,7 +218,7 @@ class ResourceCases:
             for kind in ('prompt','steer','follow_up'):
                 self.assertEqual(c.call(kind,message='/rewrite /empty',ok=False),'MissingPrompt')
             self.assertEqual(c.call('get_state')['pendingMessageCount'],0);self.assertFalse(self.logs())
-            image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+            image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC')
             c.call('prompt',message='/empty',images=[image]);c.until('agent_settled')
         req,=[e['body'] for e in c.trace if e['type']=='request'];self.assertIn(image['data'],pack(req))
         p,req,_=self.replay([],['--no-session','-p','/empty']);self.assertEqual((p.returncode,len(req)),(1,0));self.assertIn(b'prompt',p.stderr)

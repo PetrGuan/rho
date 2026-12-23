@@ -559,6 +559,7 @@ const Controller = struct {
         if (hooks.detach) |f| f(hooks.ctx.?);
         try self.s.install(&candidate.history, if (candidate.next) |*j| j else null);
         self.s.model.id = candidate.model;
+        scope.configureImages(self.options.models, &self.s.model);
         self.s.model.virtual = candidate.virtual;
         self.s.model.thinking = candidate.thinking;
         self.s.system = candidate.system;

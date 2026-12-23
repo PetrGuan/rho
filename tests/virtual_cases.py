@@ -180,7 +180,7 @@ class VirtualCases:
         self.assertEqual([r['reason'] for r in routes(c)],['user','user','direct','user'])
 
     def test_virtual_non_image_route_only_changes_the_request_projection(self):
-        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        image=dict(type='image',mimeType='image/png',data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC')
         with self.rpc(*FLAGS,'--no-session',script=script(['small','large'],[completion('ok')]*2)) as c:
             c.call('prompt',message='image',images=[image]);c.until('agent_settled');ask(c,'again')
             self.assertIn(image['data'],pack(c.call('get_messages')))

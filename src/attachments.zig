@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Files = struct { text: Bytes, images: []const msg.Block };
 
-fn imageType(s: Bytes) ?Bytes {
+pub fn imageType(s: Bytes) ?Bytes {
     if (std.mem.startsWith(u8, s, "\x89PNG\r\n\x1a\n")) return "image/png";
     if (std.mem.startsWith(u8, s, "\xff\xd8\xff")) return "image/jpeg";
     if (std.mem.startsWith(u8, s, "GIF87a") or std.mem.startsWith(u8, s, "GIF89a")) return "image/gif";
@@ -27,17 +27,77 @@ fn symbol(lib: *std.DynLib, comptime T: type, name: [:0]const u8) !T {
 }
 
 pub fn fromEncoded(a: Allocator, data: Bytes, mime: Bytes) !msg.Image {
+    return fromBlock(a, data, mime, false);
+}
+
+pub fn fromBlock(a: Allocator, data: Bytes, mime: Bytes, tool: bool) !msg.Image {
     try limits.check(0, data.len, limits.max.frame);
+    // A tool's original block is opaque history. Only the request copy is decoded.
+    if (tool) return .{ .mimeType = mime, .data = data };
     const decoder = std.base64.standard.Decoder;
     const bytes = try a.alloc(u8, try decoder.calcSizeForSlice(data));
     try decoder.decode(bytes, data);
     const actual = imageType(bytes) orelse return error.InvalidImage;
-    if (std.mem.eql(u8, actual, "image/bmp") or !std.mem.eql(u8, actual, mime)) return error.InvalidImage;
-    return attach(a, bytes, actual, data);
+    if (!std.mem.eql(u8, actual, mime)) return error.InvalidImage;
+    return attach(a, bytes, actual, data, null);
+}
+
+pub fn original(a: Allocator, bytes: Bytes, mime: Bytes) !msg.Image {
+    const image = try encode(a, bytes, mime);
+    try limits.check(0, image.data.len, limits.max.frame);
+    return attach(a, bytes, mime, image.data, null);
+}
+
+const Projection = struct {
+    profile: ?msg.ImageLimits,
+    hint: ?Bytes = null,
+};
+
+/// Work on the final request, never on the queued message, journal or tool event.
+fn prepare(a: Allocator, item: msg.Image, projection: *Projection) !msg.Image {
+    try limits.check(0, item.data.len, limits.max.frame);
+    const decoder = std.base64.standard.Decoder;
+    const raw = try a.alloc(u8, try decoder.calcSizeForSlice(item.data));
+    try decoder.decode(raw, item.data);
+    const mime = imageType(raw) orelse return error.InvalidImage;
+    return attach(a, raw, mime, item.data, projection);
+}
+
+pub fn project(a: Allocator, content: []const msg.Block, profile: ?msg.ImageLimits, budget: *usize) ![]const msg.Block {
+    var out: std.ArrayList(msg.Block) = .empty;
+    var start: usize = 0;
+    for (content, 0..) |block, i| {
+        if (block != .image) continue;
+        const item = block.image;
+        var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer scratch.deinit();
+        var projection = Projection{ .profile = profile };
+        const prepared: ?msg.Image = if (budget.* == 0) null else prepare(scratch.allocator(), item, &projection) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        if (prepared == null or prepared.?.data.len > budget.*) {
+            try out.appendSlice(a, content[start..i]);
+            try out.append(a, .{ .text = "[Image omitted: unavailable or exceeds request limit.]" });
+            start = i + 1;
+            continue;
+        }
+        var image = prepared.?;
+        budget.* -= image.data.len;
+        if (projection.hint == null and std.mem.eql(u8, image.mimeType, item.mimeType) and image.data.ptr == item.data.ptr) continue;
+        if (image.data.ptr != item.data.ptr) image.data = try a.dupe(u8, image.data);
+        try out.appendSlice(a, content[start..i]);
+        try out.append(a, .{ .image = image });
+        if (projection.hint) |hint| try out.append(a, .{ .text = try a.dupe(u8, hint) });
+        start = i + 1;
+    }
+    if (start == 0) return content;
+    try out.appendSlice(a, content[start..]);
+    return out.items;
 }
 
 /// Query ImageIO lazily. The normal text path never loads the image frameworks.
-fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes) !msg.Image {
+fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes, projection: ?*Projection) !msg.Image {
     var cf = try std.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
     defer cf.close();
     var io = try std.DynLib.openZ("/System/Library/Frameworks/ImageIO.framework/ImageIO");
@@ -63,27 +123,88 @@ fn attach(a: Allocator, bytes: Bytes, mime: Bytes, encoded: ?Bytes) !msg.Image {
         dim.* = @intCast(value);
     }
     try limits.imageSize(dimensions[0], dimensions[1]);
-    if (encoded) |image| return .{ .mimeType = mime, .data = image };
-    if (!std.mem.eql(u8, mime, "image/bmp")) return encode(a, bytes, mime);
-    // Convert BMP, but do not resize until the final model has been selected.
+    const bmp = std.mem.eql(u8, mime, "image/bmp");
+    if (projection == null and encoded != null) return .{ .mimeType = mime, .data = encoded.? };
+    const status = try symbol(&io, *const fn (Ref, usize) callconv(.c) c_int, "CGImageSourceGetStatusAtIndex");
+    const dictionary = try symbol(&cf, *const fn (?Ref, [*]const Ref, [*]const Ref, isize, ?Ref, ?Ref) callconv(.c) ?Ref, "CFDictionaryCreate");
+    const yes = (try symbol(&cf, *const Ref, "kCFBooleanTrue")).*;
+    const profile = if (projection) |p| p.profile else null;
+    var side = @max(dimensions[0], dimensions[1]);
+    if (profile) |p| {
+        if (p.maxWidth == 0 or p.maxHeight == 0) return error.InvalidImageSize;
+        var orientation: i64 = 1;
+        if (get(props, (try symbol(&io, *const Ref, "kCGImagePropertyOrientation")).*)) |n| _ = number(n, 4, &orientation);
+        if (orientation >= 5 and orientation <= 8) std.mem.swap(usize, &dimensions[0], &dimensions[1]);
+        side = @max(1, @min(side, side * p.maxWidth / dimensions[0], side * p.maxHeight / dimensions[1]));
+    }
+    if (!bmp and (profile == null or (side == @max(dimensions[0], dimensions[1]) and encoded.?.len <= profile.?.maxBytes))) {
+        if (encoded == null) return encode(a, bytes, mime);
+        // Metadata alone may survive a truncated image. Force the first frame to decode.
+        const decode = try symbol(&io, *const fn (Ref, usize, Ref) callconv(.c) ?Ref, "CGImageSourceCreateImageAtIndex");
+        const key = (try symbol(&io, *const Ref, "kCGImageSourceShouldCacheImmediately")).*;
+        const options = dictionary(null, &[_]Ref{key}, &[_]Ref{yes}, 1, null, null) orelse return error.OutOfMemory;
+        defer release(options);
+        const frame = decode(source, 0, options) orelse return error.InvalidImage;
+        defer release(frame);
+        if (status(source, 0) != 0) return error.InvalidImage;
+        return .{ .mimeType = mime, .data = encoded.? };
+    }
+    var graphics = try std.DynLib.openZ("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+    defer graphics.close();
     const newString = try symbol(&cf, *const fn (?Ref, [*:0]const u8, u32) callconv(.c) ?Ref, "CFStringCreateWithCString");
     const newData = try symbol(&cf, *const fn (?Ref, isize) callconv(.c) ?Ref, "CFDataCreateMutable");
     const length = try symbol(&cf, *const fn (Ref) callconv(.c) isize, "CFDataGetLength");
     const ptr = try symbol(&cf, *const fn (Ref) callconv(.c) [*]const u8, "CFDataGetBytePtr");
     const destination = try symbol(&io, *const fn (Ref, Ref, usize, ?Ref) callconv(.c) ?Ref, "CGImageDestinationCreateWithData");
-    const addImage = try symbol(&io, *const fn (Ref, Ref, usize, ?Ref) callconv(.c) void, "CGImageDestinationAddImageFromSource");
+    const addImage = try symbol(&io, *const fn (Ref, Ref, ?Ref) callconv(.c) void, "CGImageDestinationAddImage");
+    const thumbnail = try symbol(&io, *const fn (Ref, usize, Ref) callconv(.c) ?Ref, "CGImageSourceCreateThumbnailAtIndex");
+    const width = try symbol(&graphics, *const fn (Ref) callconv(.c) usize, "CGImageGetWidth");
+    const height = try symbol(&graphics, *const fn (Ref) callconv(.c) usize, "CGImageGetHeight");
+    const integer = try symbol(&cf, *const fn (?Ref, isize, *const usize) callconv(.c) ?Ref, "CFNumberCreate");
+    const keys = [_]Ref{
+        (try symbol(&io, *const Ref, "kCGImageSourceCreateThumbnailFromImageAlways")).*,
+        (try symbol(&io, *const Ref, "kCGImageSourceCreateThumbnailWithTransform")).*,
+        (try symbol(&io, *const Ref, "kCGImageSourceThumbnailMaxPixelSize")).*,
+    };
     const finalize = try symbol(&io, *const fn (Ref) callconv(.c) bool, "CGImageDestinationFinalize");
     const png = newString(null, "public.png", 0x08000100) orelse return error.OutOfMemory;
     defer release(png);
-    const out = newData(null, 0) orelse return error.OutOfMemory;
-    defer release(out);
-    const dest = destination(out, png, 1, null) orelse return error.InvalidImage;
-    defer release(dest);
-    addImage(dest, source, 0, null);
-    if (!finalize(dest)) return error.InvalidImage;
-    const n = length(out);
-    if (n <= 0 or n > limits.max.frame) return error.InvalidImageSize;
-    return encode(a, ptr(out)[0..@intCast(n)], "image/png");
+    for (0..16) |_| {
+        const max = integer(null, 4, &side) orelse return error.OutOfMemory;
+        defer release(max);
+        const values = [_]Ref{ yes, yes, max };
+        const options = dictionary(null, &keys, &values, keys.len, null, null) orelse return error.OutOfMemory;
+        defer release(options);
+        const picture = thumbnail(source, 0, options) orelse return error.InvalidImage;
+        defer release(picture);
+        if (status(source, 0) != 0) return error.InvalidImage;
+        const w = width(picture);
+        const h = height(picture);
+        try limits.imageSize(w, h);
+        const out = newData(null, 0) orelse return error.OutOfMemory;
+        defer release(out);
+        const dest = destination(out, png, 1, null) orelse return error.InvalidImage;
+        defer release(dest);
+        addImage(dest, picture, null);
+        if (!finalize(dest)) return error.InvalidImage;
+        const n = length(out);
+        if (n <= 0) return error.InvalidImageSize;
+        const size = std.base64.standard.Encoder.calcSize(@intCast(n));
+        if (profile) |p| if (size > p.maxBytes or w > p.maxWidth or h > p.maxHeight) {
+            if (side == 1) break;
+            side = @max(1, side / 2);
+            continue;
+        };
+        if (size > limits.max.frame) return error.InvalidImageSize;
+        if (projection) |p| {
+            const hint: Bytes = if (bmp) "[Image converted from image/bmp to image/png.]" else "";
+            if (dimensions[0] != w or dimensions[1] != h) {
+                p.hint = try a.print("{s}{s}[Image: original {d}x{d}, displayed at {d}x{d}. Multiply coordinates by {d:.2} to map to original image.]", .{ hint, if (bmp) @as(Bytes, "\n") else "", dimensions[0], dimensions[1], w, h, @as(f64, @floatFromInt(dimensions[0])) / @as(f64, @floatFromInt(w)) });
+            } else if (bmp) p.hint = hint;
+        }
+        return encode(a, ptr(out)[0..@intCast(n)], "image/png");
+    }
+    return error.InvalidImageSize;
 }
 
 fn encode(a: Allocator, bytes: Bytes, mime: Bytes) !msg.Image {
@@ -111,7 +232,7 @@ pub fn collect(a: Allocator, cwd: Bytes, files: []const Bytes) !Files {
         const head = try std.fmt.allocPrint(a, "<file name=\"{s}\">", .{path});
         try limits.append(a, &text, head, limits.max.frame);
         if (imageType(bytes)) |mime| {
-            if (attach(a, bytes, mime, null)) |image| {
+            if (attach(a, bytes, mime, null, null)) |image| {
                 try limits.check(images.items.len, 1, limits.max.blocks - 1);
                 try limits.check(used, image.data.len, limits.max.frame);
                 used += image.data.len;
@@ -131,4 +252,44 @@ pub fn collect(a: Allocator, cwd: Bytes, files: []const Bytes) !Files {
         try limits.check(used, text.items.len, limits.max.frame);
     }
     return .{ .text = text.items, .images = images.items };
+}
+
+test "mixed tool images convert at delivery without changing the original blocks" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var bmp: [62]u8 = @splat(0);
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    bmp[2] = bmp.len;
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 2;
+    bmp[22] = 1;
+    bmp[26] = 1;
+    bmp[28] = 24;
+    bmp[34] = 8;
+    const img = try original(a, &bmp, "image/bmp");
+    const blocks = [_]msg.Block{ .{ .text = "before" }, .{ .image = img }, .{ .text = "after" } };
+    var budget: usize = limits.max.record;
+    const unchanged = try project(a, &blocks, null, &budget);
+    try t.expectEqualStrings("image/png", unchanged[1].image.mimeType);
+    try t.expectEqualStrings("[Image converted from image/bmp to image/png.]", unchanged[2].text);
+    const resized = try project(a, &blocks, .{ .maxWidth = 1 }, &budget);
+    try t.expectEqualStrings("before", resized[0].text);
+    try t.expect(std.mem.find(u8, resized[2].text, "original 2x1, displayed at 1x1") != null);
+    try t.expectEqualStrings("after", resized[3].text);
+    try t.expectEqualStrings("image/bmp", blocks[1].image.mimeType);
+    const bad = [_]msg.Block{.{ .image = try fromBlock(a, "YWJj", "image/png", true) }};
+    try t.expect((try project(a, &bad, .{}, &budget))[0] == .text);
+    const truncated = [_]msg.Block{.{ .image = .{ .data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe", .mimeType = "image/png" } }};
+    try t.expect((try project(a, &truncated, null, &budget))[0] == .text);
+    const mislabeled = try fromBlock(a, unchanged[1].image.data, "image/jpeg", true);
+    budget = mislabeled.data.len;
+    const pair = [_]msg.Block{ .{ .image = mislabeled }, .{ .image = mislabeled } };
+    const limited = try project(a, &pair, null, &budget);
+    try t.expectEqualStrings("image/png", limited[0].image.mimeType);
+    try t.expect(limited[1] == .text and budget == 0);
+    try t.expectEqualStrings("image/jpeg", pair[0].image.mimeType);
 }

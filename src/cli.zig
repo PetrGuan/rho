@@ -137,6 +137,7 @@ pub const Options = struct {
     base_url: ?Bytes = null,
     thinking: Thinking = .off,
     block_images: bool = false,
+    auto_resize: bool = true,
     invalid_thinking: bool = false,
     explicit_thinking: bool = false,
     agent_dir: ?Bytes = null,

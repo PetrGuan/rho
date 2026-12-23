@@ -84,7 +84,7 @@ fn runSearch(ctx: Context, args: Value) !rt.Result {
 pub const read: Tool = .{
     .declaration = .{
         .name = "read",
-        .description = "Read a text file within the working directory. Returns at most 2000 lines or 50KB. Use offset (1-based) and limit to continue.",
+        .description = "Read a text file or image within the working directory. Text returns at most 2000 lines or 50KB. Use offset (1-based) and limit to continue.",
         .parameters = .{ .bytes =
         \\{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":0}},"additionalProperties":false}
         },
@@ -149,6 +149,7 @@ fn readFile(ctx: Context, args: Value) !rt.Result {
         .limit = try wire.number(args, "limit"),
     };
     const result = if (registered(ctx.ctx, path)) |text| try reader.snapshot(ctx.arena, text, range, ctx.cancel) else try reader.read(ctx.arena, ctx.cwd, path, range, ctx.credential_files, ctx.cancel);
+    if (result.image) |img| return .{ .text = result.text, .content = try ctx.arena.dupe(msg.Block, &.{ .{ .text = result.text }, .{ .image = img } }) };
     return .{ .text = result.text, .structured = .{ .text = result.text } };
 }
 
@@ -207,6 +208,7 @@ const Children = struct {
 
 pub const Patch = struct {
     text: ?Bytes = null,
+    content: ?[]const msg.Block = null,
     structured: ?Bytes = null,
     is_error: ?bool = null,
     terminate: ?bool = null,
@@ -277,6 +279,7 @@ pub const Runner = struct {
     tools: *const []const Tool,
     write_error: ?EffectError = null,
     retain_structured: bool = true,
+    content_room: usize = limits.max.history,
     depth: usize = 0,
     child_count: usize = 0,
     parallel: bool = false,
@@ -418,6 +421,13 @@ pub const Runner = struct {
         out.usage = msg.Usage.combine(result.usage, children.usage);
         if (patch.text) |text| {
             out.text = text;
+            out.content = null;
+            out.structured = null;
+            out.details = null;
+        }
+        if (patch.content) |content| {
+            out.content = content;
+            out.text = patch.text orelse "";
             out.structured = null;
             out.details = null;
         }
@@ -499,6 +509,16 @@ pub const Runner = struct {
                     }
                     var result = try self.finalize(job, parent, value);
                     result.usage = msg.Usage.combine(null, result.usage);
+                    if (result.content) |blocks| {
+                        const m = msg.Message{ .role = .toolResult, .content = blocks, .toolCallId = call.id, .toolName = call.name, .details = result.details };
+                        const cost = msg.Entry.ownedSize(self.gpa, m) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => limits.max.history + 1,
+                        };
+                        if (cost > (if (parent == null) self.content_room else limits.max.record) or try wire.encodedSize(m) > limits.max.frame - 4096) {
+                            result = .failure("Tool result exceeds image or history limit");
+                        } else if (parent == null) self.content_room -= cost;
+                    }
                     const text = try arena.dupe(u8, result.text);
                     // Structured output is for listeners and programmatic calls, not model history.
                     const structured = result.structured;
@@ -508,6 +528,12 @@ pub const Runner = struct {
                     };
                     if (result.details) |v| result.details = .{ .bytes = try arena.dupe(u8, v.bytes) };
                     result.text = text;
+                    if (result.content) |blocks| {
+                        try limits.check(0, blocks.len, limits.max.blocks);
+                        for (blocks) |block| if (block != .text and block != .image) return error.InvalidToolResult;
+                        const m = msg.Message{ .role = .toolResult, .content = blocks };
+                        result.content = (try m.owned(arena)).content;
+                    }
                     results[packet.index] = result;
                     job.trace.end(if (result.aborted) .aborted else if (result.is_error) .@"error" else .ok);
                     if (parent == null) try self.sink.emit(.{
@@ -517,7 +543,7 @@ pub const Runner = struct {
                         .isError = result.is_error,
                         .durationMs = result.duration,
                         .usage = result.usage,
-                        .result = .{ .tool = .{ .content = &.{.{ .text = text }}, .structuredContent = structured, .details = result.details } },
+                        .result = .{ .tool = .{ .content = result.content orelse &.{.{ .text = text }}, .structuredContent = structured, .details = result.details } },
                     });
                 },
             }

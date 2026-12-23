@@ -27,9 +27,9 @@ fn block(a: Allocator, v: Value, role: msg.Role, raw: Bytes, edited: bool, index
         return .{ .thinking = .{ .thinking = try wire.str(v, "thinking") orelse return error.InvalidContent, .thinkingSignature = try wire.str(v, "thinkingSignature"), .redacted = if (redacted == .bool) redacted.bool else null } };
     }
     if (std.mem.eql(u8, kind, "image") and (role == .user or role == .custom or role == .toolResult)) {
-        const data = try string(v, "data");
-        const mime = try string(v, "mimeType");
-        return .{ .image = try @import("../attachments.zig").fromEncoded(a, data, mime) };
+        const data = try wire.str(v, "data") orelse return error.InvalidContent;
+        const mime = try wire.str(v, "mimeType") orelse return error.InvalidContent;
+        return .{ .image = try @import("../attachments.zig").fromBlock(a, data, mime, role == .toolResult) };
     }
     if (std.mem.eql(u8, kind, "toolCall") and role == .assistant) {
         const args = wire.field(v, "arguments") orelse return error.InvalidArguments;

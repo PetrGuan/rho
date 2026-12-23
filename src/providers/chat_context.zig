@@ -26,6 +26,8 @@ pub const Model = struct {
     virtual: bool = false,
     output_limit: ?u32 = null,
     images: msg.ImageProjection = .enabled,
+    auto_resize: bool = true,
+    image_limits: msg.ImageLimits = .{},
 
     pub fn same(self: Model, m: msg.Message) bool {
         return eq(api, m.api orelse "") and eq(self.id, m.model orelse "") and eq(self.provider, m.provider orelse "");
@@ -209,12 +211,18 @@ pub fn assistantChars(a: Allocator, model: Model, m: msg.Message) !u64 {
 }
 
 const Projection = struct {
+    image_budget: usize,
     a: Allocator,
     model: Model,
     messages: std.ArrayList(RequestMessage) = .empty,
     pending: std.ArrayList(struct { source: Bytes, mapped: Bytes, answered: bool = false }) = .empty,
     images: std.ArrayList(Input) = .empty,
     image_number: usize = 0,
+
+    fn projected(self: *Projection, m: msg.Message) ![]const msg.Block {
+        if (self.model.images != .enabled) return blocks(self.a, self.model, m);
+        return @import("../attachments.zig").project(self.a, m.content, if (self.model.auto_resize) self.model.image_limits else null, &self.image_budget);
+    }
 
     fn addCall(self: *Projection, c: msg.Call, same: bool) !RequestCall {
         try limits.check(self.pending.items.len, 1, limits.max.blocks);
@@ -244,7 +252,7 @@ const Projection = struct {
     }
     fn user(self: *Projection, m: msg.Message) !void {
         var parts: std.ArrayList(Input) = .empty;
-        for (try blocks(self.a, self.model, m)) |part| switch (part) {
+        for (try self.projected(m)) |part| switch (part) {
             .text => |t| try parts.append(self.a, .{ .type = .text, .text = t }),
             .image => |img| try parts.append(self.a, try image(self.a, img)),
             else => return error.InvalidUserBlock,
@@ -261,7 +269,7 @@ const Projection = struct {
         } else return;
         var text: std.ArrayList(u8) = .empty;
         const before = self.image_number;
-        for (try blocks(self.a, self.model, m)) |part| switch (part) {
+        for (try self.projected(m)) |part| switch (part) {
             .text => |t| {
                 if (text.items.len != 0) try text.append(self.a, '\n');
                 try text.appendSlice(self.a, t);
@@ -307,11 +315,14 @@ pub fn request(arena: Allocator, model: Model, history: []const msg.Entry) !Byte
     return project(arena, model, history, null);
 }
 pub fn project(arena: Allocator, model: Model, history: []const msg.Entry, usage: ?*msg.Usage) !Bytes {
+    return projectWithBudget(arena, model, history, usage, limits.max.record - limits.max.frame);
+}
+fn projectWithBudget(arena: Allocator, model: Model, history: []const msg.Entry, usage: ?*msg.Usage, budget: usize) anyerror!Bytes {
     if (model.virtual) return error.UnroutedVirtualModel;
     const active = try msg.replay(arena, history);
     const tools = try arena.alloc(RequestTool, active.items.len);
     for (tools, active.items) |*t, d| t.* = .{ .function = d };
-    var projection: Projection = .{ .a = arena, .model = model };
+    var projection: Projection = .{ .a = arena, .model = model, .image_budget = budget };
     var system: std.ArrayList(u8) = .empty;
     for (history) |entry| {
         const m = entry.message;
@@ -349,6 +360,7 @@ pub fn project(arena: Allocator, model: Model, history: []const msg.Entry, usage
         .reasoning_effort = if (eq(model.thinking, "off")) null else @as(?Bytes, model.thinking),
         .tools = if (tools.len == 0) null else @as(?[]const RequestTool, tools),
     });
+    if (encoded.len > limits.max.record and projection.image_budget < budget) return projectWithBudget(arena, model, history, usage, 0);
     try limits.check(0, encoded.len, limits.max.record);
     return encoded;
 }

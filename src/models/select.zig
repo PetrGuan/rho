@@ -61,7 +61,15 @@ pub fn apply(owned: Allocator, gpa: Allocator, cwd: Bytes, user: ?dirs.Location,
             try list.add(a, row.id, if (launch.explicit_thinking) launch.thinking else row.thinking orelse options.thinking);
         }
         if (list.members.items.len == 0) return error.InvalidModelScope;
-        if (options.selected == .rpc and provider == .local) options.scoped_models = try list.own(owned);
+        if (provider == .local) {
+            for (list.members.items) |*member| for (catalog.models) |model| {
+                if (model.type != .chat or model.provider != .local or !std.mem.eql(u8, model.id, member.id)) continue;
+                member.images = std.mem.findScalar(@TypeOf(model.input[0]), model.input, .image) != null;
+                if (model.inputLimits) |profile| member.resize = profile.images.resize;
+                break;
+            };
+            options.scoped_models = try list.own(owned);
+        }
     }
     if (launch.model) |text| {
         const row = try pick(a, catalog, .{ .text = text, .provider = provider, .thinking = if (launch.explicit_thinking) launch.thinking else null, .qualified = launch.explicit_provider });
