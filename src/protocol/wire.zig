@@ -20,7 +20,7 @@ pub fn validate(arena: Allocator, input: Bytes, maximum: usize) !void {
     _ = try tokenCount(arena, input, maximum);
 }
 
-fn tokenCount(arena: Allocator, input: Bytes, maximum: usize) !usize {
+pub fn tokenCount(arena: Allocator, input: Bytes, maximum: usize) !usize {
     try limits.check(0, input.len, maximum);
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
     // Bound expansion of tiny nested objects before materializing the tree.

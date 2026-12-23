@@ -27,7 +27,8 @@ public model overlays, typed configuration overrides, model reference selection,
 thinking suffixes, scope ordering and model cycling, per-request virtual routing,
 branch router state and physical context selection, conditional catalog
 refresh and provider publication ordering, shared credential reload and metadata
-listing, provider credential synchronization, rotation and shutdown semantics,
+listing, provider credential synchronization, MCP client retry and OAuth
+refresh policy, rotation and shutdown semantics,
 OpenAI credential selection, offline readiness checks, hidden API key input,
 local credential removal, lazy login dispatch,
 loopback and manual sign-in lifecycles, device authorization timing,

@@ -2,6 +2,8 @@
 
 [#77](https://github.com/PetrGuan/rho/issues/77) 是 [#14](https://github.com/PetrGuan/rho/issues/14) 的存储层，不是一次登录、刷新或服务可用性检查。
 
+原生 MCP 宿主另用私有 `mcp-auth.json`，不与模型提供方的 `auth.json` 混用，也不出现在 `rho auth list` 中。见 [MCP 会话与授权](m4-mcp.md)。
+
 ```sh
 rho auth list
 rho auth list --agent-dir /path/to/private-rho-directory

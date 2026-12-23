@@ -65,7 +65,7 @@ pub const Location = struct {
         if (self.project) return error.InvalidAgentDir;
         const file = try std.fs.path.join(a, &.{ self.name, leaf });
         // Check credentials relative to the directory even if the joined name exceeds PATH_MAX.
-        const auth = std.mem.eql(u8, leaf, "auth.json") or (std.mem.startsWith(u8, leaf, ".auth-") and std.mem.endsWith(u8, leaf, ".lock"));
+        const auth = std.mem.eql(u8, leaf, "auth.json") or std.mem.eql(u8, leaf, "mcp-auth.json") or (std.mem.startsWith(u8, leaf, ".auth-") and std.mem.endsWith(u8, leaf, ".lock"));
         const scope = if (auth) self.name else file;
         var live = self;
         live.pi = try protectPi(a, cwd, scope);
