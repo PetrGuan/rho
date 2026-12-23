@@ -13,10 +13,11 @@ const Reserved = @import("store/directory.zig").Reserved;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const rules = @import("resource_rules.zig");
+const packages = @import("packages.zig");
 const unicode = @import("platform/unicode.zig");
 const Kind = rules.Kind;
 const Scope = enum { user, project, temporary };
-const Source = struct { path: Bytes, source: enum { local } = .local, scope: Scope, origin: enum { @"top-level" } = .@"top-level", baseDir: Bytes };
+const Source = struct { path: Bytes, source: enum { local } = .local, scope: Scope, origin: enum { @"top-level", package } = .@"top-level", baseDir: Bytes };
 const skill_prefix = "skill:";
 const themes = @import("tui/theme_file.zig");
 
@@ -139,6 +140,11 @@ const Scan = struct {
     bytes: usize = 0,
     base: Bytes = "",
     filters: []const Bytes = &.{},
+    package_root: ?Bytes = null,
+    package_filters: ?[]const Bytes = null,
+    package_dirs: std.ArrayList(c.Stat) = .empty,
+    package_visits: usize = 0,
+    package_bytes: usize = 0,
     fold: bool = false,
     shared: bool = false,
 
@@ -151,15 +157,29 @@ const Scan = struct {
     }
 
     fn selected(self: *Scan, path: Bytes, directory: bool) !bool {
+        if (self.package_root) |root| if (!directory) {
+            const relative = try tree.relative(root, path);
+            const key = try unicode.normalize(self.scratch, relative, if (self.fold) .path_key else .nfd);
+            if (!packages.enabled(self.package_filters, key)) return false;
+        };
         if (self.filters.len == 0) return true;
         const relative = try tree.relative(self.base, path);
         const key = try unicode.normalize(self.scratch, relative, if (self.fold) .path_key else .nfd);
         return rules.enabled(self.filters, key, directory);
     }
 
+    fn readResource(self: *Scan, a: Allocator, dir: tree.Root, name: [:0]const u8, info: c.Stat, max: usize) !Bytes {
+        if (self.package_root != null and info.size > limits.max.record - self.package_bytes) return error.PackageWorkLimit;
+        return instructions.readMetered(a, dir.fd, name, info, max, if (self.package_root != null) &self.package_bytes else null);
+    }
+
     fn addTheme(self: *Scan, dir: tree.Root, name: [:0]const u8, info: c.Stat) !void {
         if (@import("features").headless) unreachable;
         if (self.theme_count >= 128 or info.size < 0 or info.size > 64 * 1024) return error.ThemeLimitExceeded;
+        const previous = .{ self.theme_count, self.theme_bytes };
+        errdefer if (self.package_root != null) {
+            self.theme_count, self.theme_bytes = previous;
+        };
         self.theme_count += 1;
         try limits.check(self.theme_bytes, @intCast(info.size), 1024 * 1024);
         self.theme_bytes += @intCast(info.size);
@@ -167,7 +187,7 @@ const Scan = struct {
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer temp.deinit();
         const tmp = temp.allocator();
-        const raw = try instructions.readMarkdown(tmp, dir.fd, name, info, 64 * 1024);
+        const raw = try self.readResource(tmp, dir, name, info, 64 * 1024);
         const file = try themes.parse(tmp, raw);
         for (self.theme_files.items) |existing| if (eq(existing.name, file.name)) return error.ResourceCollision;
         try self.theme_files.append(self.a, .{ .name = try self.a.dupe(u8, file.name), .accent = file.accent });
@@ -178,7 +198,7 @@ const Scan = struct {
         if (!try self.selected(path, false)) return;
         if (!c.S.ISREG(info.mode)) return self.warn(error.UnsafeResource, path);
         if (kind == .theme) return self.addTheme(dir, name, info) catch |err| switch (err) {
-            error.Aborted, error.OutOfMemory => return err,
+            error.Aborted, error.OutOfMemory, error.PackageWorkLimit => return err,
             else => return self.warn(err, path),
         };
         for (self.commands.items) |cmd| if (cmd.source == kind and tree.sameFile(cmd.file, info)) return;
@@ -186,12 +206,16 @@ const Scan = struct {
         const n: usize = @intCast(info.size);
         try limits.check(self.bytes, n, limits.max.frame);
         self.bytes += n;
+        const count = self.commands.items.len;
+        defer if (self.package_root != null and self.commands.items.len == count) {
+            self.bytes -= n;
+        };
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer temp.deinit();
         const tmp = temp.allocator();
         try self.credential_files.exclude(info);
-        const raw = instructions.readMarkdown(tmp, dir.fd, name, info, 1024 * 1024) catch |err| switch (err) {
-            error.Aborted, error.OutOfMemory => return err,
+        const raw = self.readResource(tmp, dir, name, info, 1024 * 1024) catch |err| switch (err) {
+            error.Aborted, error.OutOfMemory, error.PackageWorkLimit => return err,
             else => {
                 // A fatal path is more useful than a full buffer of previous warnings.
                 self.warnings.clearRetainingCapacity();
@@ -229,6 +253,7 @@ const Scan = struct {
         const content = try self.a.dupe(u8, doc.raw);
         const start = if (doc.body.len == 0) 0 else @intFromPtr(doc.body.ptr) - @intFromPtr(doc.raw.ptr);
         try self.commands.append(self.a, .{ .name = try self.a.dupe(u8, command), .description = try self.a.dupe(u8, description), .source = kind, .sourceInfo = .{ .path = file, .baseDir = std.fs.path.dirname(file).?, .scope = scope }, .file = info, .document = .{ .raw = content, .body = content[start..][0..doc.body.len], .manual = doc.manual } });
+        if (self.package_root != null) self.commands.items[self.commands.items.len - 1].sourceInfo.origin = .package;
     }
 
     fn less(_: void, l: [:0]const u8, r: [:0]const u8) bool {
@@ -268,6 +293,10 @@ const Scan = struct {
                 if (row.namlen == 0 or row.namlen >= row.name.len or row.name[row.namlen] != 0) return error.InvalidDirectoryEntry;
                 const name = row.name[0..row.namlen];
                 const visited = if (kind == .theme) &self.theme_visited else &self.visited;
+                if (self.package_root != null) {
+                    try limits.check(self.package_visits, 1, 32768);
+                    self.package_visits += 1;
+                }
                 try limits.check(visited.*, 1, 8192);
                 visited.* += 1;
                 if (name[0] == '.' or eq(name, "node_modules")) continue;
@@ -317,7 +346,7 @@ const Scan = struct {
             if (try self.reserved.excluded(path, info)) return;
             if (it.index == null) {
                 if (c.S.ISDIR(info.mode)) return self.subdir(kind, scope, dir, name, info, 0);
-                if (!std.mem.endsWith(u8, part, ".md")) return error.InvalidResourcePath;
+                if (!std.mem.endsWith(u8, part, if (kind == .theme) ".json" else ".md")) return error.InvalidResourcePath;
                 try self.add(kind, scope, dir, name, info);
                 return dir.verify();
             }
@@ -359,6 +388,87 @@ const Scan = struct {
             try self.extra(kind, scope, dir, entry);
         };
         try dir.verify();
+    }
+
+    fn package(self: *Scan, root: tree.Root, scope: Scope, options: *const cli.Options, spec: packages.Spec) !void {
+        const a = self.scratch;
+        const before = self.commands.items.len;
+        const themes_before = self.theme_files.items.len;
+        const retained = .{ self.bytes, self.visited, self.theme_bytes, self.theme_count, self.theme_visited };
+        errdefer {
+            self.commands.shrinkRetainingCapacity(before);
+            self.theme_files.shrinkRetainingCapacity(themes_before);
+            self.bytes, self.visited, self.theme_bytes, self.theme_count, self.theme_visited = retained;
+        }
+        const path = if (spec.source.kind == .local) spec.source.identity else try a.print("packages/{s}", .{spec.source.cacheKey()});
+        var dir = root;
+        defer if (dir.fd != root.fd) dir.close();
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |part| {
+            try dir.verify();
+            if (!instructions.trustedDirectory(dir.fd, try tree.stat(dir.fd))) return error.UnsafeResourceDirectory;
+            const name = try a.dupeSentinel(u8, part, 0);
+            const info = try tree.lookup(dir.fd, name) orelse return error.PackageNotInstalled;
+            const full = try std.fs.path.join(a, &.{ dir.cwd, part });
+            if (!c.S.ISDIR(info.mode) or try self.reserved.excluded(full, info)) return error.UnsafeResourceDirectory;
+            const fd = try std.posix.openatZ(dir.fd, name, os.search_dir, 0);
+            if (dir.fd != root.fd) dir.close();
+            dir = .{ .cwd = full, .fd = fd };
+            if (!tree.sameFile(info, try tree.stat(fd))) return error.FileChanged;
+        }
+        try dir.verify();
+        const actual = try tree.stat(dir.fd);
+        if (!instructions.trustedDirectory(dir.fd, actual)) return error.UnsafeResourceDirectory;
+        for (self.package_dirs.items) |prior| if (tree.sameFile(actual, prior)) return;
+        self.package_root = dir.cwd;
+        defer {
+            self.package_root = null;
+            self.package_filters = null;
+        }
+        const manifest = if (try tree.lookup(dir.fd, "package.json")) |info| blk: {
+            try self.credential_files.exclude(info);
+            const data = try self.readResource(a, dir, "package.json", info, 64 * 1024);
+            break :blk try packages.manifest(try @import("store/document.zig").object(a, data));
+        } else null;
+        const sys = @import("system");
+        self.fold = sys.fpathconf(dir.fd, sys._PC_CASE_SENSITIVE) != 1;
+        for ([_]Kind{ .skill, .prompt, .theme }, [_]Bytes{ "skills", "prompts", "themes" }) |kind, field| {
+            if ((kind == .skill and options.no_skills) or (kind == .prompt and options.no_templates) or (kind == .theme and (!options.load_themes or options.no_themes))) continue;
+            self.package_filters = try packages.entries(a, spec.filters, field);
+            if (self.package_filters) |values| {
+                if (values.len == 0) continue;
+                const normalized = try a.alloc(Bytes, values.len);
+                for (normalized, values) |*key, value| key.* = try unicode.normalize(a, value, if (self.fold) .path_key else .nfd);
+                self.package_filters = normalized;
+            }
+            if (manifest) |doc| {
+                const paths = try packages.entries(a, doc, field) orelse continue;
+                for (paths) |entry| {
+                    if (rules.pattern(entry)) return error.InvalidPackageManifest;
+                    try self.extra(kind, scope, dir, entry);
+                }
+            } else try self.layer(dir, scope, kind, &.{});
+        }
+        try dir.verify();
+        try self.package_dirs.append(a, actual);
+    }
+
+    const Package = struct { dir: tree.Root, scope: Scope, spec: packages.Spec, label: Bytes };
+    fn packageLayer(self: *Scan, dir: tree.Root, scope: Scope, specs: []const Bytes, chosen: *std.ArrayList(Package)) !void {
+        if (specs.len == 0) return;
+        if (scope == .project and try self.reserved.excluded(dir.cwd, try tree.stat(dir.fd))) return;
+        sources: for (specs, 0..) |raw, index| {
+            const label = try self.scratch.print("{s} settings.json packages[{d}]", .{ @tagName(scope), index });
+            const spec = packages.Spec.parse(try @import("protocol/wire.zig").parse(self.scratch, raw)) catch |err| {
+                try self.warn(err, label);
+                continue;
+            };
+            for (chosen.items) |prior| {
+                if (spec.source.kind == .local and !eq(prior.dir.cwd, dir.cwd)) continue;
+                if (eq(spec.source.identity, prior.spec.source.identity)) continue :sources;
+            }
+            try chosen.append(self.scratch, .{ .dir = dir, .scope = scope, .spec = spec, .label = label });
+        }
     }
 
     fn defaults(self: *Scan, dir: tree.Root, scope: Scope, options: *const cli.Options, paths: rules.Layer) !void {
@@ -464,6 +574,17 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
             if (!options.no_skills) try scan.ancestors(root, paths.project);
             if (startup.local.root()) |dir| try scan.defaults(dir, .project, options, paths.project);
         }
+        // Select identities project-first, but do not let unrelated packages shadow user commands.
+        var chosen: std.ArrayList(Scan.Package) = .empty;
+        if (bound != null) if (startup.local.root()) |dir| try scan.packageLayer(dir, .project, paths.project.packages, &chosen);
+        if (startup.global.root()) |dir| try scan.packageLayer(dir, .user, paths.user.packages, &chosen);
+        for ([_]Scope{ .user, .project }) |scope| for (chosen.items) |item| {
+            if (item.scope != scope) continue;
+            scan.package(item.dir, scope, options, item.spec) catch |err| switch (err) {
+                error.Aborted, error.OutOfMemory, error.ResourceRootsChanged => return err,
+                else => try scan.warn(err, item.label),
+            };
+        };
     }
     std.mem.sort(Command, scan.commands.items, {}, struct {
         fn before(_: void, l: Command, r: Command) bool {
@@ -471,4 +592,58 @@ pub fn load(out: *Catalog, a: Allocator, gpa: Allocator, cwd: Bytes, options: *c
         }
     }.before);
     out.* = .{ .commands = scan.commands.items, .themes = scan.theme_files.items, .warnings = scan.warnings.items, .skill_commands = options.skill_commands };
+}
+
+test "project package identities win and a missing checkout does not hide a local metadata-only package" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = tree.Root{ .fd = tmp.dir.handle, .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    try tmp.dir.createDirPath(t.io, "example/prompts");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "example/package.json", .data = "{\"pi\":{\"changelogPath\":\"docs/news\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "example/prompts/demo.md", .data = "present" });
+    var scan = Scan{ .a = a, .scratch = a, .cwd = root.cwd, .reserved = &.{}, .credential_files = .{} };
+    var chosen: std.ArrayList(Scan.Package) = .empty;
+    try scan.packageLayer(root, .project, &.{"\"npm:missing@2\""}, &chosen);
+    try scan.packageLayer(root, .user, &.{ "\"npm:missing@1\"", "\"./example\"" }, &chosen);
+    try t.expectEqual(2, chosen.items.len);
+    try t.expectEqual(Scope.project, chosen.items[0].scope);
+    try tmp.dir.createDirPath(t.io, "broken/prompts");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "broken/package.json", .data = "{\"pi\":{\"prompts\":[\"prompts\",\"wrong.txt\"]}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "broken/prompts/test.md", .data = "rollback" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "broken/wrong.txt", .data = "not a prompt" });
+    try t.expectError(error.InvalidResourcePath, scan.package(root, .user, &.{}, try packages.Spec.parse(.{ .string = "broken" })));
+    try t.expect(scan.bytes == 0 and scan.visited == 0 and scan.commands.items.len == 0);
+    try t.expectEqual(0, scan.package_dirs.items.len);
+    try t.expect(scan.package_bytes != 0 and scan.package_visits != 0);
+    try scan.package(root, .user, &.{}, try packages.Spec.parse(.{ .string = "example" }));
+    try t.expectEqual(1, scan.commands.items.len);
+    const startup = @import("config.zig").Startup{
+        .user = null,
+        .global = .{ .dir = .{ .private = true, .root = root } },
+        .resources = .{ .user = .{ .packages = &.{ "\"npm:missing@1\"", "\"./example\"" } } },
+    };
+    var catalog: Catalog = .{};
+    try load(&catalog, a, t.allocator, root.cwd, &.{ .no_skills = true }, &startup, null, &.{});
+    try t.expect(std.mem.find(u8, catalog.warnings, "packages[0]") != null);
+    try t.expectEqualStrings("present", try catalog.expand(a, "/demo"));
+}
+
+test "only bytes actually read count towards package work even on a bad theme" {
+    if (@import("features").headless) return;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "invalid.json", .data = "ab\x00c" });
+    const dir: tree.Root = .{ .fd = tmp.dir.handle, .cwd = "." };
+    var scan = Scan{ .a = t.allocator, .scratch = t.allocator, .cwd = ".", .package_root = ".", .reserved = &.{}, .credential_files = .{} };
+    var info = (try tree.lookup(dir.fd, "invalid.json")).?;
+    try t.expectError(error.InvalidContextFile, scan.addTheme(dir, "invalid.json", info));
+    try t.expect(scan.package_bytes == 4 and scan.theme_bytes == 0 and scan.theme_count == 0);
+    info.size = 65537;
+    try t.expectError(error.ThemeLimitExceeded, scan.addTheme(dir, "invalid.json", info));
+    try t.expectEqual(4, scan.package_bytes);
 }

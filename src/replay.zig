@@ -219,16 +219,19 @@ pub const Replay = struct {
     }
     pub fn rpcHooks(self: *Replay) rpc.Hooks {
         if (!self.script.rpc_hooks) return .{};
-        return .{ .ctx = self, .input = intercept, .answer = answered, .beforeSwitch = beforeSwitch, .beforeFork = beforeFork, .shutdown = shutdown, .detach = detach, .shutdown_on_bind = self.script.shutdown_on_bind, .diagnostics = diagnostics };
+        return .{ .ctx = self, .handlers = &.{.{ .input = transform }}, .input = intercept, .answer = answered, .beforeSwitch = beforeSwitch, .beforeFork = beforeFork, .shutdown = shutdown, .detach = detach, .shutdown_on_bind = self.script.shutdown_on_bind, .diagnostics = diagnostics };
     }
     fn diagnostics(p: *anyopaque) []const rpc.Diagnostic {
         const self: *Replay = @ptrCast(@alignCast(p));
         if (self.binds > 1) if (self.script.replacement_diagnostics) |items| return items;
         return self.script.diagnostics;
     }
+    fn transform(_: ?*anyopaque, _: std.mem.Allocator, event: @import("extensions.zig").Input) !@import("extensions.zig").Action {
+        if (std.mem.eql(u8, event.text, "/handled")) return .handled;
+        if (std.mem.cutPrefix(u8, event.text, "/rewrite ")) |value| return .{ .transform = .{ .text = value } };
+        return .pass;
+    }
     fn intercept(_: *anyopaque, text: Bytes) rpc.Input {
-        if (std.mem.eql(u8, text, "/handled")) return .handled;
-        if (std.mem.cutPrefix(u8, text, "/rewrite ")) |value| return .{ .rewrite = value };
         if (std.mem.eql(u8, text, "/shutdown")) return .shutdown;
         if (std.mem.eql(u8, text, "/confirm")) return .{ .confirm = .{ .title = "Example", .message = "Acknowledge test request?" } };
         return .pass;

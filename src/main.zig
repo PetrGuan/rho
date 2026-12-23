@@ -376,6 +376,7 @@ fn runAgent(a: std.mem.Allocator, gpa: std.mem.Allocator, comptime replay: bool,
         diagnostic(modes.request_warning);
     };
     var out: Output = .{ .mode = mode, .session = &agent, .listeners = &.{}, .sources = &sources };
+    defer out.extensions.invalidate();
     var listeners: [2]events.Listener = undefined;
     listeners[0] = .{ .ctx = &out, .notify = Output.notify };
     if (replay) {

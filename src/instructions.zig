@@ -27,6 +27,7 @@ const File = struct {
     link: ?Bytes = null,
     fd: c_int,
     info: c.Stat,
+    meter: ?*usize = null,
 
     fn read(self: File, a: Allocator, max: usize) !Bytes {
         const info = self.info;
@@ -42,6 +43,7 @@ const File = struct {
         while (pos < bytes.len) {
             const n = try os.read(fd, bytes[pos..]);
             if (n == 0) return error.FileChanged;
+            if (self.meter) |used| used.* += n;
             pos += n;
         }
         try self.verify(fd);
@@ -56,7 +58,10 @@ const File = struct {
 };
 
 pub fn readMarkdown(a: Allocator, fd: c_int, name: [:0]const u8, info: c.Stat, max: usize) !Bytes {
-    const f = File{ .name = name, .target = name, .fd = fd, .info = info };
+    return readMetered(a, fd, name, info, max, null);
+}
+pub fn readMetered(a: Allocator, fd: c_int, name: [:0]const u8, info: c.Stat, max: usize, meter: ?*usize) !Bytes {
+    const f = File{ .name = name, .target = name, .fd = fd, .info = info, .meter = meter };
     const text = try f.read(a, max);
     if (!tree.sameFile(info, try tree.lookup(fd, name.ptr) orelse return error.FileChanged)) return error.FileChanged;
     return text;

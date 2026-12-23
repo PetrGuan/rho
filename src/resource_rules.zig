@@ -10,9 +10,17 @@ pub const Kind = enum { prompt, skill, theme };
 pub const Layer = struct {
     prompts: []const Bytes = &.{},
     skills: []const Bytes = &.{},
+    packages: []const Bytes = &.{},
 
     pub fn from(a: Allocator, data: std.json.Value) !Layer {
-        return .{ .prompts = try read(a, data, "prompts"), .skills = try read(a, data, "skills") };
+        var layer: Layer = .{ .prompts = try read(a, data, "prompts"), .skills = try read(a, data, "skills") };
+        if (wire.field(data, "packages")) |items| {
+            if (items != .array or items.array.items.len > 64) return error.InvalidSetting;
+            const specs = try a.alloc(Bytes, items.array.items.len);
+            for (specs, items.array.items) |*spec, item| spec.* = try wire.encode(a, item);
+            layer.packages = specs;
+        }
+        return layer;
     }
     pub fn check(self: Layer) !void {
         try validate(self.prompts);
@@ -20,7 +28,7 @@ pub const Layer = struct {
     }
     pub fn own(self: Layer, a: Allocator) !Layer {
         var result: Layer = .{};
-        inline for (.{ "prompts", "skills" }) |key| {
+        inline for (.{ "prompts", "skills", "packages" }) |key| {
             const input = @field(self, key);
             const copy = try a.alloc(Bytes, input.len);
             for (input, copy) |item, *dest| dest.* = try a.dupe(u8, item);

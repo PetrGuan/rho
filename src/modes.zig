@@ -6,6 +6,7 @@ const events = @import("protocol/events.zig");
 const msg = @import("protocol/message.zig");
 const Stream = @import("rpc_io.zig").Stream;
 const Session = @import("session.zig").Session;
+const ext = @import("extensions.zig");
 const Bytes = []const u8;
 pub const request_warning = "The service may already have processed this request. Check before retrying.\n";
 
@@ -57,6 +58,7 @@ pub const Output = struct {
     session: *Session,
     listeners: []const events.Listener,
     id: [32]u8 = undefined,
+    extensions: ext.Runtime = .{},
 
     stream: ?*Stream = null,
     json_run_open: bool = false,
@@ -94,6 +96,8 @@ pub const Output = struct {
         var random: [16]u8 = undefined;
         std.c.arc4random_buf(&random, random.len);
         self.id = std.fmt.bytesToHex(random, .lower);
+        self.extensions.bind();
+        errdefer self.extensions.invalidate();
         if (self.session.journal == null) self.session.memory_id = self.id;
         if (self.mode == .json) {
             var buf: [32]u8 = undefined;
@@ -105,30 +109,44 @@ pub const Output = struct {
     pub fn ready(self: *const Output) bool {
         return if (self.sources) |source| source.ready else true;
     }
-    pub fn prepareInput(self: *const Output, a: std.mem.Allocator, text: Bytes, blocks: []msg.Block, expand: bool) !msg.Message {
+    pub fn reload(self: *Output) !void {
+        const generation = self.session.generation;
+        defer if (self.session.generation != generation) self.extensions.bind();
+        try self.sources.?.reload(self.session);
+    }
+    pub fn filter(self: *const Output, a: std.mem.Allocator, text: Bytes, images: []const msg.Block, behavior: ?ext.Behavior) !?ext.Input {
+        return self.extensions.apply(a, .{ .text = text, .images = images, .ticket = self.extensions.ticket orelse return error.SessionChanged, .source = switch (self.mode) {
+            .rpc => .rpc,
+            .interactive => .interactive,
+            else => .print,
+        }, .behavior = behavior });
+    }
+    pub fn prepareInput(self: *const Output, a: std.mem.Allocator, value: ext.Input, expand: bool) !msg.Message {
         if (!self.ready()) return error.ResourceReloadRequired;
+        if (!self.extensions.current(value.ticket)) return error.SessionChanged;
+        const text = value.text;
+        const blocks = try a.alloc(msg.Block, 1 + value.images.len);
+        @memcpy(blocks[1..], value.images);
         const result = if (expand and self.sources != null) try self.sources.?.current.catalog.expand(a, text) else text;
         if (result.len == 0 and blocks.len == 1) return error.MissingPrompt;
         blocks[0] = .{ .text = result };
         const input = msg.Message{ .role = .user, .content = blocks, .timestamp = os.nowMs(.REALTIME) };
         // User message_end is the same payload with a shorter type name.
-        if (self.mode == .rpc or result.ptr != text.ptr) try @import("protocol/wire.zig").checkFrame(self.session.gpa, events.Event{ .type = .message_start, .message = input });
+        if (self.mode == .rpc or self.extensions.handlers.len != 0 or result.ptr != text.ptr) try @import("protocol/wire.zig").checkFrame(self.session.gpa, events.Event{ .type = .message_start, .message = input });
         return input;
     }
 
     pub fn print(self: *Output, initial: Bytes, images: []const msg.Block, rest: []const Bytes) !u8 {
         if (initial.len == 0 and rest.len == 0) return error.MissingPrompt;
         var last: ?msg.Message = null;
-        const blocks = try self.session.gpa.alloc(msg.Block, 1 + images.len);
-        defer self.session.gpa.free(blocks);
-        @memcpy(blocks[1..], images);
         var i: usize = 0;
         while (i <= rest.len) : (i += 1) {
             if (i == 0 and initial.len == 0) continue;
             const text = if (i == 0) initial else rest[i - 1];
             var input = std.heap.ArenaAllocator.init(self.session.gpa);
             defer input.deinit();
-            const message = try self.prepareInput(input.allocator(), text, if (i == 0) blocks else blocks[0..1], true);
+            const value = try self.filter(input.allocator(), text, if (i == 0) images else &.{}, null) orelse continue;
+            const message = try self.prepareInput(input.allocator(), value, true);
             last = self.session.prompt(message) catch |err| {
                 // RPC has its own worker-failure path. JSON must close the accepted
                 // run once, but must never append to a broken protocol frame.
@@ -142,7 +160,7 @@ pub const Output = struct {
         }
         // Pi's JSON consumer takes the model outcome from the terminal event, not exit status.
         if (self.mode == .json) return 0;
-        const m = last orelse return error.MissingPrompt;
+        const m = last orelse return 0;
         if (m.stopReason == .@"error" or m.stopReason == .aborted or self.session.cancel.stopped()) {
             try os.write(2, m.errorMessage orelse "Operation aborted");
             try os.write(2, "\n");
