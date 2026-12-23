@@ -2,6 +2,8 @@
 
 参照 [传输 #11](https://github.com/PetrGuan/rho/issues/11)、[Chat #12](https://github.com/PetrGuan/rho/issues/12)、[系统回环验收 #152](https://github.com/PetrGuan/rho/issues/152) 与 [设计 §8](design-spec.md#s8)。这不是 Responses、Codex 或 GitHub Copilot 登录入口。
 
+另有供原生宿主使用的 [Responses 与 Codex 协议模块](m4-protocols.md)，不改变 CLI 的提供方选择或登录方式。
+
 ## 选择与费用边界
 
 - 直接 `--model openai/ID` 或 `--provider openai --model ID` 选择 OpenAI，只使用 `https://api.openai.com/v1/chat/completions`。ID 由使用者选择，不根据可用密钥猜测。也可在用户设置指定 `{"defaultProvider":"openai","defaultModel":"ID"}`，这会让之后未指定其他模型的请求默认发送到远程。**远程服务会收到提示、系统信息、历史、允许发送的附件和工具结果，可能产生费用。**

@@ -47,6 +47,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     local_models.addImport("system", header);
+    const protocols = b.addModule("rho_protocols", .{
+        .root_source_file = b.path("src/provider_protocols.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    protocols.addImport("system", header);
     app.addOptions("features", options);
     app.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
     const exe = b.addExecutable(.{ .name = "rho", .root_module = app });
