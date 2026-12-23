@@ -52,6 +52,54 @@ fn matches(kind: Bytes, v: Value) bool {
     return std.mem.eql(u8, kind, @tagName(v)) and v != .number_string;
 }
 
+fn requiredKeys(schema: Value) ![]const Value {
+    const required = field(schema, "required") orelse return &.{};
+    if (required != .array) return error.InvalidSchema;
+    for (required.array.items) |key| if (key != .string) return error.InvalidSchema;
+    return required.array.items;
+}
+
+/// Native factories use a smaller subset than the built-in runner; no references or unions.
+pub fn admit(schema: Value) !void {
+    try admitNode(schema, 0);
+}
+
+fn admitNode(schema: Value, depth: usize) error{InvalidSchema}!void {
+    if (depth > limits.max.depth or schema != .object) return error.InvalidSchema;
+    const tag = field(schema, "type") orelse return error.InvalidSchema;
+    if (tag != .string) return error.InvalidSchema;
+    const kind = std.meta.stringToEnum(enum { object, array, string, number, integer, boolean, null }, tag.string) orelse return error.InvalidSchema;
+    if (depth == 0 and kind != .object) return error.InvalidSchema;
+    if (kind == .object and field(schema, "additionalProperties") == null) return error.InvalidSchema;
+    if (kind == .array and field(schema, "items") == null) return error.InvalidSchema;
+    for (schema.object.keys()) |key| {
+        const name = std.meta.stringToEnum(enum { type, description, properties, required, additionalProperties, items, minItems, maxItems, minimum }, key) orelse return error.InvalidSchema;
+        const value = field(schema, key).?;
+        switch (name) {
+            .type => {},
+            .description => if (value != .string) return error.InvalidSchema,
+            .properties => {
+                if (kind != .object or value != .object) return error.InvalidSchema;
+                for (value.object.values()) |child| try admitNode(child, depth + 1);
+            },
+            .required => {
+                if (kind != .object) return error.InvalidSchema;
+                for (try requiredKeys(schema)) |item| {
+                    const props = field(schema, "properties") orelse return error.InvalidSchema;
+                    if (field(props, item.string) == null) return error.InvalidSchema;
+                }
+            },
+            .additionalProperties => if (kind != .object or value != .bool or value.bool) return error.InvalidSchema,
+            .items => {
+                if (kind != .array) return error.InvalidSchema;
+                try admitNode(value, depth + 1);
+            },
+            .minItems, .maxItems => if (kind != .array or value != .integer or value.integer < 0) return error.InvalidSchema,
+            .minimum => if (kind != .integer or value != .integer) return error.InvalidSchema,
+        }
+    }
+}
+
 pub const Validator = struct {
     arena: Allocator,
     root: Value,
@@ -150,7 +198,7 @@ pub const Validator = struct {
         if (v.* != .object) return true;
         const props = field(schema, "properties") orelse Value{ .object = .empty };
         if (props != .object) return error.InvalidSchema;
-        const required: []const Value = if (field(schema, "required")) |r| r.array.items else &.{};
+        const required = try requiredKeys(schema);
         for (required) |key| if (!v.object.contains(key.string)) return self.fail(try childPath(self.arena, path, key.string), "missing");
         var i: usize = 0;
         while (i < v.object.count()) {
@@ -174,6 +222,23 @@ pub const Validator = struct {
         return true;
     }
 };
+
+test "native tool admission and runner reject malformed required fields" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try t.expectError(error.InvalidSchema, admit(try wire.parse(a,
+        \\{"type":"object","additionalProperties":false,"properties":{"list":{"type":"array"}}}
+    )));
+    for ([_]Bytes{ "true", "[0]" }) |bad| {
+        const schema = try a.print("{{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{{\"nested\":{{\"type\":\"object\",\"additionalProperties\":false,\"required\":{s}}}}}}}", .{bad});
+        var validator = try Validator.init(a, .{ .bytes = schema });
+        try t.expectError(error.InvalidSchema, admit(validator.root));
+        var value = try wire.parse(a, "{\"nested\":{}}");
+        try t.expectError(error.InvalidSchema, validator.validate(&value, true));
+    }
+}
 
 test "schema coercion on a copy, local ref, nullable union and precise escaped paths" {
     const t = std.testing;

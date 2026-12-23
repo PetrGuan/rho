@@ -105,6 +105,9 @@ pub const State = struct {
     }
     /// Keep just one alternate prompt. Appending to the resource arena on each cycle would leak.
     pub fn switchModel(self: *State, s: *Session, item: @import("models/scope.zig").Member) !void {
+        return self.switchWithExtensions(s, item, .{});
+    }
+    pub fn switchWithExtensions(self: *State, s: *Session, item: @import("models/scope.zig").Member, loaded: @import("extensions.zig").Generation) !void {
         if (s.busy() or s.pendingCount() != 0) return error.Busy;
         if (!self.ready) return error.ResourceReloadRequired;
         if (!std.mem.eql(u8, s.model.provider, "local")) return error.ProviderMismatch;
@@ -113,6 +116,7 @@ pub const State = struct {
         const custom = !std.mem.eql(u8, item.id, self.default_model);
         const system = if (custom) try instructions(self.gpa, self.current.prefix, s.model.provider, item.id, self.cwd) else self.current.default_system;
         errdefer if (custom) self.gpa.free(system);
+        try loaded.checkSystem(self.gpa, system);
         if (s.history.first_openai != null and !s.explicitRoute(item.id)) return error.ExplicitModelRequired;
         if (s.journal) |j| {
             try j.check();
@@ -131,22 +135,24 @@ pub const State = struct {
         s.generation = next;
     }
 
+    /// A failed refresh may reflect revoked trust. Never fall back to the last good authority.
+    pub fn invalidate(self: *State, s: *Session) void {
+        self.ready = false;
+        s.history.invalidateSystem(s.history.entries.items.len);
+        s.system = self.preamble;
+        self.clearSwitched();
+        self.current.pool.deinit();
+        self.current = .{ .pool = std.heap.ArenaAllocator.init(self.gpa) };
+        s.generation +|= 1;
+    }
+
     /// Caller has joined any worker and rejected pending questions. No model or tools run here.
     pub fn reload(self: *State, s: *Session) !void {
         if (s.busy() or s.pendingCount() != 0) return error.Busy;
         const next = try std.math.add(u64, s.generation, 1);
         var candidate = Snapshot{ .pool = std.heap.ArenaAllocator.init(self.gpa) };
         defer candidate.pool.deinit();
-        defer self.clearSwitched();
-        // A failed refresh may reflect revoked trust. Never fall back to the last good authority.
-        errdefer {
-            self.ready = false;
-            s.history.invalidateSystem(s.history.entries.items.len);
-            s.system = self.preamble;
-            self.current.pool.deinit();
-            self.current = .{ .pool = std.heap.ArenaAllocator.init(self.gpa) };
-            s.generation = next;
-        }
+        errdefer self.invalidate(s);
         const root = try tree.Root.launch(self.cwd);
         defer root.close();
         if (s.journal) |j| try j.check();
@@ -164,6 +170,7 @@ pub const State = struct {
         // The read tool points to this field's stable address, not to a movable map allocation.
         std.mem.swap(Snapshot, &self.current, &candidate);
         s.system = self.current.system;
+        self.clearSwitched();
         s.generation = next;
         self.ready = true;
     }
