@@ -7,6 +7,52 @@ const paste_start = "\x1b[200~";
 const paste_end = "\x1b[201~";
 const Reports = @import("../platform/colors.zig").Reports;
 
+test "reverse Tab never becomes a forward completion or a held menu confirmation" {
+    const bytes = "\x1b[Z\x1b[1;2Z\x1b[27;2;9~\x1b[9;2:1u\x1b[9;2:2u\x1b[9;2:3u\t";
+    for (0..bytes.len + 1) |cut| {
+        var p = Parser{ .gpa = std.testing.allocator };
+        defer p.deinit();
+        var q = Probe{ .wanted = &.{ .backtab, .backtab, .backtab, .backtab, .tab } };
+        try p.feed(bytes[0..cut], 0, &q);
+        try p.feed(bytes[cut..], 1, &q);
+        try std.testing.expectEqual(q.wanted.len, q.index);
+    }
+}
+
+test "reverse Tab cannot replace the key that returned focus from history" {
+    const Handoff = struct {
+        parser: *Parser,
+        pub fn key(self: @This(), k: @import("input.zig").Key) !void {
+            if (k != .escape or self.parser.handoff != .view) return error.UnexpectedKey;
+            self.parser.discardKey(k);
+            self.parser.dismissedEscape();
+        }
+    };
+    for ([_][]const u8{ "\x1b[Z", "\x1b[9;2:1u", "\x1b[27;2;9~" }) |bytes| {
+        var delayed = Parser{ .gpa = std.testing.allocator, .handoff = .view };
+        defer delayed.deinit();
+        delayed.returned_by = .{ .key = .text, .encoding = .legacy, .code = 'q' };
+        const handoff = Handoff{ .parser = &delayed };
+        try delayed.feed(bytes[0..1], 0, handoff);
+        try delayed.expire(200, handoff);
+        delayed.discardPartial();
+        delayed.handoff = .none;
+        try delayed.feed(bytes[1..], 201, handoff);
+        try std.testing.expect(!delayed.check_submission and delayed.held(.{ .text = "q" }));
+        for (1..bytes.len + 1) |cut| {
+            var p = Parser{ .gpa = std.testing.allocator, .handoff = .view };
+            defer p.deinit();
+            p.returned_by = .{ .key = .text, .encoding = .legacy, .code = 'q' };
+            var q = Probe{ .wanted = &.{} };
+            try p.feed(bytes[0..cut], 0, &q);
+            p.discardPartial();
+            p.handoff = .none;
+            try p.feed(bytes[cut..], 1, &q);
+            try std.testing.expect(!p.check_submission and p.returned_by != null and p.returned_by.?.code == 'q');
+        }
+    }
+}
+
 test "an unfinished CSI inside a reply holds work until cancellation or a bounded timeout" {
     for ([_]bool{ false, true }) |timeout| {
         var reports: Reports = .{};

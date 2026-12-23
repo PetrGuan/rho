@@ -70,6 +70,18 @@ const Frame = struct {
         if (self.detail) return .{ .detail = index };
         return .{ .entry = .{ .index = index, .selected = self.selected == index, .hit = if (self.hit != null and self.hit.?.ordinal == index) self.hit else null } };
     }
+
+    fn damage(self: Frame, prior: ?Frame, recolor: bool) std.bit_set.StaticBitSet(256) {
+        var changed: std.bit_set.StaticBitSet(256) = .empty;
+        for (0..self.size.rows) |y| {
+            const item = self.row(y);
+            if (prior) |old| {
+                if (!(recolor and item.headingStyle()) and std.meta.eql(item, old.row(y))) continue;
+            } else if (item == .blank) continue;
+            changed.set(y);
+        }
+        return changed;
+    }
 };
 
 pub const View = struct {
@@ -188,6 +200,7 @@ pub const View = struct {
     }
     /// true returns focus to the original editor; no key is forwarded or submitted.
     pub fn input(self: *View, k: Key, s: *const Session, size: tty.Size) !bool {
+        if (k == .backtab) return false;
         if (k == .transcript) return true;
         if (self.finder) |find| {
             if (k == .escape or k == .search or k == .interrupt or k == .eof) {
@@ -370,17 +383,22 @@ pub const View = struct {
         const full = self.last == null or !std.meta.eql(self.last.?.size, size) or self.last.?.detail != frame.detail;
         const recolor = term.color and !std.meta.eql(term.accent, self.last_accent);
         const unchanged = !full and std.meta.eql(self.last.?, frame);
-        if (unchanged and (!recolor or !frame.row(0).headingStyle())) return;
+        if (unchanged and !recolor) return;
+        const damage = frame.damage(if (full) null else self.last, recolor);
+        if (!full and damage.count() == 0) {
+            self.last = frame;
+            self.last_accent = term.accent;
+            return;
+        }
         var next: kitty.Slots = undefined;
         if (!unchanged and self.pictures.count != 0) next = self.placements(frame);
         try term.write("\x1b[?2026h");
         // ED 2 can evict unplaced Kitty data; only reuse an upload on incremental frames.
         if (!unchanged) try term.graphics.erase(term, if (full or self.pictures.count == 0) null else &next);
         if (full) try term.write("\x1b[2J\x1b[H");
-        for (0..size.rows) |y| {
+        var rows = damage.iterator(.{});
+        while (rows.next()) |y| {
             const item = frame.row(y);
-            if (full and item == .blank) continue;
-            if (!full and !(recolor and item.headingStyle()) and std.meta.eql(item, self.last.?.row(y))) continue;
             var buf: [32]u8 = undefined;
             try term.write(try std.fmt.bufPrint(&buf, "\x1b[{d};1H\x1b[2K", .{y + 1}));
             const highlight = term.color and (item.headingStyle() or (item == .entry and item.entry.selected));
@@ -491,6 +509,21 @@ test {
     _ = search;
 }
 
+test "frame damage distinguishes selection, a removed tail and an occluded row" {
+    const t = std.testing;
+    const initial = Frame{ .size = .{ .columns = 10, .rows = 6 }, .top = 0, .count = 4, .selected = 0, .detail = false, .help = false, .query = null, .hit = null };
+    var next = initial;
+    next.selected = 1;
+    next.count = 3;
+    const changes = next.damage(initial, false);
+    try t.expect(changes.count() == 4 and changes.isSet(0) and changes.isSet(1) and changes.isSet(2) and changes.isSet(4));
+    var overlay = next;
+    overlay.help = true;
+    try t.expectEqual(6, next.damage(overlay, false).count());
+    try t.expectEqual(1, next.damage(next, true).count());
+    try t.expectEqual(0, next.damage(next, false).count());
+}
+
 test "viewer ordinal index follows memory checkpoint projection, not the raw journal" {
     const t = std.testing;
     var session = Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "m" }, .provider = undefined };
@@ -509,6 +542,9 @@ test "viewer ordinal index follows memory checkpoint projection, not the raw jou
     defer view.deinit();
     try view.open(&session);
     try t.expectEqualSlices(u32, &.{ 3, 2, 5 }, view.indices.items);
+    try t.expect(!try view.input(.backtab, &session, .{}));
+    try t.expect(try view.input(.transcript, &session, .{}));
+    try t.expect(view.previous == .opened);
     _ = try view.input(.up, &session, .{});
     view.close();
     try view.open(&session);

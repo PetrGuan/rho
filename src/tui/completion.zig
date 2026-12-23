@@ -101,6 +101,7 @@ pub const Picker = struct {
     sequence: u64 = 0,
     selected: usize = 0,
     browsed: bool = false,
+    displayed: ?u64 = null,
 
     /// Exit only: never wait indefinitely for an uninterruptible, read-only filesystem call.
     pub fn deinit(self: *Picker) bool {
@@ -155,7 +156,11 @@ pub const Picker = struct {
         if (job.request == null or self.waiting() or !job.current(self.sequence, editor) or self.selected >= job.items.len) return null;
         return job.items[self.selected].value;
     }
-    pub fn draw(self: *const Picker, term: *const @import("../platform/tty.zig").Terminal, gpa: std.mem.Allocator, width: usize) !void {
+    pub fn draw(self: *Picker, term: *const @import("../platform/tty.zig").Terminal, gpa: std.mem.Allocator, width: usize) !void {
+        try self.drawChoice(term, gpa, width);
+        self.displayed = self.sequence;
+    }
+    fn drawChoice(self: *const Picker, term: *const @import("../platform/tty.zig").Terminal, gpa: std.mem.Allocator, width: usize) !void {
         const items = self.choices();
         const index = self.selected;
         var buf: [32]u8 = undefined;
@@ -178,6 +183,11 @@ pub const Picker = struct {
         if (n == 0) return;
         self.browsed = true;
         self.selected = (self.selected + if (up) n - 1 else 1) % n;
+    }
+    pub fn reverseTab(self: *Picker) bool {
+        if (self.displayed != self.sequence or self.choices().len == 0) return false;
+        self.move(true);
+        return true;
     }
     fn reserve(self: *Picker, editor: *Editor, token: candidates.Token, kind: enum { command, path, sessions }) !?*Job {
         self.dismiss();
@@ -293,13 +303,14 @@ pub const Picker = struct {
     pub fn accept(self: *Picker, editor: *Editor) !Update {
         const job = self.slots[self.active orelse return .none].?;
         defer self.dismiss();
-        if (job.request != null or job.thread != null or !job.current(self.sequence, editor)) return .none;
+        if (job.request != null or job.thread != null or !job.current(self.sequence, editor) or self.selected >= job.items.len) return .none;
         const item = job.items[self.selected];
         try editor.complete(job.token.start, job.token.end, item.value, item.inside_quote);
         return .applied;
     }
     pub fn confirm(self: *Picker, editor: *Editor) !Update {
         const job = self.slots[self.active orelse return .none].?;
+        if (job.thread != null or !job.current(self.sequence, editor) or self.selected >= job.items.len) return self.finish(.none);
         if (job.token.model and !self.browsed and @import("../local_models.zig").repository(job.token.raw)) return self.finish(.applied);
         return self.accept(editor);
     }
@@ -317,12 +328,22 @@ test "model confirmation preserves a typed repository until the user browses" {
         .{ .id = "org/model:Q8", .thinking = .off },
     };
     try t.expectEqual(Update.menu, try picker.startScoped(&editor, .{}, "/", .{}, &rows));
+    try t.expect(!picker.reverseTab() and !picker.browsed and picker.selected == 0);
     _ = try picker.confirm(&editor);
     try t.expectEqualStrings("/model org/mo", editor.text.items);
     try t.expectEqual(Update.menu, try picker.startScoped(&editor, .{}, "/", .{}, &rows));
-    picker.move(false);
+    picker.displayed = picker.sequence;
+    try t.expect(picker.reverseTab());
     _ = try picker.confirm(&editor);
     try t.expectEqualStrings("/model org/model:Q8", editor.text.items);
+    try editor.loadDraft("/model org/mo");
+    try t.expectEqual(Update.menu, try picker.startScoped(&editor, .{}, "/", .{}, &rows));
+    try t.expect(!picker.reverseTab());
+    try editor.edit(.left);
+    try editor.edit(.right);
+    try t.expectEqual(Update.none, try picker.confirm(&editor));
+    try t.expect(picker.active == null);
+    try t.expectEqualStrings("/model org/mo", editor.text.items);
 }
 
 test "a read that outlives teardown owns the last reference and frees it on completion" {
