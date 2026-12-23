@@ -14,8 +14,22 @@ pub const Receipt = sync.Receipt;
 pub const Cancel = os.Cancel;
 pub const Clock = @import("runtime.zig").Clock;
 pub const Window = @import("auth/login.zig").Window;
-pub const Method = enum { browser, manual, device, api_key };
-pub const Route = enum { chatgpt_responses, codex_responses, anthropic_messages, google_ultra, copilot_chat, copilot_classifier, copilot_catalog };
+pub const Method = enum { browser, manual, either, device, api_key };
+pub const Route = enum {
+    chatgpt_responses,
+    codex_responses,
+    anthropic_messages,
+    google_ultra,
+    copilot_chat,
+    copilot_classifier,
+    copilot_catalog,
+    openrouter_chat,
+    openrouter_images,
+    openrouter_catalog,
+    kimi_coding,
+    meta_model,
+    xai,
+};
 pub const Provider = enum {
     chatgpt,
     codex,
@@ -23,6 +37,11 @@ pub const Provider = enum {
     anthropic_key,
     google_ultra,
     copilot,
+    openrouter,
+    openrouter_key,
+    kimi_coding,
+    meta,
+    xai,
 
     pub fn storeId(self: Provider) auth.Provider {
         return switch (self) {
@@ -30,6 +49,10 @@ pub const Provider = enum {
             .anthropic, .anthropic_key => .anthropic,
             .google_ultra => .google,
             .copilot => .@"github-copilot",
+            .openrouter, .openrouter_key => .openrouter,
+            .kimi_coding => .@"kimi-coding",
+            .meta => .meta,
+            .xai => .xai,
         };
     }
     fn allows(self: Provider, route: Route) bool {
@@ -39,6 +62,10 @@ pub const Provider = enum {
             .anthropic, .anthropic_key => route == .anthropic_messages,
             .google_ultra => route == .google_ultra,
             .copilot => route == .copilot_chat or route == .copilot_classifier or route == .copilot_catalog,
+            .openrouter, .openrouter_key => route == .openrouter_chat or route == .openrouter_images or route == .openrouter_catalog,
+            .kimi_coding => route == .kimi_coding,
+            .meta => route == .meta_model,
+            .xai => route == .xai,
         };
     }
     fn supports(self: Provider, method: Method) bool {
@@ -46,9 +73,13 @@ pub const Provider = enum {
             .chatgpt, .google_ultra => method == .browser,
             .codex => method == .browser or method == .device,
             .anthropic => method == .browser or method == .manual,
-            .anthropic_key => method == .api_key,
-            .copilot => method == .device,
+            .anthropic_key, .openrouter_key => method == .api_key,
+            .openrouter => method == .browser or method == .manual or method == .either,
+            .copilot, .kimi_coding, .meta, .xai => method == .device,
         };
+    }
+    fn storedKind(self: Provider) auth.Kind {
+        return if (self.supports(.api_key) or self == .openrouter) .api_key else .oauth;
     }
 };
 
@@ -81,7 +112,7 @@ pub const Registration = struct {
     fn check(self: Registration) !void {
         if (!self.enabled) return error.AccountDisabled;
         if (!validField(self.account, 512)) return error.InvalidAccount;
-        if (self.provider != .anthropic_key and !validField(self.client_id, 1024)) return error.MissingClientId;
+        if (!self.provider.supports(.api_key) and !validField(self.client_id, 1024)) return error.MissingClientId;
         if (self.provider == .chatgpt) {
             if (self.device_id.len == 0) return error.MissingDeviceId;
             if (self.device_id.len != 36) return error.InvalidDeviceId;
@@ -91,8 +122,8 @@ pub const Registration = struct {
             };
         }
         if (self.provider != .chatgpt and self.device_id.len != 0) return error.InvalidRegistration;
-        if (self.provider == .anthropic_key and self.client_id.len != 0) return error.InvalidRegistration;
-        if (self.provider == .codex or self.provider == .copilot) {
+        if (self.provider.supports(.api_key) and self.client_id.len != 0) return error.InvalidRegistration;
+        if (self.provider.supports(.device)) {
             if (!validDomain(self.domain)) return error.InvalidVerificationDomain;
         } else if (self.domain.len != 0) return error.InvalidRegistration;
         if (self.models.len > 4096) return error.InvalidModelList;
@@ -125,7 +156,7 @@ pub const Token = struct {
     subject: Bytes,
     access: Bytes,
     refresh: ?Bytes = null,
-    expires_ms: u64,
+    expires_ms: ?u64 = null,
     client_id: ?Bytes = null,
     scope: ?Bytes = null,
     nonce: ?Bytes = null,
@@ -135,20 +166,33 @@ pub const Token = struct {
 };
 pub const Challenge = struct {
     verification_uri: Bytes,
+    verification_uri_complete: ?Bytes = null,
     user_code: Bytes,
     handle: Bytes,
     lifetime_ms: u32,
     interval_ms: ?u32 = null,
+    pub fn jsonStringify(_: Challenge, _: *std.json.Stringify) !void {
+        @compileError("Device challenges are private");
+    }
 };
 pub const Action = union(enum) {
     authorize: struct { method: Method, uri: Bytes, state: Bytes },
     terms,
     code: struct { method: Method, uri: Bytes, code: Bytes, state: Bytes, client_id: Bytes },
     device_start,
-    device_notice: struct { verification_uri: Bytes, user_code: Bytes },
+    device_notice: struct {
+        verification_uri: Bytes,
+        verification_uri_complete: ?Bytes = null,
+        user_code: Bytes,
+        pub fn preferred(self: @This()) Bytes {
+            return self.verification_uri_complete orelse self.verification_uri;
+        }
+    },
     poll: Bytes,
     device_exchange: Bytes,
     copilot_issue: Bytes,
+    meta_issue: Bytes,
+    meta_setup_notice,
     api_key,
     refresh: struct { client_id: Bytes, refresh: Bytes, nonce: ?Bytes = null, server_ms: ?u64 = null },
     pub fn jsonStringify(_: Action, _: *std.json.Stringify) !void {
@@ -164,6 +208,11 @@ pub const Reply = union(enum) {
     denied,
     approved: Bytes,
     github_identity: Bytes,
+    meta_identity: Bytes,
+    setup_required,
+    invalid_grant,
+    rate_limited: ?u32,
+    issued_key: struct { subject: Bytes, value: Bytes },
     api_key: Bytes,
     token: Token,
     nonce_required: Bytes,
@@ -216,7 +265,7 @@ const State = struct {
         if (id != r.provider.storeId()) return error.ProviderMismatch;
         const info = try self.store.check(id, cancel);
         if (info.pending == true) return error.RotationNeedsReview;
-        const expected: auth.Kind = if (r.provider == .anthropic_key) .api_key else .oauth;
+        const expected = r.provider.storedKind();
         if (info.kind != null and info.kind != expected) return error.UnsupportedCredentialSource;
         if (self.host.sync_local) |notify| notify(self.host.ctx, r, info.kind != null, cancel) catch return error.AccountSyncFailed;
         return .{ .stored = info.kind, .configured = info.kind != null, .available_models = if (info.kind != null) @intCast(r.models.len) else 0 };
@@ -265,7 +314,8 @@ pub const Account = opaque {
     }
     pub fn renew(self: *Account, cancel: *Cancel) Receipt {
         const s = self.state();
-        if (s.registration.provider == .anthropic_key) return .{ .not_started = error.NotRefreshable };
+        if (s.registration.provider.supports(.api_key)) return .{ .not_started = error.NotRefreshable };
+        if (s.registration.provider == .openrouter) return s.runtime.recheck(.openrouter, cancel);
         const now = s.host.now() catch |err| return .{ .not_started = err };
         var attempt = flow.Attempt{ .registration = s.registration, .host = s.host };
         defer attempt.pool.deinit();
@@ -291,7 +341,7 @@ pub const Account = opaque {
         const s = self.state();
         const r = s.registration;
         if (!r.provider.allows(target.route)) return error.WrongAccountRoute;
-        if (target.route == .copilot_catalog) {
+        if (target.route == .copilot_catalog or target.route == .openrouter_catalog) {
             if (target.model.len != 0) return error.WrongAccountRoute;
         } else {
             for (r.models) |model| {
@@ -311,17 +361,17 @@ const Delivery = struct {
     pub fn run(self: *Delivery) !void {
         const s = self.state;
         const id = s.registration.provider.storeId();
-        if (s.registration.provider == .anthropic_key) {
+        if (s.registration.provider.storedKind() == .api_key) {
             const key = try s.store.readKey(id, self.cancel) orelse return error.AccountNotLoggedIn;
             defer key.deinit();
-            return self.deliver(key.bytes, .api_key);
+            return self.deliver(key.bytes, if (s.registration.provider == .anthropic_key) .api_key else .bearer);
         }
         return s.store.withAccess(id, self.cancel, self);
     }
     pub fn accept(self: *Delivery, access: Bytes, expires: u64, context: auth.OAuth.Context) !void {
         try flow.checkContext(self.state.registration, context);
         if (expires <= try self.state.host.now()) return error.AccountExpired;
-        try self.deliver(access, .bearer);
+        try self.deliver(access, if (self.state.registration.provider == .meta) .api_key else .bearer);
     }
     fn deliver(self: *Delivery, value: Bytes, scheme: @FieldType(Grant, "scheme")) !void {
         if (!validField(value, 16384)) return error.InvalidGrant;
@@ -338,6 +388,53 @@ const Delivery = struct {
 test {
     _ = @import("auth/accounts_test.zig");
     _ = flow;
+}
+
+test "permanent OpenRouter grants share one stored source across operations, never the literal slot" {
+    const t = std.testing;
+    const temp = @import("store/fixture.zig");
+    const root = try temp.directory();
+    defer temp.cleanup(root);
+    const Fixture = struct {
+        requests: usize = 0,
+        exchanges: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Registration, _: std.mem.Allocator, action: Action, _: Window) !Reply {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            f.exchanges += 1;
+            if (action != .api_key) return error.UnexpectedExchange;
+            return .{ .api_key = "synthetic-literal" };
+        }
+        fn send(ctx: *anyopaque, r: Registration, grant: Grant, _: *const Cancel) !void {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            try t.expect(grant.scheme == .bearer);
+            try t.expect(eq(grant.value, if (r.provider == .openrouter_key) "synthetic-literal" else "synthetic-issued"));
+            f.requests += 1;
+        }
+    };
+    var f = Fixture{};
+    const host = Host{ .ctx = &f, .exchange = Fixture.exchange, .send = Fixture.send };
+    var r = Registration{ .provider = .openrouter, .account = "fixture", .client_id = "app", .enabled = true, .models = &.{ "chat", "image" } };
+    var cancel = Cancel{};
+    {
+        const first = try Account.open(root, r, host);
+        defer first.deinit();
+        const result = first.state().runtime.change(.openrouter, .{ .login = .{ .api_key = "synthetic-issued" } }, &cancel);
+        try t.expect(result == .synchronized);
+    }
+    const issued = try Account.open(root, r, host);
+    defer issued.deinit();
+    r.provider = .openrouter_key;
+    r.client_id = "";
+    const literal = try Account.open(root, r, host);
+    defer literal.deinit();
+    try t.expect(literal.login(.api_key, &cancel) == .synchronized);
+    try t.expectEqual(.unchanged, issued.renew(&cancel).synchronized);
+    try issued.dispatch(.{ .route = .openrouter_chat, .model = "chat" }, &cancel);
+    try issued.dispatch(.{ .route = .openrouter_images, .model = "image" }, &cancel);
+    try issued.dispatch(.{ .route = .openrouter_catalog }, &cancel);
+    try t.expect(issued.logout(&cancel) == .synchronized);
+    try literal.dispatch(.{ .route = .openrouter_chat, .model = "chat" }, &cancel);
+    try t.expect(f.exchanges == 1 and f.requests == 4);
 }
 
 test "the tool path policy protects account data and deferred rotation files outside the default root" {

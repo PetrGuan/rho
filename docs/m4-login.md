@@ -24,7 +24,7 @@ Rho 用[同一 `Entry`](../src/auth/login.zig) 表达预登记的 `registered` �
 
 ## 独立账号适配器 · `rho_accounts`
 
-[#202](https://github.com/PetrGuan/rho/issues/202)–[#206](https://github.com/PetrGuan/rho/issues/206) 在 [原生接口](../src/accounts.zig) 上实现[供应商登录与刷新策略](../src/auth/account_flow.zig)。**不包含任何真实客户端注册、内置授权端点或新的 CLI 登录命令。** 这不是线上账号可用性声明。可信宿主只在已获准使用自己的应用注册时设置 `Registration.enabled`，并提供稳定账号标识、允许的模型、应用 ID、所需设备或验证域。未启用、缺少必需配置或方法不符均在提示和服务请求之前拒绝。禁止从工作区、Pi 或环境中的其他授权来源推断注册。
+[#202](https://github.com/PetrGuan/rho/issues/202)–[#210](https://github.com/PetrGuan/rho/issues/210) 在 [原生接口](../src/accounts.zig) 上实现[供应商登录与刷新策略](../src/auth/account_flow.zig)。**不包含任何真实客户端注册、内置授权端点或新的 CLI 登录命令。** 这不是线上账号可用性声明。可信宿主只在已获准使用自己的应用注册时设置 `Registration.enabled`，并提供稳定账号标识、允许的模型、应用 ID、所需设备或验证域。未启用、缺少必需配置或方法不符均在提示和服务请求之前拒绝。禁止从工作区、Pi 或环境中的其他授权来源推断注册。
 
 | 类型 | `Account.login` 入口与约束 | 可用路由与续期 |
 |---|---|---|
@@ -33,6 +33,12 @@ Rho 用[同一 `Entry`](../src/auth/login.zig) 表达预登记的 `registered` �
 | `anthropic` / `anthropic_key` | 前者选 `browser` 或 `manual`，手工输入必须有已登记的固定端口和完整回跳地址；后者仅 `api_key`。 | 都只接受 `anthropic_messages` 且各有独立模型列表。OAuth 用 bearer，续期不传登录的 URI、授权码或 scope；字面密钥用 API key 头，不续期。 |
 | `google_ultra` | `browser`；宿主展示链接后立即展示服务条款，再处理匹配状态的回调。 | 仅 `google_ultra`，不使用普通 Google key 或 Vertex。仅明确的 nonce 拒绝或时钟拒绝允许各纠正一次，保留有效 nonce；传输故障不重发。 |
 | `copilot` | `device`；公开域填写 `github.com`，企业域填独立的小写主机名。验证地址必须是同域 HTTPS。先等再轮询，按 `slow_down` 延长间隔。 | GitHub 身份只用于签发短期 Copilot 凭据。聊天、分类和目录只使用未过期的短期凭据；目录是登录提交后的独立调用，限流不重试也不撤销登录。 |
+| `openrouter` / `openrouter_key` | 前者由独立应用通过 `browser`、`manual` 或 `either` 换取一次签发的长期密钥，后者仅 `api_key`。手工输入仍需完整回跳地址，竞争时仅首次认领能触发交换。 | 两种来源按不同账号目录保存为长期 key，不伪造刷新令牌。签发来源的 `renew` 仅在队列内检查本地状态；字面密钥不续期。`openrouter_chat`、`openrouter_images`、`openrouter_catalog` 共享该来源的 bearer，不写入目录或计费数据。 |
+| `kimi_coding` | `device`；只在轮询中接受 `pending`、`slow_down`，直接接收完整令牌。 | `kimi_coding` 使用 bearer。续期必须返回刷新值；只有确定未消耗凭据的 429 或 `rate_limited` 才在时限内等待至少 1 秒后重试一次。与 Pi 不同，未知结果或 5xx 不重发。 |
+| `meta` | `device`；用 `meta_identity` 单独请求 `meta_issue`。需设置或缺少模型密钥时，`meta_setup_notice` 由宿主展示可信设置入口，不回显错误正文。 | 续期位置只保存设备身份，`meta_model` 只收未过期的模型 API key。到期时重签一次，不重新登录。 |
+| `xai` | `device`；验证域由注册提供，普通和完整链接都必须是同域 HTTPS。宿主用 `device_notice.preferred()` 优先展示完整链接；缺少或零间隔时等 5 秒再查。 | `xai` 使用 bearer。刷新响应省略刷新值时保留原值，空值不视为省略；仅 xAI 缺省有效期为 1 小时。 |
+
+设备流程均要求宿主配置验证域。`rate_limited` 的参数是毫秒；仅在服务明确拒绝、旧授权尚未使用时才可返回它。续期失效授权或结果不明时停止自动交换，保留核对标记，不改用其他账号。对于 `meta`，不得把身份作为模型密钥返回；宿主须给出短期密钥的 Unix 到期毫秒值。
 
 宿主通过 `Account.open` 传入工作区以外的独立用户目录，每个注册与账号复用一个句柄。`Host.exchange` 负责展示、PKCE、服务请求和已验证的账号身份；按 `Action` 区分授权、轮询、交换及续期，返回 `Reply`。允许使用的时钟为单调毫秒（等待）和 Unix 毫秒（凭据到期）；服务端时间纠正只用于当前请求。宿主必须遵守 `Window`、限制响应大小、使用传入的私有 arena 或同寿命内存，不得记录或在普通 JSON 中序列化授权参数。`Host.send` 只在 `dispatch` 回调中借用授权，须核对注册、目标 HTTPS 来源和模型，禁止跨源转发；不要在回调中重入账号操作。`sync_local` 只做本地可用性同步，不拉取远程目录。
 

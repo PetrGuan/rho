@@ -1,5 +1,6 @@
 //! Provider policy around the shared redirect, device and single-exchange lifecycles.
-//! Pi ai/src/auth/oauth/{openai-chatgpt,openai-codex,anthropic,google-ai-ultra,github-copilot}.ts
+//! Pi ai/src/auth/oauth/{openai-chatgpt,openai-codex,anthropic,google-ai-ultra,github-copilot,
+//! openrouter,kimi-coding,meta,xai}.ts
 //! (MIT, Earendil Inc.). Client identities and service implementations belong to the host.
 const std = @import("std");
 const api = @import("../accounts.zig");
@@ -10,6 +11,18 @@ const eq = @import("../providers/replay_common.zig").eq;
 const private = @import("key.zig").private;
 const Window = api.Window;
 const valid = api.validField;
+
+fn permanent(value: Bytes) !auth.Credential {
+    if (!valid(value, 4096) or value[0] == '$' or value[0] == '!') return error.InvalidGrant;
+    return .{ .api_key = value };
+}
+
+fn verifyUrl(url: Bytes, domain: Bytes) !void {
+    if (!valid(url, 2048) or std.mem.findAny(u8, url, "\\#") != null) return error.InvalidVerificationUrl;
+    const tail = std.mem.cutPrefix(u8, url, "https://") orelse return error.InvalidVerificationUrl;
+    const host = tail[0 .. std.mem.findAny(u8, tail, "/?") orelse tail.len];
+    if (!std.ascii.eqlIgnoreCase(host, domain)) return error.InvalidVerificationUrl;
+}
 
 pub fn checkContext(r: api.Registration, context: auth.OAuth.Context) !void {
     if (!valid(context.client_id, 1024)) return error.MissingClientId;
@@ -39,6 +52,9 @@ pub const Attempt = struct {
 
     fn ask(self: *Attempt, action: api.Action, window: Window) !api.Reply {
         _ = try window.remaining();
+        return self.exchange(action, window);
+    }
+    fn exchange(self: *Attempt, action: api.Action, window: Window) !api.Reply {
         const reply = self.host.exchange(self.host.ctx, self.registration, self.pool.allocator(), action, window) catch |err| {
             _ = try window.remaining();
             return switch (err) {
@@ -47,10 +63,18 @@ pub const Attempt = struct {
             };
         };
         // A confirmed rotation must be persisted even if its response arrived late.
-        if (action != .refresh and action != .copilot_issue) _ = try window.remaining();
+        if (action != .refresh and action != .copilot_issue and action != .meta_issue) _ = try window.remaining();
         return switch (reply) {
             .denied => error.AuthorizationDenied,
-            .status => |status| if (action == .poll and self.registration.provider == .codex and (status == 403 or status == 404)) .pending else error.AuthorizationRejected,
+            .invalid_grant => error.AccountReauthorizationRequired,
+            .status => |status| blk: {
+                if (action == .poll and self.registration.provider == .codex and (status == 403 or status == 404)) break :blk .pending;
+                if (action == .refresh and self.registration.provider == .kimi_coding) {
+                    if (status == 429) break :blk .{ .rate_limited = null };
+                    if (status == 401 or status == 403) return error.AccountReauthorizationRequired;
+                }
+                return error.AuthorizationRejected;
+            },
             else => reply,
         };
     }
@@ -60,30 +84,37 @@ pub const Attempt = struct {
         const token = reply.token;
         if (!eq(token.subject, r.account)) return error.AccountChanged;
         if (!valid(token.access, 16384)) return error.InvalidGrant;
-        if (token.expires_ms <= try self.host.now() or token.expires_ms > std.math.maxInt(i64)) return error.InvalidExpiry;
+        const now = try self.host.now();
+        const expires = token.expires_ms orelse if (r.provider == .xai) now +| 3600000 else return error.InvalidExpiry;
+        if (expires <= now or expires > std.math.maxInt(i64)) return error.InvalidExpiry;
         const old = if (previous) |v| v.context orelse return error.InvalidGrant else null;
         const client = if (old) |v| v.client_id else if (r.provider == .chatgpt) self.issued_client orelse return error.MissingClientId else r.client_id;
         if (token.client_id) |id| if (!eq(id, client)) return error.ClientChanged;
         const scope = token.scope orelse if (r.provider == .chatgpt) return error.InvalidScope else if (old) |v| v.scope else @tagName(r.provider);
         const context = auth.OAuth.Context{ .client_id = client, .scope = scope, .nonce = token.nonce orelse nonce };
         try checkContext(r, context);
-        const refresh = if (r.provider == .copilot)
+        if (r.provider == .kimi_coding and token.refresh == null) return error.MissingRefresh;
+        const refresh = if (r.provider == .copilot or r.provider == .meta)
             identity orelse return error.MissingIdentity
         else
             token.refresh orelse if (previous) |v| v.refresh else return error.MissingRefresh;
         if (!valid(refresh, 16384) or eq(refresh, token.access)) return error.InvalidGrant;
         if (r.provider == .chatgpt and previous != null and eq(refresh, previous.?.refresh)) return error.RefreshNotRotated;
-        return .{ .access = token.access, .refresh = refresh, .expires = token.expires_ms, .context = context };
+        return .{ .access = token.access, .refresh = refresh, .expires = expires, .context = context };
     }
     pub fn acquire(ctx: *anyopaque, id: auth.Provider, cancel: *const api.Cancel) !auth.Credential {
         const self: *Attempt = @ptrCast(@alignCast(ctx));
         if (self.registration.provider.storeId() != id) return error.ProviderMismatch;
         try cancel.check();
         switch (self.method) {
-            .browser, .manual => {
+            .browser, .manual, .either => {
                 const callback = login.Redirect{
                     .ctx = self,
-                    .mode = if (self.method == .manual) .manual else .browser,
+                    .mode = switch (self.method) {
+                        .manual => .manual,
+                        .either => .either,
+                        else => .browser,
+                    },
                     .port = self.registration.redirect_port,
                     .notify = notify,
                     .issued_client = if (self.registration.provider == .chatgpt) issuedClient else null,
@@ -94,8 +125,8 @@ pub const Attempt = struct {
             .device => return self.device(cancel),
             .api_key => {
                 const key = try self.ask(.api_key, try Window.start(self.host.clock, cancel, 300000));
-                if (key != .api_key or !valid(key.api_key, 4096) or key.api_key[0] == '$' or key.api_key[0] == '!') return error.InvalidGrant;
-                return .{ .api_key = key.api_key };
+                if (key != .api_key) return error.InvalidGrant;
+                return permanent(key.api_key);
             },
         }
     }
@@ -119,6 +150,11 @@ pub const Attempt = struct {
         self.state = null;
         const client = if (self.registration.provider == .chatgpt) self.issued_client orelse return error.MissingClientId else self.registration.client_id;
         const reply = try self.ask(.{ .code = .{ .method = self.method, .uri = uri, .code = code, .state = state, .client_id = client } }, window);
+        if (self.registration.provider == .openrouter) {
+            if (reply != .issued_key) return error.MissingIssuedKey;
+            if (!eq(reply.issued_key.subject, self.registration.account)) return error.AccountChanged;
+            return permanent(reply.issued_key.value);
+        }
         return .{ .oauth = try self.credential(reply, null, null, null) };
     }
     fn device(self: *Attempt, cancel: *const api.Cancel) !auth.Credential {
@@ -127,20 +163,19 @@ pub const Attempt = struct {
         if (start != .challenge) return error.InvalidAuthorizationReply;
         const challenge = start.challenge;
         const url = challenge.verification_uri;
-        if (!valid(url, 2048) or std.mem.findAny(u8, url, "\\#") != null) return error.InvalidVerificationUrl;
-        const tail = std.mem.cutPrefix(u8, url, "https://") orelse return error.InvalidVerificationUrl;
-        const host = tail[0 .. std.mem.findAny(u8, tail, "/?") orelse tail.len];
-        if (!std.ascii.eqlIgnoreCase(host, self.registration.domain)) return error.InvalidVerificationUrl;
+        try verifyUrl(url, self.registration.domain);
+        const full = challenge.verification_uri_complete;
+        if (full) |link| try verifyUrl(link, self.registration.domain);
         if (!valid(challenge.user_code, 256) or !valid(challenge.handle, 4096)) return error.InvalidDeviceChallenge;
         self.handle = challenge.handle;
         var window = initial;
         window.deadline = @min(initial.deadline, self.host.clock.now() +| challenge.lifetime_ms);
-        if (try self.ask(.{ .device_notice = .{ .verification_uri = url, .user_code = challenge.user_code } }, window) != .ready) return error.InvalidAuthorizationReply;
+        if (try self.ask(.{ .device_notice = .{ .verification_uri = url, .verification_uri_complete = full, .user_code = challenge.user_code } }, window) != .ready) return error.InvalidAuthorizationReply;
         const polling = login.Device{
             .ctx = self,
             .poll = poll,
             .expires_ms = try window.remaining(),
-            .interval_ms = challenge.interval_ms,
+            .interval_ms = if (challenge.interval_ms == 0) null else challenge.interval_ms,
         };
         return polling.runWithin(window);
     }
@@ -150,6 +185,17 @@ pub const Attempt = struct {
         switch (reply) {
             .pending => return .pending,
             .slow_down => |ms| return .{ .slow_down = ms },
+            .token => {
+                const provider = self.registration.provider;
+                if (provider != .kimi_coding and provider != .xai) return error.InvalidAuthorizationReply;
+                self.handle = null;
+                return .{ .complete = .{ .oauth = try self.credential(reply, null, null, null) } };
+            },
+            .meta_identity => |identity| {
+                if (self.registration.provider != .meta or !valid(identity, 16384)) return error.InvalidAuthorizationReply;
+                self.handle = null;
+                return .{ .complete = .{ .oauth = try self.issueMeta(identity, null, window) } };
+            },
             .approved => |code| {
                 if (self.registration.provider != .codex or !valid(code, 4096)) return error.InvalidAuthorizationReply;
                 self.handle = null;
@@ -165,6 +211,15 @@ pub const Attempt = struct {
             else => return error.InvalidAuthorizationReply,
         }
     }
+    fn issueMeta(self: *Attempt, identity: Bytes, previous: ?auth.OAuth, window: Window) !auth.OAuth {
+        const reply = try self.ask(.{ .meta_issue = identity }, window);
+        if (reply == .setup_required or (reply == .token and reply.token.access.len == 0)) {
+            // The host owns the trusted setup link. Never print a server-provided error body.
+            _ = self.ask(.meta_setup_notice, window) catch return error.MetaSetupRequired;
+            return error.MetaSetupRequired;
+        }
+        return self.credential(reply, previous, identity, null);
+    }
     pub fn rotate(ctx: *anyopaque, previous: auth.OAuth) !auth.OAuth {
         const self: *Attempt = @ptrCast(@alignCast(ctx));
         const r = self.registration;
@@ -172,21 +227,32 @@ pub const Attempt = struct {
         try checkContext(r, info);
         // The store has armed its one-use intent. Shutdown now drains rather than cancels.
         const window = try Window.start(self.host.clock, &.{}, 60000);
+        if (r.provider == .meta) return self.issueMeta(previous.refresh, previous, window);
         if (r.provider == .copilot) {
             const reply = try self.ask(.{ .copilot_issue = previous.refresh }, window);
             return self.credential(reply, previous, previous.refresh, null);
         }
         var nonce = info.nonce;
         var retried_nonce = false;
+        var retried_limit = false;
         var server_ms: ?u64 = null;
         while (true) {
-            const reply = try self.ask(.{ .refresh = .{
+            // Until a second request is actually handed to the host the throttle is definitive.
+            _ = window.remaining() catch |err| return if (retried_limit) error.AccountRateLimited else err;
+            const reply = try self.exchange(.{ .refresh = .{
                 .client_id = info.client_id,
                 .refresh = previous.refresh,
                 .nonce = nonce,
                 .server_ms = server_ms,
             } }, window);
             switch (reply) {
+                .rate_limited => |delay| {
+                    if (r.provider != .kimi_coding or retried_limit) return error.AccountRateLimited;
+                    retried_limit = true;
+                    const wait = @max(delay orelse 1000, 1000);
+                    if (wait >= (window.remaining() catch return error.AccountRateLimited)) return error.AccountRateLimited;
+                    window.wait(wait) catch return error.AccountRateLimited;
+                },
                 .nonce_required => |value| {
                     if (r.provider != .google_ultra or retried_nonce or !valid(value, 1024)) return error.InvalidNonce;
                     retried_nonce = true;
@@ -238,6 +304,11 @@ const Browser = struct {
             },
             .code => |v| {
                 if (!eq(v.state, "current") or !eq(v.uri, uri) or !eq(v.client_id, client)) return error.WrongCallback;
+                if (r.provider == .openrouter) {
+                    if (eq(v.code, "deny")) return .denied;
+                    if (eq(v.code, "empty")) return .ready;
+                    return .{ .issued_key = .{ .subject = r.account, .value = "synthetic-issued" } };
+                }
                 if (r.provider == .google_ultra and !self.terms) return error.WrongOrder;
                 if (r.provider == .anthropic and v.method != .manual) return error.WrongMethod;
                 return .{ .token = .{ .subject = r.account, .access = "synthetic-a", .refresh = "synthetic-one", .scope = direct, .expires_ms = 200 } };
@@ -278,6 +349,30 @@ test "redirect method and URI stay bound, Ultra notice precedes exchange and ret
             try t.expectError(error.InvalidServerClock, Attempt.rotate(&task, first.oauth));
             try t.expectEqual(5, browser.refreshes);
         } else try t.expectEqual(1, browser.refreshes);
+    }
+}
+
+test "OpenRouter browser and manual claims share one exchange even on failure or cancellation" {
+    const t = std.testing;
+    for ([_]Bytes{ "browser", "manual", "deny", "empty", "cancel" }) |winner| {
+        var browser = Browser{};
+        var task = browser.attempt(.openrouter);
+        task.method = .either;
+        defer task.pool.deinit();
+        var cancel = api.Cancel{};
+        const window = try Window.start(.{}, &cancel, 30000);
+        try Attempt.notify(&task, Browser.uri, "current", window);
+        if (eq(winner, "cancel")) cancel.stop();
+        const result = Attempt.complete(&task, Browser.uri, winner, window);
+        if (cancel.stopped()) {
+            try t.expectError(error.Aborted, result);
+        } else if (eq(winner, "deny")) {
+            try t.expectError(error.AuthorizationDenied, result);
+        } else if (eq(winner, "empty")) {
+            try t.expectError(error.MissingIssuedKey, result);
+        } else try t.expect((try result) == .api_key);
+        try t.expectError(error.UnexpectedCallback, Attempt.complete(&task, Browser.uri, "late", window));
+        try t.expectEqual(if (cancel.stopped()) @as(usize, 1) else 2, browser.calls);
     }
 }
 

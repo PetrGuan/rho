@@ -11,9 +11,12 @@ fn registration(provider: api.Provider) api.Registration {
         .enabled = true,
         .provider = provider,
         .account = "fixture",
-        .client_id = if (provider == .anthropic_key) "" else "host-app",
+        .client_id = if (provider == .anthropic_key or provider == .openrouter_key) "" else "host-app",
         .device_id = if (provider == .chatgpt) "00000000-0000-4000-8000-000000000001" else "",
-        .domain = if (provider == .codex or provider == .copilot) "identity.invalid" else "",
+        .domain = switch (provider) {
+            .codex, .copilot, .kimi_coding, .xai, .meta => "identity.invalid",
+            else => "",
+        },
         .models = &.{"allowed"},
     };
 }
@@ -28,7 +31,8 @@ const Fake = struct {
     notices: usize = 0,
     syncs: usize = 0,
     fail_sync: bool = false,
-    mode: enum { normal, pending, deny, timeout, cancel, bad_exchange, bad_domain } = .normal,
+    mode: enum { normal, pending, deny, timeout, cancel, bad_exchange, bad_domain, throttle, busy, suspended, invalid_grant, lost, missing_key, bad_complete } = .normal,
+    setup: usize = 0,
     stop: ?*api.Cancel = null,
 
     fn host(self: *Fake) api.Host {
@@ -45,6 +49,7 @@ const Fake = struct {
     fn sleep(ctx: ?*anyopaque, ms: u32) !void {
         const self: *Fake = @ptrCast(@alignCast(ctx.?));
         self.elapsed += ms;
+        if (self.mode == .suspended) self.elapsed += 60000;
         if (self.mode == .cancel) self.stop.?.stop();
     }
     fn syncLocal(ctx: *anyopaque, _: api.Registration, _: bool, _: *const api.Cancel) !void {
@@ -60,12 +65,15 @@ const Fake = struct {
                 self.starts += 1;
                 return .{ .challenge = .{
                     .verification_uri = if (self.mode == .bad_domain) "https://identity.invalid.example/verify" else "https://identity.invalid/verify",
+                    .verification_uri_complete = if (r.provider == .xai) (if (self.mode == .bad_complete) "http://identity.invalid/complete" else "https://identity.invalid/complete") else null,
+                    .interval_ms = if (r.provider == .xai) 0 else null,
                     .user_code = "synthetic",
                     .handle = "fixture",
                     .lifetime_ms = if (self.mode == .timeout) 1000 else 40000,
                 } };
             },
-            .device_notice => {
+            .device_notice => |notice| {
+                if (r.provider == .xai and (!eq(notice.preferred(), "https://identity.invalid/complete") or !eq(notice.verification_uri, "https://identity.invalid/verify"))) return error.WrongVerificationLink;
                 self.notices += 1;
                 return .ready;
             },
@@ -78,26 +86,50 @@ const Fake = struct {
                     if (self.polls == 2 and self.elapsed < 15000) return error.EarlyPoll;
                     if (r.provider == .codex and self.polls < 4) return .{ .status = if (self.polls == 2) 403 else 404 };
                 }
-                return if (r.provider == .copilot) .{ .github_identity = "synthetic-identity" } else .{ .approved = "fixture-code" };
+                return switch (r.provider) {
+                    .copilot => .{ .github_identity = "synthetic-identity" },
+                    .meta => .{ .meta_identity = "synthetic-identity" },
+                    .kimi_coding, .xai => .{ .token = .{ .subject = r.account, .access = "synthetic-access", .refresh = "synthetic-first", .expires_ms = 200 } },
+                    else => .{ .approved = "fixture-code" },
+                };
             },
-            .device_exchange, .refresh, .copilot_issue => {
+            .meta_setup_notice => {
+                self.setup += 1;
+                return .ready;
+            },
+            .device_exchange, .refresh, .copilot_issue, .meta_issue => {
                 self.issued += 1;
                 if (self.mode == .bad_exchange) return .{ .status = 403 };
                 if (action == .copilot_issue and !eq(action.copilot_issue, "synthetic-identity")) return error.WrongIdentity;
+                if (action == .meta_issue) {
+                    if (!eq(action.meta_issue, "synthetic-identity")) return error.WrongIdentity;
+                    if (self.mode == .missing_key) return .setup_required;
+                }
+                if (action == .refresh) {
+                    if (self.mode == .invalid_grant) return .invalid_grant;
+                    if (self.mode == .lost) return error.TransportLost;
+                    if (self.mode == .busy or self.mode == .suspended or (self.mode == .throttle and self.issued == 1)) return .{ .status = 429 };
+                    if (r.provider == .xai) {
+                        if (!eq(action.refresh.refresh, "synthetic-first")) return error.WrongRefresh;
+                        return .{ .token = .{ .subject = r.account, .access = "synthetic-access" } };
+                    }
+                }
                 return .{ .token = .{
                     .subject = r.account,
                     .access = "synthetic-access",
-                    .refresh = if (r.provider == .copilot) null else if (self.issued == 1) "synthetic-first" else "synthetic-next",
+                    .refresh = if (r.provider == .copilot or r.provider == .meta) null else if (self.issued == 1 and r.provider == .codex) "synthetic-first" else "synthetic-next",
                     .expires_ms = @intCast(self.wall + 100),
                 } };
             },
             else => return error.UnexpectedAction,
         }
     }
-    fn send(ctx: *anyopaque, _: api.Registration, grant: api.Grant, _: *const api.Cancel) !void {
+    fn send(ctx: *anyopaque, r: api.Registration, grant: api.Grant, _: *const api.Cancel) !void {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         self.sends += 1;
-        if (grant.scheme == .api_key) {
+        if (r.provider == .meta) {
+            try t.expect(grant.scheme == .api_key and eq(grant.value, "synthetic-access"));
+        } else if (grant.scheme == .api_key) {
             try t.expect(eq(grant.value, "synthetic-literal"));
         } else try t.expect(eq(grant.value, "synthetic-access"));
         if (grant.target.route == .copilot_catalog) return error.CatalogRateLimited;
@@ -113,14 +145,14 @@ test "disabled providers, invalid registration and wrong methods cause no author
         r.enabled = false;
         try t.expectError(error.AccountDisabled, api.Account.open(path, r, f.host()));
         r.enabled = true;
-        if (provider != .anthropic_key) {
+        if (provider != .anthropic_key and provider != .openrouter_key) {
             r.client_id = "";
             try t.expectError(error.MissingClientId, api.Account.open(path, r, f.host()));
         }
         const account = try api.Account.open(path, registration(provider), f.host());
         defer account.deinit();
         var cancel = api.Cancel{};
-        const receipt = account.login(if (provider == .anthropic_key) .browser else .api_key, &cancel);
+        const receipt = account.login(if (provider == .anthropic_key or provider == .openrouter_key) .browser else .api_key, &cancel);
         try t.expectEqual(error.UnsupportedLoginMethod, receipt.not_started);
         cancel.stop();
         try t.expect(account.logout(&cancel) == .not_started);
@@ -184,6 +216,93 @@ test "denial, expiry, cancellation, wrong enterprise URL and exchange rejection 
         if (mode == .bad_domain) try t.expectEqual(0, f.notices);
         if (mode == .cancel or mode == .timeout) try t.expectEqual(0, f.polls);
     }
+}
+
+test "Kimi retries a definite throttle only; invalid or indeterminate exchanges fence renewal" {
+    for ([_]@FieldType(Fake, "mode"){ .throttle, .busy, .suspended, .invalid_grant, .lost }) |mode| {
+        const path = try temp.directory();
+        defer temp.cleanup(path);
+        var cancel = api.Cancel{};
+        var f = Fake{ .mode = .pending };
+        const account = try api.Account.open(path, registration(.kimi_coding), f.host());
+        defer account.deinit();
+        try t.expect(account.login(.device, &cancel) == .synchronized);
+        try t.expect(f.elapsed == 15000 and f.polls == 2);
+        f.wall = 200;
+        f.mode = mode;
+        const receipt = account.renew(&cancel);
+        switch (mode) {
+            .throttle => {
+                try t.expect(receipt == .synchronized and f.issued == 2 and f.elapsed == 16000);
+                try account.dispatch(.{ .route = .kimi_coding, .model = "allowed" }, &cancel);
+            },
+            .busy, .suspended => {
+                try t.expect(receipt == .not_committed and receipt.not_committed == error.AccountRateLimited);
+                try t.expectEqual(if (mode == .busy) @as(usize, 2) else 1, f.issued);
+                f.mode = .normal;
+                try t.expect(account.renew(&cancel) == .synchronized);
+            },
+            else => {
+                try t.expect(receipt == .rotation_unsaved);
+                try t.expectEqual(if (mode == .lost) @as(anyerror, error.RotationOutcomeUnknown) else error.AccountReauthorizationRequired, receipt.rotation_unsaved);
+                try t.expect(account.renew(&cancel) == .review_required and f.issued == 1);
+            },
+        }
+    }
+}
+
+test "Meta never sends the device identity and missing model keys require setup" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var cancel = api.Cancel{};
+    var f = Fake{ .mode = .missing_key };
+    const account = try api.Account.open(path, registration(.meta), f.host());
+    defer account.deinit();
+    const target = api.Target{ .route = .meta_model, .model = "allowed" };
+    try t.expectEqual(error.MetaSetupRequired, account.login(.device, &cancel).not_committed);
+    try t.expectError(error.AccountNotLoggedIn, account.dispatch(target, &cancel));
+    try t.expect(f.setup == 1 and f.syncs == 0 and f.issued == 1);
+    f.mode = .normal;
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    try account.dispatch(target, &cancel);
+    f.wall = 200;
+    try t.expectError(error.AccountExpired, account.dispatch(target, &cancel));
+    f.mode = .missing_key;
+    try t.expectEqual(error.MetaSetupRequired, account.renew(&cancel).not_committed);
+    f.mode = .normal;
+    try t.expectEqual(.committed, account.renew(&cancel).synchronized);
+    try account.dispatch(target, &cancel);
+    try t.expect(f.issued == 4 and f.sends == 2 and f.starts == 2 and f.setup == 2);
+}
+
+test "xAI validates both links, waits before polling and keeps an omitted refresh value" {
+    const path = try temp.directory();
+    defer temp.cleanup(path);
+    var f = Fake{ .mode = .bad_complete };
+    const account = try api.Account.open(path, registration(.xai), f.host());
+    defer account.deinit();
+    var cancel = api.Cancel{};
+    try t.expectEqual(error.InvalidVerificationUrl, account.login(.device, &cancel).not_committed);
+    f.mode = .cancel;
+    var stopped = api.Cancel{};
+    f.stop = &stopped;
+    try t.expectEqual(error.Aborted, account.login(.device, &stopped).not_committed);
+    try t.expect(f.polls == 0 and f.notices == 1);
+    f.mode = .pending;
+    f.elapsed = 0;
+    try t.expect(account.login(.device, &cancel) == .synchronized);
+    try t.expectEqual(15000, f.elapsed);
+    f.wall = 200;
+    try t.expectEqual(.committed, account.renew(&cancel).synchronized);
+    f.wall += 3599999;
+    try t.expectEqual(.unchanged, account.renew(&cancel).synchronized);
+    f.wall += 1;
+    try t.expectEqual(.committed, account.renew(&cancel).synchronized);
+    try t.expectEqual(2, f.issued);
+    f.wall += 3600000;
+    f.mode = .invalid_grant;
+    try t.expectEqual(error.AccountReauthorizationRequired, account.renew(&cancel).rotation_unsaved);
+    try t.expect(account.renew(&cancel) == .review_required and f.starts == 3);
 }
 
 test "logout is confined to the account, registration and provider" {
