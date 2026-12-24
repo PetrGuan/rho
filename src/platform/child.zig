@@ -4,15 +4,17 @@ const std = @import("std");
 const c = std.c;
 const sys = @import("system");
 const os = @import("../platform.zig");
+const lifetime = @import("process_lifetime.zig");
 const Allocator = std.mem.Allocator;
 const Argv = [*:null]const ?[*:0]const u8;
 pub var test_spawns: std.atomic.Value(usize) = .init(0);
 
 pub const Result = struct {
-    reason: enum { exited, aborted, timeout, inherited },
+    reason: lifetime.Reason,
     exit_code: u8,
     elapsed_ms: i64,
     exited_after_ms: ?i64,
+    output_closed_after_ms: ?i64,
     output_closed: bool,
     cleanup_unknown: bool,
 };
@@ -79,13 +81,12 @@ const Child = struct {
     pid: c.pid_t,
     pipe: c_int,
     start: i64,
-    exited: ?i64 = null,
-    closed: bool = false,
+    state: lifetime.Lifetime = .{},
     waitable: bool = true,
     signal_failed: bool = false,
 
     fn observe(self: *Child) !void {
-        if (self.exited != null) return;
+        if (self.state.exit_ms != null) return;
         // Keep the leader waitable, so its PID cannot be reused while we signal the group.
         var info: sys.siginfo_t = .{};
         if (sys.waitid(sys.P_PID, @intCast(self.pid), &info, sys.WEXITED | sys.WNOHANG | sys.WNOWAIT) != 0) {
@@ -96,7 +97,7 @@ const Child = struct {
             }
             return error.ProcessOutcomeUnknown;
         }
-        if (info.si_pid == self.pid) self.exited = try now();
+        if (info.si_pid == self.pid) self.state.exit_ms = (try now()) - self.start;
     }
 
     fn drain(self: *Child, capture: anytype, discard: bool) !bool {
@@ -107,7 +108,7 @@ const Child = struct {
             else => error.CommandReadFailed,
         };
         if (n == 0) {
-            self.closed = true;
+            self.state.eof_ms = (try now()) - self.start;
             return false;
         }
         if (!discard) try capture.push(buf[0..@intCast(n)]);
@@ -115,46 +116,33 @@ const Child = struct {
     }
 
     fn watch(self: *Child, timeout_ms: ?i64, cancel: *const os.Cancel, capture: anytype) !@FieldType(Result, "reason") {
-        var activity = self.start;
         var fresh_eof = false;
         while (true) {
             try self.observe();
-            const time = try now();
-            if (cancel.stopped()) return .aborted;
-            if (self.closed and self.exited != null) return .exited;
+            const delay = switch (self.state.decide((try now()) - self.start, timeout_ms, cancel.stopped())) {
+                .finish => |reason| return reason,
+                .wait => |ms| if (fresh_eof) 1 else ms,
+            };
             // The pipe often reaches EOF just before the child becomes waitable.
-            var delay: i64 = if (fresh_eof) 1 else 25;
             fresh_eof = false;
-            if (timeout_ms) |ms| {
-                const remaining = ms - (time - self.start);
-                if (remaining <= 0) return .timeout;
-                delay = @min(delay, remaining);
-            }
-            if (self.exited) |exit| {
-                // Continuous writes can postpone the idle deadline, but never forever.
-                var grace = 100 - (time - @max(exit, activity));
-                if (timeout_ms == null) grace = @min(grace, 2000 - (time - exit));
-                if (grace <= 0) return .inherited;
-                delay = @min(delay, grace);
-            }
-            var p = [_]c.pollfd{.{ .fd = if (self.closed) -1 else self.pipe, .events = c.POLL.IN, .revents = 0 }};
+            var p = [_]c.pollfd{.{ .fd = if (self.state.eof_ms != null) -1 else self.pipe, .events = c.POLL.IN, .revents = 0 }};
             const n = c.poll(&p, 1, @intCast(delay));
             if (n < 0 and c.errno(n) != .INTR) return error.CommandPollFailed;
             if (n > 0) {
-                if (try self.drain(capture, false)) activity = try now();
-                fresh_eof = self.closed;
+                if (try self.drain(capture, false)) self.state.activity_ms = (try now()) - self.start;
+                fresh_eof = self.state.eof_ms != null;
             }
         }
     }
 
     fn reap(self: *Child) !u8 {
         if (!self.waitable or self.pid <= 1) return error.ProcessOutcomeUnknown;
-        if (self.exited == null or !self.closed) {
+        if (self.state.exit_ms == null or self.state.eof_ms == null) {
             // Stop the group before killing it: a woken shell must not start the next command.
             _ = c.kill(-self.pid, .STOP);
             const killed = c.kill(-self.pid, .KILL);
             self.signal_failed = killed != 0 and c.errno(killed) != .SRCH;
-            if (killed != 0 and self.exited == null) _ = c.kill(self.pid, .KILL);
+            if (killed != 0 and self.state.exit_ms == null) _ = c.kill(self.pid, .KILL);
         }
         for (0..100) |_| {
             var status: c_int = 0;
@@ -187,30 +175,58 @@ pub fn run(a: Allocator, spec: Spec, cancel: *const os.Cancel, capture: anytype)
     var child: Child = .{ .pid = pid, .pipe = fds[0], .start = start };
     const outcome = child.watch(spec.timeout_ms, cancel, capture);
     const code = try child.reap();
-    const reason = outcome catch |err| if (@as(anyerror, err) == error.Aborted) @as(@FieldType(Result, "reason"), .aborted) else return err;
+    var failure: ?anyerror = null;
+    const reason = outcome catch |err| blk: {
+        if (@as(anyerror, err) != error.Aborted) failure = err;
+        break :blk lifetime.Reason.aborted;
+    };
     // Drain what was already in the pipe, but do not wait forever on a detached process.
-    const cleanup = try now();
-    while (!child.closed) {
-        const left = 250 - ((try now()) - cleanup);
+    const cleanup = now() catch return error.ProcessOutcomeUnknown;
+    while (child.state.eof_ms == null) {
+        const left = 250 - ((now() catch return error.ProcessOutcomeUnknown) - cleanup);
         if (left <= 0) break;
         var p = [_]c.pollfd{.{ .fd = child.pipe, .events = c.POLL.IN, .revents = 0 }};
         const n = c.poll(&p, 1, @intCast(left));
         if (n < 0 and c.errno(n) == .INTR) continue;
         if (n <= 0) break;
-        _ = child.drain(capture, spec.search and cancel.stopped()) catch |err| {
+        _ = child.drain(capture, failure != null or (spec.search and cancel.stopped())) catch |err| {
             if (@as(anyerror, err) == error.Aborted and spec.search) continue;
-            break;
+            if (failure != null) break;
+            failure = err;
         };
     }
+    const unknown = child.state.eof_ms == null or (child.signal_failed and !spec.search);
+    if (failure) |err| return if (unknown) error.ProcessOutcomeUnknown else err;
     return .{
         .reason = reason,
         .exit_code = code,
-        .elapsed_ms = (try now()) - start,
-        .exited_after_ms = if (child.exited) |end| end - start else null,
-        .output_closed = child.closed,
+        .elapsed_ms = (now() catch return error.ProcessOutcomeUnknown) - start,
+        .exited_after_ms = child.state.exit_ms,
+        .output_closed_after_ms = child.state.eof_ms,
+        .output_closed = child.state.eof_ms != null,
         // Search workers are a single executable, not a shell with descendant groups.
-        .cleanup_unknown = !child.closed or (child.signal_failed and !spec.search),
+        .cleanup_unknown = unknown,
     };
+}
+
+test "a shell exit does not close a descendant's writer" {
+    const t = std.testing;
+    const Sink = struct {
+        pub fn push(_: *@This(), _: []const u8) !void {
+            return error.UnexpectedOutput;
+        }
+    };
+    var root = t.tmpDir(.{});
+    defer root.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var sink: Sink = .{};
+    const argv = [_:null]?[*:0]const u8{ "/bin/bash", "--noprofile", "--norc", "-c", "/bin/sleep 5 & exit 9" };
+    const result = try run(pool.allocator(), .{ .dir = root.dir.handle, .argv = &argv, .timeout_ms = 2500 }, &.{}, &sink);
+    try t.expectEqual(.inherited, result.reason);
+    try t.expectEqual(9, result.exit_code);
+    try t.expect(result.output_closed and !result.cleanup_unknown);
+    try t.expect(result.output_closed_after_ms.? >= result.exited_after_ms.? + 100);
 }
 
 test "cancelling a busy search drains leftover pipe bytes without parsing them" {

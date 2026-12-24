@@ -68,6 +68,22 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     packages.addImport("system", header);
+    // Standalone host module: the macOS CLI and its distribution never link Win32.
+    const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
+    const win32 = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/windows_job.h"),
+        .target = windows,
+        .optimize = optimize,
+    }).createModule();
+    const windows_shell = b.addModule("rho_windows_shell", .{
+        .root_source_file = b.path("src/windows_shell.zig"),
+        .target = windows,
+        .optimize = optimize,
+    });
+    windows_shell.addImport("win32", win32);
+    const job_unit = b.addTest(.{ .name = "rho-windows-shell", .root_module = windows_shell });
+    const install_job = b.addInstallArtifact(job_unit, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
+    b.step("build-windows-shell", "Cross-compile the Windows x64 PowerShell unit binary without running it").dependOn(&install_job.step);
     const clipboard = b.addModule("rho_clipboard", .{
         .root_source_file = b.path("src/clipboard.zig"),
         .target = target,

@@ -88,7 +88,7 @@ fn boundary(bytes: Bytes, offset: usize) usize {
 }
 
 /// The arena is per process invocation. Raw bytes go to disk only after display truncation.
-fn Accumulator(comptime File: type) type {
+pub fn Accumulator(comptime File: type) type {
     return struct {
         a: Allocator,
         decoder: utf8.Decoder = .{},
