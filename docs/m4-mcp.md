@@ -1,6 +1,10 @@
 # MCP 会话与授权
 
-[#110](https://github.com/PetrGuan/rho/issues/110) 与 [#111](https://github.com/PetrGuan/rho/issues/111) 交付原生 Zig 模块 `rho_mcp`。这是 [MCP 分阶段接入](design-spec.md#s12) 的连接和授权层，不是 CLI 启动开关。默认命令不读取 MCP 配置、不启动服务器、不登录。本批不包含工具暴露和资源 UI。
+[#37](https://github.com/PetrGuan/rho/issues/37) 由原生 Zig 模块 `rho_mcp` 提供：连接与重建 #110、授权刷新和清理 #111、工具映射和输出限制 #138，配置与资源读取见下文。这是 [MCP 分阶段接入](design-spec.md#s12) 的宿主接口，不是 CLI 启动开关。默认命令不读取 MCP 配置、不启动服务器、不登录，也不自动把工具暴露给模型。
+
+`Client.config` 与传输绑定在整个客户端生命周期不变。`versions` 指定宿主能处理的版本，`tools`、`resources`、`prompts` 只可缩小服务端能力，禁用项在开连接前拒绝。宿主把 initialize 和 discover 的结果交给客户端，均须含 `capabilities` 对象；有状态连接还须返回支持的 `protocolVersion`。只有校验通过才发送 `.initialized`：传输将它作为无 ID 的 `notifications/initialized` 通知，成功写入返回 `.result = "{}"`，不等远端响应。无状态发现不发送此通知。重连重新取交集。
+
+资源列表、模板和分页通过 `request` 读取；`readText` 只接受与请求 URI 相符的文本，沿用 20 KiB 中间截断，不跟随链接、不打开本地路径，也不自动送给模型。二进制或多个不同 URI 的响应需由宿主显式处理。离线样本采用进程内假通道，并非真实服务器互通验收。
 
 ## 连接
 
