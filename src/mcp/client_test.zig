@@ -14,6 +14,10 @@ const Fake = struct {
     closes: usize = 0,
     calls: usize = 0,
     discoveries: usize = 0,
+    initialized: usize = 0,
+    notification: ?mcp.Reply = null,
+    hello: Bytes = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{},\"resources\":{}}}",
+    resource: ?Bytes = null,
     rotations: usize = 0,
     rejected: usize = 0,
     slow: bool = false,
@@ -63,15 +67,22 @@ const Fake = struct {
             .initialize => return switch (self.behavior) {
                 .reject, .discover_timeout => .rejected,
                 .silent => error.Timeout,
-                else => ok,
+                else => .{ .result = self.hello },
+            },
+            .initialized => {
+                self.initialized += 1;
+                return self.notification orelse ok;
             },
             .discover => {
                 self.discoveries += 1;
                 if (self.behavior == .discover_timeout) return error.Timeout;
                 if (self.opens == 1 and self.behavior == .reject) return error.McpConnectionClosed;
-                return ok;
+                return .{ .result = self.hello };
             },
-            .operation => |op| if (op.method == .@"tools/call" and std.mem.eql(u8, op.params, "{\"name\":\"a-b\",\"arguments\":{}}")) {
+            .operation => |op| if (op.method == .@"resources/read" and self.resource != null) {
+                self.calls += 1;
+                return .{ .result = self.resource.? };
+            } else if (op.method == .@"tools/call" and std.mem.eql(u8, op.params, "{\"name\":\"a-b\",\"arguments\":{}}")) {
                 self.calls += 1;
                 return .{ .result = "{\"content\":[{\"type\":\"text\",\"text\":\"mapped\"}]}" };
             } else if (std.mem.eql(u8, op.params, "{\"slow\":true}")) {
@@ -120,6 +131,51 @@ const Fake = struct {
         return .{ .access = "second", .refresh = "replacement", .scope = scope };
     }
 };
+
+test "capabilities are connection-local; a bad version closes before notification" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fake = Fake{ .hello = "{\"protocolVersion\":\"bad\",\"capabilities\":{}}" };
+    defer fake.gate.deinit();
+    var client = fake.client();
+    defer client.deinit();
+    client.config.prompts = false;
+    try t.expectError(error.McpCapabilityDisabled, client.request(a, .@"prompts/list", "{}", &.{}));
+    var cancel: os.Cancel = .{};
+    cancel.stop();
+    try t.expectError(error.Aborted, client.request(a, .@"tools/list", "{}", &cancel));
+    try t.expectEqual(0, fake.opens);
+    try t.expectError(error.McpUnsupportedVersion, client.request(a, .@"tools/list", "{}", &.{}));
+    try t.expect(fake.initialized == 0 and fake.closes == 1 and fake.discoveries == 0);
+    fake.hello = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"resources\":{}}}";
+    try t.expectError(error.McpCapabilityUnavailable, client.request(a, .@"tools/call", "{}", &.{}));
+    try t.expect(fake.initialized == 1 and fake.calls == 0);
+    const text: [mcp.tools.max_text + 1]u8 = @splat('x');
+    fake.resource = try a.print("{{\"contents\":[{{\"uri\":\"demo:a\",\"text\":\"{s}\"}}]}}", .{&text});
+    try t.expectError(error.UnsupportedMcpContent, client.readText(a, "demo:b", &.{}));
+    const result = try client.readText(a, "demo:a", &.{});
+    try t.expect(std.mem.find(u8, result.content[0].text, "1 chars truncated") != null);
+    try t.expect(fake.initialized == 1 and fake.calls == 2);
+}
+
+test "initialized preserves authorization and consumes at most one reconnect before operation" {
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var fake = Fake{ .notification = .{ .http = .{ .status = 404, .session_sent = true } } };
+    defer fake.gate.deinit();
+    var client = fake.client();
+    defer client.deinit();
+    const a = pool.allocator();
+    try t.expectError(error.McpSessionExpired, client.request(a, .@"tools/call", "{}", &.{}));
+    try t.expect(fake.initialized == 2 and fake.closes == 2 and fake.calls == 0);
+    fake.notification = .{ .http = .{ .status = 401 } };
+    try t.expectError(error.McpAuthorizationRequired, client.request(a, .@"tools/call", "{}", &.{}));
+    try t.expect(fake.initialized == 3 and fake.closes == 3 and fake.calls == 0);
+    fake.notification = .{ .http = .{ .status = 202 } };
+    _ = try client.request(a, .@"tools/list", "{}", &.{});
+    try t.expect(fake.initialized == 4 and fake.calls == 2);
+}
 
 test "mapped tool resolves the remote name only on its own server" {
     var pool = std.heap.ArenaAllocator.init(t.allocator);
@@ -178,7 +234,7 @@ test "only explicit stdio rejection in auto mode permits a single stateless rest
         const response = client.request(pool.allocator(), .@"tools/list", "{}", &.{});
         if (i == 0) {
             _ = try response;
-            try t.expect(fake.opens == 2 and fake.closes == 1 and fake.discoveries == 2);
+            try t.expect(fake.opens == 2 and fake.closes == 1 and fake.discoveries == 2 and fake.initialized == 0);
         } else {
             if (i == 3) try t.expectError(error.McpInitializeRejected, response) else try t.expectError(error.Timeout, response);
             try t.expect(fake.opens == 1 and fake.closes == 1);
