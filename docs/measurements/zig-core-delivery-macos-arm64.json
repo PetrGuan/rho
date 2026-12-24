@@ -1,0 +1,55 @@
+{
+  "commit": "b12d1038767a9e8711d641a7d98f2458ac39bd1b",
+  "pi": "fae62104252ec8ff765fcac8ee16b9692033d66e",
+  "zig": "0.17.1",
+  "os": "27.3",
+  "sdk": "27.2",
+  "cpu": "Apple M5",
+  "arch": "arm64",
+  "mode": "ReleaseSmall",
+  "scope": "build artifacts only; no execution, benchmark or notarization",
+  "notices": {
+    "LICENSE": {
+      "bytes": 1069,
+      "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+    },
+    "THIRD_PARTY_NOTICES": {
+      "bytes": 5796,
+      "sha256": "97c40da5c421c647d48dc25bc72b718d05ccb27101053363f7e14dfe22be936b"
+    }
+  },
+  "profiles": {
+    "standard": {
+      "build": "zig build install dist -Doptimize=ReleaseSmall -p zig-out/delivery-standard",
+      "rebuild": "zig build install dist -Doptimize=ReleaseSmall --cache-dir .zig-cache/rebuild-std -p zig-out/delivery-standard-rebuild",
+      "exit_codes": [0, 0],
+      "executable_bytes": 1307952,
+      "installed_bytes": 1314817,
+      "archive": "rho-0.1.0-dev-macos-arm64.tar.gz",
+      "archive_bytes": 658981,
+      "executable_sha256": "51a05f8de07d00f790b08172024483b2d7e9b49ff47a70f929d9087cf17411fc",
+      "rebuild_executable_sha256": "51a05f8de07d00f790b08172024483b2d7e9b49ff47a70f929d9087cf17411fc",
+      "archive_sha256": "70f7f3d25b414a08403ac3402723b857e84157a44429658665bc1fe7cd8af33a",
+      "rebuild_archive_sha256": "70f7f3d25b414a08403ac3402723b857e84157a44429658665bc1fe7cd8af33a",
+      "direct_libraries": ["/usr/lib/libSystem.B.dylib", "/usr/lib/libcurl.4.dylib"],
+      "terminal_imports": ["_cfmakeraw", "_tcflush", "_tcgetattr", "_tcgetpgrp", "_tcsetattr"],
+      "text_segment_bytes": 1069208
+    },
+    "headless": {
+      "build": "zig build install dist -Dheadless=true -Doptimize=ReleaseSmall -p zig-out/delivery-headless",
+      "rebuild": "zig build install dist -Dheadless=true -Doptimize=ReleaseSmall --cache-dir .zig-cache/rebuild-headless -p zig-out/delivery-headless-rebuild",
+      "exit_codes": [0, 0],
+      "executable_bytes": 1121968,
+      "installed_bytes": 1128833,
+      "archive": "rho-0.1.0-dev-macos-arm64-headless.tar.gz",
+      "archive_bytes": 556349,
+      "executable_sha256": "59573304269b6ca34f9e149fdada3e1d813372592e3b244ef6bb014d528965bb",
+      "rebuild_executable_sha256": "59573304269b6ca34f9e149fdada3e1d813372592e3b244ef6bb014d528965bb",
+      "archive_sha256": "a05d08e88ad785ffa423d8c8387f0591568f49a11c52fc545a22fb0f876e684f",
+      "rebuild_archive_sha256": "a05d08e88ad785ffa423d8c8387f0591568f49a11c52fc545a22fb0f876e684f",
+      "direct_libraries": ["/usr/lib/libSystem.B.dylib", "/usr/lib/libcurl.4.dylib"],
+      "terminal_imports": [],
+      "text_segment_bytes": 911848
+    }
+  }
+}

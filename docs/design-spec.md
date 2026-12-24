@@ -1,6 +1,6 @@
 # ρ Rho · 原生 CLI 设计规格 v0.1
 
-**状态：设计基线；已交付的 M0/M1 范围以[实现与验证](m1.md)为准。** 已确定 Zig 核心、按需接入 C、Pi 行为优先于源码结构、默认不依赖 JavaScript 运行时。本文规定 Rho 要做什么；[工作单](../ISSUES.md) 规定交付顺序；[上游索引](pi-files.md) 和 [GitHub Issues](https://github.com/PetrGuan/rho/issues) 保存证据、实现细节和进度。文中的命令、路径、预算均为目标，除非明确注明实测。
+**状态：设计基线；已交付范围以 [M0–M4 证据与限制](#delivery) 为准。** 已确定 Zig 核心、按需接入 C、Pi 行为优先于源码结构、默认不依赖 JavaScript 运行时。本文规定 Rho 要做什么；[工作单](../ISSUES.md) 规定交付顺序；[上游索引](pi-files.md) 和 [GitHub Issues](https://github.com/PetrGuan/rho/issues) 保存证据、实现细节和进度。文中的命令、路径、预算均为目标，除非明确注明实测。
 
 | 阅读目的 | 章节 |
 |---|---|
@@ -309,5 +309,34 @@ Rho 以启动用户权限运行，**不是 OS 沙箱**。信任项目资源与�
 | M2 可用 | 一个真实协议、文件和 shell、恢复、基础终端 | 默认安全策略、明确授权、回环网络验证、可取消、不会覆盖 Pi 文件 |
 | M3 自动化 | headless、JSON/RPC、分支、压缩、重试、技能 | 无界面构建无终端依赖；逐命令声明状态与兼容差异，慢消费者与故障恢复通过 |
 | M4 可选 | 完整终端、MCP、更多供应商、扩展与发布 | 每项按能力验证，包括实际平台、依赖成本和许可证。未支持项不虚报 |
+
+<a id="delivery"></a>
+
+### M0–M4 证据与限制
+
+[#143](https://github.com/PetrGuan/rho/issues/143) 汇总的是 Zig 核心工程交付，不代表所有平台或 Pi 功能都已验收。[Z01–Z13](../ISSUES.md) 的 13 个子任务已关闭。以下时间是各行链接中**当时的 Rho 样本**，不是本次重测，不把 Pi 的通过数折算为 Rho 结果。
+
+| 阶段 | Rho 证据（macOS arm64、ReleaseSmall） | 尚不能据此断言 |
+|---|---|---|
+| M0 构建和边界 | [工具链、固定样本与资源上限](m1.md)；与 M1 共用[首个测量点](measurements/m1-macos-arm64.json)，安装程序 329,760 B | 没有独立的空壳速度基线；未验证其他 SDK 和平台能逐字节重现 |
+| M1 离线闭环 | [真实入口、脚本模型、一次 read 和两轮请求](m1.md#验证方法)；`3ac22f2` [离线重放](measurements/m1-macos-arm64.json) P50/P95 2.0770/2.2650 ms | 不含真实推理；截断、不完整工具参数和错误终态不能靠正常样本验收 |
+| M2 权限与传输 | [项目授权](m2-settings.md)、[文件提交与故障](m2-files.md)、[日志恢复](m2-sessions.md)、[Bash](m2-shell.md)、[回环 HTTP](m2-http.md)；`1504476` [两轮含 read](measurements/m2-http-macos-arm64.json) P50/P95 5.6194/6.0890 ms | 权限不等于沙箱，未知写入或进程状态不重试。新版管道退出观测和独立 Windows Job 仍需分平台运行，见 #18、#81 |
+| M3 自动化 | [RPC 命令矩阵和回复](rpc.md#命令矩阵)：33 项中 31 项支持或部分支持，`bash`、`abort_bash` 拒绝。`ccafc1f` [首次 get_state](measurements/m3-headless-macos-arm64.json) 标准版/无界面版 P50 3.4396/3.4568 ms | 不保证所有 Pi 客户端互换；事件顺序、慢消费者和 EOF 行为要用相同版本重放 |
+| M4 可选能力 | [终端](m2-terminal.md)、[供应商协议](m4-protocols.md)、[虚拟路由](m4-virtual.md)、[MCP](m4-mcp.md)、[扩展与包](m3-resources.md)、[发行与许可](m4-distribution.md)。`54a5738` [已就绪回放进程](measurements/m4-virtual-loop-macos-arm64.json) 字面/虚拟路由一轮 P50 0.2434/0.2704 ms | 协议适配器不是云端联调。MCP 由宿主提供传输；不自动加载 TS 或安装包。真机终端、其他桌面剪贴板、正式签发和公证另验 |
+
+### 当前构建快照
+
+`b12d103`，Apple M5、macOS 27.3、SDK 27.2、Zig 0.17.1。[原始大小、命令、退出码和 SHA-256](measurements/zig-core-delivery-macos-arm64.json) 来自 `zig build install dist -Doptimize=ReleaseSmall`，无界面版加 `-Dheadless=true`。两档分别更换本地构建缓存和安装前缀重建；四次退出 0，各档两次的可执行文件和归档哈希分别一致。没有更换全局工具链缓存或验证跨机器复现。
+
+| ReleaseSmall | `bin/rho` | 含两份许可 | `.tar.gz` | §14 可执行文件目标 |
+|---|---:|---:|---:|---:|
+| 标准 | 1,307,952 B | 1,314,817 B | 658,981 B | ≤5 MiB |
+| headless | 1,121,968 B | 1,128,833 B | 556,349 B | ≤3 MiB |
+
+用 `wc -c` 计文件长度，`tar -tvzf` 核对三项内容，`shasum -a 256` 记录摘要。`otool -L` 两档均只直接链接 libSystem 和 libcurl。`nm -u` 检查 `cfmakeraw`、`tcflush`、`tcgetattr`、`tcgetpgrp`、`tcsetattr`：标准版有这五项，headless 都没有。后者少 185,984 B；`size` 所列 `__TEXT` 少 157,360 B。此差值不能代替运行时内存测量。
+
+相对[历史 `e4aef23`](measurements/m4-history-search-headless-macos-arm64.json)，标准版增加 147,424 B，headless 增加 90,384 B，均超过 5% 的复核线。期间两档都扩充了资源、扩展和协议处理，标准版另加入主题、富文本和选择器；这不是同功能 A/B，不能把增长全部归于终端。体积仍在目标内，但本次只构建，**没有新的行为、启动时延或内存结果**。发布前须另做同档交错测量和体积复核，不能据此宣布性能门禁通过。
+
+### 变更控制
 
 [ISSUES.md](../ISSUES.md) 的 R00–R53 是功能分解，[Z00 总表](https://github.com/PetrGuan/rho/issues/143) 补充工程前置与门禁。从 [Z01 构建](https://github.com/PetrGuan/rho/issues/144) 与 [R00 对照](https://github.com/PetrGuan/rho/issues/1) 并行开始，在 [Z08](https://github.com/PetrGuan/rho/issues/151) 汇合验收第一条完整链路。某阶段可先交付功能单的切片，未覆盖的分支不关闭。实现 PR 应写出关联 Issue、上游路径、差分样本和性能变化。规格更新先说明冲突及取舍，再改相关 Issue；升级上游提交必须重新核对源码链接和行为样本。Pi 的 MIT 及已采用第三方声明随源代码和实际分发物保留，参见 [LICENSE](../LICENSE) 和 [#139](https://github.com/PetrGuan/rho/issues/139)。

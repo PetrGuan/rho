@@ -158,6 +158,7 @@ zig build replay -Doptimize=ReleaseSmall
 
 ## 项目文档
 
+- [Zig 核心交付证据与限制](docs/design-spec.md#delivery) — M0–M4 的历史测量、标准版与 headless 包大小、未验收范围
 - [Rho 身份和上游服务边界](docs/m4-brand.md) — 独立标识，不接入 Radius 或 Pi 的账号、更新与分享服务
 - [模型目录](docs/m4-catalog.md) — 离线查询、用户覆盖、缓存和可复现快照
 - [可选的进程内跟踪](docs/m4-telemetry.md) — 仅 Zig 宿主显式绑定，发行版不采集或外发
