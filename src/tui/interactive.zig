@@ -13,6 +13,7 @@ const input = @import("input.zig");
 const Editor = @import("editor.zig").Editor;
 const commands = @import("commands.zig");
 const completion = @import("completion.zig");
+const deferred = @import("compaction_queue.zig");
 const View = @import("transcript.zig").View;
 const approval = @import("../tools/approval.zig");
 const reports = @import("reports.zig");
@@ -62,6 +63,12 @@ const Ui = struct {
     cursor_only: bool = false,
     plain_columns: usize = 0,
     dialog: ?Dialog = null,
+    queued: deferred.Queue = .{},
+    unsent: [2]@import("../input_queue.zig").Queue = @splat(.{}),
+    compacting: bool = false,
+    compact_handoff: bool = false,
+    queue_visible: ?u64 = null,
+    tools: @import("tool_status.zig").Status = .{},
 
     fn banner(self: *Ui) !void {
         const t = self.term;
@@ -103,7 +110,7 @@ const Ui = struct {
         const previous_accent = t.accent;
         const changed = try t.updateColors();
         if (changed) self.theme.rebuild(t.palette.current);
-        if (self.run.active() or (!self.redraw and !changed)) return;
+        if ((self.run.active() and !self.compacting) or (!self.redraw and !changed)) return;
         if (t.color) {
             const choices = self.picker.choices();
             const preview_text = if (choices.len != 0 and self.picker.sessionScope() == null) choices[self.picker.selected].value else if (self.theme.dismissed == self.editor.version) "" else text;
@@ -127,10 +134,11 @@ const Ui = struct {
         } else {
             if (text.len > 0) try self.newline();
             if (self.editor.review == null) {
-                try t.write("> ");
+                try t.write(if (self.compacting) ": " else "> ");
                 return self.preview(0, visible(text, 4096).len, 4096, false);
             }
         }
+        self.queue_visible = null;
         const cols = t.columns();
         if (cols < 4) {
             if (self.picker.active != null) self.hold_enter = true;
@@ -139,7 +147,7 @@ const Ui = struct {
             if (t.color) try t.write("\x1b[0m");
             return;
         }
-        try t.write("> ");
+        try t.write(if (self.compacting) ": " else "> ");
         if (t.color) try t.write("\x1b[0m");
         if (self.picker.choices().len != 0) return self.picker.draw(t, self.editor.gpa, cols - 3);
         if (self.picker.sessionScope() != null) {
@@ -148,6 +156,7 @@ const Ui = struct {
         }
         const cursor = self.editor.cursor;
         const view = try self.editor.window(cols - 3);
+        self.queue_visible = if (self.compacting and t.ansi) self.editor.version else null;
         if (t.ansi and self.editor.activeReview() == null and text.len <= cols - 3) {
             for (text) |ch| {
                 if (ch < 32 or ch > 126) break;
@@ -223,6 +232,99 @@ const Ui = struct {
         try self.reporter.set(.working);
         try self.run.start(message);
     }
+    fn beginCompaction(self: *Ui) !void {
+        self.compacting = true;
+        if (!self.hasUnsent()) self.queued.begin();
+        self.queue_visible = null;
+        self.redraw = true;
+        if (self.term.ansi and self.queued.state == .collecting) try self.term.write("[Ctrl+T steer · Ctrl+F follow-up · Enter keeps draft]\r\n");
+    }
+    fn enqueue(self: *Ui, k: input.Key) !void {
+        if (!self.compacting or self.queued.state != .collecting or self.queue_visible != self.editor.version or
+            self.redraw or self.hold_enter or self.parser.stale or self.rejected or self.review_on_submit or
+            self.editor.activeReview() != null or self.editor.pastes.slots.items.len != 0 or self.out.session.cancel.stopped()) return;
+        const text = self.editor.text.items;
+        const command = try cli.trimPipe(text);
+        if (command.len == 0) return;
+        self.redraw = true;
+        if (try commands.builtin(command) != null) return self.term.write("\r\n[Local command kept · submit when idle]\r\n");
+        const behavior: @import("../extensions.zig").Behavior = if (k == .queue_steer) .steer else .followUp;
+        self.queued.add(self.editor.gpa, .{ .text = text, .behavior = behavior, .ticket = self.out.extensions.ticket.? }) catch |err| switch (err) {
+            error.LimitExceeded => return self.term.write("\r\n[Queue full · draft kept]\r\n"),
+            else => return err,
+        };
+        self.editor.reset();
+        self.held = false;
+        try self.term.write(if (behavior == .steer) "\r\n[Queued steer]\r\n" else "\r\n[Queued follow-up]\r\n");
+    }
+    pub fn deliver(self: *Ui, item: deferred.Intent, running: bool) !bool {
+        if (!self.out.extensions.current(item.ticket)) return error.SessionChanged;
+        var pool = std.heap.ArenaAllocator.init(self.editor.gpa);
+        defer pool.deinit();
+        const a = pool.allocator();
+        const filtered = try self.out.filter(a, item.text, &.{}, item.behavior) orelse return false;
+        const message = try self.out.prepareInput(a, filtered, true);
+        if (running) {
+            try self.out.session.queueDraft(if (item.behavior == .steer) .steer else .follow_up, message, item.text);
+        } else {
+            try self.reporter.set(.working);
+            try self.run.start(message);
+            self.completed = false;
+            self.started = false;
+            self.warned = false;
+        }
+        return true;
+    }
+    fn hasUnsent(self: *const Ui) bool {
+        return self.queued.state == .restore or self.unsent[0].available().len != 0 or self.unsent[1].available().len != 0;
+    }
+    fn recoverQueue(self: *Ui) !void {
+        self.queued.hold();
+        const s = self.out.session;
+        // Only detach after join: the worker may still commit a claimed prefix.
+        if (!self.run.active() and s.pendingCount() != 0) {
+            for (&self.unsent, [_]*@import("../input_queue.zig").Queue{ &s.steering, &s.follow_up }) |*saved, source| {
+                if (source.available().len == 0) continue;
+                std.debug.assert(saved.items.items.len == 0 and source.claimed == 0);
+                saved.clear(s.gpa);
+                saved.* = source.*;
+                source.* = .{ .mode = saved.mode };
+            }
+            s.initial_steers = 0;
+        }
+        if (self.hasUnsent())
+            try self.term.write("[Unsent input · Ctrl+R in an empty draft to review]\r\n");
+    }
+    fn restoreQueue(self: *Ui) !void {
+        if (self.run.active() or self.editor.text.items.len != 0 or self.parser.stale or self.hold_enter) return;
+        const target = if (self.unsent[0].available().len != 0) &self.unsent[0] else &self.unsent[1];
+        if (target.available().len != 0) {
+            const item = target.available()[0];
+            try self.editor.loadDraft(item.draft orelse @import("../input_queue.zig").Queue.text(item.message));
+            target.drop(target.items.orderedRemove(0));
+        } else if (self.queued.state == .restore) {
+            try self.editor.loadDraft(self.queued.items.items[0].text);
+            self.queued.remove(self.editor.gpa);
+        } else return;
+        self.parser.handoff = .draft;
+        self.review_on_submit = true;
+        self.redraw = true;
+    }
+    fn endCompaction(self: *Ui, success: bool, retry: bool) !void {
+        self.compacting = false;
+        self.compact_handoff = true;
+        self.hold_enter = true;
+        if (self.parser.partial()) self.review_on_submit = true;
+        self.queue_visible = null;
+        if (self.term.ansi) try self.term.write("\r\x1b[2K");
+        if (self.queued.state != .collecting) return;
+        if (!success or self.stopping or self.pause or self.out.session.cancel.stopped()) return self.recoverQueue();
+        self.queued.finish(retry, self.editor.gpa, self) catch return self.recoverQueue();
+    }
+    fn resumeQueue(self: *Ui) !void {
+        if (self.stopping or self.pause or self.out.session.cancel.stopped() or self.out.session.pendingCount() != 0) return self.recoverQueue();
+        self.queued.drain(self.editor.gpa, self, false) catch return self.recoverQueue();
+    }
     fn treeProblem(self: *const Ui, id: Bytes, summarize: bool) ?error{ InMemorySession, UnsavedSession, EntryNotFound } {
         const j = self.out.session.journal orelse return error.InMemorySession;
         if (j.file == null) return error.UnsavedSession;
@@ -246,8 +348,9 @@ const Ui = struct {
         const action = self.run.change.?.action;
         const compact = action == .compact;
         self.redraw = true;
-        self.parser.handoff = if (action == .tree or compact) .draft else .none;
+        self.parser.handoff = if (action == .tree) .draft else .none;
         const result = self.run.finishChange() catch |err| {
+            if (compact) try self.endCompaction(false, false);
             if (self.run.change_usage) |usage| {
                 var buf: [96]u8 = undefined;
                 const reasoning = usage.reasoning orelse 0;
@@ -294,8 +397,10 @@ const Ui = struct {
         }
         try self.reporter.sync(false);
         if (compact) {
+            try self.endCompaction(true, false);
             try self.reporter.set(.done);
-            return self.term.write("[Compacted · original entries kept]\r\n");
+            try self.term.write("[Compacted · original entries kept]\r\n");
+            return self.resumeQueue();
         }
         try self.reporter.set(.idle);
         if (result.data != null) try self.term.write("[Branch summary saved]\r\n");
@@ -376,6 +481,7 @@ const Ui = struct {
             self.stopping = true;
             return;
         }
+        if (self.hasUnsent() and action != null) return self.recoverQueue();
         if (action == .bug) {
             try self.newline();
             if (command.len != "/bug".len) return self.term.write("[Use /bug without arguments · draft kept · nothing sent]\r\n");
@@ -473,7 +579,8 @@ const Ui = struct {
             try self.run.startChange(.{ .compact = try cli.trimPipe(command[8..]) });
             self.editor.reset();
             try self.reporter.set(.working);
-            return self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
+            try self.term.write("[Compacting · Ctrl+C to cancel]\r\n");
+            return self.beginCompaction();
         }
         if (target) |id| {
             try self.newline();
@@ -551,6 +658,7 @@ const Ui = struct {
         return tty.connected(self.term.fd);
     }
     fn showQuestion(self: *Ui, q: *approval.Question) !void {
+        try self.tools.clear(self.term);
         if (self.stopping or self.pause or !live(self) or self.out.session.cancel.stopped()) {
             self.run.release();
             return;
@@ -630,7 +738,10 @@ const Ui = struct {
         if (!self.parser.in_view and (self.parser.check_submission or k == .review_restored or
             (self.editor.reviewed == .pending and self.editor.review != null and self.editor.review.?.reason == .focus))) self.review_on_submit = true;
         self.parser.check_submission = false;
-        if (self.hold_enter and k == .enter) return;
+        if (self.hold_enter and k == .enter) {
+            if (self.held or self.compacting or self.compact_handoff) self.review_on_submit = true;
+            return;
+        }
         if (k == .confirm and (self.parser.handoff != .none or self.hold_enter or self.parser.in_view or self.picker.active != null)) return self.parser.discardKey(k);
         if (self.parser.handoff == .view) switch (k) {
             .pause, .attributes, .kitty, .status => {},
@@ -640,7 +751,7 @@ const Ui = struct {
                 return;
             },
         };
-        if ((self.run.change != null and self.run.change.?.action != .stats and self.run.change.?.action != .export_file) or self.parser.handoff != .none) switch (k) {
+        if ((self.run.change != null and self.run.change.?.action == .tree) or self.parser.handoff != .none) switch (k) {
             .interrupt, .escape, .pause, .eof, .attributes, .kitty, .status => {},
             else => return,
         };
@@ -741,6 +852,8 @@ const Ui = struct {
             self.redraw = true;
         }
         switch (k) {
+            .queue_steer, .queue_follow => return self.enqueue(k),
+            .restore_queue => return self.restoreQueue(),
             .tab => {
                 if (!self.term.ansi or self.run.active() or self.rejected or self.parser.stale or self.term.columns() < 4) return;
                 const s = self.out.session;
@@ -772,12 +885,14 @@ const Ui = struct {
             .ambiguous_edit => |byte| return self.editor.guardCommand(byte),
             .bad_paste => return self.rejectEdit(false),
             .enter => {
-                if (self.rejected) {
+                if (self.run.active()) {
+                    self.held = true;
+                    if (self.parser.encoding != .event) self.review_on_submit = true;
                     self.rejected = false;
                     return;
                 }
-                if (self.run.active()) {
-                    self.held = true;
+                if (self.rejected) {
+                    self.rejected = false;
                     return;
                 }
                 return self.submit();
@@ -802,8 +917,12 @@ const Ui = struct {
     fn render(self: *Ui, e: events.Event) !void {
         const t = self.term;
         switch (e.type) {
-            .compaction_start => try t.write("[Compacting context · Ctrl+C cancels]\r\n"),
+            .compaction_start => {
+                try t.write("[Compacting context · Ctrl+C cancels]\r\n");
+                try self.beginCompaction();
+            },
             .compaction_end => {
+                try self.endCompaction(e.result != null and e.errorMessage == null and e.aborted != true, e.willRetry == true);
                 if (e.errorMessage) |reason| {
                     try t.write("[Compaction: ");
                     try t.display(reason, false);
@@ -834,6 +953,7 @@ const Ui = struct {
             .entry_appended, .turn_end => try self.reporter.sync(false),
             .message_end => {
                 const m = e.message.?;
+                if (m.role == .user) self.queued.committed(self.editor.gpa, self) catch try self.recoverQueue();
                 // Only turn_end confirms the whole batch has committed its results.
                 if (m.role == .toolResult) return;
                 if (m.stopReason == .toolUse) try self.reporter.clear() else try self.reporter.sync(false);
@@ -858,13 +978,7 @@ const Ui = struct {
                 }
                 self.completed = m.stopReason == .stop;
             },
-            .tool_execution_start, .tool_execution_end => {
-                try t.write("[tool ");
-                try t.display(visible(e.toolName.?, 120), false);
-                const name = e.toolName.?;
-                const effect = std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "bash");
-                if (e.type == .tool_execution_start) try t.write(if (effect) " requested]\r\n" else " running]\r\n") else try t.write(if (e.isError orelse false) " failed]\r\n" else " done]\r\n");
-            },
+            .tool_execution_start, .tool_execution_update, .tool_execution_end => try self.tools.render(self.editor.gpa, t, e),
             .agent_settled => {
                 if (e.errorMessage) |why| {
                     try t.display(why, false);
@@ -889,6 +1003,7 @@ const Ui = struct {
     fn event(self: *Ui) !void {
         if (self.run.change != null) return self.finishChange();
         const e = self.run.next() catch |err| blk: {
+            try self.tools.clear(self.term);
             if (self.run.active() or (self.started and !self.run.recoverable(err))) return err;
             self.completed = false;
             try self.reporter.set(if (err == error.Aborted) .idle else .@"error");
@@ -906,19 +1021,25 @@ const Ui = struct {
             self.run.release();
             return;
         }
+        try self.tools.clear(self.term);
+        self.tools.reset(self.editor.gpa);
         if (self.out.session.request_uncertain and !self.warned) {
             try self.term.display(modes.request_warning, true);
             self.warned = true;
         }
         self.out.session.request_uncertain = false;
         if (!self.completed) self.rest = &.{};
+        if (self.compacting) try self.endCompaction(false, false);
+        if (self.completed) try self.resumeQueue() else try self.recoverQueue();
+        if (self.run.active()) return;
+        if (self.hasUnsent()) self.rest = &.{};
         if (self.rest.len > 0 and self.review_on_submit) {
             self.rest = &.{};
             try self.term.write("[Ambiguous Escape · remaining command-line prompts not sent · review and re-enter manually]\r\n");
         }
         try self.launchRemaining();
         if (self.run.active()) return;
-        if (self.held and self.editor.text.items.len > 0) try self.term.write("[Draft kept · Enter to send]\r\n");
+        if (self.held and self.editor.text.items.len > 0) try self.term.write("[Draft kept · Enter to review]\r\n");
         self.redraw = true;
     }
     fn launchRemaining(self: *Ui) !void {
@@ -976,7 +1097,7 @@ const Ui = struct {
                 self.redraw = true;
             }
             if (self.parser.in_view and try self.view.advance(self.out.session)) self.redraw = true;
-            try self.term.cursor(!self.parser.in_view and self.parser.handoff == .none and (!self.run.active() or self.dialog != null));
+            try self.term.cursor(!self.parser.in_view and self.parser.handoff == .none and (!self.run.active() or self.dialog != null or self.compacting));
             try self.draw();
             // A delayed Enter can be in a later read. Keep parsing (especially
             // bracketed paste) without submitting until the displayed draft owns fresh input.
@@ -1000,6 +1121,7 @@ const Ui = struct {
                 // Completion protects submission only. Preserve edits and pastes following Tab.
                 if (self.hold_enter and !self.parser.pendingKey()) {
                     self.hold_enter = false;
+                    self.compact_handoff = false;
                     if (@hasDecl(@import("root"), "completionDrained")) @import("root").completionDrained();
                 }
             }
@@ -1038,6 +1160,9 @@ pub fn serve(out: *modes.Output, initial: Bytes, images: []const msg.Block, rest
     const gpa = out.session.gpa;
     var self: Ui = .{ .out = out, .term = &term, .reporter = try reports.Reports.init(out.session, &term, options), .run = .{ .session = out.session }, .parser = .{ .gpa = gpa }, .editor = .{ .gpa = gpa }, .view = .{ .scratch = .{ .gpa = gpa } }, .rest = rest };
     defer self.view.deinit();
+    defer self.queued.deinit(gpa);
+    defer for (&self.unsent) |*saved| saved.clear(gpa);
+    defer self.tools.reset(gpa);
     defer self.reporter.deinit();
     defer self.editor.deinit();
     defer self.parser.deinit();
