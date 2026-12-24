@@ -217,6 +217,10 @@ pub const Framer = struct {
     }
 };
 
+test {
+    _ = @import("sse_reference_test.zig");
+}
+
 const Probe = struct {
     received: usize = 0,
     expected: []const [2]Bytes,
