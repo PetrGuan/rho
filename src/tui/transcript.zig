@@ -8,6 +8,7 @@ const Session = @import("../session.zig").Session;
 const Editor = @import("editor.zig").Editor;
 const Key = @import("input.zig").Key;
 const search = @import("find.zig");
+const rich = @import("rich.zig");
 const Bytes = []const u8;
 const detail_limit = 64 * 1024;
 const instructions = [_]Bytes{
@@ -76,7 +77,7 @@ const Frame = struct {
         for (0..self.size.rows) |y| {
             const item = self.row(y);
             if (prior) |old| {
-                if (!(recolor and item.headingStyle()) and std.meta.eql(item, old.row(y))) continue;
+                if (!(recolor and (item.headingStyle() or item == .detail)) and std.meta.eql(item, old.row(y))) continue;
             } else if (item == .blank) continue;
             changed.set(y);
         }
@@ -88,6 +89,7 @@ pub const View = struct {
     scratch: Editor,
     indices: std.ArrayList(u32) = .empty,
     lines: std.ArrayList(Line) = .empty,
+    styles: std.ArrayList(rich.Style) = .empty,
     pictures: Pictures = .{},
     finder: ?*search.Find = null,
     searched: bool = false,
@@ -109,6 +111,7 @@ pub const View = struct {
         self.endFind();
         self.indices.deinit(self.scratch.gpa);
         self.lines.deinit(self.scratch.gpa);
+        self.styles.deinit(self.scratch.gpa);
         self.scratch.deinit();
     }
     /// Only called while idle. Hidden edits, old summaries and system prompts are not chat.
@@ -245,6 +248,8 @@ pub const View = struct {
                 const m = self.message(s, self.selected);
                 self.clipped = try collect(&self.scratch, m, detail_limit, if (m.hasImages() and kitty.enabled()) &self.pictures else null);
                 try self.scratch.indexAll();
+                try self.styles.resize(self.scratch.gpa, self.scratch.text.items.len);
+                rich.classify(self.scratch.text.items, self.styles.items);
                 for (self.pictures.items[0..self.pictures.count]) |p| {
                     // Adjacent user text cannot merge a marker into a surrounding grapheme.
                     self.scratch.boundaries.set(p.at);
@@ -399,6 +404,7 @@ pub const View = struct {
         var rows = damage.iterator(.{});
         while (rows.next()) |y| {
             const item = frame.row(y);
+            if (unchanged and item == .detail and self.lines.items[item.detail].picture != null) continue;
             var buf: [32]u8 = undefined;
             try term.write(try std.fmt.bufPrint(&buf, "\x1b[{d};1H\x1b[2K", .{y + 1}));
             const highlight = term.color and (item.headingStyle() or (item == .entry and item.entry.selected));
@@ -432,7 +438,7 @@ pub const View = struct {
                 const part = self.lines.items[i];
                 if (part.picture != null) return;
                 if (part.wide) return t.write("?");
-                return t.draft(self.scratch.text.items[part.from..part.to], false);
+                return rich.draw(t, &self.scratch, self.styles.items, part.from, part.to);
             },
             .entry => |row| {
                 const m = self.message(s, row.index);
