@@ -3,7 +3,7 @@ const std = @import("std");
 const Catalog = @import("../resources.zig").Catalog;
 const Bytes = []const u8;
 
-pub const Builtin = enum { help, new, quit, exit, bug, share, @"export", reload, model, session, sessions, theme, compact, tree, @"tree-all", @"tree-summary" };
+pub const Builtin = enum { help, new, quit, exit, bug, share, @"export", reload, model, session, sessions, settings, theme, compact, tree, @"tree-all", @"tree-summary" };
 
 /// Built-ins use trimmed text. Tree IDs and summary instructions require a literal space.
 pub fn builtin(command: Bytes) !?Builtin {
@@ -16,7 +16,7 @@ pub fn builtin(command: Bytes) !?Builtin {
 
 pub fn acceptsArguments(action: Builtin, separator: u8) bool {
     return switch (action) {
-        .bug, .share, .@"export", .theme, .sessions, .model => true,
+        .bug, .share, .@"export", .theme, .sessions, .model, .settings => true,
         .compact, .tree, .@"tree-summary" => separator == ' ',
         else => false,
     };
@@ -47,6 +47,57 @@ pub fn offline(action: ?Builtin) bool {
         .quit, .exit, .bug, .share, .reload, .@"export" => true,
         else => false,
     };
+}
+
+pub const Setting = enum {
+    @"steer one",
+    @"steer all",
+    @"follow-up one",
+    @"follow-up all",
+    @"retry on",
+    @"retry off",
+    @"compaction on",
+    @"compaction off",
+
+    const Session = @import("../session.zig").Session;
+
+    pub fn selected(self: Setting, s: *const Session) bool {
+        return switch (self) {
+            .@"steer one" => s.steering.mode == .one,
+            .@"steer all" => s.steering.mode == .all,
+            .@"follow-up one" => s.follow_up.mode == .one,
+            .@"follow-up all" => s.follow_up.mode == .all,
+            .@"retry on" => s.retry_policy.enabled,
+            .@"retry off" => !s.retry_policy.enabled,
+            .@"compaction on" => s.compaction.enabled,
+            .@"compaction off" => !s.compaction.enabled,
+        };
+    }
+
+    pub fn apply(self: Setting, s: *Session) !void {
+        if (s.busy() or s.pendingCount() != 0) return error.Busy;
+        switch (self) {
+            .@"steer one", .@"steer all" => s.setQueueMode(.steer, self == .@"steer all"),
+            .@"follow-up one", .@"follow-up all" => s.setQueueMode(.follow_up, self == .@"follow-up all"),
+            .@"retry on", .@"retry off" => s.retry_policy.enabled = self == .@"retry on",
+            .@"compaction on", .@"compaction off" => {
+                if (self == .@"compaction on") try s.compaction.validate();
+                if (s.warming) |w| w.plan = null;
+                s.compaction.enabled = self == .@"compaction on";
+            },
+        }
+    }
+};
+
+test "settings reject invalid compaction before changing the running selection" {
+    const t = std.testing;
+    var s = @import("../session.zig").Session{ .gpa = t.allocator, .cwd = "/", .system = "", .model = .{ .id = "m" }, .provider = undefined };
+    defer s.deinit();
+    s.compaction.contextWindow = 1;
+    try t.expectError(error.InvalidCompactionSettings, Setting.@"compaction on".apply(&s));
+    try t.expect(Setting.@"compaction off".selected(&s));
+    try Setting.@"steer all".apply(&s);
+    try t.expect(Setting.@"steer all".selected(&s) and Setting.@"follow-up one".selected(&s));
 }
 
 pub const Intent = enum {

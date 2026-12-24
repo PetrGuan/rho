@@ -95,6 +95,7 @@ pub const Token = struct {
 pub const Item = struct {
     value: Bytes,
     label: ?Bytes = null,
+    session: ?SessionKey = null,
     directory: bool = false,
     inside_quote: bool = false,
 
@@ -106,6 +107,82 @@ pub const Item = struct {
         return if (order == .eq) std.mem.lessThan(u8, x, y) else order == .lt;
     }
 };
+
+pub const SessionKey = struct {
+    cwd: Bytes,
+    id: Bytes,
+
+    pub fn own(self: SessionKey, a: Allocator) !SessionKey {
+        return .{ .cwd = try a.dupe(u8, self.cwd), .id = try a.dupe(u8, self.id) };
+    }
+    pub fn find(self: SessionKey, items: []const Item) ?usize {
+        for (items, 0..) |item, i| {
+            const key = item.session orelse continue;
+            if (std.mem.eql(u8, self.cwd, key.cwd) and std.mem.eql(u8, self.id, key.id)) return i;
+        }
+        return null;
+    }
+};
+
+pub fn settings(a: Allocator, query: Bytes, s: *const @import("../session.zig").Session) ![]const Item {
+    var list: std.ArrayList(Item) = .empty;
+    for (std.enums.values(commands.Setting)) |setting| {
+        const name = @tagName(setting);
+        if (std.ascii.findIgnoreCase(name, query) == null) continue;
+        try list.append(a, .{
+            .value = try a.print("/settings {s}", .{name}),
+            .label = try a.print("{s} {s}", .{ if (setting.selected(s)) @as(Bytes, "*") else " ", name }),
+        });
+    }
+    return list.items;
+}
+
+pub fn branches(a: Allocator, query: Bytes, nodes: []const @import("../store/records.zig").Node, leaf: ?usize) ![]const Item {
+    var list: std.ArrayList(Item) = .empty;
+    const nearest = try a.alloc(?usize, nodes.len);
+    for (nodes, 0..) |node, i| {
+        nearest[i] = if (node.parent) |p| nearest[p] else null;
+        if (node.kind == .context_edit or !safe(node.id)) continue;
+        const kind = if (node.role) |role| @tagName(role) else @tagName(node.kind);
+        if (std.ascii.findIgnoreCase(node.id, query) == null and std.ascii.findIgnoreCase(kind, query) == null) continue;
+        nearest[i] = i;
+    }
+    const current = if (leaf) |i| nearest[i] else null;
+    var end = nodes.len;
+    while (end > 0 and list.items.len < max_choices) {
+        end -= 1;
+        if (nearest[end] != end) continue;
+        const node = nodes[end];
+        const kind = if (node.role) |role| @tagName(role) else @tagName(node.kind);
+        const parent = if (node.parent) |p| nearest[p] else null;
+        const id = try std.json.Stringify.valueAlloc(a, node.id, .{});
+        const prefix = if (current == end) @as(Bytes, "*") else " ";
+        try list.append(a, .{
+            .value = try a.print("/tree {s}", .{node.id}),
+            .label = if (parent) |p|
+                try a.print("{s} {s} {s} <- {s}", .{ prefix, id, kind, try std.json.Stringify.valueAlloc(a, nodes[p].id, .{}) })
+            else
+                try a.print("{s} {s} {s}", .{ prefix, id, kind }),
+        });
+    }
+    return list.items;
+}
+
+test "tree matches keep exact identifiers and skip filtered parents" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const nodes = [_]@import("../store/records.zig").Node{
+        .{ .id = "first", .parent = null, .kind = .message, .role = .user, .offset = 0, .len = 0, .line = 1 },
+        .{ .id = "ignored", .parent = 0, .kind = .context_edit, .offset = 0, .len = 0, .line = 2 },
+        .{ .id = " exact ", .parent = 1, .kind = .message, .role = .user, .offset = 0, .len = 0, .line = 3 },
+    };
+    const list = try branches(pool.allocator(), "USER", &nodes, 2);
+    try t.expectEqual(2, list.len);
+    try t.expectEqualStrings("/tree  exact ", list[0].value);
+    try t.expectEqualStrings("* \" exact \" user <- \"first\"", list[0].label.?);
+    try t.expectEqual(0, (try branches(pool.allocator(), "ignored", &nodes, 2)).len);
+}
 
 fn addCommand(a: Allocator, list: *std.ArrayList(Item), token: Token, name: Bytes) !void {
     const bare = std.mem.cutPrefix(u8, name, "skill:") orelse name;

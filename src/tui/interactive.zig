@@ -21,6 +21,7 @@ const Bytes = []const u8;
 
 pub const help = "Both streams on a TTY start interactive mode. /help lists keys; Ctrl+C cancels, Ctrl+D exits.\n      --use-theme NAME   Interactive only: system, light, dark, custom name or LIGHT/DARK for this run\n      --theme PATH.json  Load an additional theme; --no-themes skips default directories\n";
 const guide = "Enter send  ·  Alt/Shift+Enter newline  ·  ↑/↓ rows  ·  Ctrl+P/N history  ·  Ctrl+_ undo\r\nTab complete command or path  ·  ↑/↓ select  ·  Enter/Tab insert  ·  Esc dismiss\r\nF6 read-only history  ·  / find  ·  PgUp/PgDn scroll  ·  Enter inspect  ·  ? keys\r\n/sessions [--named] [--recent] [--all] [query]  ·  /tree-all includes context edits\r\n/model [ID]  ·  Tab searches the local --models scope\r\nCtrl+C cancel  ·  Ctrl+Z suspend  ·  Ctrl+D exit  ·  /new  /tree [ID]  /tree-summary ID  /compact [focus]  /reload  /theme [NAME]  /session  /bug  /export [NAME]  /quit\r\n";
+const selectors = "/settings [query]  ·  /tree [query] + Tab  ·  Enter inserts, Esc cancels\r\n";
 
 fn visible(text: Bytes, max: usize) Bytes {
     if (text.len <= max) return text;
@@ -573,6 +574,18 @@ const Ui = struct {
             return self.term.write("[Reading session stats · Ctrl+C to cancel]\r\n");
         }
         if (action == .sessions) return self.sessions(command, null);
+        if (action == .settings) {
+            const value = try cli.trimPipe(command["/settings".len..]);
+            if (std.meta.stringToEnum(commands.Setting, value)) |setting| {
+                setting.apply(self.out.session) catch return self.term.write("\r\n[Setting unchanged · check configuration]\r\n");
+                self.editor.reset();
+                try self.term.write("\r\n[For this run: ");
+                try self.term.write(@tagName(setting));
+                return self.term.write("]\r\n");
+            }
+            if (!self.term.ansi or self.term.columns() < 4) return self.term.write("\r\n[Settings menu needs an ANSI terminal]\r\n");
+            return self.updatePicker(self.picker.selectLocal(&self.editor, self.out.session, .settings, value));
+        }
         if (action == .compact) {
             try self.newline();
             self.warned = false;
@@ -598,6 +611,7 @@ const Ui = struct {
         if (action == .help) {
             try self.newline();
             try self.term.write(guide);
+            try self.term.write(selectors);
         } else if (action == .new) {
             try self.out.session.reset();
             self.out.extensions.invalidate();
@@ -811,7 +825,7 @@ const Ui = struct {
                     return self.sessions(try cli.trimPipe(expanded orelse self.editor.text.items), !all);
                 }
                 if (k == .enter and !self.picker.waiting()) {
-                    if (self.redraw) return;
+                    if (self.redraw or self.picker.missing) return;
                     if (self.picker.sessionLabel(&self.editor)) |label| {
                         try self.newline();
                         try self.term.display(label, false);
@@ -837,6 +851,7 @@ const Ui = struct {
             }
             if (k == .tab or k == .enter) {
                 if (self.picker.waiting() or self.redraw) return;
+                if (self.picker.requiresReview()) self.review_on_submit = true;
                 return self.updatePicker(if (k == .enter) self.picker.confirm(&self.editor) else self.picker.accept(&self.editor));
             }
             if (k == .up or k == .down) {
@@ -859,6 +874,11 @@ const Ui = struct {
                 const s = self.out.session;
                 const sources = self.out.sources orelse return;
                 const catalog = if (sources.ready) sources.current.catalog else null;
+                const text = self.editor.text.items;
+                if (sources.ready and self.editor.cursor == text.len) {
+                    if (std.mem.cutPrefix(u8, text, "/tree ")) |query| return self.updatePicker(self.picker.selectLocal(&self.editor, s, .tree, query));
+                    if (std.mem.cutPrefix(u8, text, "/settings ")) |query| return self.updatePicker(self.picker.selectLocal(&self.editor, s, .settings, query));
+                }
                 return self.updatePicker(self.picker.startScoped(&self.editor, catalog, s.cwd, s.credential_files, self.reporter.options.scoped_models));
             },
             .interrupt, .escape => return self.cancel(),

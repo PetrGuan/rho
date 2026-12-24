@@ -164,13 +164,16 @@ pub const Selector = struct {
     pub fn move(self: *Selector, up: bool) void {
         const n = self.rows.len;
         if (n == 0 or self.phase == .loading) return;
-        self.selected = (self.selected + if (up) n - 1 else 1) % n;
+        if (self.browsed and !self.pin_selection) {
+            self.selected = if (up) n - 1 else 0;
+        } else self.selected = (self.selected + if (up) n - 1 else 1) % n;
         self.browsed = true;
         self.pin_selection = true;
     }
     /// The caller owns Load.id; the selector independently pins the intended target.
     pub fn confirm(self: *Selector, a: Allocator) !Load {
         if (self.phase == .loading or self.phase == .closed) return error.SelectorUnavailable;
+        if (self.browsed and !self.pin_selection) return error.ModelNotFound;
         const id = if (!self.browsed and repository(self.query)) self.query else if (self.rows.len != 0) self.rows[self.selected] else return error.ModelNotFound;
         const next = try std.math.add(Ticket, self.version, 1);
         const pinned = try self.gpa.dupe(u8, id);
@@ -213,8 +216,11 @@ test "out-of-order searches cannot replace a browsed identity, and a failed load
     try t.expect(s.finishLoad(load.ticket, .{ .id = load.id, .status = .loaded }));
     const refresh = try s.begin("qwen");
     try t.expect(try s.publish(refresh, &.{"qwen/new"}));
+    try t.expectError(error.ModelNotFound, s.confirm(t.allocator));
     const again = try s.begin("qwen");
     try t.expect(try s.publish(again, &.{ "qwen/best", "qwen/new" }));
+    try t.expectError(error.ModelNotFound, s.confirm(t.allocator));
+    s.move(false);
     const next = try s.confirm(t.allocator);
     defer t.allocator.free(next.id);
     try t.expectEqualStrings("qwen/best", next.id);
