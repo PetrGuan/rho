@@ -21,7 +21,21 @@ Pi `fae621042`：[bash.ts](https://github.com/earendil-works/pi/blob/fae62104252
 
 stdout/stderr 共用管道。与 macOS 共用空闲、超时和取消策略；Windows 还终止 Job 内已关闭输出的后台进程。确认活动进程数为零、根进程退出和管道 EOF 才返回结果；未知状态禁止重试。接收端 `push` 必须有界、不可阻塞。宿主可使用 `Accumulator(File)`，以每次调用的 arena 保存解码尾部和结构化头尾；`File` 提供 `open/write/publish/discard`，只有安全关闭后才返回完整原字节文件路径。`run` 成功后调用 `finish(true)`，失败时只 `deinit`，不发布文件。非 UTF-8 输出按替换字符解码，宿主须自行确认 PowerShell 及外部程序的输出编码。
 
-分开验收：macOS 的 `zig build unit` 包含 Bash 先退出、后代持管道和启动失败等样本；在隔离的 Windows 10/11 x64 上手动执行上述单元程序，需要系统盘为 `C:` 且已安装 Windows PowerShell。核对合并输出、退出码 7、退出码 9 后仍持管道、运行中取消、超时与启动失败。不能以交叉编译或 macOS 结果代替 Windows 运行记录。
+输出只能结算一次。`finish` 再次调用不重新发布日志，也不能把未确认 EOF 的输出改为完整；结算后的 `push` 返回 `OutputAlreadyFinished`。写日志失败不阻止继续收集内存尾部。解码或分配错误导致收集本身失败时丢弃暂存，后续 `finish` 保留原错误。
+
+## 分平台手动验收
+
+在 macOS arm64 上用 `zig build build-shell-units -Doptimize=ReleaseSmall` 一次编译以下两个单元程序。此步骤不运行程序，也不改变发行包。各自在隔离的可写目录中执行，不需要模型、账户或网络；只运行自己从可信源码构建的文件。
+
+| 平台 | 手动运行 | 记录退出码 |
+|---|---|---|
+| macOS arm64 | `env -i HOME=/var/empty PATH=/usr/bin:/bin ./rho-macos-shell` | `echo $?` |
+| Windows 10/11 x64，安装系统 Windows PowerShell | `.\rho-windows-shell.exe` | `$LASTEXITCODE` |
+
+文件位于 `zig-out/test/`，分别复制到目标机器。保存源码提交、操作系统版本、架构、构建档、完整单元输出和退出码。两端都应退出 0，不能以交叉编译或单边结果代替另一端运行记录。
+
+- 两端分别用 Bash 和 PowerShell 合并 stdout/stderr，期望 `outerr` 和退出码 7。另让根进程以 9 退出，保留持管道的休眠后代。正常宽限到期应为 `inherited`；另外两次只在操作系统报告根进程已退出，且非阻塞读取或 `PeekNamedPipe` 确认空管道仍有写端后，分别把截止时间收紧到退出后 40 ms 或发出取消。断言 `timeout` / `aborted`、原退出码 9、单次触发以及最终 EOF。没有后代的对照组必须正常退出且不触发探针。测试钩子不伪造进程退出、时钟或管道事件。
+- 两端均用内存日志替身覆盖跨字节 UTF-8、创建/写入/关闭失败、重复结算和不完整输出。macOS 另核对模型提示与结构化结果。替身不能证明真实文件系统的 ACL 或落盘行为，Windows 也不据此获得 CLI 支持。
 
 ## macOS 历史测量
 

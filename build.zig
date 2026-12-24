@@ -180,6 +180,15 @@ pub fn build(b: *std.Build) void {
     const install_login = b.addInstallArtifact(login_probe, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
     b.step("login-probe", "Build the isolated login lifecycle test host").dependOn(&install_login.step);
     const unit = b.addTest(.{ .root_module = app });
+    const shell_unit = b.addTest(.{
+        .name = "rho-macos-shell",
+        .root_module = app,
+        .filters = &.{ "platform.child.test.", "platform.process_lifetime.test.", "tools.command_output.test.", "tools.shell.test." },
+    });
+    const install_shell_unit = b.addInstallArtifact(shell_unit, .{ .dest_dir = .{ .override = .{ .custom = "test" } } });
+    const shell_units = b.step("build-shell-units", "Build the separate macOS and Windows shell unit binaries without executing them");
+    shell_units.dependOn(&install_shell_unit.step);
+    shell_units.dependOn(&install_job.step);
     const clipboard_unit = b.addTest(.{ .root_module = clipboard });
     const build_unit = b.step("build-unit", "Compile the Zig unit binaries without executing them");
     build_unit.dependOn(&unit.step);

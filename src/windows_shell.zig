@@ -124,13 +124,20 @@ const Worker = struct {
     }
 
     fn watch(self: *Worker, timeout: ?u32, cancel: *const Cancel, capture: anytype) !lifetime.Reason {
+        var deadline: ?i64 = if (timeout) |ms| ms else null;
         while (true) {
             if (self.state.exit_ms == null) switch (w.WaitForSingleObject(self.process, 0)) {
-                w.WAIT_OBJECT_0 => self.state.exit_ms = elapsed(self.start),
+                w.WAIT_OBJECT_0 => {
+                    self.state.exit_ms = elapsed(self.start);
+                    if (@import("builtin").is_test and @TypeOf(capture) == *lifetime.ExitProbe) {
+                        if (try self.drain(capture)) return error.UnexpectedOutput;
+                        if (self.state.eof_ms == null) capture.arm(self.state.exit_ms.?, &deadline);
+                    }
+                },
                 w.WAIT_TIMEOUT => {},
                 else => return error.ProcessOutcomeUnknown,
             };
-            const decision = self.state.decide(elapsed(self.start), if (timeout) |ms| ms else null, cancel.load(.acquire));
+            const decision = self.state.decide(elapsed(self.start), deadline, cancel.load(.acquire));
             switch (decision) {
                 .finish => |reason| return reason,
                 .wait => |ms| if (!try self.drain(capture) and self.state.eof_ms == null) {
@@ -199,8 +206,45 @@ pub fn run(gpa: Allocator, spec: Spec, cancel: *const Cancel, capture: anytype) 
     return .{ .reason = reason, .exit_code = code, .elapsed_ms = elapsed(start), .shell_exit_ms = worker.state.exit_ms, .output_closed_ms = worker.state.eof_ms };
 }
 
-test "Windows hosts share the bounded output and spill failure contract" {
+test {
     _ = @import("tools/command_output.zig");
+}
+
+const holder = "Start-Process -NoNewWindow -FilePath \"$PSHOME\\powershell.exe\" -ArgumentList '-NoProfile -Command Start-Sleep 30'; exit 9";
+
+fn fixture(a: Allocator, inheritance: *std.atomic.Mutex, command: Bytes) !Spec {
+    var path: [32768]u16 = undefined;
+    const n = w.GetSystemDirectoryW(&path, path.len);
+    if (n == 0 or n >= path.len) return error.SpawnSetupFailed;
+    const system = try std.unicode.utf16LeToUtf8Alloc(a, path[0..n]);
+    return .{
+        .inheritance_lock = inheritance,
+        .powershell = try a.print("{s}\\WindowsPowerShell\\v1.0\\powershell.exe", .{system}),
+        .cwd = system,
+        .command = command,
+        .timeout_ms = 15000,
+    };
+}
+
+test "timeout and cancellation after PowerShell exits still close the inherited pipe" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var inheritance: std.atomic.Mutex = .unlocked;
+    var spec = try fixture(pool.allocator(), &inheritance, "exit 9");
+    {
+        var cancel = Cancel.init(false);
+        var probe = lifetime.ExitProbe{ .cancel = &cancel };
+        const result = try run(t.allocator, spec, &cancel, &probe);
+        try t.expect(result.reason == .exited and result.exit_code == 9 and probe.observations == 0);
+    }
+    spec.command = holder;
+    for ([_]bool{ false, true }) |abort| {
+        var cancel = Cancel.init(false);
+        var probe = lifetime.ExitProbe{ .cancel = if (abort) &cancel else null };
+        const result = try run(t.allocator, spec, &cancel, &probe);
+        try probe.check(result.reason, result.exit_code, result.shell_exit_ms, result.output_closed_ms);
+    }
 }
 
 test "PowerShell worker distinguishes leader exit, timeout and pre-cancel" {
@@ -217,20 +261,16 @@ test "PowerShell worker distinguishes leader exit, timeout and pre-cancel" {
     defer sink.output.deinit(t.allocator);
     var cancel = Cancel.init(false);
     var inheritance: std.atomic.Mutex = .unlocked;
-    var spec = Spec{
-        .inheritance_lock = &inheritance,
-        .powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-        .cwd = "C:\\Windows",
-        .command = "[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 7",
-        .timeout_ms = 15000,
-    };
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var spec = try fixture(pool.allocator(), &inheritance, "[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 7");
     try t.expect(inheritance.tryLock());
     try t.expectError(error.SpawnBusy, run(t.allocator, spec, &cancel, &sink));
     inheritance.unlock();
     const normal = try run(t.allocator, spec, &cancel, &sink);
     try t.expect(normal.reason == .exited and normal.exit_code == 7);
     try t.expectEqualStrings("outerr", sink.output.items);
-    spec.command = "Start-Process -NoNewWindow -FilePath \"$PSHOME\\powershell.exe\" -ArgumentList '-NoProfile -Command Start-Sleep 30'; exit 9";
+    spec.command = holder;
     const inherited = try run(t.allocator, spec, &cancel, &sink);
     try t.expect(inherited.reason == .inherited and inherited.exit_code == 9);
     try t.expect(inherited.shell_exit_ms.? < inherited.output_closed_ms.?);
@@ -242,7 +282,7 @@ test "PowerShell worker distinguishes leader exit, timeout and pre-cancel" {
     spec.command = "Start-Sleep 30";
     spec.timeout_ms = 250;
     try t.expectEqual(.timeout, (try run(t.allocator, spec, &cancel, &sink)).reason);
-    spec.powershell = "C:\\Windows\\rho-missing-shell.exe";
+    spec.powershell = try pool.allocator().print("{s}\\rho-missing-shell.exe", .{spec.cwd});
     try t.expectError(error.SpawnFailed, run(t.allocator, spec, &cancel, &sink));
     cancel.store(true, .release);
     try t.expectError(error.Aborted, run(t.allocator, spec, &cancel, &sink));

@@ -116,10 +116,24 @@ const Child = struct {
     }
 
     fn watch(self: *Child, timeout_ms: ?i64, cancel: *const os.Cancel, capture: anytype) !@FieldType(Result, "reason") {
+        var deadline = timeout_ms;
         var fresh_eof = false;
         while (true) {
             try self.observe();
-            const delay = switch (self.state.decide((try now()) - self.start, timeout_ms, cancel.stopped())) {
+            if (@import("builtin").is_test and @TypeOf(capture) == *lifetime.ExitProbe) {
+                if (self.state.exit_ms != null and self.state.eof_ms == null and capture.observations == 0) {
+                    var byte: [1]u8 = undefined;
+                    const read = c.read(self.pipe, &byte, byte.len);
+                    if (read < 0) switch (c.errno(read)) {
+                        .INTR => continue,
+                        .AGAIN => capture.arm(self.state.exit_ms.?, &deadline),
+                        else => return error.CommandReadFailed,
+                    } else if (read == 0) {
+                        self.state.eof_ms = (try now()) - self.start;
+                    } else return error.UnexpectedOutput;
+                }
+            }
+            const delay = switch (self.state.decide((try now()) - self.start, deadline, cancel.stopped())) {
                 .finish => |reason| return reason,
                 .wait => |ms| if (fresh_eof) 1 else ms,
             };
@@ -209,6 +223,22 @@ pub fn run(a: Allocator, spec: Spec, cancel: *const os.Cancel, capture: anytype)
     };
 }
 
+test "Bash stdout and stderr share the captured stream and preserve a nonzero exit" {
+    const t = std.testing;
+    var root = t.tmpDir(.{});
+    defer root.cleanup();
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var capture = @import("../tools/command_output.zig").Capture{ .a = pool.allocator() };
+    defer capture.deinit();
+    const argv = [_:null]?[*:0]const u8{ "/bin/bash", "--noprofile", "--norc", "-c", "printf out; printf err >&2; exit 7" };
+    const result = try run(pool.allocator(), .{ .dir = root.dir.handle, .argv = &argv, .timeout_ms = 2500 }, &.{}, &capture);
+    try capture.finish(result.output_closed);
+    try t.expect(result.reason == .exited and result.exit_code == 7);
+    try t.expect(result.output_closed and !result.cleanup_unknown);
+    try t.expectEqualStrings("outerr", capture.snapshot().content);
+}
+
 test "a shell exit does not close a descendant's writer" {
     const t = std.testing;
     const Sink = struct {
@@ -227,6 +257,31 @@ test "a shell exit does not close a descendant's writer" {
     try t.expectEqual(9, result.exit_code);
     try t.expect(result.output_closed and !result.cleanup_unknown);
     try t.expect(result.output_closed_after_ms.? >= result.exited_after_ms.? + 100);
+}
+
+test "timeout and cancellation after Bash exits still close the inherited pipe" {
+    const t = std.testing;
+    var root = t.tmpDir(.{});
+    defer root.cleanup();
+    var argv = [_:null]?[*:0]const u8{ "/bin/bash", "--noprofile", "--norc", "-c", "exit 9" };
+    {
+        var pool = std.heap.ArenaAllocator.init(t.allocator);
+        defer pool.deinit();
+        var cancel: os.Cancel = .{};
+        var probe = lifetime.ExitProbe{ .cancel = &cancel.requested };
+        const result = try run(pool.allocator(), .{ .dir = root.dir.handle, .argv = &argv, .timeout_ms = 2500 }, &cancel, &probe);
+        try t.expect(result.reason == .exited and result.exit_code == 9 and probe.observations == 0);
+    }
+    argv[4] = "/bin/sleep 5 & exit 9";
+    for ([_]bool{ false, true }) |abort| {
+        var pool = std.heap.ArenaAllocator.init(t.allocator);
+        defer pool.deinit();
+        var cancel: os.Cancel = .{};
+        var probe = lifetime.ExitProbe{ .cancel = if (abort) &cancel.requested else null };
+        const result = try run(pool.allocator(), .{ .dir = root.dir.handle, .argv = &argv, .timeout_ms = 2500 }, &cancel, &probe);
+        try t.expect(result.output_closed and !result.cleanup_unknown);
+        try probe.check(result.reason, result.exit_code, result.exited_after_ms, result.output_closed_after_ms);
+    }
 }
 
 test "cancelling a busy search drains leftover pipe bytes without parsing them" {

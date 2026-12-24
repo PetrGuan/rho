@@ -445,6 +445,10 @@ test {
     _ = @import("protocol/wire.zig");
     _ = @import("providers/chat_test.zig");
     _ = @import("tools/read.zig");
+    _ = @import("platform/child.zig");
+    _ = @import("platform/process_lifetime.zig");
+    _ = @import("tools/command_output.zig");
+    _ = @import("tools/shell.zig");
     _ = @import("tools/edit_test.zig");
     _ = @import("tools/replace_test.zig");
     _ = @import("tools/mutation_queue.zig");

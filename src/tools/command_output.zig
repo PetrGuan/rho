@@ -102,12 +102,13 @@ pub fn Accumulator(comptime File: type) type {
         complete_lines: u64 = 0,
         last_line: u64 = 0,
         started: bool = false,
+        state: union(enum) { open, finished, failed: anyerror } = .open,
 
         const Self = @This();
 
         pub fn deinit(self: *Self) void {
-            if (self.file) |*file| file.discard();
-            self.file = null;
+            self.discard();
+            if (self.state == .open) self.state = .finished;
         }
 
         fn lines(self: *const Self) u64 {
@@ -139,12 +140,26 @@ pub fn Accumulator(comptime File: type) type {
             try self.file.?.write(raw_chunk);
         }
 
+        fn discard(self: *Self) void {
+            if (self.file) |*file| file.discard();
+            self.file = null;
+        }
+
         fn fail(self: *Self, err: anyerror) void {
             self.failure = @errorName(err);
-            self.deinit();
+            self.discard();
         }
 
         pub fn push(self: *Self, raw_chunk: Bytes) !void {
+            if (self.state != .open) return error.OutputAlreadyFinished;
+            self.appendRaw(raw_chunk) catch |err| {
+                self.state = .{ .failed = err };
+                self.discard();
+                return err;
+            };
+        }
+
+        fn appendRaw(self: *Self, raw_chunk: Bytes) !void {
             self.raw = try std.math.add(u64, self.raw, raw_chunk.len);
             try self.decoder.push(raw_chunk, self);
             if (self.failure != null) return;
@@ -154,7 +169,17 @@ pub fn Accumulator(comptime File: type) type {
         }
 
         pub fn finish(self: *Self, closed: bool) !void {
-            try self.decoder.end(self);
+            switch (self.state) {
+                .open => {},
+                .finished => return,
+                .failed => |err| return err,
+            }
+            self.decoder.end(self) catch |err| {
+                self.state = .{ .failed = err };
+                self.discard();
+                return err;
+            };
+            self.state = .finished;
             if (!closed and self.failure == null) return self.fail(error.OutputIncomplete);
             if (self.failure != null) return;
             if (self.file == null and (self.bytes > max_bytes or self.lines() > max_lines)) self.save("") catch |err| return self.fail(err);
@@ -206,6 +231,59 @@ pub fn Accumulator(comptime File: type) type {
             return .{ .output = try a.print("{s}\n\n[... {d} bytes omitted ...]\n\n{s}", .{ buf[0..head], self.bytes - head - tail.len, tail }), .truncated = true };
         }
     };
+}
+
+test "spill publication is final, including a split codepoint and an incomplete pipe" {
+    const t = std.testing;
+    const LogProbe = struct {
+        var published: usize = 0;
+        var discarded: usize = 0;
+        a: Allocator,
+        saved: std.ArrayList(u8) = .empty,
+
+        fn open(a: Allocator) !@This() {
+            return .{ .a = a };
+        }
+        fn write(self: *@This(), bytes: Bytes) !void {
+            try self.saved.appendSlice(self.a, bytes);
+        }
+        fn publish(self: *@This(), size: u64) !Bytes {
+            published += 1;
+            if (self.saved.items.len != size or !std.mem.endsWith(u8, self.saved.items, "月\xff")) return error.IncompleteLog;
+            return "private.log";
+        }
+        fn discard(_: *@This()) void {
+            discarded += 1;
+        }
+    };
+    var failed: Accumulator(LogProbe) = .{ .a = t.failing_allocator };
+    defer failed.deinit();
+    try t.expectError(error.OutOfMemory, failed.push("data"));
+    try t.expectError(error.OutOfMemory, failed.finish(true));
+    for ([_]bool{ true, false }) |closed| {
+        var pool = std.heap.ArenaAllocator.init(t.allocator);
+        defer pool.deinit();
+        var out: Accumulator(LogProbe) = .{ .a = pool.allocator() };
+        defer out.deinit();
+        LogProbe.published = 0;
+        LogProbe.discarded = 0;
+        const prefix: [max_bytes]u8 = @splat('x');
+        try out.push(&prefix);
+        for ("月\xff") |b| try out.push(&.{b});
+        try t.expect(out.path == null);
+        try out.finish(closed);
+        try out.finish(!closed);
+        try t.expectError(error.OutputAlreadyFinished, out.push("late"));
+        try t.expectEqual(@intFromBool(closed), LogProbe.published);
+        try t.expectEqual(@intFromBool(!closed), LogProbe.discarded);
+        if (closed) {
+            try t.expectEqualStrings("private.log", out.path.?);
+        } else {
+            try t.expect(out.path == null);
+            try t.expectEqualStrings("OutputIncomplete", out.failure.?);
+        }
+        try t.expect(std.mem.endsWith(u8, out.snapshot().content, "月�"));
+    }
 }
 
 test "output failures never publish a path or lose decoded counts and tail" {
