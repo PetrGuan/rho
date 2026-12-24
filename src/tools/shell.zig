@@ -104,6 +104,40 @@ fn seconds(ms: i64) f64 {
     return @as(f64, @floatFromInt(ms)) / 1000;
 }
 
+test "a timed out writer retains the leader's status and incomplete capture is never a success" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cmd = Command{ .root = undefined, .text = "", .timeout_ms = 250 };
+    for ([_]bool{ true, false }) |closed| {
+        var capture = output.Capture{ .a = a };
+        defer capture.deinit();
+        try capture.push("before");
+        try capture.finish(closed);
+        const result = try cmd.render(a, &capture, .{
+            .reason = .timeout,
+            .exit_code = 9,
+            .elapsed_ms = 260,
+            .exited_after_ms = 25,
+            .output_closed_after_ms = if (closed) 255 else null,
+            .output_closed = closed,
+            .cleanup_unknown = !closed,
+        });
+        try t.expect(result.is_error and result.process_unknown == !closed);
+        try t.expect(std.mem.find(u8, result.text, "shell exited with code 9") != null);
+        const detail = try wire.parse(a, result.structured.?.json.bytes);
+        try t.expectEqual(9, (try wire.number(detail, "exit_code")).?);
+        try t.expectEqual(25, (try wire.number(detail, "shell_exit_ms")).?);
+        try t.expectEqual(@as(?u64, if (closed) 255 else null), try wire.number(detail, "output_closed_ms"));
+        try t.expectEqualStrings("before", (try wire.str(detail, "output")).?);
+        if (!closed) {
+            try t.expect(try wire.str(detail, "full_output_path") == null);
+            try t.expectEqualStrings("OutputIncomplete", (try wire.str(detail, "full_output_error")).?);
+        }
+    }
+}
+
 const Stream = struct {
     capture: output.Capture,
     mailbox: *rt.Mailbox,
