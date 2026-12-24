@@ -13,6 +13,9 @@ pub const Key = union(enum) {
     report_guard,
     report_timeout,
     confirm,
+    queue_steer,
+    queue_follow,
+    restore_queue,
     enter,
     newline,
     backspace,
@@ -931,6 +934,7 @@ fn control(b: u8) ?Key {
         3 => .interrupt,
         4 => .eof,
         5 => .end,
+        6 => .queue_follow,
         8, 127 => .backspace,
         9 => .tab,
         10 => .newline,
@@ -938,6 +942,8 @@ fn control(b: u8) ?Key {
         13 => .enter,
         14 => .history_next,
         16 => .history_previous,
+        18 => .restore_queue,
+        20 => .queue_steer,
         21 => .clear,
         25 => .confirm,
         26 => .pause,
@@ -996,7 +1002,7 @@ fn keyEvent(action: ?Key, repeated: bool, sink: anytype) !void {
     const key = action orelse return;
     // A held key can outlive the view, menu or confirmation that received its press.
     if (repeated) switch (key) {
-        .enter, .confirm, .tab, .backtab, .escape, .transcript, .search, .interrupt, .eof, .pause => return,
+        .enter, .confirm, .queue_steer, .queue_follow, .restore_queue, .tab, .backtab, .escape, .transcript, .search, .interrupt, .eof, .pause => return,
         else => {},
     };
     try sink.key(key);

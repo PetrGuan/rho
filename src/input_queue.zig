@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const Queue = struct {
-    const Item = struct { pool: std.heap.ArenaAllocator, message: msg.Message, cost: wire.Cost };
+    const Item = struct { pool: std.heap.ArenaAllocator, message: msg.Message, cost: wire.Cost, draft: ?Bytes };
     mode: enum { one, all } = .one,
     items: std.ArrayList(Item) = .empty,
     bytes: usize = 0,
@@ -37,11 +37,19 @@ pub const Queue = struct {
         return bytes;
     }
     pub fn add(self: *Queue, gpa: Allocator, m: msg.Message, cost: wire.Cost) !void {
+        try self.addDraft(gpa, m, cost, null);
+    }
+    pub fn addDraft(self: *Queue, gpa: Allocator, m: msg.Message, cost: wire.Cost, draft: ?Bytes) !void {
         try limits.check(self.items.items.len, 1, limits.max.events);
-        const item = try msg.Entry.init(gpa, m);
+        var item = try msg.Entry.init(gpa, m);
         errdefer item.pool.deinit();
+        const original = if (draft) |raw| blk: {
+            if (std.mem.eql(u8, raw, text(item.message))) break :blk text(item.message);
+            try limits.check(self.bytes, raw.len, limits.max.queued_bytes);
+            break :blk try item.pool.allocator().dupe(u8, raw);
+        } else null;
         const bytes = try self.checkBytes(&item);
-        try self.items.append(gpa, .{ .pool = item.pool, .message = item.message, .cost = cost });
+        try self.items.append(gpa, .{ .pool = item.pool, .message = item.message, .cost = cost, .draft = original });
         self.bytes += bytes;
         self.cost.bytes += cost.bytes;
         self.cost.tokens += cost.tokens;
@@ -61,3 +69,14 @@ pub const Queue = struct {
         for (items[0..n]) |item| try out.append(arena, try item.message.owned(arena));
     }
 };
+
+test "recovery keeps the original draft separate from the expanded model message" {
+    const t = std.testing;
+    var q: Queue = .{};
+    defer q.clear(t.allocator);
+    var raw = "/outer".*;
+    try q.addDraft(t.allocator, .{ .role = .user, .content = &.{.{ .text = "/inner hello" }} }, .{}, &raw);
+    raw[0] = 'x';
+    try t.expectEqualStrings("/outer", q.available()[0].draft.?);
+    try t.expectEqualStrings("/inner hello", Queue.text(q.available()[0].message));
+}

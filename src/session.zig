@@ -371,15 +371,18 @@ pub const Session = struct {
     pub const Delivery = enum { steer, follow_up };
     /// Own queued data by entry, never use the displayed text as a key.
     pub fn queue(self: *Session, delivery: Delivery, input: msg.Message) !void {
+        return self.queueDraft(delivery, input, null);
+    }
+    pub fn queueDraft(self: *Session, delivery: Delivery, input: msg.Message, draft: ?Bytes) !void {
         if (input.role != .user and input.role != .custom) return error.InvalidInputRole;
         self.gate.lock();
         defer self.gate.unlock();
-        try self.queueLocked(delivery, input);
+        try self.queueLocked(delivery, input, draft);
     }
-    fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message) !void {
+    fn queueLocked(self: *Session, delivery: Delivery, input: msg.Message, draft: ?Bytes) !void {
         if (self.changing) return error.Busy;
         const target = if (delivery == .steer) &self.steering else &self.follow_up;
-        try target.add(self.gpa, input, try self.queueCost(target, input));
+        try target.addDraft(self.gpa, input, try self.queueCost(target, input), draft);
     }
     /// Reject impossible handoffs before cancelling a paid refresh. Recheck on admission.
     pub fn checkQueued(self: *Session, delivery: Delivery, entry: *const msg.Entry) !void {
@@ -478,7 +481,7 @@ pub const Session = struct {
         defer self.gate.unlock();
         if (self.active) {
             const delivery = if_busy orelse return error.Busy;
-            try self.queueLocked(delivery, initial.?);
+            try self.queueLocked(delivery, initial.?, null);
             return false;
         }
         if (initial == null) {
